@@ -220,7 +220,7 @@ class _Gdn:
         self.replay_rows = max(int(max_rows), REPLAY_ROWS) if is_decode else REPLAY_ROWS
         self.replay_key = () if self.replay_rows == REPLAY_ROWS else (("replay_rows", self.replay_rows),)
         fixed = isinstance(g, Qwen4MoeGeometry)
-        self.chunked = None if fixed or is_decode or int(max_rows) <= CHUNKED_MIN_ROWS else _GdnChunked(g, max_rows)
+        self.chunked = None if is_decode or int(max_rows) <= CHUNKED_MIN_ROWS else _GdnChunked(g, max_rows)
         c, v, p = g.gdn_conv_width, g.gdn_value_width, g.gdn_in_width
         self.c, self.v, self.p = c, v, p
         self.fp8 = bool(fp8)

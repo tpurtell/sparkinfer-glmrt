@@ -53,8 +53,12 @@ def test_compact_abi(tmp_path, arch):
         assert r[name]["abi"]["scalars"] == [["rows", "int32"], ["spec", "int32"]]
         assert r[name]["abi"]["pointers"][3] == ["w_ba", "bfloat16", "[64,2048]", "in"]
         assert r[name]["abi"]["pointers"][12] == ["out", "bfloat16", "[rows,4096]", "out"]
+        assert r[name]["geometry"]["chunked_min_rows"] is None
     assert names("qwen4moe_gdn_projected_m4096") == gdn + ["scratch"]
     assert r["qwen4moe_gdn_projected_m4096"]["abi"]["scalars"] == [["rows", "int32"]]
+    assert r["qwen4moe_gdn_m64"]["geometry"]["chunked_min_rows"] is None
+    assert r["qwen4moe_gdn_m4096"]["geometry"]["chunked_min_rows"] == 64
+    assert r["qwen4moe_gdn_projected_m4096"]["geometry"]["chunked_min_rows"] == 64
     # The same replay record and scratch as the fused layer it replaces.
     assert r["qwen4moe_gdn_projected_m64"]["geometry"]["replay_bytes"] == r["qwen4moe_gdn_m64"]["geometry"]["replay_bytes"]
     for cap in (64, 4096):

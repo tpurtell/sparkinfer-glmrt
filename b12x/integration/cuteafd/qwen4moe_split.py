@@ -51,7 +51,7 @@ from ._glm_kernels import _block_sum, _reduction_storage
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_attention_kernels import Qwen4GateMul
 from ._qwen4_kernels import VEC, Qwen4SharedGate, Qwen4SwiGLU, _load8, _row_threads
-from .qwen4_gdn import _Gdn, _align, _align_i64, _ptr, gdn_scratch_bytes
+from .qwen4_gdn import CHUNKED_MIN_ROWS, _Gdn, _align, _align_i64, _ptr, gdn_scratch_bytes
 
 __all__ = [
     "COMPACT_STAGES",
@@ -173,8 +173,6 @@ class _GdnProjected(_Gdn):
 
     def __init__(self, g: Qwen4MoeGeometry, max_rows: int, decode: bool):
         super().__init__(g, max_rows, decode=decode)
-        if self.chunked is not None:
-            raise ValueError("Qwen4 MoE GDN runs the token-sequential recurrence")
         self.ba_width = 2 * g.gdn_value_heads
         self.ba_proj = projection(self.ba_width, g.hidden, False, fixed_bf16=True,
                                   fixed_tiles=qwen4moe_decode_tiles(self.ba_width, g.hidden))
@@ -182,7 +180,8 @@ class _GdnProjected(_Gdn):
         self.decode = bool(decode)
 
     def key(self) -> tuple:
-        return ("projected", self.ba_proj.key(), self.g, self.decode) + self.replay_key
+        return ("projected", self.ba_proj.key(), self.g, self.decode,
+                None if self.chunked is None else self.chunked.key()) + self.replay_key
 
     @cute.jit
     def projected(self, x: cute.Pointer, qkv: cute.Pointer, z: cute.Pointer, w_ba: cute.Pointer,
@@ -209,8 +208,18 @@ class _GdnProjected(_Gdn):
         zp = _ptr(bf16, base + Int64(c * 2))
         b_raw = _ptr(bf16, base + Int64((c + v) * 2), 2)
         a_raw = _ptr(bf16, base + Int64((c + v + self.g.gdn_value_heads) * 2), 2)
-        self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
-                               _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.chunked is None):
+            self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+                                   _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            if cutlass.const_expr(live_rows_ptr is not None):
+                raise ValueError("_GdnProjected chunked prefill route does not support live_rows_ptr")
+            if rows > Int32(CHUNKED_MIN_ROWS):
+                self.chunked(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, _ptr(bf16, o_off),
+                             ba_off + _align_i64(m * Int64(v * 2)), p, rows, stream)
+            else:
+                self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+                                       _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         self.norm._launch(_ptr(bf16, o_off), zp, norm_w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
@@ -265,6 +274,7 @@ def compile_qwen4moe_gdn_projected_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, max_r
         raise ValueError("live_rows is supported only for decode qwen4moe_gdn_projected programs")
     launch = (_GdnProjectedSpec if spec else _GdnProjectedPrefill)(g, max_rows, spec)
     program_launch = _GdnProjectedSpecLive(launch) if live_rows else launch
+    chunked = 0 if launch.chunked is None else launch.chunked.nbytes
     record = launch.replay["bytes"]
     h, c, v, heads = g.hidden, g.gdn_conv_width, g.gdn_value_width, g.gdn_value_heads
     operands = with_live_rows((
@@ -291,9 +301,10 @@ def compile_qwen4moe_gdn_projected_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, max_r
         key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "key_heads": g.gdn_key_heads, "value_heads": heads, "head_dim": g.gdn_head_dim,
                   "max_rows": max_rows, "in_width": g.gdn_in_width, "eps": g.norm_eps, "projected_inputs": True,
+                  "chunked_min_rows": CHUNKED_MIN_ROWS if chunked else None,
                   "replay_rows": launch.replay_rows if spec else None, "replay_bytes": record if spec else None,
                   **({"live_rows": True} if live_rows else {})},
-        scratch={"scratch": lambda rows: gdn_scratch_bytes(g, rows, 0)},
+        scratch={"scratch": lambda rows: gdn_scratch_bytes(g, rows, chunked)},
         doc=__doc__,
     )
 
