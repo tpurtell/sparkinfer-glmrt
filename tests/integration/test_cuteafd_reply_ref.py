@@ -496,6 +496,7 @@ def test_dequant_has_one_full_width_launch(width):
 def test_grouped_i6_checked_writer_matches_oracle():
     """BF16 grouped FC2 -> inverse rotation in F32 -> PR4 plain i6 record."""
     require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_aot
     from .test_cuteafd_tp_replies import _unrotate
 
@@ -526,6 +527,19 @@ def test_grouped_i6_checked_writer_matches_oracle():
                        scalars=[count, rows, len(svh), len(expert_map)])
         torch.cuda.synchronize()
 
+    with pytest.raises(ValueError, match="grid.x overflow"):
+        launch(program.geometry["max_region_rows"] + 1)
+    launch(0)
+    assert flag.item() == 2 and (out == 0xA5).all()
+    svh[-1, -1] = float("inf")  # only id 0 reads this row
+    ids[0, 0] = -1
+    launch()
+    assert flag.item() == 2
+    ids[0, 0] = 0
+    launch()
+    assert flag.item() == 3
+    flag.fill_(2)
+    svh[-1, -1] = float(O.bf16(scales)[-1, -1])
     fc2[-1, 0, 0] = float("nan")  # masked route must not read FC2
     launch()
     assert flag.item() == 2
@@ -533,7 +547,8 @@ def test_grouped_i6_checked_writer_matches_oracle():
     assert np.array_equal(got[[0, 2, 4, 5]], expected[[2, 0, 1, 2]])
     assert (got[[1, 3, 6]] == 0xA5).all()
     out.fill_(0xA5)
-    launch(1)
+    with kernel_resolution_guard("grouped i6 live row reuse"):
+        launch(1)
     assert np.array_equal(out[0].cpu().numpy(), expected[2])
     assert (out[1:] == 0xA5).all()
     for bad in (float("inf"), float("nan")):
@@ -541,3 +556,65 @@ def test_grouped_i6_checked_writer_matches_oracle():
         fc2[1, 3, -1] = bad
         launch()
         assert flag.item() == 3
+
+    # The Hadamard stays finite. Only multiplication by the FP16 scale overflows.
+    flag.fill_(2)
+    fc2[1, 3].zero_()
+    fc2[1, 3, 0] = 2.0 ** 120
+    svh[expert_map[ids[1, 3]], 0] = 65504.0
+    launch()
+    assert flag.item() == 3
+
+
+def _grouped_i6_edges():
+    """Exercise the i6 hand row after BF16 inverse rotation, plus exponent boundaries."""
+    from .test_cuteafd_tp_replies import _unrotate
+
+    y, _ = O.fixture_rows(573, TOPK, WIDTH)
+    fc2 = torch.from_numpy(y).bfloat16()
+    svh = torch.ones_like(fc2, dtype=torch.float16)
+    fc2[0].fill_(-0.0)
+    # Three BF16 summands give the first four butterfly outputs 11.313709259033203.
+    # F32 normalization rounds these to exactly 1, so svh supplies the hand row.
+    fc2[1, 0:12:4] = torch.tensor([11.3125, 0.0012054443359375, 2.0 ** -18])
+    svh[1] = torch.from_numpy(_hand_row(WIDTH))
+    fc2[2:5].zero_()
+    fc2[2, 0] = 2.0 ** -127
+    fc2[3, 0] = 2.0 ** 115
+    svh[3, 0] = 65504.0
+    fc2[4, 0] = fc2[4, 32] = 1
+    restored = (_unrotate(fc2) * svh.float()).numpy()
+    assert np.array_equal(restored[1], _hand_row(WIDTH))  # half-step and 1.5-step ties
+    assert 0 < restored[2, 0] < np.finfo(np.float32).tiny
+    assert np.isfinite(restored[3, 0]) and restored[3, 0] > 2.0 ** 126
+    assert restored[4, 0] != 0 and not restored[4, 32:64].any()
+    return fc2, svh, O.i6_encode(restored)
+
+
+def test_grouped_i6_edges_and_int64_offsets():
+    """Both live FC2 and the packed destination start beyond the signed 32-bit limit."""
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_aot
+
+    fc2, svh, expected = _grouped_i6_edges()
+    program = compile_ergo_exl3_rot_partial_aot(format="i6", fc2_dtype=" BF16 ")
+    stride = program.geometry["row_bytes"]
+    # Cross 2^31 FC2 elements (not just bytes), and 2^31 output bytes. Only the
+    # tail region is live. All other CTAs see the sentinel and must skip the store.
+    src = (1 << 31) // (TOPK * WIDTH) + 1
+    dst = (1 << 31) // (TOPK * stride) + 1
+    pool = torch.empty((src + 1, TOPK, WIDTH), dtype=torch.bfloat16, device="cuda")
+    pool[src].copy_(fc2)
+    ids = torch.empty((src + 1, TOPK), dtype=torch.int32, device="cuda")
+    expert_map = torch.arange(TOPK, dtype=torch.int32, device="cuda")
+    ids[src].copy_(expert_map)
+    row_map = torch.full((dst + 1,), -1, dtype=torch.int32, device="cuda")
+    row_map[dst] = src
+    out = torch.empty((dst + 2, TOPK, stride), dtype=torch.uint8, device="cuda")
+    out[dst - 1:].fill_(0xA5)
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    program.launch(pool, svh.cuda(), ids, expert_map, row_map.view(torch.uint32),
+                   out[:-1], flag.view(torch.uint32), scalars=[dst + 1, src + 1, TOPK, TOPK])
+    assert flag.item() == 0
+    assert np.array_equal(out[dst].cpu().numpy(), expected)
+    assert (out[dst - 1] == 0xA5).all() and (out[dst + 1] == 0xA5).all()
