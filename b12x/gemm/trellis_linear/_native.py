@@ -1261,10 +1261,17 @@ class NativeTrellisLinear:
             and g.get("groups", 1) == 1
             and not self.compact_head
         )
+        from ._sm120_decode import resolve_target_cc
+        self.is_sm120 = resolve_target_cc() == (12, 0)
         self.wide_prefill = None
         if self.prefill_128_body and self.max_rows > 64:
             from ._prefill_wide import WidePrefillK8K6
             self.wide_prefill = WidePrefillK8K6(self)
+        self.sm120_decode = None
+        if self.glmf_k8 is None and self.fitq is None:
+            from ._sm120_decode import Sm120Decode, supports_sm120_decode
+            if supports_sm120_decode(g):
+                self.sm120_decode = Sm120Decode(g)
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
         self.ws_bar_off = _WS_STAGES * self.ws_stage_bytes
@@ -1779,6 +1786,17 @@ class NativeTrellisLinear:
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
                 self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+        elif cutlass.const_expr(self.sm120_decode is not None):
+            if cutlass.const_expr(self.max_rows <= 64 or self.wide_prefill is not None):
+                self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(64):
+                self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif cutlass.const_expr(self.bits == 8 and not self.e4m3):
+                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif cutlass.const_expr(self.bits == 6):
+                self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 8 and not self.e4m3):
             self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 6):
