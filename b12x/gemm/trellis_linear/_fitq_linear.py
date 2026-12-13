@@ -15,7 +15,7 @@ from cutlass import Float32, Int32, Int64
 from b12x._lib.intrinsics import u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
+from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, FITQ_T6, is_fitq
 from ._fitq_decode import FitqDecode
 from ._native import (
     _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, _WS_CONSUMER_THREADS, _WS_PRODUCER_THREADS,
@@ -49,6 +49,10 @@ class FitqTrellisLinear(NativeTrellisLinear):
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.fitq_decode = FitqDecode(g)
+        self.sm120_decode = None
+        from ._sm120_decode import Sm120Decode, supports_sm120_decode
+        if supports_sm120_decode(g):
+            self.sm120_decode = Sm120Decode(g)
         self.fitq_wide_prefill_enabled = (
             self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
@@ -218,10 +222,14 @@ class FitqTrellisLinear(NativeTrellisLinear):
         else:
             if sms > Int32(64):
                 if (
-                    cutlass.const_expr(self.splits > 1 and self.n <= 1536)
+                    cutlass.const_expr(
+                        ((self.splits > 1 and self.n <= 1536) or (self.splits >= 4 and self.n >= 512))
+                        if self.is_sm120
+                        else (self.splits > 1 and self.n <= 1536)
+                    )
                     and tiles64 < sms
                 ):
-                    # Narrow underfilled prefill shapes (kv_a N=512, shared_gu N=1024 at m=512)
+                    # Narrow/underfilled multi-split prefill shapes (e.g. qwen4_o 4096x2048 m=256)
                     # saturate SM120 occupancy via split-K + fused-srow reduce.
                     mode = Int32(4)
                 elif tiles64 <= sms + Int32(8) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8):
@@ -476,6 +484,17 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
                 self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+        elif cutlass.const_expr(self.sm120_decode is not None):
+            if cutlass.const_expr(self.fitq == FITQ_T6 and 2048 < self.n <= 12288 and live_rows_ptr is None):
+                if rows > Int32(48):
+                    self.fitq_decode._launch_bucket(
+                        inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                        4, ("smem4",), None,
+                    )
+                else:
+                    self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=None)
+            else:
+                self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
             self.fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 

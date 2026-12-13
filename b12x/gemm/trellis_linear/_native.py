@@ -1261,10 +1261,21 @@ class NativeTrellisLinear:
             and g.get("groups", 1) == 1
             and not self.compact_head
         )
+        from ._sm120_decode import resolve_target_cc
+        self.is_sm120 = resolve_target_cc() == (12, 0)
         self.wide_prefill = None
+        self.sm120_tail_sk = None
         if self.prefill_128_body and self.max_rows > 64:
             from ._prefill_wide import WidePrefillK8K6
             self.wide_prefill = WidePrefillK8K6(self)
+            if self.is_sm120 and self.splits > 1 and self.n >= 512:
+                from ._sm120_prefill import Sm120PrefillSplitKTail
+                self.sm120_tail_sk = Sm120PrefillSplitKTail(self, self.wide_prefill)
+        self.sm120_decode = None
+        if self.glmf_k8 is None and self.fitq is None:
+            from ._sm120_decode import Sm120Decode, supports_sm120_decode
+            if supports_sm120_decode(g):
+                self.sm120_decode = Sm120Decode(g)
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
         self.ws_bar_off = _WS_STAGES * self.ws_stage_bytes
@@ -1549,7 +1560,21 @@ class NativeTrellisLinear:
                         else:
                             mode = Int32(2)
                     else:
-                        if tiles64 <= sms and (
+                        if (
+                            cutlass.const_expr(
+                                self.is_sm120
+                                and (
+                                    (self.splits > 1 and self.n <= 1536)
+                                    or (self.splits >= 4 and self.n >= 512)
+                                )
+                            )
+                            and sms > Int32(64)
+                            and tiles64 < sms
+                        ):
+                            # Narrow/underfilled multi-split prefill (e.g. qwen4_shared_gu,
+                            # qwen4_o m=256) saturates SM120 occupancy via bit-exact 64x64 split-K.
+                            mode = Int32(4)
+                        elif tiles64 <= sms and (
                             (sms > Int32(64) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8))
                             or (sms <= Int32(64) and cutlass.const_expr(w_bits <= 6 * 1024 * 1024 * 8))
                         ):
@@ -1594,7 +1619,13 @@ class NativeTrellisLinear:
                                     if need_q <= q_two and rem_full * Int32(2) <= sms and cost_sp + Int32(10) < w128 * Int32(100):
                                         tail_mode = Int32(1)
                             else:
-                                if need_q <= sms and fw_cost + Int32(42 + 6 + 8) < w128 * Int32(100):
+                                if (
+                                    cutlass.const_expr(self.sm120_tail_sk is not None)
+                                    and need_q <= sms
+                                    and need_q * Int32(self.splits) >= sms // Int32(3)
+                                ):
+                                    tail_mode = Int32(4)
+                                elif need_q <= sms and fw_cost + Int32(42 + 6 + 8) < w128 * Int32(100):
                                     tail_mode = Int32(1)
                                 elif need_64 <= sms and fw_cost + Int32(54 + 6 + 8) < w128 * Int32(100):
                                     tail_mode = Int32(2)
@@ -1638,7 +1669,7 @@ class NativeTrellisLinear:
                                         cost_sp = fw_cost + q_full * Int32(72) + q_rem_c + Int32(6)
                                         if cost_sp + Int32(8) < w128 * Int32(100):
                                             tail_mode = Int32(1)
-                        if tail_mode == Int32(1):
+                        if tail_mode == Int32(1) or (cutlass.const_expr(self.sm120_tail_sk is not None) and tail_mode == Int32(4)):
                             p128_mlim = m_main
                             p128_tasks = prefix_128
                             p64_prefix = prefix_128
@@ -1692,6 +1723,20 @@ class NativeTrellisLinear:
                             gm64, p64_prefix, m_main, p128_sw,
                             p64_tasks, sms, cta_limit, stream,
                         )
+                    if cutlass.const_expr(self.sm120_tail_sk is not None):
+                        if tail_mode == Int32(4):
+                            self.sm120_tail_sk.prefill_64_splitk_tail(
+                                inputs, payload, scales, partial, rows, rotation_id,
+                                p64_prefix, m_main, p128_sw,
+                            ).launch(
+                                grid=(min(p64_tasks * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
+                                block=(256, 1, 1), min_blocks_per_mp=2, stream=stream,
+                            )
+                            self.sm120_tail_sk.reduce_64_splitk_tail(
+                                partial, payload, output, rows, p64_prefix, m_main, p128_sw,
+                            ).launch(
+                                grid=(p64_tasks, 1, 1), block=(256, 1, 1), stream=stream,
+                            )
                 else:
                     self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
@@ -1779,6 +1824,17 @@ class NativeTrellisLinear:
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
                 self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+        elif cutlass.const_expr(self.sm120_decode is not None):
+            if cutlass.const_expr(self.max_rows <= 64 or self.wide_prefill is not None):
+                self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(64):
+                self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif cutlass.const_expr(self.bits == 8 and not self.e4m3):
+                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            elif cutlass.const_expr(self.bits == 6):
+                self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 8 and not self.e4m3):
             self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 6):
