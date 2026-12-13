@@ -81,6 +81,10 @@ def fitq_tile_bytes(codebook: str) -> int:
 
 def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
     """Tile bytes plus the trailing FP16 row scales."""
+    if input_features <= 0 or output_features <= 0 or (input_features % 16) != 0 or (output_features % 16) != 0:
+        raise ValueError(
+            f"FITQ payload dimensions must be positive multiples of 16, got ({input_features}, {output_features})"
+        )
     tiles = (input_features // 16) * (output_features // 16)
     return tiles * fitq_tile_bytes(codebook) + 2 * output_features
 
