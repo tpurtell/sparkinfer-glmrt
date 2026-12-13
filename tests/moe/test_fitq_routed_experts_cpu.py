@@ -969,6 +969,9 @@ def test_fitq_t2p5_tables_and_tile_geometry():
         2: 16, 3: 24, 4: 32, 5: 40, 6: 48, 25: 20}
     assert _fitq.fitq_payload_bytes(2048, 512, "fitq_t2p5") == 2048 * 512 * 5 // 16 + 2 * 512
     assert _fitq.fitq_payload_bytes(2048, 512, "fitq_t3") == 2048 * 512 * 3 // 8 + 2 * 512
+    for bad_in, bad_out in ((15, 32), (32, 24), (0, 32), (32, 0), (-16, 32), (32, -16)):
+        with pytest.raises(ValueError, match="positive multiples of 16"):
+            _fitq.fitq_payload_bytes(bad_in, bad_out, "fitq_t2p5")
     fused = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="fitq",
                                       mixed_fitq_row_scales=True)
     three = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 3}, trellis_codebook="fitq",
