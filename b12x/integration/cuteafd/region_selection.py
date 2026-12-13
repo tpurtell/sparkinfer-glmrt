@@ -51,8 +51,11 @@ class _Selection:
         from b12x.attention.dsa_indexer.tiled_topk import _build_row_topk_kernel, _resolve_smem_candidate_capacity
         self.groups, self.capacity = groups, capacity
         self.tiles = (capacity + 255) // 256
+        # The top-k returns ascending ids through a bitmap over its two candidate buffers, 64
+        # regions per slot. A longer row would keep arrival order, which changes from run to
+        # run and with it the bits of the attention sum.
         self.topk = _build_row_topk_kernel(512, False,
-            _resolve_smem_candidate_capacity(topk=512), True, True,
+            max(_resolve_smem_candidate_capacity(topk=512), (capacity + 63) // 64), True, True,
             live_rows_scale=live_rows_scale)
 
     @cute.jit

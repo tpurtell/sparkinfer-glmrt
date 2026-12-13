@@ -1033,39 +1033,10 @@ def test_gpu_step5_region_selection_long_context_redistributed_live_rows():
         values[: bucket * groups].copy_(sentinel_val[: bucket * groups])
         ids[: bucket * groups].copy_(sentinel_ids[: bucket * groups])
 
-    # The shared top-k emits ascending logical ids only while visible <= 65,536
-    # (see test_cuteafd_region_selection.py); past that it preserves the exact
-    # selected (id, value) set in atomic arrival order.  Compare prepare outputs
-    # (normalized, lengths) bitwise everywhere; compare selected/ids/values
-    # bitwise for visible <= canonical_order_limit and by exact sorted (id, val)
-    # set + bitwise trailing current-region slice for full-extent rows.
-    canonical_order_limit = 2 * 1024 * 32
-    visible_rows = torch.clamp(positions // 8, min=0, max=capacity)
-    visible_rows = torch.where(requests < 0, torch.zeros_like(visible_rows), visible_rows).tolist()
-
     def _check_selection_exact(got_sel, exp_sel, got_ids, exp_ids, got_val, exp_val, eff: int, ctx: str):
-        for r in range(eff):
-            if visible_rows[r] <= canonical_order_limit:
-                _bitwise_eq(got_sel[r], exp_sel[r], f"{ctx} sel row={r}")
-                _bitwise_eq(got_ids[r * groups : (r + 1) * groups], exp_ids[r * groups : (r + 1) * groups], f"{ctx} ids row={r}")
-                _bitwise_eq(got_val[r * groups : (r + 1) * groups], exp_val[r * groups : (r + 1) * groups], f"{ctx} val row={r}")
-            else:
-                _bitwise_eq(got_sel[r, :, 4096:], exp_sel[r, :, 4096:], f"{ctx} sel tail8 row={r}")
-                _bitwise_eq(
-                    torch.sort(got_sel[r, :, :4096], dim=-1).values,
-                    torch.sort(exp_sel[r, :, :4096], dim=-1).values,
-                    f"{ctx} sel set row={r}",
-                )
-                g_ids = got_ids[r * groups : (r + 1) * groups]
-                e_ids = exp_ids[r * groups : (r + 1) * groups]
-                g_ord = torch.argsort(g_ids, dim=-1)
-                e_ord = torch.argsort(e_ids, dim=-1)
-                _bitwise_eq(torch.gather(g_ids, -1, g_ord), torch.gather(e_ids, -1, e_ord), f"{ctx} ids set row={r}")
-                _bitwise_eq(
-                    torch.gather(got_val[r * groups : (r + 1) * groups], -1, g_ord),
-                    torch.gather(exp_val[r * groups : (r + 1) * groups], -1, e_ord),
-                    f"{ctx} val set row={r}",
-                )
+        _bitwise_eq(got_sel[:eff], exp_sel[:eff], f"{ctx} sel")
+        _bitwise_eq(got_ids[: eff * groups], exp_ids[: eff * groups], f"{ctx} ids")
+        _bitwise_eq(got_val[: eff * groups], exp_val[: eff * groups], f"{ctx} val")
 
     # Exercise all prepare parts regimes:
     # bucket=1 (parts=256), bucket=16 (parts=16), bucket=64 (parts=4), bucket=256 (parts=1).

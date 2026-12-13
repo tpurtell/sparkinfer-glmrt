@@ -75,8 +75,9 @@ def test_selection_export_abi(tmp_path, operation):
     check_export(program, tmp_path, "region_selection_" + operation)
 
 
-def test_region_selection_capacity_extent_and_masked_tail():
-    """1M-extent rows at capacity 131072: short/full/invalid mixes stay exact.
+@pytest.mark.parametrize("capacity", [65537, 131072])
+def test_region_selection_capacity_extent_and_masked_tail(capacity):
+    """Full-extent rows past 65,536 regions: short/full/invalid mixes stay exact.
 
     The shared top-k bounds every read by ``lengths``, so the masked capacity
     tail is unreachable; poison it with NaN/+inf/777 and require the candidate
@@ -88,14 +89,9 @@ def test_region_selection_capacity_extent_and_masked_tail():
     from b12x.integration.cuteafd.region_selection import compile_region_selection_aot
 
     torch.manual_seed(274)
-    groups, capacity, rows = 4, 131072, 6
-    # The shared top-k emits ascending logical ids only while
-    # (length + 31) >> 5 <= 2 * smem_candidate_capacity: 65,536 entries for
-    # topk=512's 1,024-slot candidate buffers.  Past that it keeps the atomic
-    # arrival order of the selection pass; the selected set by (score, lower
-    # logical id) is unchanged.  Full-extent rows compare that exact set,
-    # shorter rows compare bitwise.
-    canonical_order_limit = 2 * 1024 * 32
+    groups, rows = 4, 6
+    # The oracle keeps arrival order past 65,536 regions, so its full rows are sorted first;
+    # the program returns every row by position.
     positions = torch.tensor([0, 7, 8232, 8 * capacity - 1, 8 * capacity + 3, 1048576],
                              device="cuda", dtype=torch.int64)
     requests = torch.tensor([0, 0, 0, 0, 0, -1], device="cuda", dtype=torch.int32)
@@ -130,14 +126,7 @@ def test_region_selection_capacity_extent_and_masked_tail():
                                canonical[row, :, :length].view(torch.int32))
             assert (normalized[row, :, length:] == 777.0).all(), (
                 f"row {row} wrote past the visible prefix")
-            if length <= canonical_order_limit:
-                assert torch.equal(output[row], expected[row]), (
-                    f"selection changed with a {poison} masked tail at row {row}")
-            else:
-                assert torch.equal(torch.sort(output[row], dim=-1).values,
-                                   torch.sort(expected[row], dim=-1).values), (
-                    f"selected token set changed with a {poison} masked tail at row {row}")
-                got = torch.sort(ids[row * groups:(row + 1) * groups], dim=-1).values
-                want = torch.sort(workspace.ids[row * groups:(row + 1) * groups], dim=-1).values
-                assert torch.equal(got, want), (
-                    f"selected id set changed with a {poison} masked tail at row {row}")
+            if length > 65536:
+                expected[row, :, :4096] = expected[row, :, :4096].sort(dim=-1).values
+            assert torch.equal(output[row], expected[row]), (
+                f"selection changed with a {poison} masked tail at row {row}")
