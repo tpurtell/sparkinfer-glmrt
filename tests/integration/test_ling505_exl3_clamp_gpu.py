@@ -64,7 +64,9 @@ CAPACITY, WITNESS = 80, 1
 # Width 1280 is the Spark world-1 rank; 640 the two ranks of world 2.
 SLICES = ((1280, 0), (640, 0), (640, 1))
 SCALES = (1, 4, 16)  # authentic rows times a power of two (exact in BF16)
-SCALED_BLOCK_EPS = 4.0  # regression guard for scaled rows; measured max 2.03 (SM120, SM121)
+# Regression guard for scaled rows: every element beyond 1 ULP stays within this
+# many F32 epsilons of its 128-block's largest term (measured max 2.03, SM120 and SM121).
+SCALED_BLOCK_EPS = 4.0
 PROGRAM = {"once0": ("silu", None), "post10": ("silu_post_clamp", 10.0)}
 REPORT = "ling505_exl3_clamp"
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
@@ -467,7 +469,8 @@ def _numerics(rec, e2e_pair, w, failures, tag) -> dict:
         # authentic rows; here the bound is a regression guard pending the
         # master disposition of the bar 1 definition for rotated EXL3 storage.
         bar1["pending_disposition"] = True
-        if not (bar1["finite"] and bar1["diagnostic"]["all_max_err_in_block_f32_eps"] <= SCALED_BLOCK_EPS):
+        over_eps = bar1["diagnostic"]["over_max_err_in_block_f32_eps"]
+        if not (bar1["finite"] and (over_eps is None or over_eps <= SCALED_BLOCK_EPS)):
             failures.append(f"{tag} scaled activation beyond {SCALED_BLOCK_EPS} block F32 eps {bar1}")
     for name, metrics in tensors.items():
         if not passes_bar2(metrics):
