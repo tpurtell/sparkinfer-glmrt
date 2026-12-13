@@ -20,6 +20,11 @@ import json
 import os
 from pathlib import Path
 
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.runtime import from_dlpack
+from cutlass.cutlass_dsl import Int32
 import numpy as np
 import pytest
 import torch
@@ -320,12 +325,6 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
     fragments. All are the exact integers ``2q - 2*centre``: the INT8 weight zero point is exactly zero
     and INT8 loses nothing on the weight side. Tiles: zero, ones, random and (with FITQ_Q_FORMAT_DIR)
     every golden tile, whose expected values come from the stored golden ``q``."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import from_dlpack
-    from cutlass.cutlass_dsl import Int32
-
     from b12x.gemm.trellis_linear._fitq import (
         fitq_q_codes_to_half2x4,
         fitq_q_lane_consts,
@@ -650,12 +649,13 @@ def test_fitq_q_big_offset_int64_addressing(bits):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     sms, smem = int(props.multi_processor_count), int(props.shared_memory_per_block_optin)
-    hidden, inter, tile = 2048, 1536, (64, 256, 64, 256)
+    # At most 1024 routed experts: 1020 unused slots of 2.36 MB per plane put the live ones past 2 GiB.
+    hidden, inter, tile = 2048, 3072, (64, 256, 64, 256)
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = base._fixture(
         hidden, inter, tile, "silu", device, seed=752_700, bits=bits)
     big = 1 if ref.BITS[base.CODES[bits[1]]] == 3 else 0
-    prefix = 1900
+    prefix = 1020
     slots = [2, 2]
     slots[big] = prefix + 2
 
