@@ -492,9 +492,9 @@ class ErgoMxfp4A8Partials(ErgoMxfp4Partials):
             if row >= Int64(0) and row < Int64(rows):
                 if const_expr(self.row_addresses):
                     at = _ld_global_nc_i64(Int64(x.toint()) + row * Int64(8))
+                    w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
                 else:
-                    at = Int64(x.toint()) + row * Int64(HIDDEN * 2)
-                w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
+                    w0, w1 = ld_global_nc_v2_u32(Int64(x.toint()) + (row * Int64(HIDDEN) + col) * Int64(2))
                 values[0] = _bf16_lo(w0)
                 values[1] = _bf16_hi(w0)
                 values[2] = _bf16_lo(w1)
@@ -596,6 +596,15 @@ class _ErgoMxfp4A8PartialsLive(ErgoMxfp4A8Partials, _ErgoMxfp4PartialsLive):
 
 def compile_ergo_mxfp4_a8_partials_aot(*, slice_width, input_format, format, max_rows=4096,
                                        live_rows: bool = False, row_addresses: bool = False):
+    """Compile the A8 Ergo MXFP4 routed-expert partials program.
+
+    When row_addresses is True (max_rows up to 8192):
+    - `x` is an 8-byte-aligned int64[rows] device table of per-row input pointers, aligned to
+      8 B for bf16 (v2_u32 loads) or 4 B for fp8 (u32 loads).
+    - `out` is an 8-byte-aligned int64[region_rows] device table of 16-byte-aligned output
+      region-row pointers (each covering TOPK * row_bytes). Every entry in [0, region_rows)
+      must be valid even for row_map holes, because compact_ids zeroes all TOPK routes there.
+    """
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
     if not isinstance(row_addresses, bool):

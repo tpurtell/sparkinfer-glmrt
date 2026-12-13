@@ -231,18 +231,22 @@ def test_segments_bitwise_all_formats_and_guards(activations, width, input_forma
                 assert torch.isfinite(decoded).all() and (decoded != 0).any()
 
 
-@pytest.mark.parametrize("pair_rows", [(2752, 2752), (4096, 4096)])
-def test_a8_segments_capacity_5504_and_8192_and_frozen_resolution(pair_rows):
-    """Target 2x2752 (5504 rows) and full capacity-8192 (2x4096) waves on TP6 w=704,
-    verifying bitwise parity, guard bands, frozen callable reuse across live counts
+@pytest.mark.parametrize("activations,pair_rows", [
+    ("a8", (2752, 2752)),
+    ("a8", (4096, 4096)),
+    ("a4", (2752, 2752)),
+])
+def test_segments_capacity_5504_and_8192_and_frozen_resolution(activations, pair_rows):
+    """Target 2x2752 (5504 rows) for both A8 and A4, plus full capacity-8192 (2x4096) A8 waves
+    on TP6 w=704, verifying bitwise parity, guard bands, frozen callable reuse across live counts
     (0, 1, 17, 137, 2752, 5504, 8192), and CUDA graph replay."""
     device = require_b12x()
     width = 704
     experts = 256
     planes = _synthetic_planes(experts, width, device)
     fmt = "i8"
-    singleton = _compile("a8", width, "fp8", fmt, max_rows=4096, row_addresses=False)
-    segments = _compile("a8", width, "fp8", fmt, max_rows=8192, row_addresses=True)
+    singleton = _compile(activations, width, "fp8", fmt, max_rows=4096, row_addresses=False)
+    segments = _compile(activations, width, "fp8", fmt, max_rows=8192, row_addresses=True)
 
     r0, r1 = pair_rows
     total = r0 + r1

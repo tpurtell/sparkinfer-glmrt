@@ -402,6 +402,12 @@ class _EpilogueMixin:
 
     @cute.jit
     def _store_pair_target(self, pair_smem: Int32, tidx: Int32, pair: Int32, out: cute.Pointer):
+        """Cache a tile row's output pair index (contiguous) or resolved 64-bit record pointer (row_addresses).
+
+        When row_addresses is True, `out` is an int64[region_rows] device pointer table where every
+        entry in [0, region_rows) points to a 16-byte-aligned region-row buffer of TOPK * row_bytes
+        (including row_map holes, which compact_ids zeroes across all TOPK routes).
+        """
         if const_expr(self.row_addresses):
             pair64 = Int64(pair)
             region = pair64 // Int64(TOPK)
@@ -411,13 +417,6 @@ class _EpilogueMixin:
             st_shared_u64(pair_smem + tidx * Int32(8), Uint64(row_base + route * stride_b))
         else:
             st_shared_i32(pair_smem + tidx * Int32(4), pair)
-
-    @cute.jit
-    def _pair_out_base(self, out_base: Int64, pair_smem: Int32, row: Int32, stride_b: Int64) -> Int64:
-        if const_expr(self.row_addresses):
-            return _ld_shared_i64(pair_smem + row * Int32(8))
-        else:
-            return out_base + Int64(ld_shared_i32(pair_smem + row * Int32(4))) * stride_b
 
     @cute.jit
     def _epilogue(self, epi_smem: Int32, pair_smem: Int32, acc: cute.Tensor,
@@ -537,10 +536,16 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    v0, v1, v2, v3 = ld_shared_v4_u32(
-                        epi_smem + row * Int32(self.tile_n * 2) + ch * Int32(16))
-                    dst_p = (self._pair_out_base(out_base, pair_smem, row, Int64(self.n * 2))
-                             + Int64(n0) * Int64(2) + Int64(ch) * Int64(16))
+                    if const_expr(self.row_addresses):
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n * 2) + ch * Int32(16))
+                        dst_p = (_ld_shared_i64(pair_smem + row * Int32(8))
+                                 + Int64(n0) * Int64(2) + Int64(ch) * Int64(16))
+                    else:
+                        pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n * 2) + ch * Int32(16))
+                        dst_p = out_base + pair * Int64(self.n * 2) + Int64(n0 * Int32(2) + ch * Int32(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
@@ -588,18 +593,29 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    v0, v1, v2, v3 = ld_shared_v4_u32(
-                        epi_smem + row * Int32(self.tile_n) + ch * Int32(16))
-                    dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
-                             + Int64(n0) + Int64(ch) * Int64(16))
+                    if const_expr(self.row_addresses):
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n) + ch * Int32(16))
+                        dst_p = (_ld_shared_i64(pair_smem + row * Int32(8))
+                                 + Int64(n0) + Int64(ch) * Int64(16))
+                    else:
+                        pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n) + ch * Int32(16))
+                        dst_p = out_base + pair * stride_b + Int64(n0 + ch * Int32(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
                         st_global_v4_u32(dst_p, v0, v1, v2, v3)
             if tidx < live and tidx < Int32(self.tile_m):
-                sf_word = ld_shared_u32(ring_sf + tidx * Int32(sf_stride_epi))
-                sf_at = (self._pair_out_base(out_base, pair_smem, tidx, stride_b)
-                         + Int64(self.n) + Int64(n0 // Int32(32)))
+                if const_expr(self.row_addresses):
+                    sf_word = ld_shared_u32(ring_sf + tidx * Int32(sf_stride_epi))
+                    sf_at = (_ld_shared_i64(pair_smem + tidx * Int32(8))
+                             + Int64(self.n) + Int64(n0 // Int32(32)))
+                else:
+                    pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
+                    sf_word = ld_shared_u32(ring_sf + tidx * Int32(sf_stride_epi))
+                    sf_at = out_base + pair * stride_b + Int64(self.n) + Int64(n0 // Int32(32))
                 if const_expr(self.tile_n == 128):
                     if const_expr(self.evict_out):
                         st_global_u32_l2hint(sf_at, sf_word, out_policy)
@@ -660,17 +676,27 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    v0, v1, v2, v3 = ld_shared_v4_u32(
-                        epi_smem + row * Int32(self.tile_n // 2) + ch * Int32(16))
-                    dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
-                             + Int64(n0 // Int32(2)) + Int64(ch) * Int64(16))
+                    if const_expr(self.row_addresses):
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n // 2) + ch * Int32(16))
+                        dst_p = (_ld_shared_i64(pair_smem + row * Int32(8))
+                                 + Int64(n0 // Int32(2)) + Int64(ch) * Int64(16))
+                    else:
+                        pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            epi_smem + row * Int32(self.tile_n // 2) + ch * Int32(16))
+                        dst_p = out_base + pair * stride_b + Int64(n0 // Int32(2) + ch * Int32(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
                         st_global_v4_u32(dst_p, v0, v1, v2, v3)
             if tidx < live and tidx < Int32(self.tile_m):
-                sf_at = (self._pair_out_base(out_base, pair_smem, tidx, stride_b)
-                         + Int64(self.n // 2) + Int64(n0 // Int32(16)))
+                if const_expr(self.row_addresses):
+                    sf_at = (_ld_shared_i64(pair_smem + tidx * Int32(8))
+                             + Int64(self.n // 2) + Int64(n0 // Int32(16)))
+                else:
+                    pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
+                    sf_at = out_base + pair * stride_b + Int64(self.n // 2) + Int64(n0 // Int32(16))
                 if const_expr(self.tile_n == 128):
                     lo, hi = ld_shared_v2_u32(ring_sf + tidx * Int32(8))
                     if const_expr(self.evict_out):
@@ -763,18 +789,29 @@ class _EpilogueMixin:
             row = ci // Int32(chunks_row)
             ch = ci % Int32(chunks_row)
             if row < live and row < Int32(self.tile_m):
-                v0, v1, v2, v3 = ld_shared_v4_u32(codes + row * Int32(self.tile_n) + ch * Int32(16))
-                dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
-                         + Int64(n0) + Int64(ch) * Int64(16))
+                if const_expr(self.row_addresses):
+                    v0, v1, v2, v3 = ld_shared_v4_u32(codes + row * Int32(self.tile_n) + ch * Int32(16))
+                    dst_p = (_ld_shared_i64(pair_smem + row * Int32(8))
+                             + Int64(n0) + Int64(ch) * Int64(16))
+                else:
+                    pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
+                    v0, v1, v2, v3 = ld_shared_v4_u32(codes + row * Int32(self.tile_n) + ch * Int32(16))
+                    dst_p = out_base + pair * stride_b + Int64(n0 + ch * Int32(16))
                 if const_expr(self.evict_out):
                     st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                 else:
                     st_global_v4_u32(dst_p, v0, v1, v2, v3)
         if tidx < live and tidx < Int32(self.tile_m):
-            pair_base = self._pair_out_base(out_base, pair_smem, tidx, stride_b)
-            group0 = Int64(n0 // Int32(64))
-            scale_at = pair_base + Int64(width) + group0 * Int64(2)
-            zp_at = pair_base + Int64(width + width // 32) + group0
+            if const_expr(self.row_addresses):
+                pair_base = _ld_shared_i64(pair_smem + tidx * Int32(8))
+                group0 = Int64(n0 // Int32(64))
+                scale_at = pair_base + Int64(width) + group0 * Int64(2)
+                zp_at = pair_base + Int64(width + width // 32) + group0
+            else:
+                pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
+                group0 = Int64(n0 // Int32(64))
+                scale_at = out_base + pair * stride_b + Int64(width) + group0 * Int64(2)
+                zp_at = out_base + pair * stride_b + Int64(width + width // 32) + group0
             if const_expr(self.tile_n == 128):
                 s_word = ld_shared_u32(meta_s + tidx * Int32(4))
                 z_word = _ld_shared_u16_as_u32(meta_z + tidx * Int32(4))
@@ -874,6 +911,10 @@ class _TiledMxfp4Projection(_EpilogueMixin):
             _check_i8_tile(self)
         epi_bytes = _compute_epi_bytes(self.up, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
         self.ring_bytes = max(self.stages * self.stage_bytes, epi_bytes)
+        pair_bytes = 0 if self.up else (8 if self.row_addresses else 4) * self.tile_m
+        smem = self.ring_bytes + self.sfa_slab_bytes + self.sfb_slab_bytes + pair_bytes
+        if smem > 99 * 1024:
+            raise ValueError(f"A4 tiled projection shared memory {smem} exceeds 99 KiB")
 
     def _storage(self):
         class Storage:
@@ -1352,6 +1393,11 @@ class _LinearDownProjection(_EpilogueMixin):
         self.sfb_slab_bytes = _size(self.tile_n * self.k_groups)
         self.slot_bytes = max(self.w_slab_bytes, self.epi_bytes)
         self.w_slots = 2 if self.dbl_w else 1
+        pair_bytes = (8 if self.row_addresses else 4) * self.tile_m
+        smem = (self.a_slab_bytes + self.w_slots * self.slot_bytes
+                + self.sfa_slab_bytes + self.w_slots * self.sfb_slab_bytes + pair_bytes)
+        if smem > 99 * 1024:
+            raise ValueError(f"A4 linear down projection shared memory {smem} exceeds 99 KiB")
 
     def _storage(self):
         class Storage:
@@ -1829,9 +1875,9 @@ class ErgoMxfp4Partials:
             else:
                 if const_expr(self.row_addresses):
                     at = _ld_global_nc_i64(x_base + row * Int64(8))
+                    w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
                 else:
-                    at = x_base + row * Int64(HIDDEN * 2)
-                w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
+                    w0, w1 = ld_global_nc_v2_u32(x_base + (row * Int64(HIDDEN) + col) * Int64(2))
                 values[0] = _bf16_lo(w0)
                 values[1] = _bf16_hi(w0)
                 values[2] = _bf16_lo(w1)
@@ -2117,6 +2163,15 @@ def _aligned(n):
 
 def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_rows=4096,
                                     live_rows: bool = False, row_addresses: bool = False):
+    """Compile the A4 Ergo MXFP4 routed-expert partials program.
+
+    When row_addresses is True (max_rows up to 8192):
+    - `x` is an 8-byte-aligned int64[rows] device table of per-row input pointers, aligned to
+      8 B for bf16 (v2_u32 loads) or 4 B for fp8 (u32 loads).
+    - `out` is an 8-byte-aligned int64[region_rows] device table of 16-byte-aligned output
+      region-row pointers (each covering TOPK * row_bytes). Every entry in [0, region_rows)
+      must be valid even for row_map holes, because compact_ids zeroes all TOPK routes there.
+    """
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
     if not isinstance(row_addresses, bool):
