@@ -4025,10 +4025,6 @@ def compile_mixed_trellis3(
             "mixed Trellis shared-memory requirement exceeds the device limit: "
             f"required={kernel.shared_words * 4} limit={int(max_shared_mem)}"
         )
-    if live_rows and not bool(getattr(kernel, "live_rows", False)):
-        raise ValueError(
-            f"live_rows=True is not supported by compiled mixed-Trellis kernel {type(kernel).__name__}"
-        )
     device = int(torch.cuda.current_device())
     cache_key = (
         "mixed_trellis3",
@@ -5645,6 +5641,30 @@ def run_bound_mixed_trellis(
             f"got {int(buffers.workspace.numel())}"
         )
 
+    if live_rows_ptr is not None:
+        if not bool(getattr(launch, "live_rows", False)):
+            raise ValueError(
+                "live_rows_ptr passed to a mixed Trellis launch compiled with live_rows=False"
+            )
+        if not isinstance(live_rows_ptr, torch.Tensor):
+            raise TypeError(
+                f"mixed Trellis live_rows_ptr must be a torch.Tensor, got {type(live_rows_ptr).__name__}"
+            )
+        if live_rows_ptr.dtype != torch.int32:
+            raise TypeError(
+                f"mixed Trellis live_rows_ptr must be torch.int32, got {live_rows_ptr.dtype}"
+            )
+        if live_rows_ptr.device != binding.device:
+            raise ValueError(
+                f"mixed Trellis live_rows_ptr must be on {binding.device}, got {live_rows_ptr.device}"
+            )
+        if not live_rows_ptr.is_contiguous():
+            raise ValueError("mixed Trellis live_rows_ptr must be contiguous")
+        if int(live_rows_ptr.numel()) < 1:
+            raise ValueError("mixed Trellis live_rows_ptr must be non-empty")
+        if int(live_rows_ptr.data_ptr()) % 4 != 0:
+            raise ValueError("mixed Trellis live_rows_ptr must be at least 4-byte aligned")
+
     live_routes = m * launch.top_k
     required_route_slots = (
         live_routes
@@ -5747,8 +5767,6 @@ def run_bound_mixed_trellis(
             else {}
         )
     )
-    if live_rows_ptr is not None and not bool(getattr(launch, "live_rows", False)):
-        raise ValueError("live_rows_ptr passed to a mixed Trellis launch compiled with live_rows=False")
     live_rows_cute_ptr = (
         make_ptr(
             cutlass.Int32,

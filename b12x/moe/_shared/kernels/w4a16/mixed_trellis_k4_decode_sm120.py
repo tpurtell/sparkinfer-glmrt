@@ -14,8 +14,9 @@ and 100% bitwise invariant across live ``M = 1..64``):
    families (Qwen4, GLM 5.3 Flash, ERNIE 5.5 Flash, Hy4-flash) through ``cap = 80`` on
    both 188-SM RTX PRO 6000 and 170-SM RTX 5090, and lets FC2 CTAs claim ``(rb, nt)``
    immediately and prefetch cold ``W2`` slabs from HBM while ``rot + FC1 + act`` run.
-3. Zero-atomic deterministic Wave-0 task assignment + relaxed atomic cursors + packed
-   per-block scheduler cache in SMEM -> eliminates startup atomic contention.
+3. Deadlock-free unified monotonic atomic ticket cursor (strict ``ROT -> FC1 -> FC2``
+   topological ordering) + packed per-block scheduler cache in SMEM -> guarantees
+   forward progress for ANY resident CTA count ``R >= 1`` and ANY CTA admission order.
 4. Per-tier adaptive B-stage ring sharing one compact SMEM arena: K4 gets 4–5 pipeline
    stages even in mixed ``(4, 6)`` FITQ / ``(4, 5)`` MUL1/MCG packages, enabling 4–5
    resident CTAs/SM and A-slab SMEM pinning for ``intermediate_size <= 512``.
@@ -102,8 +103,6 @@ from .mixed_trellis_k4 import (
     _CACHE_VALID_BIT,
     _CACHE_VALID_SHIFT,
     _WS_EXIT_COUNT,
-    _WS_FC1_CURSOR,
-    _WS_FC2_CURSOR,
     _WS_HEADER,
     _WS_ROT_CURSOR,
     _atomic_add_acq_rel_gpu_i32,
@@ -550,7 +549,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     non-cooperative kernel across FITQ, MUL1, and MCG K4 codebooks.
     """
 
-    SM120_K4_DECODE_VERSION = 11
+    SM120_K4_DECODE_VERSION = 12
 
     def __init__(
         self,
@@ -668,6 +667,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         self.fc1_chunk_max = int(ovr.get("fc1_chunk_max", 1))
         self.fc2_chunk_max = int(ovr.get("fc2_chunk_max", 1))
+        if self.fc1_chunk_max < 1 or self.fc2_chunk_max < 1:
+            raise ValueError(
+                f"fc1_chunk_max and fc2_chunk_max must be >= 1, got "
+                f"fc1={self.fc1_chunk_max}, fc2={self.fc2_chunk_max}"
+            )
         single_tile_mode = (self.fc1_chunk_max == 1 and self.fc2_chunk_max == 1)
         self.overlap_epilogue = bool(ovr.get("overlap_epilogue", single_tile_mode))
         if not single_tile_mode:
@@ -707,6 +711,16 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             self.stages_fc2_t1 = int(ovr.get("stages_fc2_t1", st1 if st1 is not None else def_s_fc2[self.b1]))
             self.stages_fc1_t0 = int(ovr.get("stages_fc1_t0", st0 if st0 is not None else def_s_fc1[self.b0]))
             self.stages_fc1_t1 = int(ovr.get("stages_fc1_t1", st1 if st1 is not None else def_s_fc1[self.b1]))
+        for stage_name, stage_val in (
+            ("stages_fc1_t0", self.stages_fc1_t0),
+            ("stages_fc1_t1", self.stages_fc1_t1),
+            ("stages_fc2_t0", self.stages_fc2_t0),
+            ("stages_fc2_t1", self.stages_fc2_t1),
+        ):
+            if stage_val < 2:
+                raise ValueError(
+                    f"SM120 K4 persistent pipeline requires {stage_name} >= 2, got {stage_val}"
+                )
         self.stages_t0 = self.stages_fc2_t0
         self.stages_t1 = self.stages_fc2_t1
         min_a_req = max(
@@ -717,6 +731,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         )
         self.a_stages = max(int(ovr.get("a_stages", def_a_stages)), min_a_req)
         self.persistent_ctas_per_sm = int(ovr.get("ctas_per_sm", def_ctas))
+        if self.persistent_ctas_per_sm < 1:
+            raise ValueError(
+                f"ctas_per_sm must be >= 1, got {self.persistent_ctas_per_sm}"
+            )
         _, _, _, _, smem_w = _k4_sm120_persistent_smem_layout(
             self.persistent_fc1_tile_n,
             self.persistent_fc2_tile_n,
@@ -1039,6 +1057,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 route_num_experts,
                 tier0_num_experts + tier1_num_experts,
                 active_m,
+                live_rows_ptr,
             ).launch(grid=(rot_ctas, 1, 1), block=[256, 1, 1], stream=stream)
 
             self.fc1_fallback_kernel(
@@ -1064,6 +1083,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 tier1_up_experts,
                 active_m,
                 do_fused_act,
+                live_rows_ptr,
             ).launch(
                 grid=(fc1_n_tiles, max_live_blocks, 1),
                 block=[128, 1, 1],
@@ -1082,6 +1102,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     route_num_experts,
                     tier0_num_experts + tier1_num_experts,
                     active_m,
+                    live_rows_ptr,
                 ).launch(
                     grid=(act_ctas, 1, 1),
                     block=[128, 1, 1],
@@ -1105,6 +1126,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 tier0_fc2_experts,
                 tier1_fc2_experts,
                 active_m,
+                live_rows_ptr,
             ).launch(
                 grid=(fc2_n_tiles, max_live_blocks, 1),
                 block=[128, 1, 1],
@@ -1889,6 +1911,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     @cute.jit
     def _run_gemm_chunk_persistent(
         self,
+        tile_n: cutlass.Constexpr[int],
         bits: cutlass.Constexpr[int],
         stages: cutlass.Constexpr[int],
         a_stages: cutlass.Constexpr[int],
@@ -1923,7 +1946,6 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         row_scales_addr: Int64,
         signal_pdl: Int32,
     ):
-        tile_n = self.persistent_tile_n
         cta_n_blocks = tile_n // 16
         n_frags = (cta_n_blocks // 2) if self.chains == 2 else cta_n_blocks
         b_stage_bytes = _b_stage_bytes_for(tile_n, bits)
@@ -2400,17 +2422,8 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
             if cta < active_ctas:
                 participate = Int32(1)
-                rot_base = total_rot_tasks
-                if active_ctas < rot_base:
-                    rot_base = active_ctas
-                rem1 = active_ctas - rot_base
-                fc1_base = total_fc1_tasks
-                if rem1 < fc1_base:
-                    fc1_base = rem1
-                rem2 = rem1 - fc1_base
-                fc2_base = w0_fc2_limit
-                if rem2 < fc2_base:
-                    fc2_base = rem2
+                rot_fc1_end = total_rot_tasks + total_fc1_tasks
+                total_tasks = rot_fc1_end + total_fc2_tasks
 
                 rot_gate_base = get_ptr_as_int64(rotation_gate, Int64(0))
                 rot_up_base = get_ptr_as_int64(rotation_up, Int64(0))
@@ -2419,12 +2432,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 fc2_base_ptr = get_ptr_as_int64(fc2, Int64(0))
                 b_l2_policy = create_l2_evict_first_policy()
 
-                phase = Int32(0)
-                if cta >= rot_base:
-                    phase = Int32(1)
-                if cta >= rot_base + fc1_base:
-                    phase = Int32(2)
-                first_iter = Int32(1)
+                # Single unified monotonic atomic ticket cursor guarantees strict
+                # topological producer-before-consumer claim order (ROT -> FC1 -> FC2)
+                # with zero CTA-ID reservation, so ANY resident CTA count R >= 1 and
+                # ANY CTA admission order is deadlock-free by construction.
                 cache = Int32(0)
                 running = Int32(1)
                 while running != Int32(0):
@@ -2435,185 +2446,156 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         arg1_d = Int32(0)
                         arg2_d = Int32(0)
                         got_work = Int32(0)
-                        t = Int32(0)
                         while got_work == Int32(0):
-                            if phase == Int32(0):
-                                if first_iter != Int32(0):
-                                    t = cta
-                                    first_iter = Int32(0)
-                                elif rot_base < total_rot_tasks:
-                                    t = rot_base + _atomic_add_relaxed_gpu_i32(
-                                        ws_base + Int64(_WS_ROT_CURSOR * 4), Int32(1)
-                                    )
+                            g = _atomic_add_relaxed_gpu_i32(
+                                ws_base + Int64(_WS_ROT_CURSOR * 4), Int32(1)
+                            )
+                            if g < total_rot_tasks:
+                                t = g
+                                if cutlass.const_expr(rot_splits == 1):
+                                    rb_t, chk_t = t, Int32(0)
+                                elif cutlass.const_expr(rot_splits == 4):
+                                    rb_t, chk_t = t >> Int32(2), t & Int32(3)
+                                elif cutlass.const_expr(rot_splits == 8):
+                                    rb_t, chk_t = t >> Int32(3), t & Int32(7)
                                 else:
-                                    t = total_rot_tasks
-                                if t < total_rot_tasks:
-                                    if cutlass.const_expr(rot_splits == 1):
-                                        rb_t, chk_t = t, Int32(0)
-                                    elif cutlass.const_expr(rot_splits == 4):
-                                        rb_t, chk_t = t >> Int32(2), t & Int32(3)
-                                    elif cutlass.const_expr(rot_splits == 8):
-                                        rb_t, chk_t = t >> Int32(3), t & Int32(7)
-                                    else:
-                                        rb_t = t // Int32(rot_splits)
-                                        chk_t = t - rb_t * Int32(rot_splits)
-                                    if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
-                                        ce = block_expert_ids[rb_t].to(Int32)
-                                        v = (ce >= Int32(0) and ce < total_experts).to(Int32)
-                                        lw = Int32(self.intermediate_size)
-                                        if v != Int32(0):
-                                            r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
-                                            if r0 < Int32(0) or r0 >= live_routes:
+                                    rb_t = t // Int32(rot_splits)
+                                    chk_t = t - rb_t * Int32(rot_splits)
+                                if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
+                                    ce = block_expert_ids[rb_t].to(Int32)
+                                    v = (ce >= Int32(0) and ce < total_experts).to(Int32)
+                                    lw = Int32(self.intermediate_size)
+                                    if v != Int32(0):
+                                        r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
+                                        if r0 < Int32(0) or r0 >= live_routes:
+                                            v = Int32(0)
+                                        elif cutlass.const_expr(self.compact_weights):
+                                            lw = descriptor_map[
+                                                Int64(3) * Int64(total_experts) + Int64(ce)
+                                            ].to(Int32)
+                                            if lw <= Int32(0):
                                                 v = Int32(0)
-                                            elif cutlass.const_expr(self.compact_weights):
-                                                lw = descriptor_map[
-                                                    Int64(3) * Int64(total_experts) + Int64(ce)
-                                                ].to(Int32)
-                                                if lw <= Int32(0):
-                                                    v = Int32(0)
-                                        cache = (
-                                            (rb_t + Int32(1))
-                                            | (v << Int32(_CACHE_VALID_SHIFT))
-                                            | (lw << Int32(_CACHE_LW_SHIFT))
-                                        )
-                                    valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
-                                    if valid_blk != Int32(0):
-                                        action_d = Int32(_ACT_ROT)
-                                        arg0_d = rb_t
-                                        arg1_d = chk_t
-                                        got_work = Int32(1)
-                                    else:
-                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
-                                        _atomic_add_acq_rel_gpu_i32(
-                                            ws_rb_t,
-                                            Int32(_HALF_ROT_STEP) << rb_sh_t,
-                                        )
-                                else:
-                                    phase = Int32(1)
-                            elif phase == Int32(1):
-                                if first_iter != Int32(0):
-                                    t = cta - rot_base
-                                    first_iter = Int32(0)
-                                elif fc1_base < total_fc1_tasks:
-                                    t = fc1_base + _atomic_add_relaxed_gpu_i32(
-                                        ws_base + Int64(_WS_FC1_CURSOR * 4), Int32(1)
+                                    cache = (
+                                        (rb_t + Int32(1))
+                                        | (v << Int32(_CACHE_VALID_SHIFT))
+                                        | (lw << Int32(_CACHE_LW_SHIFT))
                                     )
-                                else:
-                                    t = total_fc1_tasks
-                                if t < total_fc1_tasks:
-                                    rb_t = t // fc1_tasks_per_block
-                                    c_t = t - rb_t * fc1_tasks_per_block
-                                    nt_t = c_t * fc1_chunk
-                                    if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
-                                        ce = block_expert_ids[rb_t].to(Int32)
-                                        v = (ce >= Int32(0) and ce < total_experts).to(Int32)
-                                        lw = Int32(self.intermediate_size)
-                                        if v != Int32(0):
-                                            r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
-                                            if r0 < Int32(0) or r0 >= live_routes:
-                                                v = Int32(0)
-                                            elif cutlass.const_expr(self.compact_weights):
-                                                lw = descriptor_map[
-                                                    Int64(3) * Int64(total_experts) + Int64(ce)
-                                                ].to(Int32)
-                                                if lw <= Int32(0):
-                                                    v = Int32(0)
-                                        cache = (
-                                            (rb_t + Int32(1))
-                                            | (v << Int32(_CACHE_VALID_SHIFT))
-                                            | (lw << Int32(_CACHE_LW_SHIFT))
-                                        )
-                                    valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
-                                    lw_t = (cache & Int32(_CACHE_LW_MASK)) >> Int32(_CACHE_LW_SHIFT)
-                                    active_tile = valid_blk
-                                    if cutlass.const_expr(self.compact_weights):
-                                        if active_tile != Int32(0):
-                                            loc_nt = nt_t
-                                            if loc_nt >= Int32(fc1_half_tiles):
-                                                loc_nt -= Int32(fc1_half_tiles)
-                                            if loc_nt * Int32(fc1_tile_n) >= lw_t:
-                                                active_tile = Int32(0)
-                                    if active_tile != Int32(0):
-                                        rot_ready = ((cache & Int32(_CACHE_ROT_READY_BIT)) != Int32(0)).to(Int32)
-                                        if rot_ready == Int32(0):
-                                            ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
-                                            st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
-                                            if ((st_val >> rb_sh_t) & Int32(_HALF_ROT_MASK)) == Int32(rot_ready_half):
-                                                rot_ready = Int32(1)
-                                                cache = cache | Int32(_CACHE_ROT_READY_BIT)
-                                        action_d = Int32(_ACT_FC1)
-                                        arg0_d = rb_t
-                                        arg1_d = nt_t
-                                        arg2_d = rot_ready
-                                        got_work = Int32(1)
-                                    else:
-                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
-                                        old_st = _atomic_add_acq_rel_gpu_i32(
-                                            ws_rb_t, Int32(1) << rb_sh_t
-                                        )
-                                        if ((old_st >> rb_sh_t) & Int32(_HALF_FC1_MASK)) + Int32(1) == fc1_tasks_per_block:
-                                            if valid_blk != Int32(0):
-                                                action_d = Int32(_ACT_ACT_ONLY)
-                                                arg0_d = rb_t
-                                                got_work = Int32(1)
-                                            else:
-                                                _atomic_add_acq_rel_gpu_i32(
-                                                    ws_rb_t,
-                                                    Int32(_HALF_ACT_READY_BIT) << rb_sh_t,
-                                                )
-                                else:
-                                    phase = Int32(2)
-                            else:
-                                if first_iter != Int32(0):
-                                    t = cta - rot_base - fc1_base
-                                    first_iter = Int32(0)
-                                elif fc2_base < total_fc2_tasks:
-                                    t = fc2_base + _atomic_add_relaxed_gpu_i32(
-                                        ws_base + Int64(_WS_FC2_CURSOR * 4), Int32(1)
-                                    )
-                                else:
-                                    t = total_fc2_tasks
-                                if t < total_fc2_tasks:
-                                    rb_t = t // fc2_tasks_per_block
-                                    c_t = t - rb_t * fc2_tasks_per_block
-                                    nt_t = c_t * fc2_chunk
-                                    if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
-                                        ce = block_expert_ids[rb_t].to(Int32)
-                                        v = (ce >= Int32(0) and ce < total_experts).to(Int32)
-                                        lw = Int32(self.intermediate_size)
-                                        if v != Int32(0):
-                                            r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
-                                            if r0 < Int32(0) or r0 >= live_routes:
-                                                v = Int32(0)
-                                            elif cutlass.const_expr(self.compact_weights):
-                                                lw = descriptor_map[
-                                                    Int64(3) * Int64(total_experts) + Int64(ce)
-                                                ].to(Int32)
-                                                if lw <= Int32(0):
-                                                    v = Int32(0)
-                                        cache = (
-                                            (rb_t + Int32(1))
-                                            | (v << Int32(_CACHE_VALID_SHIFT))
-                                            | (lw << Int32(_CACHE_LW_SHIFT))
-                                        )
-                                    valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
-                                    if valid_blk != Int32(0):
-                                        pdl_now = (t + active_ctas >= total_fc2_tasks).to(Int32)
-                                        act_done = ((cache & Int32(_CACHE_ACT_READY_BIT)) != Int32(0)).to(Int32)
-                                        if act_done == Int32(0):
-                                            ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
-                                            st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
-                                            if ((st_val >> rb_sh_t) & Int32(_HALF_ACT_READY_BIT)) != Int32(0):
-                                                act_done = Int32(1)
-                                                cache = cache | Int32(_CACHE_ACT_READY_BIT)
-                                        action_d = Int32(_ACT_FC2)
-                                        arg0_d = rb_t
-                                        arg1_d = nt_t
-                                        arg2_d = act_done | (pdl_now << Int32(1))
-                                        got_work = Int32(1)
-                                else:
-                                    action_d = Int32(_ACT_EXIT)
+                                valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
+                                if valid_blk != Int32(0):
+                                    action_d = Int32(_ACT_ROT)
+                                    arg0_d = rb_t
+                                    arg1_d = chk_t
                                     got_work = Int32(1)
+                                else:
+                                    ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                    _atomic_add_acq_rel_gpu_i32(
+                                        ws_rb_t,
+                                        Int32(_HALF_ROT_STEP) << rb_sh_t,
+                                    )
+                            elif g < rot_fc1_end:
+                                t = g - total_rot_tasks
+                                rb_t = t // fc1_tasks_per_block
+                                c_t = t - rb_t * fc1_tasks_per_block
+                                nt_t = c_t * fc1_chunk
+                                if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
+                                    ce = block_expert_ids[rb_t].to(Int32)
+                                    v = (ce >= Int32(0) and ce < total_experts).to(Int32)
+                                    lw = Int32(self.intermediate_size)
+                                    if v != Int32(0):
+                                        r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
+                                        if r0 < Int32(0) or r0 >= live_routes:
+                                            v = Int32(0)
+                                        elif cutlass.const_expr(self.compact_weights):
+                                            lw = descriptor_map[
+                                                Int64(3) * Int64(total_experts) + Int64(ce)
+                                            ].to(Int32)
+                                            if lw <= Int32(0):
+                                                v = Int32(0)
+                                    cache = (
+                                        (rb_t + Int32(1))
+                                        | (v << Int32(_CACHE_VALID_SHIFT))
+                                        | (lw << Int32(_CACHE_LW_SHIFT))
+                                    )
+                                valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
+                                lw_t = (cache & Int32(_CACHE_LW_MASK)) >> Int32(_CACHE_LW_SHIFT)
+                                active_tile = valid_blk
+                                if cutlass.const_expr(self.compact_weights):
+                                    if active_tile != Int32(0):
+                                        loc_nt = nt_t
+                                        if loc_nt >= Int32(fc1_half_tiles):
+                                            loc_nt -= Int32(fc1_half_tiles)
+                                        if loc_nt * Int32(fc1_tile_n) >= lw_t:
+                                            active_tile = Int32(0)
+                                if active_tile != Int32(0):
+                                    rot_ready = ((cache & Int32(_CACHE_ROT_READY_BIT)) != Int32(0)).to(Int32)
+                                    if rot_ready == Int32(0):
+                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                        st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
+                                        if ((st_val >> rb_sh_t) & Int32(_HALF_ROT_MASK)) == Int32(rot_ready_half):
+                                            rot_ready = Int32(1)
+                                            cache = cache | Int32(_CACHE_ROT_READY_BIT)
+                                    action_d = Int32(_ACT_FC1)
+                                    arg0_d = rb_t
+                                    arg1_d = nt_t
+                                    arg2_d = rot_ready
+                                    got_work = Int32(1)
+                                else:
+                                    ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                    old_st = _atomic_add_acq_rel_gpu_i32(
+                                        ws_rb_t, Int32(1) << rb_sh_t
+                                    )
+                                    if ((old_st >> rb_sh_t) & Int32(_HALF_FC1_MASK)) + Int32(1) == fc1_tasks_per_block:
+                                        if valid_blk != Int32(0):
+                                            action_d = Int32(_ACT_ACT_ONLY)
+                                            arg0_d = rb_t
+                                            got_work = Int32(1)
+                                        else:
+                                            _atomic_add_acq_rel_gpu_i32(
+                                                ws_rb_t,
+                                                Int32(_HALF_ACT_READY_BIT) << rb_sh_t,
+                                            )
+                            elif g < total_tasks:
+                                t = g - rot_fc1_end
+                                rb_t = t // fc2_tasks_per_block
+                                c_t = t - rb_t * fc2_tasks_per_block
+                                nt_t = c_t * fc2_chunk
+                                if (cache & Int32(_CACHE_TAG_MASK)) != rb_t + Int32(1):
+                                    ce = block_expert_ids[rb_t].to(Int32)
+                                    v = (ce >= Int32(0) and ce < total_experts).to(Int32)
+                                    lw = Int32(self.intermediate_size)
+                                    if v != Int32(0):
+                                        r0 = packed_route_indices[rb_t * Int32(8)].to(Int32)
+                                        if r0 < Int32(0) or r0 >= live_routes:
+                                            v = Int32(0)
+                                        elif cutlass.const_expr(self.compact_weights):
+                                            lw = descriptor_map[
+                                                Int64(3) * Int64(total_experts) + Int64(ce)
+                                            ].to(Int32)
+                                            if lw <= Int32(0):
+                                                v = Int32(0)
+                                    cache = (
+                                        (rb_t + Int32(1))
+                                        | (v << Int32(_CACHE_VALID_SHIFT))
+                                        | (lw << Int32(_CACHE_LW_SHIFT))
+                                    )
+                                valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
+                                if valid_blk != Int32(0):
+                                    pdl_now = (t + active_ctas >= total_fc2_tasks).to(Int32)
+                                    act_done = ((cache & Int32(_CACHE_ACT_READY_BIT)) != Int32(0)).to(Int32)
+                                    if act_done == Int32(0):
+                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                        st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
+                                        if ((st_val >> rb_sh_t) & Int32(_HALF_ACT_READY_BIT)) != Int32(0):
+                                            act_done = Int32(1)
+                                            cache = cache | Int32(_CACHE_ACT_READY_BIT)
+                                    action_d = Int32(_ACT_FC2)
+                                    arg0_d = rb_t
+                                    arg1_d = nt_t
+                                    arg2_d = act_done | (pdl_now << Int32(1))
+                                    got_work = Int32(1)
+                            else:
+                                action_d = Int32(_ACT_EXIT)
+                                got_work = Int32(1)
                         st_shared_i32(smem_base + Int32(ctrl_off + 0), action_d)
                         st_shared_i32(smem_base + Int32(ctrl_off + 4), arg0_d)
                         st_shared_i32(smem_base + Int32(ctrl_off + 8), arg1_d)
@@ -3061,9 +3043,12 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 wait_dep, ws_state_addr, dep_mask, dep_val,
                                                 row_scales_addr, signal_pdl,
                                             )
-                                    else:
+                                    elif cutlass.const_expr(
+                                        fc1_tile_n == fc2_tile_n
+                                        and self.stages_fc1_t0 == self.stages_fc2_t0
+                                    ):
                                         self._run_gemm_chunk_persistent(
-                                            bits0, self.stages_fc2_t0, self.a_stages, a_slab_bytes,
+                                            fc1_tile_n, bits0, self.stages_fc1_t0, self.a_stages, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile, n_chunk,
@@ -3074,6 +3059,33 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                             wait_dep, ws_state_addr, dep_mask, dep_val,
                                             row_scales_addr, signal_pdl,
                                         )
+                                    else:
+                                        if is_fc1_rt != Int32(0):
+                                            self._run_gemm_chunk_persistent(
+                                                fc1_tile_n, bits0, self.stages_fc1_t0, self.a_stages, a_slab_bytes,
+                                                a_off, fold_off, zero16_off,
+                                                a_stride_bytes, c_tensor_base, c_stride_elem,
+                                                global_scale_f32, output_n_tile, n_chunk,
+                                                a_tensor_base, b_base_0, b_tile_base_0, b_k16_stride_0,
+                                                k_slabs, route_lane, valid_rows, smem_base,
+                                                tid, warp_row, w_n, lane,
+                                                use_evict_first, b_l2_policy,
+                                                wait_dep, ws_state_addr, dep_mask, dep_val,
+                                                row_scales_addr, Int32(0),
+                                            )
+                                        else:
+                                            self._run_gemm_chunk_persistent(
+                                                fc2_tile_n, bits0, self.stages_fc2_t0, self.a_stages, a_slab_bytes,
+                                                a_off, fold_off, zero16_off,
+                                                a_stride_bytes, c_tensor_base, c_stride_elem,
+                                                global_scale_f32, output_n_tile, n_chunk,
+                                                a_tensor_base, b_base_0, b_tile_base_0, b_k16_stride_0,
+                                                k_slabs, route_lane, valid_rows, smem_base,
+                                                tid, warp_row, w_n, lane,
+                                                use_evict_first, b_l2_policy,
+                                                wait_dep, ws_state_addr, dep_mask, dep_val,
+                                                row_scales_addr, signal_pdl,
+                                            )
                                     if signal_pdl != Int32(0):
                                         pdl_signaled = Int32(1)
                                 else:
@@ -3175,9 +3187,12 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 wait_dep, ws_state_addr, dep_mask, dep_val,
                                                 row_scales_addr, signal_pdl,
                                             )
-                                    else:
+                                    elif cutlass.const_expr(
+                                        fc1_tile_n == fc2_tile_n
+                                        and self.stages_fc1_t1 == self.stages_fc2_t1
+                                    ):
                                         self._run_gemm_chunk_persistent(
-                                            bits1, self.stages_fc2_t1, self.a_stages, a_slab_bytes,
+                                            fc1_tile_n, bits1, self.stages_fc1_t1, self.a_stages, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile, n_chunk,
@@ -3188,6 +3203,33 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                             wait_dep, ws_state_addr, dep_mask, dep_val,
                                             row_scales_addr, signal_pdl,
                                         )
+                                    else:
+                                        if is_fc1_rt != Int32(0):
+                                            self._run_gemm_chunk_persistent(
+                                                fc1_tile_n, bits1, self.stages_fc1_t1, self.a_stages, a_slab_bytes,
+                                                a_off, fold_off, zero16_off,
+                                                a_stride_bytes, c_tensor_base, c_stride_elem,
+                                                global_scale_f32, output_n_tile, n_chunk,
+                                                a_tensor_base, b_base_1, b_tile_base_1, b_k16_stride_1,
+                                                k_slabs, route_lane, valid_rows, smem_base,
+                                                tid, warp_row, w_n, lane,
+                                                use_evict_first, b_l2_policy,
+                                                wait_dep, ws_state_addr, dep_mask, dep_val,
+                                                row_scales_addr, Int32(0),
+                                            )
+                                        else:
+                                            self._run_gemm_chunk_persistent(
+                                                fc2_tile_n, bits1, self.stages_fc2_t1, self.a_stages, a_slab_bytes,
+                                                a_off, fold_off, zero16_off,
+                                                a_stride_bytes, c_tensor_base, c_stride_elem,
+                                                global_scale_f32, output_n_tile, n_chunk,
+                                                a_tensor_base, b_base_1, b_tile_base_1, b_k16_stride_1,
+                                                k_slabs, route_lane, valid_rows, smem_base,
+                                                tid, warp_row, w_n, lane,
+                                                use_evict_first, b_l2_policy,
+                                                wait_dep, ws_state_addr, dep_mask, dep_val,
+                                                row_scales_addr, signal_pdl,
+                                            )
                                     if signal_pdl != Int32(0):
                                         pdl_signaled = Int32(1)
 
@@ -3382,6 +3424,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         tier1_bound1: Int32,
         active_m: Int32,
         do_fused_act: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tile_n = self.fallback_tile_n  # 128
         stages = self.fallback_stages  # 2 or 3
@@ -3416,7 +3459,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
         pdl_signaled = Int32(0)
 
+        eff_m = load_live_rows(active_m, live_rows_ptr)
         actual_blocks = packed_route_count[Int32(0)].to(Int32) >> Int32(3)
+        if actual_blocks < Int32(0) or eff_m <= Int32(0):
+            actual_blocks = Int32(0)
         if rb < actual_blocks:
             total_experts = tier0_num_experts + tier1_num_experts
             combined_expert = block_expert_ids[rb].to(Int32)
@@ -3444,7 +3490,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         + Int64(combined_expert)
                     ].to(Int64)
 
-                live_routes = active_m * Int32(self.top_k)
+                live_routes = eff_m * Int32(self.top_k)
                 r_lane = live_routes
                 if lane < Int32(8):
                     r_lane = packed_route_indices[rb * Int32(8) + lane].to(Int32)
@@ -3833,6 +3879,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         tier1_up_experts: cutlass.Int32,
         active_m: cutlass.Int32,
         do_fused_act: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         self._fallback_gemm_tile_body(
             True, rotation_gate, rotation_up,
@@ -3842,7 +3889,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             tier0_num_experts, tier1_num_experts,
             tier0_gate_experts, tier1_gate_experts,
             tier0_up_experts, tier1_up_experts,
-            active_m, do_fused_act,
+            active_m, do_fused_act, live_rows_ptr,
         )
 
     @cute.kernel
@@ -3863,6 +3910,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         tier0_fc2_experts: cutlass.Int32,
         tier1_fc2_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         self._fallback_gemm_tile_body(
             False, activated, activated,
@@ -3872,7 +3920,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             tier0_num_experts, tier1_num_experts,
             tier0_fc2_experts, tier1_fc2_experts,
             tier0_fc2_experts, tier1_fc2_experts,
-            active_m, Int32(0),
+            active_m, Int32(0), live_rows_ptr,
         )
 
     @cute.kernel
@@ -3888,6 +3936,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         route_num_experts: cutlass.Int32,
         total_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
@@ -3898,7 +3947,8 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         unit = cta * Int32(8) + (tid >> Int32(5))
 
         nblk = Int32(self.hidden_size // 128)
-        total_units = active_m * Int32(self.top_k) * nblk
+        eff_m = load_live_rows(active_m, live_rows_ptr)
+        total_units = eff_m * Int32(self.top_k) * nblk
         if unit < total_units:
             tb = unit // Int32(self.top_k)
             k = unit - tb * Int32(self.top_k)
@@ -3963,6 +4013,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         route_num_experts: cutlass.Int32,
         total_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -3972,7 +4023,8 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         unit = cta * Int32(4) + (tid >> Int32(5))
 
         nblk = Int32(self.intermediate_size // 128)
-        total_units = active_m * Int32(self.top_k) * nblk
+        eff_m = load_live_rows(active_m, live_rows_ptr)
+        total_units = eff_m * Int32(self.top_k) * nblk
         if unit < total_units:
             route = unit // nblk
             blk = unit - route * nblk

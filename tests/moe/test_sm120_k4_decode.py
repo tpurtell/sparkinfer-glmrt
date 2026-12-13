@@ -736,3 +736,408 @@ def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
                 actual = run_bound_mixed_trellis(x[:m], w[:m], ids[:m], c_bind, c_buf).clone()
                 torch.cuda.synchronize(device)
                 _assert_bitwise_equal(actual, expected[:m], f"r2 {codebook} k={top_k} ovr={ovr} m={m}")
+
+
+@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 6)), (MUL1, (4, 5)), (MCG, (4, 5))])
+def test_sm120_k4_decode_deadlock_free_low_residency_ctas(codebook, bits):
+    """Review #2797 Blocker #1: low-residency serialized persistent CTAs complete deadlock-free and bitwise exact."""
+    device = _require_sm120()
+    hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 16, 8
+    bundle = _make_bundle(
+        codebook=codebook,
+        bits=bits,
+        hidden=hidden,
+        inter=inter,
+        num_experts=num_experts,
+        active_experts=active_experts,
+        top_k=top_k,
+        activation="silu",
+        tile_k=64,
+        device=device,
+        seed=716950 + bits[1],
+    )
+    _, ref_bind, ref_buf = _compile_pair(
+        bundle, codebook=codebook, bits=bits, hidden=hidden, inter=inter,
+        num_experts=num_experts, top_k=top_k, activation="silu",
+        swiglu_limit=None, output_dtype="bf16", capacity=1, k4_override=False,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(716951)
+    x = (torch.randn((1, hidden), generator=gen) * 0.2).to(device=device, dtype=torch.bfloat16).contiguous()
+    ids = torch.randperm(active_experts, generator=gen)[:top_k].unsqueeze(0).to(device=device, dtype=torch.int32).contiguous()
+    w = torch.softmax(torch.randn((1, top_k), generator=gen), dim=-1).to(device=device, dtype=torch.float32).contiguous()
+    expected = run_bound_mixed_trellis(x, w, ids, ref_bind, ref_buf).clone()
+    torch.cuda.synchronize(device)
+
+    props = torch.cuda.get_device_properties(device)
+    slots = max_packed_route_slots(top_k, 8, num_experts)
+    # With sms=2, pack_two_blocks_per_word=True -> needed_state_words=4, _WS_HEADER+4=8 <= ws_cap=8
+    # so the persistent path runs with ONLY 2 CTAs (ctas_per_sm=1) executing all ROT+FC1+ACT+FC2 tasks!
+    with sm120_k4_decode_override({"ctas_per_sm": 1, "pack_two_blocks_per_word": True, "wave0_fc2_cap": -1}):
+        launch_2cta = compile_mixed_trellis(
+            size_m=1,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            tier0_num_experts=bundle["t0_n"],
+            tier1_num_experts=bundle["t1_n"],
+            route_num_experts=num_experts,
+            top_k=top_k,
+            max_m_blocks=(slots + 7) // 8,
+            sms=2,
+            workspace_sms=EXL3_AOT_MAX_SMS[(12, 0)],
+            max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=bundle["tile_cfg"],
+            tier0_bits=bits[0],
+            tier1_bits=bits[1],
+            trellis_codebook=codebook,
+            activation="silu",
+            moe_block_size=8,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+        )
+    _assert_sm120_k4_selected(launch_2cta, f"low_residency_2cta {codebook}{bits}")
+    bind_2cta = bind_mixed_trellis(
+        bundle["tier0"], bundle["tier1"], bundle["g2c"], bundle["desc"], bundle["rotations"],
+        launch_2cta, gate_experts=bundle["gate_counts"], up_experts=bundle["up_counts"],
+    )
+    buf_2cta = make_mixed_trellis_buffers(launch_2cta, device=device, sms=EXL3_AOT_MAX_SMS[(12, 0)])
+    for _ in range(3):
+        buf_2cta.output.fill_(float("nan"))
+        actual = run_bound_mixed_trellis(x, w, ids, bind_2cta, buf_2cta).clone()
+        torch.cuda.synchronize(device)
+        _assert_bitwise_equal(actual, expected, f"low_residency_2cta {codebook}{bits}")
+
+
+@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 6)), (MUL1, (4, 5))])
+def test_sm120_k4_decode_asymmetric_chunk_mode(codebook, bits):
+    """Review #2797 Important #5: asymmetric FC1 N32 / FC2 N64 chunk mode is exact with no OOB writes."""
+    device = _require_sm120()
+    hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 16, 8
+    bundle = _make_bundle(
+        codebook=codebook,
+        bits=bits,
+        hidden=hidden,
+        inter=inter,
+        num_experts=num_experts,
+        active_experts=active_experts,
+        top_k=top_k,
+        activation="silu",
+        tile_k=64,
+        device=device,
+        seed=716960 + bits[1],
+    )
+    _, ref_bind, ref_buf = _compile_pair(
+        bundle, codebook=codebook, bits=bits, hidden=hidden, inter=inter,
+        num_experts=num_experts, top_k=top_k, activation="silu",
+        swiglu_limit=None, output_dtype="bf16", capacity=64, k4_override=False,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(716961)
+    x = (torch.randn((64, hidden), generator=gen) * 0.15).to(device=device, dtype=torch.bfloat16).contiguous()
+    ids = torch.stack([torch.randperm(active_experts, generator=gen)[:top_k] for _ in range(64)]).to(
+        device=device, dtype=torch.int32
+    ).contiguous()
+    w = torch.softmax(torch.randn((64, top_k), generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    ).contiguous()
+    expected = run_bound_mixed_trellis(x, w, ids, ref_bind, ref_buf).clone()
+    torch.cuda.synchronize(device)
+
+    for ovr in (
+        {"fc1_tile_n": 32, "fc2_tile_n": 64, "fc1_chunk_max": 2, "fc2_chunk_max": 1},
+        {"fc1_tile_n": 32, "fc2_tile_n": 64, "fc1_chunk_max": 1, "fc2_chunk_max": 2},
+        {"fc1_tile_n": 32, "fc2_tile_n": 64, "fc1_chunk_max": 2, "fc2_chunk_max": 2},
+    ):
+        with sm120_k4_decode_override(ovr):
+            c_launch, c_bind, c_buf = _compile_pair(
+                bundle, codebook=codebook, bits=bits, hidden=hidden, inter=inter,
+                num_experts=num_experts, top_k=top_k, activation="silu",
+                swiglu_limit=None, output_dtype="bf16", capacity=64, k4_override=None,
+            )
+        _assert_sm120_k4_selected(c_launch, f"asym_chunk {codebook} {ovr}")
+        for m in (1, 6, 32, 64):
+            c_buf.output.fill_(float("nan"))
+            actual = run_bound_mixed_trellis(x[:m], w[:m], ids[:m], c_bind, c_buf).clone()
+            torch.cuda.synchronize(device)
+            _assert_bitwise_equal(actual, expected[:m], f"asym_chunk {codebook} {ovr} m={m}")
+
+
+@pytest.mark.parametrize("do_fused_act_case", [False, True])
+def test_sm120_k4_decode_live_rows_workspace_fallback_both_act_modes(do_fused_act_case):
+    """Review #2797 Important #7: workspace fallback respects live_rows_ptr for both standalone & fused act."""
+    device = _require_sm120()
+    hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 16, 8
+    capacity = 8 if not do_fused_act_case else 4
+    bundle = _make_bundle(
+        codebook=MUL1,
+        bits=(4, 5),
+        hidden=hidden,
+        inter=inter,
+        num_experts=num_experts,
+        active_experts=active_experts,
+        top_k=top_k,
+        activation="silu",
+        tile_k=64,
+        device=device,
+        seed=716970 + int(do_fused_act_case),
+    )
+    _, ref_bind, ref_buf = _compile_pair(
+        bundle, codebook=MUL1, bits=(4, 5), hidden=hidden, inter=inter,
+        num_experts=num_experts, top_k=top_k, activation="silu",
+        swiglu_limit=None, output_dtype="bf16", capacity=capacity, k4_override=False,
+    )
+    props = torch.cuda.get_device_properties(device)
+    slots = max_packed_route_slots(capacity * top_k, 8, num_experts)
+    max_m_blocks = (slots + 7) // 8
+    # Force workspace fallback (_WS_HEADER + needed_state_words > 4 * runtime_sms):
+    # - do_fused_act_case=False: runtime_sms=2 (ws_cap=8 < max_m_blocks) -> standalone act_kernel!
+    # - do_fused_act_case=True:  ws_cap == max_m_blocks < _WS_HEADER + max_m_blocks -> fused act!
+    if do_fused_act_case:
+        forced_sms = (max_m_blocks + 3) // 4
+        assert forced_sms * 4 >= max_m_blocks and forced_sms * 4 < 4 + max_m_blocks
+        ovr = {"pack_two_blocks_per_word": False}
+    else:
+        forced_sms = 2
+        assert forced_sms * 4 < max_m_blocks
+        ovr = {"pack_two_blocks_per_word": False}
+
+    with sm120_k4_decode_override(ovr):
+        fb_launch = compile_mixed_trellis(
+            size_m=capacity,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            tier0_num_experts=bundle["t0_n"],
+            tier1_num_experts=bundle["t1_n"],
+            route_num_experts=num_experts,
+            top_k=top_k,
+            max_m_blocks=max_m_blocks,
+            sms=forced_sms,
+            workspace_sms=EXL3_AOT_MAX_SMS[(12, 0)],
+            max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=bundle["tile_cfg"],
+            tier0_bits=4,
+            tier1_bits=5,
+            trellis_codebook=MUL1,
+            activation="silu",
+            moe_block_size=8,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+            live_rows=True,
+        )
+    _assert_sm120_k4_selected(fb_launch, f"fallback_live fused_act={do_fused_act_case}")
+    fb_bind = bind_mixed_trellis(
+        bundle["tier0"], bundle["tier1"], bundle["g2c"], bundle["desc"], bundle["rotations"],
+        fb_launch, gate_experts=bundle["gate_counts"], up_experts=bundle["up_counts"],
+    )
+    fb_buf = make_mixed_trellis_buffers(fb_launch, device=device, sms=EXL3_AOT_MAX_SMS[(12, 0)])
+
+    gen = torch.Generator(device="cpu").manual_seed(716971)
+    x_src = (torch.randn((capacity, hidden), generator=gen) * 0.2).to(device=device, dtype=torch.bfloat16).contiguous()
+    ids_src = torch.stack([torch.randperm(active_experts, generator=gen)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32
+    ).contiguous()
+    w_src = torch.softmax(torch.randn((capacity, top_k), generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    ).contiguous()
+    expected = run_bound_mixed_trellis(x_src, w_src, ids_src, ref_bind, ref_buf).clone()
+    torch.cuda.synchronize(device)
+
+    live_dev = torch.tensor([1], dtype=torch.int32, device=device)
+    for live_m in (0, 1, 3, capacity):
+        x_cap = torch.full_like(x_src, float("nan"))
+        ids_cap = torch.full_like(ids_src, 999)
+        w_cap = torch.full_like(w_src, float("nan"))
+        if live_m > 0:
+            x_cap[:live_m].copy_(x_src[:live_m])
+            ids_cap[:live_m].copy_(ids_src[:live_m])
+            w_cap[:live_m].copy_(w_src[:live_m])
+        fb_buf.rotation_gate.fill_(float("nan"))
+        fb_buf.rotation_up.fill_(float("nan"))
+        fb_buf.fc1.fill_(float("nan"))
+        fb_buf.activated.fill_(float("nan"))
+        fb_buf.fc2.fill_(float("nan"))
+        fb_buf.output.fill_(float("nan"))
+        live_dev.fill_(live_m)
+
+        run_bound_mixed_trellis(x_cap, w_cap, ids_cap, fb_bind, fb_buf, live_rows_ptr=live_dev)
+        torch.cuda.synchronize(device)
+
+        if live_m > 0:
+            _assert_bitwise_equal(
+                fb_buf.output[:live_m], expected[:live_m],
+                f"fallback_live fused_act={do_fused_act_case} live_m={live_m}",
+            )
+        if live_m < capacity:
+            assert torch.all(torch.isnan(fb_buf.output[live_m:])), (
+                f"fallback_live fused_act={do_fused_act_case} live_m={live_m}: output tail written!"
+            )
+            assert torch.all(torch.isnan(fb_buf.rotation_gate[live_m * top_k :])), (
+                f"fallback_live fused_act={do_fused_act_case} live_m={live_m}: rot_kernel wrote tail!"
+            )
+            assert torch.all(torch.isnan(fb_buf.activated[live_m * top_k :])), (
+                f"fallback_live fused_act={do_fused_act_case} live_m={live_m}: act wrote tail!"
+            )
+
+
+@pytest.mark.parametrize(
+    "coupled_hadamard,broadcast_svh,reply_format,out_dtype",
+    [
+        (False, False, 0, "bf16"),
+        (True, False, 0, "fp32"),
+        (True, True, 0, "fp32"),
+        (False, False, 1, "bf16"),
+    ],
+)
+def test_topk_sum_compile_result_direct_call_and_live_rows_branches(
+    coupled_hadamard, broadcast_svh, reply_format, out_dtype
+):
+    """Review #2797 Important #4 & #6: direct W4A16TopKSumCompileResult call & coupled/broadcast/reply live_rows."""
+    from b12x._lib.utils import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a16.kernel import compile_w4a16_topk_sum
+
+    device = _require_sm120()
+    cap, top_k, hidden, num_experts = 6, 8, 512, 16
+    sum_exact = compile_w4a16_topk_sum(
+        m=cap,
+        topk=top_k,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        full_rotation_output_dtype=out_dtype,
+        coupled_hadamard=coupled_hadamard,
+        num_experts=num_experts,
+        route_num_experts=num_experts,
+        use_expert_map=True,
+        broadcast_svh=broadcast_svh,
+        reply_format=reply_format,
+        live_rows=False,
+    )
+    sum_live = compile_w4a16_topk_sum(
+        m=cap,
+        topk=top_k,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        full_rotation_output_dtype=out_dtype,
+        coupled_hadamard=coupled_hadamard,
+        num_experts=num_experts,
+        route_num_experts=num_experts,
+        use_expert_map=True,
+        broadcast_svh=broadcast_svh,
+        reply_format=reply_format,
+        live_rows=True,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(716980 + int(coupled_hadamard) * 3 + int(broadcast_svh) * 5 + reply_format)
+    fc2_src = (torch.randn((cap * top_k, hidden), generator=gen) * 0.25).to(device=device, dtype=torch.float16).contiguous()
+    w_src = torch.softmax(torch.randn((cap, top_k), generator=gen), dim=-1).to(device=device, dtype=torch.float32).contiguous()
+    ids_src = torch.stack([torch.randperm(num_experts, generator=gen)[:top_k] for _ in range(cap)]).to(
+        device=device, dtype=torch.int32
+    ).contiguous()
+    emap = torch.arange(num_experts, dtype=torch.int32, device=device)
+    svh_shape = (1, hidden) if broadcast_svh else (num_experts, hidden)
+    svh = _rand_scales(svh_shape, gen, device)
+
+    if reply_format == 1:
+        row_bytes = hidden + hidden // 32
+        out_exact = torch.empty((cap, row_bytes), dtype=torch.uint8, device=device)
+        out_live = torch.empty((cap, row_bytes), dtype=torch.uint8, device=device)
+        poison_val = 0xA5
+    else:
+        dt = torch.bfloat16 if out_dtype == "bf16" else torch.float32
+        out_exact = torch.empty((cap, hidden), dtype=dt, device=device)
+        out_live = torch.empty((cap, hidden), dtype=dt, device=device)
+        poison_val = float("nan")
+
+    stream = current_cuda_stream()
+    sum_exact(fc2_src, out_exact, w_src, ids_src, emap, svh, cap, stream)
+    torch.cuda.synchronize(device)
+
+    # 1. Calling compiled live result with live_rows_ptr=None forwards null sentinel -> full active_m!
+    out_live.fill_(poison_val)
+    sum_live(fc2_src, out_live, w_src, ids_src, emap, svh, cap, stream)
+    torch.cuda.synchronize(device)
+    if reply_format == 1:
+        assert torch.equal(out_live, out_exact)
+    else:
+        _assert_bitwise_equal(out_live, out_exact, "topk_sum direct null sentinel")
+
+    # 2. Calling compiled live result with live_m=0 and live_m=2 bounds writes strictly to [:live_m]!
+    live_dev = torch.tensor([0], dtype=torch.int32, device=device)
+    for live_m in (0, 2):
+        fc2_p = torch.full_like(fc2_src, float("nan"))
+        w_p = torch.full_like(w_src, float("nan"))
+        ids_p = torch.full_like(ids_src, 999)
+        if live_m > 0:
+            fc2_p[: live_m * top_k].copy_(fc2_src[: live_m * top_k])
+            w_p[:live_m].copy_(w_src[:live_m])
+            ids_p[:live_m].copy_(ids_src[:live_m])
+        out_live.fill_(poison_val)
+        live_dev.fill_(live_m)
+        sum_live(fc2_p, out_live, w_p, ids_p, emap, svh, cap, stream, live_rows_ptr=live_dev)
+        torch.cuda.synchronize(device)
+        if live_m > 0:
+            if reply_format == 1:
+                assert torch.equal(out_live[:live_m], out_exact[:live_m])
+            else:
+                _assert_bitwise_equal(out_live[:live_m], out_exact[:live_m], f"topk_sum live_m={live_m}")
+        if reply_format == 1:
+            assert torch.all(out_live[live_m:] == poison_val)
+        else:
+            assert torch.all(torch.isnan(out_live[live_m:]))
+
+
+def test_compile_mixed_trellis3_and_direct_route_live_rows_validation_gpu():
+    """Review #2797 Important #2 & #3 on GPU: compile_mixed_trellis3 compiles cleanly & live_rows_ptr rejects bad tensors."""
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis3
+
+    device = _require_sm120()
+    props = torch.cuda.get_device_properties(device)
+    res3 = compile_mixed_trellis3(
+        size_m=8,
+        hidden_size=512,
+        intermediate_size=256,
+        tier0_num_experts=4,
+        tier1_num_experts=4,
+        tier2_num_experts=4,
+        top_k=4,
+        max_m_blocks=8,
+        sms=int(props.multi_processor_count),
+        workspace_sms=EXL3_AOT_MAX_SMS[(12, 0)],
+        max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=3,
+        tier1_bits=4,
+        tier2_bits=5,
+        trellis_codebook=MCG,
+    )
+    assert res3.compiled is not None
+    assert (res3.tier0_bits, res3.tier1_bits, res3.tier2_bits) == (3, 4, 5)
+
+    # Also verify GPU run_bound_mixed_trellis refuses CPU / wrong-dtype / empty / non-contiguous live_rows_ptr!
+    hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 16, 8
+    bundle = _make_bundle(
+        codebook=MUL1, bits=(4, 5), hidden=hidden, inter=inter,
+        num_experts=num_experts, active_experts=active_experts, top_k=top_k,
+        activation="silu", tile_k=64, device=device, seed=716990,
+    )
+    _, live_bind, live_buf = _compile_pair(
+        bundle, codebook=MUL1, bits=(4, 5), hidden=hidden, inter=inter,
+        num_experts=num_experts, top_k=top_k, activation="silu",
+        swiglu_limit=None, output_dtype="bf16", capacity=8, k4_override=None, live_rows=True,
+    )
+    x = torch.zeros((4, hidden), dtype=torch.bfloat16, device=device)
+    w = torch.ones((4, top_k), dtype=torch.float32, device=device)
+    ids = torch.zeros((4, top_k), dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="must be on"):
+        run_bound_mixed_trellis(x, w, ids, live_bind, live_buf, live_rows_ptr=torch.tensor([2], dtype=torch.int32))
+    with pytest.raises(TypeError, match="torch.int32"):
+        run_bound_mixed_trellis(
+            x, w, ids, live_bind, live_buf, live_rows_ptr=torch.tensor([2], dtype=torch.int64, device=device)
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        run_bound_mixed_trellis(
+            x, w, ids, live_bind, live_buf, live_rows_ptr=torch.empty((0,), dtype=torch.int32, device=device)
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        run_bound_mixed_trellis(
+            x, w, ids, live_bind, live_buf, live_rows_ptr=torch.zeros((4,), dtype=torch.int32, device=device)[::2]
+        )
+

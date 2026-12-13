@@ -718,8 +718,13 @@ def pack_topk_routes_by_expert(
     if live_rows_ptr is not None:
         if launches is not None:
             raise ValueError("live_rows_ptr is unsupported with prepared route launches")
-        if live_rows_ptr.dtype != torch.int32 or live_rows_ptr.device != topk_ids.device or live_rows_ptr.numel() < 1:
-            raise ValueError("live_rows_ptr must be a non-empty int32 tensor on topk_ids.device")
+        if (
+            live_rows_ptr.dtype != torch.int32
+            or live_rows_ptr.device != topk_ids.device
+            or not live_rows_ptr.is_contiguous()
+            or live_rows_ptr.numel() < 1
+        ):
+            raise ValueError("live_rows_ptr must be a contiguous non-empty int32 tensor on topk_ids.device")
     numel = int(topk_ids.numel())
     topk = int(topk_ids.shape[-1]) if topk_ids.ndim >= 2 else 1
     cap_rows = numel // topk if topk > 0 else numel

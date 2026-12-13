@@ -818,7 +818,31 @@ class W4A16TopKSumCompileResult:
         svh_table: torch.Tensor | None,
         active_m: int,
         stream: cuda.CUstream,
+        live_rows_ptr: torch.Tensor | None = None,
     ) -> None:
+        if live_rows_ptr is not None:
+            if not self.live_rows:
+                raise ValueError(
+                    "live_rows_ptr passed to W4A16TopKSumCompileResult compiled with live_rows=False"
+                )
+            if not isinstance(live_rows_ptr, torch.Tensor):
+                raise TypeError(
+                    f"live_rows_ptr must be a torch.Tensor, got {type(live_rows_ptr).__name__}"
+                )
+            if live_rows_ptr.dtype != torch.int32:
+                raise TypeError(
+                    f"live_rows_ptr must be torch.int32, got {live_rows_ptr.dtype}"
+                )
+            if live_rows_ptr.device != output.device:
+                raise ValueError(
+                    f"live_rows_ptr must be on {output.device}, got {live_rows_ptr.device}"
+                )
+            if not live_rows_ptr.is_contiguous():
+                raise ValueError("live_rows_ptr must be contiguous")
+            if int(live_rows_ptr.numel()) < 1:
+                raise ValueError("live_rows_ptr must be non-empty")
+            if int(live_rows_ptr.data_ptr()) % 4 != 0:
+                raise ValueError("live_rows_ptr must be at least 4-byte aligned")
         dummy_addr = output.data_ptr()
         weights_addr = (
             dummy_addr if topk_weights is None else topk_weights.data_ptr()
@@ -858,6 +882,18 @@ class W4A16TopKSumCompileResult:
                     else cutlass.Float16
                 )
             )
+        )
+        extra_args = (
+            (
+                make_ptr(
+                    cutlass.Int32,
+                    0 if live_rows_ptr is None else live_rows_ptr.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+            )
+            if self.live_rows
+            else ()
         )
         self.compiled(
             make_ptr(
@@ -900,6 +936,7 @@ class W4A16TopKSumCompileResult:
             Int32(self.route_num_experts),
             int(active_m),
             stream,
+            *extra_args,
         )
 
 
@@ -11019,7 +11056,7 @@ class W4A16TopKSumKernel:
             warp = tid >> Int32(5)
             unit = Int32(bidx)
             nblk = Int32(self.hidden_size // 512)
-            total_units = active_m * nblk
+            total_units = eff_m * nblk
             if unit < total_units:
                 token = unit // nblk
                 blk = unit - token * nblk
@@ -11104,7 +11141,7 @@ class W4A16TopKSumKernel:
             warp = tid >> Int32(5)
             unit = Int32(bidx)
             nblk = Int32(self.hidden_size // 512)
-            total_units = active_m * nblk
+            total_units = eff_m * nblk
             if unit < total_units:
                 token = unit // nblk
                 blk = unit - token * nblk
@@ -11232,7 +11269,7 @@ class W4A16TopKSumKernel:
 
             unit = Int32(bidx) * Int32(self.warps_per_cta) + warp
             nblk = Int32(self.hidden_size // 128)
-            total_units = active_m * nblk
+            total_units = eff_m * nblk
             if unit < total_units:
                 token = unit // nblk
                 blk = unit - token * nblk
