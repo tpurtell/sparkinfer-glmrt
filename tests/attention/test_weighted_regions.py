@@ -101,7 +101,6 @@ def test_weighted_mma_scores_causal_signed_and_official_graph():
                                            summaries[int(requests[row])].cpu())
                 torch.testing.assert_close(output[row, :, :visible].cpu(), expected[:, :visible],
                                            atol=3e-5, rtol=3e-6)
-                assert torch.isneginf(output[row, :, visible:]).all()
     official = official_kernel()
     if official is not None:
         for row in range(rows):
@@ -297,12 +296,13 @@ class _UnfusedScoreReference:
 
 
 @pytest.mark.parametrize("groups", [1, 2, 3, 4])
-@pytest.mark.parametrize("capacity", [1, 63, 64, 65, 127, 128, 129, 513])
+# 64 rows at 5121 regions give a thread block more than one tile.
+@pytest.mark.parametrize("capacity", [1, 63, 64, 65, 127, 128, 129, 513, 5121])
 def test_fused_scores_byte_exact_to_unfused(groups, capacity):
     from b12x._lib.utils import current_cuda_stream
     from b12x.attention.paged._weighted_regions import _ptr, score_regions
     device = require_b12x()
-    rows = 8
+    rows = 64 if capacity > 513 else 8
     query = torch.randn(rows, groups, 4, 256, device=device, dtype=torch.bfloat16)
     weights = torch.randn(rows, groups, 4, device=device)
     summaries = torch.randn(2, capacity, 256, device=device).to(torch.float8_e4m3fn)
@@ -312,11 +312,11 @@ def test_fused_scores_byte_exact_to_unfused(groups, capacity):
     weights[2] = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device)
     weights[3] = torch.tensor([1.0, -1.0, 1.0, -1.0], device=device)
     summaries[:, ::2] = summaries[:, :1].clone().expand(-1, summaries[:, ::2].shape[1], -1)
-    requests = torch.tensor([0, 1, 0, 1, 0, -1, 2, 1], device=device, dtype=torch.int32)
+    requests = torch.tensor([0, 1, 0, 1, 0, -1, 2, 1], device=device, dtype=torch.int32).repeat(rows // 8)
     positions = torch.tensor([0, 8, capacity*8, capacity*8+7, 65*8, 8, 8, 129*8],
-                             device=device, dtype=torch.int64)
+                             device=device, dtype=torch.int64).repeat(rows // 8)
     expected = torch.empty(rows, groups, capacity, device=device)
-    output = torch.empty_like(expected)
+    output = torch.full_like(expected, 123.)
     tensors = (query, weights, summaries, requests, positions, expected)
     reference = cute.compile(_UnfusedScoreReference(groups, capacity),
                              *map(_ptr, tensors), Int32(rows), Int64(2), current_cuda_stream())
@@ -324,10 +324,13 @@ def test_fused_scores_byte_exact_to_unfused(groups, capacity):
     kwargs = dict(query=query, weights=weights, summaries=summaries,
                   requests=requests, positions=positions, output=output)
     score_regions(**kwargs)
+    # The scorer writes whole 128-region tiles up to the last visible region and nothing past them.
+    written = ((positions // 8).clamp(max=capacity) + 127) // 128 * 128
+    expected.masked_fill_(torch.arange(capacity, device=device) >= written[:, None, None], 123.)
     assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         score_regions(**kwargs)
-    output.fill_(float("nan"))
+    output.fill_(123.)
     graph.replay()
     assert torch.equal(output.view(torch.int32), expected.view(torch.int32))

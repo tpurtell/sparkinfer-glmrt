@@ -28,7 +28,9 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "c2177c676c6b5298c583e98623063514bfd10d5a"
+BASELINE_COMMIT = "a58cf8c9edfbaba08ebcee14e08ca451f396542c"
+# Changed on purpose after the baseline: the scorer's launch follows the visible regions (#760).
+BASELINE_CHANGED = ("step5_region_scores_",)
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -44,7 +46,7 @@ def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = No
         env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-c", code],
-        cwd=ROOT,
+        cwd=tmp_path,  # python -c imports from the working directory first: ROOT would shadow the baseline tree
         env=env,
         capture_output=True,
         text=True,
@@ -556,7 +558,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
-    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 5f66675ee4f1."""
+    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs BASELINE_COMMIT."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -578,9 +580,11 @@ def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
     base_out = tmp_path / f"base_{arch}"
     head_out = tmp_path / f"head_{arch}"
 
-    def export_code(out_dir: Path) -> str:
+    def export_code(out_dir: Path, tree: Path) -> str:
         return (
             "from pathlib import Path\n"
+            "import b12x\n"
+            f"assert Path(b12x.__file__).is_relative_to({str(tree)!r}), b12x.__file__\n"
             "import torch\n"
             "from b12x._lib.aot_target import describe_target\n"
             "from b12x.integration.cuteafd._common import exportable_compilation\n"
@@ -618,7 +622,7 @@ print("OK")
         )
 
     res_base = _run_cpu_py(
-        export_code(base_out),
+        export_code(base_out, base_repo),
         tmp_path,
         extra_env={
             "PYTHONPATH": str(base_repo),
@@ -629,7 +633,7 @@ print("OK")
     assert res_base.returncode == 0, f"BASELINE failed:\nstdout:\n{res_base.stdout}\nstderr:\n{res_base.stderr}"
 
     res_head = _run_cpu_py(
-        export_code(head_out),
+        export_code(head_out, ROOT),
         tmp_path,
         extra_env={
             "PYTHONPATH": str(ROOT),
@@ -648,9 +652,10 @@ print("OK")
     base_cubins = sorted(p.name for p in base_out.glob("*.cubin"))
     head_cubins = sorted(p.name for p in head_out.glob("*.cubin"))
     assert base_cubins == head_cubins and base_cubins
-    for name in base_cubins:
+    compared = [name for name in base_cubins if not name.startswith(BASELINE_CHANGED)]
+    for name in compared:
         assert (head_out / name).read_bytes() == (base_out / name).read_bytes(), f"{arch} cubin drift in {name}"
-    print(f"BYTE-EXACT {arch}: {len(base_headers)} headers, {len(base_cubins)} cubins matched {BASELINE_COMMIT}")
+    print(f"BYTE-EXACT {arch}: {len(base_headers)} headers, {len(compared)} cubins matched {BASELINE_COMMIT}")
 
 
 # ---------------------------------------------------------------------------
@@ -828,7 +833,7 @@ def test_gpu_step5_region_scores_live_rows(groups):
     sentinel = torch.full((bucket, groups, capacity), 777.5, device="cuda", dtype=torch.float32)
     ref_by_live = {}
     for live in (1, 7, 16, 64, bucket):
-        r_out = sentinel[:live].clone()
+        r_out = torch.full_like(sentinel[:live], -float("inf"))  # only the live-row launch fills unseen tiles
         base_prog.launch(query[:live], weights[:live], summaries, requests[:live], positions[:live], r_out,
                          scalars=[live, num_reqs])
         torch.cuda.synchronize()
@@ -1299,7 +1304,7 @@ def test_gpu_step5_region_scores_bucket256_bounded_live_rows():
     sentinel = torch.full((bucket, groups, capacity), 777.5, device="cuda", dtype=torch.float32)
     ref_by_live = {}
     for live in (1, 7, 64, bucket):
-        r_out = sentinel[:live].clone()
+        r_out = torch.full_like(sentinel[:live], -float("inf"))  # only the live-row launch fills unseen tiles
         base_prog.launch(
             query[:live], weights[:live], summaries, requests[:live], positions[:live], r_out,
             scalars=[live, num_reqs],
@@ -1894,7 +1899,7 @@ def test_gpu_step5_big_pid_64bit_live_rows():
 
     rs_base = compile_region_scores_aot(groups=groups, capacity=capacity, live_rows=False)
     rs_live = compile_region_scores_aot(groups=groups, capacity=capacity, live_rows=True)
-    rs_ref = torch.empty(live, groups, capacity, device="cuda", dtype=torch.float32)
+    rs_ref = torch.full((live, groups, capacity), -float("inf"), device="cuda", dtype=torch.float32)
     rs_base.launch(rs_q[:live], rs_w[:live], small_sum, rs_req_small, rs_pos[:live], rs_ref, scalars=[live, 1])
     rs_sentinel = torch.full((bucket, groups, capacity), 333.0, device="cuda", dtype=torch.float32)
     rs_out = rs_sentinel.clone()
