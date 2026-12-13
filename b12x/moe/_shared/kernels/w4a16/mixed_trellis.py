@@ -3684,6 +3684,7 @@ def compile_mixed_trellis(
                 broadcast_svh=broadcast_svh,
                 row_addresses=row_addresses,
                 live_rows=bool(live_rows),
+                vectorized_bf16_store=(type(kernel).__name__ == "W4A16MixedTrellisSM120K4Decode"),
             )
     # The schedule this program runs, as built: a prefetch depth past a GEMM's
     # K tiles builds the same program as that bound, and reports the bound.

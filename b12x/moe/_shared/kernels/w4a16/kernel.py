@@ -10470,8 +10470,10 @@ class W4A16TopKSumKernel:
         pdl_10w: bool = False,
         pdl_disable_1warp: bool = False,
         live_rows: bool = False,
+        vectorized_bf16_store: bool = False,
     ):
         self.live_rows = bool(live_rows)
+        self.vectorized_bf16_store = bool(vectorized_bf16_store)
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
         if topk <= 0 or hidden_size <= 0:
@@ -10561,19 +10563,25 @@ class W4A16TopKSumKernel:
         self.pdl_10w = bool(
             self.sm120_pdl and not self.sm120_pdl_shfl and self.topk == 10 and pdl_10w
         )
+        self.pdl_16w = bool(
+            self.vectorized_bf16_store
+            and self.sm120_pdl
+            and not self.sm120_pdl_shfl
+            and self.topk == 16
+        )
         self.pdl_legacy_prefetch = bool(
             self.sm120_pdl and not self.sm120_pdl_shfl and pdl_legacy_prefetch
         )
-        self.pdl_route_stride = 10 if self.pdl_10w else 8
+        self.pdl_route_stride = 16 if self.pdl_16w else (10 if self.pdl_10w else 8)
         self.cta_threads = (
             128
             if (self.reply_format != 0 or self.sm120_pdl_shfl)
-            else (320 if self.pdl_10w else 256)
+            else (512 if self.pdl_16w else (320 if self.pdl_10w else 256))
         )
         self.warps_per_cta = (
             4
             if (self.reply_format != 0 or self.sm120_pdl_shfl)
-            else (10 if self.pdl_10w else 8)
+            else (16 if self.pdl_16w else (10 if self.pdl_10w else 8))
         )
         self.pdl_1warp_max_units = (
             0 if pdl_disable_1warp else (256 if self.sm120_pdl_shfl else 0)
@@ -10616,7 +10624,7 @@ class W4A16TopKSumKernel:
         fc2_flat = cute.make_tensor(
             fc2_ptr,
             layout=cute.make_layout(
-                (Int64(active_m) * Int64(self.topk * self.hidden_size),), stride=(1,)
+                (active_m * Int32(self.topk * self.hidden_size),), stride=(1,)
             ),
         )
         if cutlass.const_expr(self.reply_format != 0):
@@ -10630,7 +10638,7 @@ class W4A16TopKSumKernel:
             output_flat = cute.make_tensor(
                 output_ptr,
                 layout=cute.make_layout(
-                    (Int64(active_m) * Int64(self.hidden_size),), stride=(1,)
+                    (active_m * Int32(self.hidden_size),), stride=(1,)
                 ),
             )
         topk_weights_flat = cute.make_tensor(
@@ -11690,14 +11698,22 @@ class W4A16TopKSumKernel:
                     acc1 += r1 * weight
                     acc2 += r2 * weight
                     acc3 += r3 * weight
-                out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
                 if cutlass.const_expr(self.full_rotation_output_bf16):
-                    st_global_v2_u32(
-                        get_ptr_as_int64(output_flat, out_base),
-                        _pack_f32x2_to_bf16x2_exact(acc0, acc1),
-                        _pack_f32x2_to_bf16x2_exact(acc2, acc3),
-                    )
+                    if cutlass.const_expr(self.vectorized_bf16_store):
+                        out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
+                        st_global_v2_u32(
+                            get_ptr_as_int64(output_flat, out_base),
+                            _pack_f32x2_to_bf16x2_exact(acc0, acc1),
+                            _pack_f32x2_to_bf16x2_exact(acc2, acc3),
+                        )
+                    else:
+                        out_base_i32 = token * Int32(self.hidden_size) + col0
+                        output_flat[out_base_i32 + Int32(0)] = cutlass.BFloat16(acc0)
+                        output_flat[out_base_i32 + Int32(1)] = cutlass.BFloat16(acc1)
+                        output_flat[out_base_i32 + Int32(2)] = cutlass.BFloat16(acc2)
+                        output_flat[out_base_i32 + Int32(3)] = cutlass.BFloat16(acc3)
                 else:
+                    out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
                     st_global_v4_f32(
                         get_ptr_as_int64(output_flat, out_base),
                         acc0,
@@ -11833,14 +11849,22 @@ class W4A16TopKSumKernel:
                 if cutlass.const_expr(g_idx + 1 < len(groups)):
                     p01_cur = p01_nxt
                     p23_cur = p23_nxt
-            out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
             if cutlass.const_expr(self.full_rotation_output_bf16):
-                st_global_v2_u32(
-                    get_ptr_as_int64(output_flat, out_base),
-                    _pack_f32x2_to_bf16x2_exact(acc0, acc1),
-                    _pack_f32x2_to_bf16x2_exact(acc2, acc3),
-                )
+                if cutlass.const_expr(self.vectorized_bf16_store):
+                    out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
+                    st_global_v2_u32(
+                        get_ptr_as_int64(output_flat, out_base),
+                        _pack_f32x2_to_bf16x2_exact(acc0, acc1),
+                        _pack_f32x2_to_bf16x2_exact(acc2, acc3),
+                    )
+                else:
+                    out_base_i32 = token * Int32(self.hidden_size) + col0
+                    output_flat[out_base_i32 + Int32(0)] = cutlass.BFloat16(acc0)
+                    output_flat[out_base_i32 + Int32(1)] = cutlass.BFloat16(acc1)
+                    output_flat[out_base_i32 + Int32(2)] = cutlass.BFloat16(acc2)
+                    output_flat[out_base_i32 + Int32(3)] = cutlass.BFloat16(acc3)
             else:
+                out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
                 st_global_v4_f32(
                     get_ptr_as_int64(output_flat, out_base),
                     acc0,
@@ -13516,6 +13540,7 @@ def compile_w4a16_topk_sum(
     reply_format: int = 0,
     row_addresses: bool = False,
     live_rows: bool = False,
+    vectorized_bf16_store: bool = False,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -13581,6 +13606,7 @@ def compile_w4a16_topk_sum(
         pdl_10w=bool(topk_policy.pdl_10w and not sm120_pdl_shfl),
         pdl_disable_1warp=bool(topk_policy.pdl_disable_1warp),
         live_rows=bool(live_rows),
+        vectorized_bf16_store=bool(vectorized_bf16_store),
     )
     base_cache_key = (
         "w4a16_topk_sum",
@@ -13621,6 +13647,8 @@ def compile_w4a16_topk_sum(
         cache_key += (("sm121_pdl_full_rot",),)
     if live_rows:
         cache_key += (("live_rows",),)
+    if vectorized_bf16_store:
+        cache_key += (("vec_bf16_store",),)
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
         return attach_programs(

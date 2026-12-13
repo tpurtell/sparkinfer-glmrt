@@ -17,8 +17,10 @@ from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
 _COUNT_BLOCK_T = 256
 _SORT_BLOCK_T = 256
 _POST_PREFIX_BLOCK_T = 256
-_SMALL_PREFIX_MAX_PACKED_ROUTES = 4096
-_SMALL_PREFIX_MAX_ROUTE_BLOCKS = 512
+_SMALL_PREFIX_MAX_PACKED_ROUTES = 8192
+_SMALL_PREFIX_MAX_ROUTE_BLOCKS = 1024
+_SMALL_PREFIX_ROUTE_INIT_CHUNK = 2048
+_SMALL_PREFIX_BLOCK_M_CHUNK = 512
 
 
 _FAST_COUNT_BLOCK_T = 1024
@@ -282,7 +284,7 @@ def _pack_topk_routes_small_prefix_kernel(
     tl.debug_barrier()
 
     route_offsets = tl.arange(0, BLOCK_T)
-    for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
+    for start in tl.range(0, live_numel, BLOCK_T):
         offsets = start + route_offsets
         raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
             tl.int32
@@ -312,34 +314,45 @@ def _pack_topk_routes_small_prefix_kernel(
         # reusing the same storage for packed-route sentinels.
         tl.debug_barrier()
 
-    route_init_offsets = tl.arange(0, BLOCK_ROUTE_INIT)
-    tl.store(
-        packed_route_indices + route_init_offsets,
-        live_numel,
-        mask=route_init_offsets < MAX_PACKED_ROUTES,
-    )
+    route_init_base = tl.arange(0, BLOCK_ROUTE_INIT)
+    for r_start in tl.static_range(0, MAX_PACKED_ROUTES, BLOCK_ROUTE_INIT):
+        route_init_offsets = r_start + route_init_base
+        tl.store(
+            packed_route_indices + route_init_offsets,
+            live_numel,
+            mask=route_init_offsets < MAX_PACKED_ROUTES,
+        )
     tl.debug_barrier()
 
     # Rightmost expert whose stored prefix is <= the block's first row. Empty
     # experts share their successor's offset, so the rightmost match is the
     # unique expert owning the block's padded segment.
-    block_offsets = tl.arange(0, BLOCK_M)
-    block_rows = block_offsets * BLOCK_SIZE
-    valid_blocks = (block_offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
-    low = tl.zeros((BLOCK_M,), dtype=tl.int32)
-    high = tl.full((BLOCK_M,), NUM_EXPERTS, dtype=tl.int32)
-    for _ in tl.static_range(0, SEARCH_STEPS):
-        mid = (low + high) // 2
-        mid_offset = tl.load(expert_offsets + mid, mask=valid_blocks, other=0)
-        take = mid_offset <= block_rows
-        low = tl.where(take, mid, low)
-        high = tl.where(take, high, mid)
-    block_experts = tl.where(valid_blocks, low, -1)
-    tl.store(
-        block_expert_ids + block_offsets,
-        block_experts,
-        mask=block_offsets < MAX_ROUTE_BLOCKS,
-    )
+    block_base = tl.arange(0, BLOCK_M)
+    for b_start in tl.static_range(0, MAX_ROUTE_BLOCKS, BLOCK_M):
+        block_offsets = b_start + block_base
+        block_rows = block_offsets * BLOCK_SIZE
+        valid_blocks = (block_offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
+        if b_start * BLOCK_SIZE < total:
+            low = tl.zeros((BLOCK_M,), dtype=tl.int32)
+            high = tl.full((BLOCK_M,), NUM_EXPERTS, dtype=tl.int32)
+            for _ in tl.static_range(0, SEARCH_STEPS):
+                mid = (low + high) // 2
+                mid_offset = tl.load(expert_offsets + mid, mask=valid_blocks, other=0)
+                take = mid_offset <= block_rows
+                low = tl.where(take, mid, low)
+                high = tl.where(take, high, mid)
+            block_experts = tl.where(valid_blocks, low, -1)
+            tl.store(
+                block_expert_ids + block_offsets,
+                block_experts,
+                mask=block_offsets < MAX_ROUTE_BLOCKS,
+            )
+        else:
+            tl.store(
+                block_expert_ids + block_offsets,
+                -1,
+                mask=block_offsets < MAX_ROUTE_BLOCKS,
+            )
 
 
 @triton.jit
@@ -404,7 +417,7 @@ def _pack_topk_routes_small_prefix_live_kernel(
     tl.debug_barrier()
 
     route_offsets = tl.arange(0, BLOCK_T)
-    for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
+    for start in tl.range(0, live_numel, BLOCK_T):
         offsets = start + route_offsets
         raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
             tl.int32
@@ -432,31 +445,42 @@ def _pack_topk_routes_small_prefix_live_kernel(
     if COUNTS_ALIAS_PACKED:
         tl.debug_barrier()
 
-    route_init_offsets = tl.arange(0, BLOCK_ROUTE_INIT)
-    tl.store(
-        packed_route_indices + route_init_offsets,
-        live_numel,
-        mask=route_init_offsets < MAX_PACKED_ROUTES,
-    )
+    route_init_base = tl.arange(0, BLOCK_ROUTE_INIT)
+    for r_start in tl.static_range(0, MAX_PACKED_ROUTES, BLOCK_ROUTE_INIT):
+        route_init_offsets = r_start + route_init_base
+        tl.store(
+            packed_route_indices + route_init_offsets,
+            live_numel,
+            mask=route_init_offsets < MAX_PACKED_ROUTES,
+        )
     tl.debug_barrier()
 
-    block_offsets = tl.arange(0, BLOCK_M)
-    block_rows = block_offsets * BLOCK_SIZE
-    valid_blocks = (block_offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
-    low = tl.zeros((BLOCK_M,), dtype=tl.int32)
-    high = tl.full((BLOCK_M,), NUM_EXPERTS, dtype=tl.int32)
-    for _ in tl.static_range(0, SEARCH_STEPS):
-        mid = (low + high) // 2
-        mid_offset = tl.load(expert_offsets + mid, mask=valid_blocks, other=0)
-        take = mid_offset <= block_rows
-        low = tl.where(take, mid, low)
-        high = tl.where(take, high, mid)
-    block_experts = tl.where(valid_blocks, low, -1)
-    tl.store(
-        block_expert_ids + block_offsets,
-        block_experts,
-        mask=block_offsets < MAX_ROUTE_BLOCKS,
-    )
+    block_base = tl.arange(0, BLOCK_M)
+    for b_start in tl.static_range(0, MAX_ROUTE_BLOCKS, BLOCK_M):
+        block_offsets = b_start + block_base
+        block_rows = block_offsets * BLOCK_SIZE
+        valid_blocks = (block_offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
+        if b_start * BLOCK_SIZE < total:
+            low = tl.zeros((BLOCK_M,), dtype=tl.int32)
+            high = tl.full((BLOCK_M,), NUM_EXPERTS, dtype=tl.int32)
+            for _ in tl.static_range(0, SEARCH_STEPS):
+                mid = (low + high) // 2
+                mid_offset = tl.load(expert_offsets + mid, mask=valid_blocks, other=0)
+                take = mid_offset <= block_rows
+                low = tl.where(take, mid, low)
+                high = tl.where(take, high, mid)
+            block_experts = tl.where(valid_blocks, low, -1)
+            tl.store(
+                block_expert_ids + block_offsets,
+                block_experts,
+                mask=block_offsets < MAX_ROUTE_BLOCKS,
+            )
+        else:
+            tl.store(
+                block_expert_ids + block_offsets,
+                -1,
+                mask=block_offsets < MAX_ROUTE_BLOCKS,
+            )
 
 
 @triton.jit
@@ -603,12 +627,14 @@ def compile_w4a16_route_pack_launches(
     max_packed_routes = max(int(max_packed_routes), 1)
     max_route_blocks = max(int(max_route_blocks), 1)
     block_e = _next_power_of_2(int(num_experts))
-    block_route_init = _next_power_of_2(max_packed_routes)
-    block_m = _next_power_of_2(max_route_blocks)
     use_small_prefix = (
-        block_route_init <= _SMALL_PREFIX_MAX_PACKED_ROUTES
-        and block_m <= _SMALL_PREFIX_MAX_ROUTE_BLOCKS
+        max_packed_routes <= _SMALL_PREFIX_MAX_PACKED_ROUTES
+        and max_route_blocks <= _SMALL_PREFIX_MAX_ROUTE_BLOCKS
     )
+    block_route_init = min(
+        _next_power_of_2(max_packed_routes), _SMALL_PREFIX_ROUTE_INIT_CHUNK
+    )
+    block_m = min(_next_power_of_2(max_route_blocks), _SMALL_PREFIX_BLOCK_M_CHUNK)
     programs = {}
     # Avoid Triton's divisibility and value-one specialization of the live bound.
     live_numel = 3
@@ -829,11 +855,15 @@ def pack_topk_routes_by_expert(
     sort_grid = (triton.cdiv(numel, _SORT_BLOCK_T),)
     expert_map_tensor = expert_map if expert_map is not None else topk_ids
 
-    block_route_init = _next_power_of_2(max(max_packed_routes, 1))
-    block_m = _next_power_of_2(max(max_route_blocks, 1))
     use_small_prefix = (
-        block_route_init <= _SMALL_PREFIX_MAX_PACKED_ROUTES
-        and block_m <= _SMALL_PREFIX_MAX_ROUTE_BLOCKS
+        max_packed_routes <= _SMALL_PREFIX_MAX_PACKED_ROUTES
+        and max_route_blocks <= _SMALL_PREFIX_MAX_ROUTE_BLOCKS
+    )
+    block_route_init = min(
+        _next_power_of_2(max(max_packed_routes, 1)), _SMALL_PREFIX_ROUTE_INIT_CHUNK
+    )
+    block_m = min(
+        _next_power_of_2(max(max_route_blocks, 1)), _SMALL_PREFIX_BLOCK_M_CHUNK
     )
     if launches is not None and launches.use_small_prefix != use_small_prefix:
         raise RuntimeError("prepared W4A16 route-pack path does not match bound geometry")

@@ -648,3 +648,91 @@ def test_sm120_k4_decode_live_rows_cuda_graph_twin(codebook, bits):
                 assert torch.all(torch.isnan(live_buf.output[live_m:])), (
                     f"live_graph {codebook}{bits} M={live_m}: wrote past live_m!"
                 )
+
+
+def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
+    """Verify R2 24,576 B 4-CTA/SM SMEM fit, wave throttling, 1-word ws_state, and 16-warp topk=16 sum."""
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16TopKSumKernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_k4_decode_sm120 import (
+        _k4_sm120_persistent_smem_layout,
+    )
+
+    # 1. Exact 24,576 B SMEM budget check for 4 CTAs/SM across (4, 6), (4, 5), (3, 4).
+    for b0, b1, fc1_n, fc2_n, s_f1_0, s_f1_1, s_f2_0, s_f2_1, a_st in (
+        (4, 6, 64, 64, 3, 3, 3, 3, 3),
+        (4, 5, 64, 64, 3, 3, 3, 3, 3),
+        (3, 4, 64, 64, 3, 3, 3, 3, 3),
+        (4, 6, 32, 64, 4, 3, 3, 2, 4),
+        (4, 5, 32, 64, 4, 3, 3, 3, 4),
+    ):
+        _, _, _, _, words = _k4_sm120_persistent_smem_layout(
+            fc1_n, fc2_n, b0, b1, s_f1_0, s_f1_1, s_f2_0, s_f2_1, a_st, 2048, 2, True
+        )
+        assert words * 4 <= 24576, f"({b0},{b1}) {fc1_n}x{fc2_n} exceeded 24,576 B: {words * 4}"
+
+    # 1b. Verify 16-warp TopKSum specialization activates strictly under vectorized_bf16_store=True.
+    k16_fast = W4A16TopKSumKernel(
+        topk=16, hidden_size=1536, element_dtype="fp16", full_rotation=True,
+        full_rotation_output_dtype="fp32", num_experts=64, route_num_experts=64,
+        use_expert_map=True, sm120_pdl=True, vectorized_bf16_store=True,
+    )
+    k16_stock = W4A16TopKSumKernel(
+        topk=16, hidden_size=1536, element_dtype="fp16", full_rotation=True,
+        full_rotation_output_dtype="fp32", num_experts=64, route_num_experts=64,
+        use_expert_map=True, sm120_pdl=True, vectorized_bf16_store=False,
+    )
+    assert k16_fast.cta_threads == 512 and k16_fast.pdl_route_stride == 16
+    assert k16_stock.cta_threads == 256 and k16_stock.pdl_route_stride == 8
+
+    device = _require_sm120()
+    # 2. Verify wave_c3_throttle (True/False) and 1-word vs 2-block ws_state on FITQ (4, 6) + MUL1 topk=16.
+    for codebook, bits, top_k, out_dtype in (
+        (FITQ, (4, 6), 8, "bf16"),
+        (MUL1, (4, 5), 16, "fp32"),
+    ):
+        hidden, inter, num_experts, active_experts = 512, 256, 64, 24
+        bundle = _make_bundle(
+            codebook=codebook,
+            bits=bits,
+            hidden=hidden,
+            inter=inter,
+            num_experts=num_experts,
+            active_experts=active_experts,
+            top_k=top_k,
+            activation="silu",
+            tile_k=64,
+            device=device,
+            seed=716900 + top_k,
+        )
+        _, ref_bind, ref_buf = _compile_pair(
+            bundle, codebook=codebook, bits=bits, hidden=hidden, inter=inter,
+            num_experts=num_experts, top_k=top_k, activation="silu",
+            swiglu_limit=None, output_dtype=out_dtype, capacity=64, k4_override=False,
+        )
+        gen = torch.Generator(device="cpu").manual_seed(716901 + top_k)
+        x = (torch.randn((16, hidden), generator=gen) * 0.15).to(device=device, dtype=torch.bfloat16).contiguous()
+        ids = torch.stack([torch.randperm(active_experts, generator=gen)[:top_k] for _ in range(16)]).to(
+            device=device, dtype=torch.int32
+        ).contiguous()
+        w = torch.softmax(torch.randn((16, top_k), generator=gen), dim=-1).to(
+            device=device, dtype=torch.float32
+        ).contiguous()
+        expected = run_bound_mixed_trellis(x, w, ids, ref_bind, ref_buf).clone()
+        torch.cuda.synchronize(device)
+
+        for ovr in (
+            {"wave_c3_throttle": True, "pack_two_blocks_per_word": False},
+            {"wave_c3_throttle": False, "pack_two_blocks_per_word": True},
+        ):
+            with sm120_k4_decode_override(ovr):
+                c_launch, c_bind, c_buf = _compile_pair(
+                    bundle, codebook=codebook, bits=bits, hidden=hidden, inter=inter,
+                    num_experts=num_experts, top_k=top_k, activation="silu",
+                    swiglu_limit=None, output_dtype=out_dtype, capacity=64, k4_override=None,
+                )
+            _assert_sm120_k4_selected(c_launch, f"r2 {codebook} ovr={ovr}")
+            for m in (1, 6, 12, 16):
+                c_buf.output.fill_(float("nan"))
+                actual = run_bound_mixed_trellis(x[:m], w[:m], ids[:m], c_bind, c_buf).clone()
+                torch.cuda.synchronize(device)
+                _assert_bitwise_equal(actual, expected[:m], f"r2 {codebook} k={top_k} ovr={ovr} m={m}")

@@ -35,7 +35,8 @@ from typing import Any, Iterator
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, Uint64, dsl_user_op
 
 from b12x._lib.intrinsics import (
     cp_async4_shared_global,
@@ -117,7 +118,29 @@ from .mixed_trellis_k4 import (
     _prmt_b32_5432,
     _shf_r_wrap_b32,
     _st_global_relaxed_gpu_i32,
+    _st_shared_v2_u32,
 )
+
+
+@dsl_user_op
+def _prefetch_global_l2(
+    gmem_addr: Int64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Non-faulting L2 cache-line prefetch hint."""
+    llvm.inline_asm(
+        None,
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2 [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 # Two route blocks packed per 32-bit workspace state word (even rb in low 16 bits,
 # odd rb in high 16 bits) so even 896-expert topk=16 cap=80 (944 blocks -> 472 words)
@@ -172,31 +195,57 @@ def _b_stage_bytes_for(tile_n: int, bits: int) -> int:
 
 
 def _k4_sm120_persistent_smem_layout(
-    tile_n: int,
+    fc1_tile_n: int,
+    fc2_tile_n: int,
     b0: int,
     b1: int,
-    s0: int,
-    s1: int,
+    s_fc1_t0: int,
+    s_fc1_t1: int,
+    s_fc2_t0: int,
+    s_fc2_t1: int,
     a_stages: int,
     a_slab_bytes: int,
     chains: int,
+    overlap_epilogue: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Return ``(a_off, fold_off, zero16_off, ctrl_off, total_words)``.
 
-    Both tiers share one B-ring of size ``max(s0 * b_stage(b0), s1 * b_stage(b1))``
-    so K4 enjoys deep 4-5 stage pipelining even in mixed (4, 6) FITQ packages.
+    Both tiers and both phases share one B-ring sized to the maximum of FC1/FC2
+    tier-0/tier-1 rings. In single-tile mode (``overlap_epilogue=True``), the
+    epilogue folds and stages inside ``[0, b_ring_bytes)`` after the K-loop
+    finishes, freeing 2–4 KB/CTA so N=64 fits 4 CTAs/SM and N=128 fits 3 CTAs/SM.
     """
-    b_ring_bytes = max(s0 * _b_stage_bytes_for(tile_n, b0), s1 * _b_stage_bytes_for(tile_n, b1))
-    a_off = b_ring_bytes
-    fold_off = a_off + a_stages * a_slab_bytes
-    # 2-chain N32 (2 N-warps x 1 frag): 1024 B (2x512 B); N64 (2 N-warps x 2 frags): 2048 B.
-    # 4-chain (2-half pass): 2048 B for N64, 1024 B for N32.
-    fold_bytes = 1024 if tile_n == 32 else 2048
-    out_bytes = 8 * (tile_n + 8) * 2
-    zero16_off = ((max(fold_off + fold_bytes, out_bytes) + 15) // 16) * 16
-    ctrl_off = zero16_off + 16
-    # 11 int32 control words (44 B): action, arg0..2, cache, is_last, rot/fc1/fc2 bases, first_iter, active_ctas.
-    total_bytes = ((ctrl_off + 44 + 15) // 16) * 16
+    tile_n = max(fc1_tile_n, fc2_tile_n)
+    b_ring_bytes = max(
+        s_fc1_t0 * _b_stage_bytes_for(fc1_tile_n, b0),
+        s_fc1_t1 * _b_stage_bytes_for(fc1_tile_n, b1),
+        s_fc2_t0 * _b_stage_bytes_for(fc2_tile_n, b0),
+        s_fc2_t1 * _b_stage_bytes_for(fc2_tile_n, b1),
+    )
+    if tile_n == 32:
+        fold_bytes = 1024
+        epilogue_bytes = 1024
+    else:
+        fold_bytes = 2048
+        epilogue_bytes = 2048
+    if overlap_epilogue:
+        b_ring_bytes = max(b_ring_bytes, ((epilogue_bytes + 127) // 128) * 128)
+        a_off = b_ring_bytes
+        fold_off = 0
+        # Zero-overhead SMEM packing: unused ldmatrix rows read row 0 of a_base
+        # (never stored to gmem), and the 16-byte scheduler broadcast aliases the
+        # last 16 bytes of a_ring (never written until after prologue sync_threads),
+        # keeping (4,6) K6 stages=3 at exactly 24,576 B (4 CTAs/SM on SM120).
+        zero16_off = a_off
+        ctrl_off = a_off + a_stages * a_slab_bytes - 16
+        total_bytes = a_off + a_stages * a_slab_bytes
+    else:
+        a_off = b_ring_bytes
+        fold_off = a_off + a_stages * a_slab_bytes
+        out_bytes = 8 * (tile_n + 8) * 2
+        zero16_off = ((max(fold_off + fold_bytes, out_bytes) + 15) // 16) * 16
+        ctrl_off = zero16_off + 16
+        total_bytes = ((ctrl_off + 16 + 15) // 16) * 16
     return a_off, fold_off, zero16_off, ctrl_off, total_bytes // 4
 
 
@@ -327,7 +376,7 @@ def _consume_slab_sm120_k4(
             c_off = (lane >> Int32(1)) * Int32(12)
             f_off = c_off + (Int32(1) + (lane & Int32(1))) * Int32(4)
 
-        if cutlass.const_expr(n_frags <= 2):
+        if cutlass.const_expr(bits == 4 and n_frags <= 2):
             a0_cur, a1_cur = ldmatrix_m8n8x2_b16(a_rd_stage0)
             c_cur = []
             f_cur = []
@@ -501,7 +550,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     non-cooperative kernel across FITQ, MUL1, and MCG K4 codebooks.
     """
 
-    SM120_K4_DECODE_VERSION = 8
+    SM120_K4_DECODE_VERSION = 11
 
     def __init__(
         self,
@@ -569,7 +618,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         self.decode_policy_profile = decode_policy.profile_id
         self.ernie_sm120 = decode_policy.is_ernie_sm120
 
-        # Persistent CTA tile widths for FC1 and FC2 (each 32 or 64, always 128 threads = 4 warps).
+        # Persistent CTA tile widths for FC1 and FC2 (each 32, 64, or 128; always 128 threads = 4 warps).
         # At M=1 (cap==1), when N64 FC1 produces <= 256 tiles across top_k experts (e.g. Qwen4
         # K=8/I=512 -> 128, Hy4 TP4 K=16/I=384 -> 192, GLM Flash TP2 K=8/I=1024 -> 256), using
         # fc1_tile_n=32 doubles FC1 CTA parallelism to saturate SM120's 188 SMs while keeping
@@ -587,51 +636,100 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             default_fc2_tile_n = base_tile_n
         self.persistent_fc1_tile_n = int(ovr.get("fc1_tile_n", default_fc1_tile_n))
         self.persistent_fc2_tile_n = int(ovr.get("fc2_tile_n", default_fc2_tile_n))
-        if self.persistent_fc1_tile_n not in (32, 64) or self.persistent_fc2_tile_n not in (32, 64):
+        if (
+            self.persistent_fc1_tile_n not in (32, 64)
+            or self.persistent_fc2_tile_n not in (32, 64)
+        ):
             raise ValueError(
                 f"unsupported SM120 K4 persistent tile_n: fc1={self.persistent_fc1_tile_n}, fc2={self.persistent_fc2_tile_n}"
+            )
+        if (
+            (2 * self.intermediate_size) % self.persistent_fc1_tile_n != 0
+            or self.intermediate_size % self.persistent_fc1_tile_n != 0
+            or self.hidden_size % self.persistent_fc2_tile_n != 0
+        ):
+            raise ValueError(
+                f"tile_n must divide intermediate/hidden: fc1={self.persistent_fc1_tile_n} (I={self.intermediate_size}), "
+                f"fc2={self.persistent_fc2_tile_n} (H={self.hidden_size})"
             )
         self.persistent_tile_n = max(self.persistent_fc1_tile_n, self.persistent_fc2_tile_n)
         self.persistent_threads = 128
         self.persistent_warps = 4
         # Always allocate full 8-row A-slabs (2048 B) even at cap==1 so duplicate routes
-        # packing >1 row into one expert block remain bitwise exact (zero latency delta,
-        # still fits 3 CTAs/SM across all (3,4)/(4,5)/(4,6) packages).
+        # packing >1 row into one expert block remain bitwise exact across all geometries.
         self.persistent_a_slab_bytes = _A_SLAB_BYTES_FULL
 
-        # Per-tier stage depths inside one shared B-ring!
-        # K3/K4 get 4 stages (16 KB at N64), K5/K6 get 3 stages (15-18 KB) -> 3 CTAs/SM across all packages.
-        if self.persistent_tile_n == 32 and self.is_m1_bucket:
-            def_s = {3: 5, 4: 5, 5: 4, 6: 4}
+        # Use one dedicated 32-bit state word per route block whenever it fits inside
+        # both RTX 5090 (680 words) and RTX PRO 6000 (752 words) workspaces, eliminating
+        # cross-block atomic contention; fall back to 2-blocks/word only for >676 blocks (e.g. Kimi cap=80).
+        self.pack_two_blocks_per_word = bool(
+            ovr.get("pack_two_blocks_per_word", (_WS_HEADER + int(self.driver.max_m_blocks)) > 680)
+        )
+
+        self.fc1_chunk_max = int(ovr.get("fc1_chunk_max", 1))
+        self.fc2_chunk_max = int(ovr.get("fc2_chunk_max", 1))
+        single_tile_mode = (self.fc1_chunk_max == 1 and self.fc2_chunk_max == 1)
+        self.overlap_epilogue = bool(ovr.get("overlap_epilogue", single_tile_mode))
+        if not single_tile_mode:
+            self.overlap_epilogue = False
+        self.prefetch_inter_rot = bool(ovr.get("prefetch_inter_rot", self.is_m1_bucket))
+        self.wave_c3_throttle = bool(ovr.get("wave_c3_throttle", True))
+
+        # Per-tier, per-phase stage depths sharing one compact B-ring at 4 CTAs/SM:
+        #   N64 @ 4 CTAs/SM (<= 24,576 B/CTA): K3/K4/K5/K6=3, A=3 (24,576 B exact for K6!).
+        #   N32 FC1 inside N64 ring (cap=1): FC1 K3/K4=4, K5=3, K6=3; FC2 K3/K4/K5=3, K6=2; A=4.
+        if self.persistent_tile_n == 32:
+            def_s_fc1 = {3: 5, 4: 5, 5: 4, 6: 4}
+            def_s_fc2 = {3: 5, 4: 5, 5: 4, 6: 4}
             def_a_stages = 5
-            def_ctas = 3
+            def_ctas = 4
         else:
-            def_s = {3: 4, 4: 4, 5: 3, 6: 3}
-            def_a_stages = 4
-            def_ctas = 3
+            if self.persistent_fc1_tile_n == 32:
+                def_s_fc1 = {3: 4, 4: 4, 5: 3, 6: 3}
+                def_s_fc2 = {3: 3, 4: 3, 5: 3, 6: 2}
+                def_a_stages = 4
+            else:
+                def_s_fc2 = {3: 3, 4: 3, 5: 3, 6: 3 if self.overlap_epilogue else 2}
+                def_s_fc1 = dict(def_s_fc2)
+                def_a_stages = 3
+            def_ctas = 4
 
         s_ovr = ovr.get("stages")
         if s_ovr is not None:
-            self.stages_t0 = int(s_ovr)
-            self.stages_t1 = int(s_ovr)
+            self.stages_fc1_t0 = int(s_ovr)
+            self.stages_fc1_t1 = int(s_ovr)
+            self.stages_fc2_t0 = int(s_ovr)
+            self.stages_fc2_t1 = int(s_ovr)
         else:
-            self.stages_t0 = int(ovr.get("stages_t0", def_s[self.b0]))
-            self.stages_t1 = int(ovr.get("stages_t1", def_s[self.b1]))
-        self.a_stages = max(
-            int(ovr.get("a_stages", def_a_stages)),
-            self.stages_t0,
-            self.stages_t1,
+            st0 = ovr.get("stages_t0")
+            st1 = ovr.get("stages_t1")
+            self.stages_fc2_t0 = int(ovr.get("stages_fc2_t0", st0 if st0 is not None else def_s_fc2[self.b0]))
+            self.stages_fc2_t1 = int(ovr.get("stages_fc2_t1", st1 if st1 is not None else def_s_fc2[self.b1]))
+            self.stages_fc1_t0 = int(ovr.get("stages_fc1_t0", st0 if st0 is not None else def_s_fc1[self.b0]))
+            self.stages_fc1_t1 = int(ovr.get("stages_fc1_t1", st1 if st1 is not None else def_s_fc1[self.b1]))
+        self.stages_t0 = self.stages_fc2_t0
+        self.stages_t1 = self.stages_fc2_t1
+        min_a_req = max(
+            self.stages_fc1_t0,
+            self.stages_fc1_t1,
+            self.stages_fc2_t0,
+            self.stages_fc2_t1,
         )
+        self.a_stages = max(int(ovr.get("a_stages", def_a_stages)), min_a_req)
         self.persistent_ctas_per_sm = int(ovr.get("ctas_per_sm", def_ctas))
         _, _, _, _, smem_w = _k4_sm120_persistent_smem_layout(
-            self.persistent_tile_n,
+            self.persistent_fc1_tile_n,
+            self.persistent_fc2_tile_n,
             self.b0,
             self.b1,
-            self.stages_t0,
-            self.stages_t1,
+            self.stages_fc1_t0,
+            self.stages_fc1_t1,
+            self.stages_fc2_t0,
+            self.stages_fc2_t1,
             self.a_stages,
             self.persistent_a_slab_bytes,
             self.chains,
+            self.overlap_epilogue,
         )
         smem_b = smem_w * 4 + 1024
         max_fit_ctas = max(1, 102400 // smem_b)
@@ -651,11 +749,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         self.rot_splits = int(ovr.get("rot_splits", default_rot_splits))
         if not (1 <= self.rot_splits <= 16):
             raise ValueError(f"rot_splits must be in 1..16, got {self.rot_splits}")
-        self.wait_nanosleep = int(ovr.get("wait_nanosleep", 64))
-        self.fc1_chunk_max = int(ovr.get("fc1_chunk_max", 1))
-        self.fc2_chunk_max = int(ovr.get("fc2_chunk_max", 1))
-        # At M=1, when rot + FC1 tasks already cover >= FC2 tasks, suppress Wave-0 FC2 CTAs
-        # so idle FC2 prefetches do not compete with rot+FC1 DRAM traffic or inflate exit barriers.
+        self.wait_nanosleep = int(ovr.get("wait_nanosleep", 16))
         default_w0_fc2_cap = -1
         if self.is_m1_bucket:
             m1_rot_fc1 = self.top_k * (
@@ -686,8 +780,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 self.is_m1_bucket,
                 self.persistent_fc1_tile_n,
                 self.persistent_fc2_tile_n,
-                self.stages_t0,
-                self.stages_t1,
+                self.stages_fc1_t0,
+                self.stages_fc1_t1,
+                self.stages_fc2_t0,
+                self.stages_fc2_t1,
                 self.a_stages,
                 self.persistent_a_slab_bytes,
                 self.persistent_ctas_per_sm,
@@ -696,6 +792,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 self.fc1_chunk_max,
                 self.fc2_chunk_max,
                 self.wave0_fc2_cap,
+                self.overlap_epilogue,
+                self.prefetch_inter_rot,
+                self.pack_two_blocks_per_word,
+                self.wave_c3_throttle,
                 self.live_rows,
                 *policy_tokens,
             ),
@@ -824,7 +924,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         # Strictly static dispatch on compiled capacity (never branches on live active_m).
-        needed_state_words = (self.driver.max_m_blocks + 1) // 2
+        needed_state_words = (
+            (self.driver.max_m_blocks + 1) // 2
+            if self.pack_two_blocks_per_word
+            else self.driver.max_m_blocks
+        )
         if Int32(_WS_HEADER + needed_state_words) <= ws_cap:
             persistent_ctas = runtime_sms * Int32(self.persistent_ctas_per_sm)
             if cutlass.const_expr(live_rows_ptr is None):
@@ -1099,6 +1203,19 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             a_valid0,
         )
 
+    @cute.jit
+    def _ws_state_addr_shift(
+        self,
+        ws_state_base: Int64,
+        rb: Int32,
+    ):
+        if cutlass.const_expr(self.pack_two_blocks_per_word):
+            return (
+                ws_state_base + Int64(rb >> Int32(1)) * Int64(4),
+                (rb & Int32(1)) << Int32(4),
+            )
+        return ws_state_base + Int64(rb) * Int64(4), Int32(0)
+
     # ------------------------------------------------------------------
     # Branchless Activation helper (pair H128 + SiLU/SiTU + H128)
     # ------------------------------------------------------------------
@@ -1275,11 +1392,13 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         lane: Int32,
         row_scales_addr: Int64,
     ):
-        """Disjoint-SMEM epilogue for ``tile_n in {32, 64}`` and ``chains in {2, 4}``.
+        """Disjoint or overlapped-SMEM epilogue for ``tile_n in {32, 64, 128}`` and ``chains in {2, 4}``.
 
-        Leaves B/A SMEM rings untouched so ``cp.async`` slabs for the next tile
-        stream uninterrupted across tile boundaries.
+        When ``fold_off == 0`` (single-tile overlapped SMEM), synchronizes all warps
+        before reusing ``[0, b_ring_bytes)`` so B/A consumption finishes cleanly first.
         """
+        if cutlass.const_expr(fold_off == 0):
+            cute.arch.sync_threads()
         fold_base = smem_base + Int32(fold_off)
         row0 = (lane & Int32(3)) << Int32(1)
         row1 = row0 + Int32(1)
@@ -1324,7 +1443,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                             output_n_tile * Int32(32) + w_n * Int32(16) + c8 * Int32(8)
                         )
                         st_global_v4_u32(c_tensor_base + out_elem * Int64(2), q0, q1, q2, q3)
-            else:
+            elif cutlass.const_expr(tile_n == 64):
                 # tile_n == 64: 2 N-warps x 2 frags (32 cols/warp) -> 2048 B fold_base (1024 B/warp).
                 if warp_row == Int32(1):
                     for jj in cutlass.range_constexpr(2):
@@ -1592,7 +1711,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         a_rd_base0 = zero16_addr
         a_rd_base1 = zero16_addr
-        a_stage_stride = Int32(0)
+        a_stage_stride = Int32(a_slab_bytes) if cutlass.const_expr(self.overlap_epilogue) else Int32(0)
         a_sub_stride = Int32(0)
         if cutlass.const_expr(a_slab_bytes == _A_SLAB_BYTES_M1):
             if r_ldm == Int32(0) and valid_rows > Int32(0):
@@ -1611,6 +1730,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             bits, tile_n, b_tensor_base, b_tile_base_u32, b_k16_stride_u32, tid
         )
 
+        in_flight = k_slabs
+        if in_flight > Int32(pref):
+            in_flight = Int32(pref)
+
         row0 = tid >> Int32(4)
         c0_a = tid & Int32(15)
         route0 = cute.arch.shuffle_sync(route_lane, row0)
@@ -1625,10 +1748,6 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             + Int64(route0) * Int64(a_stride_bytes)
             + Int64(c0_a << Int32(4))
         )
-
-        in_flight = k_slabs
-        if in_flight > Int32(pref):
-            in_flight = Int32(pref)
 
         if wait_dep != Int32(0):
             for p in cutlass.range_constexpr(pref):
@@ -1849,7 +1968,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         a_rd_base0 = zero16_addr
         a_rd_base1 = zero16_addr
-        a_stage_stride = Int32(0)
+        a_stage_stride = Int32(a_slab_bytes) if cutlass.const_expr(self.overlap_epilogue) else Int32(0)
         a_sub_stride = Int32(0)
         if cutlass.const_expr(a_slab_bytes == _A_SLAB_BYTES_M1):
             if r_ldm == Int32(0) and valid_rows > Int32(0):
@@ -2133,14 +2252,18 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         rot_ready_half = rot_splits * _HALF_ROT_STEP
         a_off, fold_off, zero16_off, ctrl_off, smem_words = (
             _k4_sm120_persistent_smem_layout(
-                tile_n,
+                fc1_tile_n,
+                fc2_tile_n,
                 self.b0,
                 self.b1,
-                self.stages_t0,
-                self.stages_t1,
+                self.stages_fc1_t0,
+                self.stages_fc1_t1,
+                self.stages_fc2_t0,
+                self.stages_fc2_t1,
                 self.a_stages,
                 a_slab_bytes,
                 self.chains,
+                self.overlap_epilogue,
             )
         )
 
@@ -2168,12 +2291,12 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
 
-        if tid == Int32(0):
-            st_shared_v4_u32(
-                smem_base + Int32(zero16_off),
-                Uint32(0), Uint32(0), Uint32(0), Uint32(0),
-            )
-            st_shared_i32(smem_base + Int32(ctrl_off + 16), Int32(0))
+        if cutlass.const_expr(not self.overlap_epilogue):
+            if tid == Int32(0):
+                st_shared_v4_u32(
+                    smem_base + Int32(zero16_off),
+                    Uint32(0), Uint32(0), Uint32(0), Uint32(0),
+                )
 
         eff_m = load_live_rows(active_m, live_rows_ptr)
 
@@ -2254,28 +2377,40 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 if Int32(self.wave0_fc2_cap) < w0_fc2_limit:
                     w0_fc2_limit = Int32(self.wave0_fc2_cap)
             total_w0_tasks = total_rot_tasks + total_fc1_tasks + w0_fc2_limit
+
+            # Wave-aware CTA throttling at 4 CTAs/SM: if all Wave-0 tasks fit in one
+            # 4-CTA/SM wave, or 4 CTAs/SM strictly reduces FC1+FC2 hardware waves, run
+            # all 4*SMs; otherwise drop to 3*SMs (prefix cta < 3*SMs matches SM120
+            # round-robin CTA placement -> exact 3 CTAs/SM without tail-wave contention).
+            if cutlass.const_expr(self.persistent_ctas_per_sm == 4 and self.wave_c3_throttle):
+                if total_w0_tasks > persistent_ctas:
+                    c3 = (persistent_ctas * Int32(3)) >> Int32(2)
+                    w4 = (
+                        (total_fc1_tasks + persistent_ctas - Int32(1)) // persistent_ctas
+                        + (total_fc2_tasks + persistent_ctas - Int32(1)) // persistent_ctas
+                    )
+                    w3 = (
+                        (total_fc1_tasks + c3 - Int32(1)) // c3
+                        + (total_fc2_tasks + c3 - Int32(1)) // c3
+                    )
+                    if w4 >= w3:
+                        active_ctas = c3
             if total_w0_tasks < active_ctas:
                 active_ctas = total_w0_tasks
 
             if cta < active_ctas:
                 participate = Int32(1)
-                if tid == Int32(0):
-                    rb_s = total_rot_tasks
-                    if active_ctas < rb_s:
-                        rb_s = active_ctas
-                    rem1 = active_ctas - rb_s
-                    fb1_s = total_fc1_tasks
-                    if rem1 < fb1_s:
-                        fb1_s = rem1
-                    rem2 = rem1 - fb1_s
-                    fb2_s = w0_fc2_limit
-                    if rem2 < fb2_s:
-                        fb2_s = rem2
-                    st_shared_i32(smem_base + Int32(ctrl_off + 24), rb_s)
-                    st_shared_i32(smem_base + Int32(ctrl_off + 28), fb1_s)
-                    st_shared_i32(smem_base + Int32(ctrl_off + 32), fb2_s)
-                    st_shared_i32(smem_base + Int32(ctrl_off + 36), Int32(1))
-                    st_shared_i32(smem_base + Int32(ctrl_off + 40), active_ctas)
+                rot_base = total_rot_tasks
+                if active_ctas < rot_base:
+                    rot_base = active_ctas
+                rem1 = active_ctas - rot_base
+                fc1_base = total_fc1_tasks
+                if rem1 < fc1_base:
+                    fc1_base = rem1
+                rem2 = rem1 - fc1_base
+                fc2_base = w0_fc2_limit
+                if rem2 < fc2_base:
+                    fc2_base = rem2
 
                 rot_gate_base = get_ptr_as_int64(rotation_gate, Int64(0))
                 rot_up_base = get_ptr_as_int64(rotation_up, Int64(0))
@@ -2285,6 +2420,12 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 b_l2_policy = create_l2_evict_first_policy()
 
                 phase = Int32(0)
+                if cta >= rot_base:
+                    phase = Int32(1)
+                if cta >= rot_base + fc1_base:
+                    phase = Int32(2)
+                first_iter = Int32(1)
+                cache = Int32(0)
                 running = Int32(1)
                 while running != Int32(0):
                     cute.arch.sync_threads()
@@ -2295,16 +2436,6 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         arg2_d = Int32(0)
                         got_work = Int32(0)
                         t = Int32(0)
-                        rot_base = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 24))
-                        fc1_base = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 28))
-                        fc2_base = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 32))
-                        first_iter = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 36))
-                        if first_iter != Int32(0):
-                            if cta >= rot_base:
-                                phase = Int32(1)
-                            if cta >= rot_base + fc1_base:
-                                phase = Int32(2)
-                        cache = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 16))
                         while got_work == Int32(0):
                             if phase == Int32(0):
                                 if first_iter != Int32(0):
@@ -2352,9 +2483,9 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                         arg1_d = chk_t
                                         got_work = Int32(1)
                                     else:
-                                        rb_sh_t = (rb_t & Int32(1)) << Int32(4)
+                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
                                         _atomic_add_acq_rel_gpu_i32(
-                                            ws_state_base + Int64(rb_t >> Int32(1)) * Int64(4),
+                                            ws_rb_t,
                                             Int32(_HALF_ROT_STEP) << rb_sh_t,
                                         )
                                 else:
@@ -2405,10 +2536,8 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     if active_tile != Int32(0):
                                         rot_ready = ((cache & Int32(_CACHE_ROT_READY_BIT)) != Int32(0)).to(Int32)
                                         if rot_ready == Int32(0):
-                                            rb_sh_t = (rb_t & Int32(1)) << Int32(4)
-                                            st_val = _ld_global_acquire_gpu_i32(
-                                                ws_state_base + Int64(rb_t >> Int32(1)) * Int64(4)
-                                            )
+                                            ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                            st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
                                             if ((st_val >> rb_sh_t) & Int32(_HALF_ROT_MASK)) == Int32(rot_ready_half):
                                                 rot_ready = Int32(1)
                                                 cache = cache | Int32(_CACHE_ROT_READY_BIT)
@@ -2418,8 +2547,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                         arg2_d = rot_ready
                                         got_work = Int32(1)
                                     else:
-                                        rb_sh_t = (rb_t & Int32(1)) << Int32(4)
-                                        ws_rb_t = ws_state_base + Int64(rb_t >> Int32(1)) * Int64(4)
+                                        ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
                                         old_st = _atomic_add_acq_rel_gpu_i32(
                                             ws_rb_t, Int32(1) << rb_sh_t
                                         )
@@ -2470,13 +2598,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                         )
                                     valid_blk = (cache & Int32(_CACHE_VALID_BIT)) >> Int32(_CACHE_VALID_SHIFT)
                                     if valid_blk != Int32(0):
-                                        pdl_now = (t + persistent_ctas >= total_fc2_tasks).to(Int32)
+                                        pdl_now = (t + active_ctas >= total_fc2_tasks).to(Int32)
                                         act_done = ((cache & Int32(_CACHE_ACT_READY_BIT)) != Int32(0)).to(Int32)
                                         if act_done == Int32(0):
-                                            rb_sh_t = (rb_t & Int32(1)) << Int32(4)
-                                            st_val = _ld_global_acquire_gpu_i32(
-                                                ws_state_base + Int64(rb_t >> Int32(1)) * Int64(4)
-                                            )
+                                            ws_rb_t, rb_sh_t = self._ws_state_addr_shift(ws_state_base, rb_t)
+                                            st_val = _ld_global_acquire_gpu_i32(ws_rb_t)
                                             if ((st_val >> rb_sh_t) & Int32(_HALF_ACT_READY_BIT)) != Int32(0):
                                                 act_done = Int32(1)
                                                 cache = cache | Int32(_CACHE_ACT_READY_BIT)
@@ -2488,8 +2614,6 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 else:
                                     action_d = Int32(_ACT_EXIT)
                                     got_work = Int32(1)
-                        st_shared_i32(smem_base + Int32(ctrl_off + 36), first_iter)
-                        st_shared_i32(smem_base + Int32(ctrl_off + 16), cache)
                         st_shared_i32(smem_base + Int32(ctrl_off + 0), action_d)
                         st_shared_i32(smem_base + Int32(ctrl_off + 4), arg0_d)
                         st_shared_i32(smem_base + Int32(ctrl_off + 8), arg1_d)
@@ -2691,9 +2815,9 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
                         cute.arch.sync_threads()
                         if tid == Int32(0):
-                            rb_sh = (rb & Int32(1)) << Int32(4)
+                            ws_rb, rb_sh = self._ws_state_addr_shift(ws_state_base, rb)
                             _atomic_add_acq_rel_gpu_i32(
-                                ws_state_base + Int64(rb >> Int32(1)) * Int64(4),
+                                ws_rb,
                                 Int32(_HALF_ROT_STEP) << rb_sh,
                             )
                     elif action == Int32(_ACT_ACT_ONLY):
@@ -2727,9 +2851,9 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                             )
                         cute.arch.sync_threads()
                         if tid == Int32(0):
-                            rb_sh = (rb & Int32(1)) << Int32(4)
+                            ws_rb, rb_sh = self._ws_state_addr_shift(ws_state_base, rb)
                             _atomic_add_acq_rel_gpu_i32(
-                                ws_state_base + Int64(rb >> Int32(1)) * Int64(4),
+                                ws_rb,
                                 Int32(_HALF_ACT_READY_BIT) << rb_sh,
                             )
                     else:
@@ -2779,6 +2903,17 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         ].to(Int32)
 
                         if valid_rows > Int32(0) and descriptor >= Int32(0):
+                            if cutlass.const_expr(self.prefetch_inter_rot):
+                                if is_fc1_rt != Int32(0) and local_n_tile == Int32(0) and proj == Int32(0):
+                                    ir_lines = (3 * self.intermediate_size * 2) // 128
+                                    ir_base = get_ptr_as_int64(
+                                        intermediate_rotations,
+                                        Int64(combined_expert) * Int64(3 * self.intermediate_size),
+                                    )
+                                    for li in cutlass.range_constexpr((ir_lines + 127) // 128):
+                                        l_idx = Int32(li * 128) + tid
+                                        if l_idx < Int32(ir_lines):
+                                            _prefetch_global_l2(ir_base + Int64(l_idx) * Int64(128))
                             tier = descriptor >> Int32(self.descriptor_bits)
                             local_expert = descriptor & Int32((1 << self.descriptor_bits) - 1)
 
@@ -2801,7 +2936,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     if block_expert_ids[rb + Int32(1)].to(Int32) == combined_expert:
                                         use_evict_first = Int32(0)
 
-                                rb_sh = (rb & Int32(1)) << Int32(4)
+                                ws_state_addr, rb_sh = self._ws_state_addr_shift(ws_state_base, rb)
                                 a_tensor_base = activated_base
                                 a_stride_bytes = Int32(self.intermediate_size * 2)
                                 c_tensor_base = fc2_base_ptr
@@ -2826,7 +2961,6 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
                                 fc1_cta_n_blocks = fc1_tile_n // 16
                                 fc2_cta_n_blocks = fc2_tile_n // 16
-                                ws_state_addr = ws_state_base + Int64(rb >> Int32(1)) * Int64(4)
 
                                 if is_t0:
                                     bits0 = self.b0
@@ -2883,9 +3017,13 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 Int64(local_expert) * Int64(expert_u32)
                                                 + Int64(output_n_tile) * Int64(fc2_cta_n_blocks * tile_u32_0)
                                             )
-                                    if cutlass.const_expr(single_tile_mode and fc1_tile_n == fc2_tile_n):
+                                    if cutlass.const_expr(
+                                        single_tile_mode
+                                        and fc1_tile_n == fc2_tile_n
+                                        and self.stages_fc1_t0 == self.stages_fc2_t0
+                                    ):
                                         self._run_gemm_single_persistent(
-                                            fc1_tile_n, bits0, self.stages_t0, a_slab_bytes,
+                                            fc1_tile_n, bits0, self.stages_fc1_t0, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile,
@@ -2899,7 +3037,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     elif cutlass.const_expr(single_tile_mode):
                                         if is_fc1_rt != Int32(0):
                                             self._run_gemm_single_persistent(
-                                                fc1_tile_n, bits0, self.stages_t0, a_slab_bytes,
+                                                fc1_tile_n, bits0, self.stages_fc1_t0, a_slab_bytes,
                                                 a_off, fold_off, zero16_off,
                                                 a_stride_bytes, c_tensor_base, c_stride_elem,
                                                 global_scale_f32, output_n_tile,
@@ -2908,11 +3046,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 tid, warp_row, w_n, lane,
                                                 use_evict_first, b_l2_policy,
                                                 wait_dep, ws_state_addr, dep_mask, dep_val,
-                                                row_scales_addr, signal_pdl,
+                                                row_scales_addr, Int32(0),
                                             )
                                         else:
                                             self._run_gemm_single_persistent(
-                                                fc2_tile_n, bits0, self.stages_t0, a_slab_bytes,
+                                                fc2_tile_n, bits0, self.stages_fc2_t0, a_slab_bytes,
                                                 a_off, fold_off, zero16_off,
                                                 a_stride_bytes, c_tensor_base, c_stride_elem,
                                                 global_scale_f32, output_n_tile,
@@ -2925,7 +3063,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                             )
                                     else:
                                         self._run_gemm_chunk_persistent(
-                                            bits0, self.stages_t0, self.a_stages, a_slab_bytes,
+                                            bits0, self.stages_fc2_t0, self.a_stages, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile, n_chunk,
@@ -2993,9 +3131,13 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 Int64(local_expert) * Int64(expert_u32)
                                                 + Int64(output_n_tile) * Int64(fc2_cta_n_blocks * tile_u32_1)
                                             )
-                                    if cutlass.const_expr(single_tile_mode and fc1_tile_n == fc2_tile_n):
+                                    if cutlass.const_expr(
+                                        single_tile_mode
+                                        and fc1_tile_n == fc2_tile_n
+                                        and self.stages_fc1_t1 == self.stages_fc2_t1
+                                    ):
                                         self._run_gemm_single_persistent(
-                                            fc1_tile_n, bits1, self.stages_t1, a_slab_bytes,
+                                            fc1_tile_n, bits1, self.stages_fc1_t1, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile,
@@ -3009,7 +3151,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     elif cutlass.const_expr(single_tile_mode):
                                         if is_fc1_rt != Int32(0):
                                             self._run_gemm_single_persistent(
-                                                fc1_tile_n, bits1, self.stages_t1, a_slab_bytes,
+                                                fc1_tile_n, bits1, self.stages_fc1_t1, a_slab_bytes,
                                                 a_off, fold_off, zero16_off,
                                                 a_stride_bytes, c_tensor_base, c_stride_elem,
                                                 global_scale_f32, output_n_tile,
@@ -3018,11 +3160,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 tid, warp_row, w_n, lane,
                                                 use_evict_first, b_l2_policy,
                                                 wait_dep, ws_state_addr, dep_mask, dep_val,
-                                                row_scales_addr, signal_pdl,
+                                                row_scales_addr, Int32(0),
                                             )
                                         else:
                                             self._run_gemm_single_persistent(
-                                                fc2_tile_n, bits1, self.stages_t1, a_slab_bytes,
+                                                fc2_tile_n, bits1, self.stages_fc2_t1, a_slab_bytes,
                                                 a_off, fold_off, zero16_off,
                                                 a_stride_bytes, c_tensor_base, c_stride_elem,
                                                 global_scale_f32, output_n_tile,
@@ -3035,7 +3177,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                             )
                                     else:
                                         self._run_gemm_chunk_persistent(
-                                            bits1, self.stages_t1, self.a_stages, a_slab_bytes,
+                                            bits1, self.stages_fc2_t1, self.a_stages, a_slab_bytes,
                                             a_off, fold_off, zero16_off,
                                             a_stride_bytes, c_tensor_base, c_stride_elem,
                                             global_scale_f32, output_n_tile, n_chunk,
@@ -3052,17 +3194,16 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         if is_fc1_rt != Int32(0):
                             cute.arch.sync_threads()
                             if tid == Int32(0):
-                                rb_sh = (rb & Int32(1)) << Int32(4)
-                                ws_rb = ws_state_base + Int64(rb >> Int32(1)) * Int64(4)
+                                ws_rb, rb_sh = self._ws_state_addr_shift(ws_state_base, rb)
                                 old_st = _atomic_add_acq_rel_gpu_i32(
                                     ws_rb, Int32(1) << rb_sh
                                 )
                                 is_last = (
                                     ((old_st >> rb_sh) & Int32(_HALF_FC1_MASK)) + Int32(1) == fc1_tasks_per_block
                                 ).to(Int32)
-                                st_shared_i32(smem_base + Int32(ctrl_off + 20), is_last)
+                                st_shared_i32(smem_base + Int32(ctrl_off + 0), is_last)
                             cute.arch.sync_threads()
-                            if ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 20)) != Int32(0):
+                            if ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 0)) != Int32(0):
                                 if valid_rows > Int32(0) and live_width > Int32(0):
                                     self._run_fused_act_block(
                                         fc1_base_ptr,
@@ -3077,9 +3218,9 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     )
                                 cute.arch.sync_threads()
                                 if tid == Int32(0):
-                                    rb_sh = (rb & Int32(1)) << Int32(4)
+                                    ws_rb, rb_sh = self._ws_state_addr_shift(ws_state_base, rb)
                                     _atomic_add_acq_rel_gpu_i32(
-                                        ws_state_base + Int64(rb >> Int32(1)) * Int64(4),
+                                        ws_rb,
                                         Int32(_HALF_ACT_READY_BIT) << rb_sh,
                                     )
 
@@ -3093,14 +3234,18 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 old_exit = _atomic_add_acq_rel_gpu_i32(
                     ws_base + Int64(_WS_EXIT_COUNT * 4), Int32(1)
                 )
-                act_c = ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 40))
                 st_shared_i32(
-                    smem_base + Int32(ctrl_off + 20),
-                    (old_exit + Int32(1) == act_c).to(Int32),
+                    smem_base + Int32(ctrl_off + 0),
+                    (old_exit + Int32(1) == active_ctas).to(Int32),
                 )
             cute.arch.sync_threads()
-            if ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 20)) != Int32(0):
-                total_reset = Int32(_WS_HEADER) + ((actual_blocks + Int32(1)) >> Int32(1))
+            if ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 0)) != Int32(0):
+                state_words_reset = (
+                    ((actual_blocks + Int32(1)) >> Int32(1))
+                    if cutlass.const_expr(self.pack_two_blocks_per_word)
+                    else actual_blocks
+                )
+                total_reset = Int32(_WS_HEADER) + state_words_reset
                 idx = tid
                 while idx < total_reset:
                     _st_global_relaxed_gpu_i32(ws_base + Int64(idx) * Int64(4), Int32(0))
