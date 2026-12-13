@@ -39,8 +39,8 @@ BITS.update({name: k for name, (_, _, k) in Q_CODES.items()})
 CENTRE.update({name: (15 * v + delta) / 2 for name, (v, delta, _) in Q_CODES.items()})
 # Their units.
 UNIT_BITS.update({
-    "fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8,
-    "fitq_q3k2": 0x3E01896E, "fitq_q3k3": 0x3DF515B1})
+    "fitq_q2k2": 0x3E2D0722, "fitq_q2k3": 0x3E2073F8,
+    "fitq_q3k2": 0x3E080380, "fitq_q3k3": 0x3DF515B1})
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 

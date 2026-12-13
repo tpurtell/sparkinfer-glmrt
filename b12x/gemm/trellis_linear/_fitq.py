@@ -67,8 +67,8 @@ FITQ_Q = {"fitq_q2k2": (2, 0), "fitq_q2k3": (2, 6), "fitq_q3k2": (3, 0), "fitq_q
 FITQ_CENTRE2.update({name: 15 * v + delta for name, (v, delta) in FITQ_Q.items()})
 # unit / 2 of the experimental codes.
 FITQ_OUTPUT_UNIT_BITS.update({
-    "fitq_q2k2": 0x3DA4C9D7, "fitq_q2k3": 0x3DA073F8,
-    "fitq_q3k2": 0x3D81896E, "fitq_q3k3": 0x3D7515B1})
+    "fitq_q2k2": 0x3DAD0722, "fitq_q2k3": 0x3DA073F8,
+    "fitq_q3k2": 0x3D880380, "fitq_q3k3": 0x3D7515B1})
 
 
 def is_fitq_q(codebook) -> bool:
