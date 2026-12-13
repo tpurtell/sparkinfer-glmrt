@@ -57,8 +57,7 @@ from . import _qwen4moe_splitk as splitk
 from ._live_rows import with_live_rows
 from ._qwen4_hc_fused import (
     Qwen4HcNormFast,
-    Qwen4RowTiledTmaHcUpMix,
-    Qwen4TmaHcFoldUpMix,
+    Qwen4TmaHcUpMix,
 )
 from ._qwen4_kernels import (
     Qwen4Add,
@@ -168,24 +167,21 @@ class _Hc:
         self.splits = _hc_splits(g, inject)
         self.norm = Qwen4HcNormFast(g.hidden, g.hc_count, g.norm_eps, post, use_pdl=True)
         if self.splits > 1:
-            # Fixed K partition; Q<=16 exact fuses FoldHcGate directly into UpMix (243 nodes/step);
-            # Q>16 and live_rows run fast 1-CTA/row FoldHcGate + UpMix (zero 128x L2 reload at Q=64).
+            # Fixed K partition; FoldHcGate computes d and absorbs Qwen4HcGate
+            # uniformly across all row counts (singleton, batched, and live_rows).
             self.di = splitk.SplitKBf16Projection(
                 self.d_width, c, self.splits, qwen4moe_decode_tiles(self.d_width, c), use_pdl=True
             )
             self.gate = splitk.FoldHcGate(r, g.hc_count, self.splits, inject, use_pdl=True)
-            self.fold_up_mix = Qwen4TmaHcFoldUpMix(
-                g.hidden, g.hc_count, r, self.splits, inject=inject, use_pdl=True
-            )
         else:
             self.di = _projection(self.d_width, c, geometry=g)
             self.gate = Qwen4HcGate(r, g.hc_count, inject, use_pdl=True)
-            self.fold_up_mix = None
-        self.up_mix = Qwen4RowTiledTmaHcUpMix(g.hidden, g.hc_count, r, use_pdl=True)
+        self.up_mix = Qwen4TmaHcUpMix(
+            g.hidden, g.hc_count, r, tile_m=16, tile_n_h=16, tile_k=64, num_stages=4, use_pdl=True
+        )
 
     def key(self) -> tuple:
-        fold_k = self.fold_up_mix.key() if self.fold_up_mix is not None else None
-        return (self.g, self.post, self.inject, self.norm.key(), _key(self.di), self.up_mix.key(), fold_k)
+        return (self.g, self.post, self.inject, self.norm.key(), _key(self.di), self.up_mix.key())
 
     @cute.jit
     def body(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, norm: cute.Pointer,
@@ -215,20 +211,12 @@ class _Hc:
         if cutlass.const_expr(self.splits > 1):
             part = _ptr(cutlass.Float32, u_off)
             self.di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
-            if cutlass.const_expr(live_rows_ptr is None):
-                if rows == Int32(1):
-                    self.fold_up_mix._launch(part, w_up, normed, y, inject, rows, stream)
-                else:
-                    self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream)
-                    self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream)
-            else:
-                self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream, live_rows_ptr=live_rows_ptr)
-                self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
                               live_rows_ptr=live_rows_ptr)
-            self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _HcPre(_Hc):
