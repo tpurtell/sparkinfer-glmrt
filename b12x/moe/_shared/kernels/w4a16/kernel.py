@@ -53,6 +53,7 @@ from b12x._lib.intrinsics import (
     f16x2_to_f32x2,
     half2_mul,
     ld_global_acquire_i32,
+    ld_global_nc_f32,
     ld_global_nc_u32,
     ld_global_v4_f32,
     ld_shared_f32,
@@ -114,6 +115,8 @@ from b12x.moe._shared.kernels.trellis_ring import (
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
+    FITQ_Q_CODES,
+    FITQ_Q_STREAM_BITS,
     MCG,
     MUL1,
     SQG_E4M3,
@@ -127,10 +130,15 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_T4,
     FITQ_T6,
     fitq_cf_to_half2x4,
+    fitq_q_codes_to_half2x4,
+    fitq_q_lane_consts,
+    fitq_q_lane_words,
+    fitq_q_to_codes,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
     fitq_syav_windows,
     fitq_syav_windows_to_half2x4,
+    is_fitq_q,
     is_fitq_syav,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
@@ -1132,6 +1140,12 @@ class W4A16GemmKernel:
                 raise ValueError(
                     "trellis_t256 W4A16 weights require scale_format='e4m3_k32'"
                 )
+        # A Q code id (1022 / 1023 / 1032 / 1033) selects the decode; every
+        # tile size and address below uses its stored bits per weight K.
+        fitq_q_code = None
+        if weight_layout == "trellis_t256" and trellis_codebook == FITQ and trellis_bits in FITQ_Q_CODES:
+            fitq_q_code = FITQ_Q_CODES[trellis_bits]
+            trellis_bits = FITQ_Q_STREAM_BITS[trellis_bits]
         trellis_pair_kind = (
             None if trellis_pair_kind is None else str(trellis_pair_kind).upper()
         )
@@ -1289,14 +1303,19 @@ class W4A16GemmKernel:
             raise ValueError("fitq trellis tiles require unpaired fp16 GEMM operands")
         # FITQ output factor: fp32(fitq_srow) * unit / 2 per output column
         # (SyAv: fp32(fitq_srow) * unit).
+        self.fitq_code = (fitq_q_code or FITQ_CODES[self.trellis_bits]) if self.fitq else None
+        # Q codes: fragments 2q - 2*centre like t4, but the unit is runtime
+        # data. The bound row-scale table carries fp32(unit / 2) in the four
+        # bytes before its first row (mixed_trellis.fitq_q_bound_row_scales).
+        self.fitq_q = self.fitq and is_fitq_q(self.fitq_code)
         self.fitq_output_unit = (
-            struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_CODES[self.trellis_bits]]))[0]
-            if self.fitq else None)
+            struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[self.fitq_code]))[0]
+            if self.fitq and not self.fitq_q else None)
         # FITQ SyAv (t2/t2p5/t3): fragments q - 128 plus the per-row zero point
         # (128 - centre) * sum_k x, accumulated by one extra MMA per K16 into
         # _SYAV_ZP_SLOTS trailing accumulator slots and folded in before the
         # cross-warp reduction (see _syav_fold_zero_point).
-        self.fitq_syav = self.fitq and is_fitq_syav(FITQ_CODES[self.trellis_bits])
+        self.fitq_syav = self.fitq and is_fitq_syav(self.fitq_code)
         self.trellis_pair_dynamic = trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
         self.trellis_pair_compact_offsets = trellis_pair_kind == "P33_P43"
         static_pair_rates = {
@@ -1648,6 +1667,8 @@ class W4A16GemmKernel:
             () if self.fc1_is_gated else (("fc1_is_gated", False),)
         ) + (
             () if self.output_dtype is None else (("output_dtype", self.output_dtype),)
+        ) + (
+            (("fitq_q", self.fitq_code),) if getattr(self, "fitq_q", False) else ()
         )
 
     def _memory_schedule_key(self) -> tuple[object, ...]:
@@ -4676,6 +4697,9 @@ class W4A16GemmKernel:
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(global_scale)) // Int64(2)
             index = proj * plane + Int64(expert_idx) * half + (n0 - proj * half)
+        if cutlass.const_expr(self.fitq_q):
+            table = get_ptr_as_int64(global_scale, Int32(0))
+            return table + index * Int64(2), ld_global_nc_f32(table - Int64(4))
         return get_ptr_as_int64(global_scale, Int32(0)) + index * Int64(2)
 
     @cute.jit
@@ -4696,6 +4720,9 @@ class W4A16GemmKernel:
             # win_a / win_b are the lane's two SyAv states (see _load_b_registers_trellis256).
             k0, k1 = fitq_syav_lane_keys(cute.arch.lane_idx())
             o0, o1, o2, o3 = fitq_syav_windows_to_half2x4(win_a, win_b, k0, k1)
+        elif cutlass.const_expr(self.fitq_q):
+            # win_a / win_b are the lane's two decoded code words (see _load_b_registers_trellis256).
+            o0, o1, o2, o3 = fitq_q_codes_to_half2x4(win_a, win_b, self.fitq_code)
         elif cutlass.const_expr(self.fitq):
             o0, o1, o2, o3 = self._fitq_fragments(win_a, win_b, bits)
         elif cutlass.const_expr(self.trellis_codebook == "mcg"):
@@ -5055,6 +5082,19 @@ class W4A16GemmKernel:
                 if cutlass.const_expr(cross is not None):
                     t2 = ld_shared_u32(b_region + (tbase + w2) * Int32(4))
                 wa[jj], wb[jj] = fitq_syav_windows(t0, t1, t2, o0, o1, cross, kind)
+        elif cutlass.const_expr(self.fitq_q):
+            # Q codes: the lane's two packed code words, from its two or three tile words.
+            kind = self.fitq_code
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            consts = fitq_q_lane_consts(lane, kind)
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                prev = ld_shared_u32(b_region + (tbase + wp) * Int32(4))
+                coarse = ld_shared_u32(b_region + (tbase + wc) * Int32(4))
+                fine = None
+                if cutlass.const_expr(wf is not None):
+                    fine = ld_shared_u32(b_region + (tbase + wf) * Int32(4))
+                wa[jj], wb[jj] = fitq_q_to_codes(prev, coarse, fine, consts, kind)
         elif cutlass.const_expr(self.fitq):
             # Raw tile words; the decode gathers each lane's FITQ group.
             for jj in cutlass.range_constexpr(4):
@@ -6418,6 +6458,12 @@ class W4A16GemmKernel:
     def _fitq_row_scale_pair(self, row_scales: Int64, even_column: Int32):
         """FP32 factors ``fp32(fitq_srow) * unit / 2`` of columns
         ``even_column`` and ``even_column + 1`` (one aligned FP16 pair)."""
+        if cutlass.const_expr(self.fitq_q):
+            # Q codes: row_scales is (row address, the table's runtime unit / 2).
+            row_addr, unit = row_scales
+            word = ld_global_nc_u32(row_addr + even_column.to(Int64) * Int64(2))
+            lo, hi = f16x2_to_f32x2(word)
+            return lo * unit, hi * unit
         word = ld_global_nc_u32(row_scales + even_column.to(Int64) * Int64(2))
         lo, hi = f16x2_to_f32x2(word)
         unit = cutlass.Float32(self.fitq_output_unit)
@@ -7152,8 +7198,13 @@ class W4A16FusedMoeKernel:
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
-        self.trellis_tile_u32 = trellis_tile_u32(self.trellis_bits)
         self.trellis_codebook = str(trellis_codebook).lower()
+        # The FC1 / FC2 GEMMs take the width key (a Q code id names their
+        # decode); this kernel's own tile arithmetic uses the stored bits K.
+        gemm_trellis_bits = self.trellis_bits
+        if weight_layout == "trellis_t256" and self.trellis_codebook == FITQ and self.trellis_bits in FITQ_Q_CODES:
+            self.trellis_bits = FITQ_Q_STREAM_BITS[self.trellis_bits]
+        self.trellis_tile_u32 = trellis_tile_u32(self.trellis_bits)
         if self.weight_layout == "trellis_t256":
             _check_trellis256_codebook(self.trellis_codebook, mixed_fitq_row_scales)
         self.fc1_trellis_pair_kind = (
@@ -7344,7 +7395,7 @@ class W4A16FusedMoeKernel:
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=w13_layout,
-            trellis_bits=self.trellis_bits,
+            trellis_bits=gemm_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc1_trellis_pair_kind,
@@ -7383,7 +7434,7 @@ class W4A16FusedMoeKernel:
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
-            trellis_bits=self.trellis_bits,
+            trellis_bits=gemm_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc2_trellis_pair_kind,

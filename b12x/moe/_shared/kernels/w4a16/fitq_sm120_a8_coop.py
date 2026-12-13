@@ -25,6 +25,7 @@ from b12x._lib.intrinsics import (
     create_l2_evict_first_policy,
     f16x2_to_f32x2,
     get_ptr_as_int64,
+    ld_global_nc_f32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_shared_i32_relaxed,
@@ -39,6 +40,9 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_T2,
     FITQ_T3,
+    fitq_q_lane_consts,
+    fitq_q_lane_words,
+    fitq_q_to_s8x4x2,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
     fitq_syav_windows,
@@ -271,7 +275,11 @@ class CoopSM120SyAvA8Mixin:
         meta_off = lay["meta_off"]
         b_k16_stride_c = (n_total // 16) * (8 * bits) * 4
 
-        kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+        is_q = self.ws_q
+        if cutlass.const_expr(is_q):
+            kind = self.ws_q_kinds[self.ws_bits.index(bits)]
+        else:
+            kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
         tile_bytes = 32 * bits
         b_row_bytes = n16 * tile_bytes
         n_kblocks = k_size // 128
@@ -289,16 +297,27 @@ class CoopSM120SyAvA8Mixin:
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-        w0_b = w0 * Int32(4)
-        w1_b = w1 * Int32(4)
-        w2_b = w2 * Int32(4)
-        k0, k1 = fitq_syav_lane_keys(lane)
+        if cutlass.const_expr(is_q):
+            # Q codes: exact INT8 fragments, no zero point. w0_b / w1_b / w2_b hold the lane's
+            # previous-coarse / coarse / fine word offsets.
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            w0_b = wp * Int32(4)
+            w1_b = wc * Int32(4)
+            w2_b = None if wf is None else wf * Int32(4)
+            cross = None
+            qc = fitq_q_lane_consts(lane, kind, lean=mb_per_warp >= 4)
+        else:
+            w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
+            w0_b = w0 * Int32(4)
+            w1_b = w1 * Int32(4)
+            w2_b = w2 * Int32(4)
+            k0, k1 = fitq_syav_lane_keys(lane)
         t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
 
         zr_smem = r_smem + Int32(3 * eff_m * 4)
-        if tid < Int32(eff_m):
-            st_shared_i32(zr_smem + tid * Int32(4), Int32(0))
+        if cutlass.const_expr(not is_q):
+            if tid < Int32(eff_m):
+                st_shared_i32(zr_smem + tid * Int32(4), Int32(0))
 
         if cutlass.const_expr(pref >= 3):
             cute.arch.cp_async_wait_group(2)
@@ -333,36 +352,52 @@ class CoopSM120SyAvA8Mixin:
                 rd_st = kb % Int32(stages)
                 a_base = base + rd_st * Int32(stage_bytes)
                 b_base = a_base + Int32(a_slot_b)
-                if tid < Int32(eff_m):
-                    su_z, ru_z = ld_shared_v2_u32(
-                        a_base + Int32(eff_m * 128) + tid * Int32(8)
-                    )
-                    prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + tid * Int32(4))))
-                    st_shared_i32(
-                        zr_smem + tid * Int32(4),
-                        Int32(_f32_as_u32(prev_z + _s32_bits_to_f32_rn(ru_z) * u32_as_f32(su_z))),
-                    )
+                if cutlass.const_expr(not is_q):
+                    if tid < Int32(eff_m):
+                        su_z, ru_z = ld_shared_v2_u32(
+                            a_base + Int32(eff_m * 128) + tid * Int32(8)
+                        )
+                        prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + tid * Int32(4))))
+                        st_shared_i32(
+                            zr_smem + tid * Int32(4),
+                            Int32(_f32_as_u32(prev_z + _s32_bits_to_f32_rn(ru_z) * u32_as_f32(su_z))),
+                        )
 
-                a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                    cross, b_base, b_base + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
-                )
+                if cutlass.const_expr(is_q):
+                    a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                        b_base + t_off0, b_base + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                    )
+                else:
+                    a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
+                        cross, b_base, b_base + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
+                    )
                 has_hi = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
                 for ks in cutlass.range_constexpr(4):
                     ra0 = b_base + Int32((2 * ks) * b_row_bytes)
                     ra1 = ra0 + Int32(b_row_bytes)
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    b0_0, b1_0, b0_1, b1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
-                    a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                        cross, ra0, ra1, t_off0 + Int32(tile_bytes), w0_b, w1_b, w2_b
-                    )
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    c0_0, c1_0, c0_1, c1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
+                    if cutlass.const_expr(is_q):
+                        b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                        b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                        t_off1 = t_off0 + Int32(tile_bytes)
+                        a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                            ra0 + t_off1, ra1 + t_off1, w0_b, w1_b, w2_b
+                        )
+                        c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                        c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                    else:
+                        x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
+                        x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
+                        b0_0, b1_0, b0_1, b1_1 = fitq_syav_windows_to_s8x4x2_pair(
+                            x0_0, x1_0, x0_1, x1_1, k0, k1
+                        )
+                        a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
+                            cross, ra0, ra1, t_off0 + Int32(tile_bytes), w0_b, w1_b, w2_b
+                        )
+                        x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
+                        x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
+                        c0_0, c1_0, c0_1, c1_1 = fitq_syav_windows_to_s8x4x2_pair(
+                            x0_0, x1_0, x0_1, x1_1, k0, k1
+                        )
                     if cutlass.const_expr(ks == 3):
                         meta_base = a_base + Int32(eff_m * 128)
                         prev_s0 = Float32(0.0)
@@ -472,9 +507,14 @@ class CoopSM120SyAvA8Mixin:
                                             d0, d1, d2, d3
                                         )
                         nra0 = b_base + Int32((2 * (ks + 1)) * b_row_bytes)
-                        a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                            cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
-                        )
+                        if cutlass.const_expr(is_q):
+                            a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                                nra0 + t_off0, nra0 + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                            )
+                        else:
+                            a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
+                                cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
+                            )
 
             rem_next = Int32(n_kblocks - 2) - kb
             if rem_next >= Int32(0):
@@ -488,27 +528,28 @@ class CoopSM120SyAvA8Mixin:
                     cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
-        # Fold exact SyAv zero point once per tile from zr_smem.
-        if warp_has_rows != Int32(0):
-            has_hi_z = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
-            zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
-            for mb in cutlass.range_constexpr(mb_per_warp):
-                if cutlass.const_expr(mb < 2) or has_hi_z != Int32(0):
-                    r0_z = Int32(16 * mb) + (lane >> Int32(2))
-                    z0 = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + r0_z * Int32(4)))) * zp
-                    z1 = (
-                        u32_as_f32(
-                            Uint32(ld_shared_i32_relaxed(zr_smem + (r0_z + Int32(8)) * Int32(4)))
+        # Fold exact SyAv zero point once per tile from zr_smem (Q codes have none).
+        if cutlass.const_expr(not is_q):
+            if warp_has_rows != Int32(0):
+                has_hi_z = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
+                zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
+                for mb in cutlass.range_constexpr(mb_per_warp):
+                    if cutlass.const_expr(mb < 2) or has_hi_z != Int32(0):
+                        r0_z = Int32(16 * mb) + (lane >> Int32(2))
+                        z0 = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + r0_z * Int32(4)))) * zp
+                        z1 = (
+                            u32_as_f32(
+                                Uint32(ld_shared_i32_relaxed(zr_smem + (r0_z + Int32(8)) * Int32(4)))
+                            )
+                            * zp
                         )
-                        * zp
-                    )
-                    for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o = ((mb * 2 + jj) * 2 + h) * 4
-                            facc[o][0] = facc[o][0] + z0
-                            facc[o + 1][0] = facc[o + 1][0] + z0
-                            facc[o + 2][0] = facc[o + 2][0] + z1
-                            facc[o + 3][0] = facc[o + 3][0] + z1
+                        for jj in cutlass.range_constexpr(2):
+                            for h in cutlass.range_constexpr(2):
+                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                facc[o][0] = facc[o][0] + z0
+                                facc[o + 1][0] = facc[o + 1][0] + z0
+                                facc[o + 2][0] = facc[o + 2][0] + z1
+                                facc[o + 3][0] = facc[o + 3][0] + z1
 
     @cute.jit
     def _coop_fc2_claim_tile(
@@ -765,11 +806,21 @@ class CoopSM120SyAvA8Mixin:
                 dt_e = ld_shared_i32_relaxed(base + Int32(meta_off + 12))
                 dl_e = ld_shared_i32_relaxed(base + Int32(meta_off + 16))
                 ep_st_base = base + w_n * Int32(128) + q * Int32(8)
-                dscale = cutlass.select_(
-                    dt_e == Int32(1),
-                    Float32(self.tier1.fc2.fitq_output_unit),
-                    Float32(self.tier0.fc2.fitq_output_unit),
-                )
+                if cutlass.const_expr(self.ws_q):
+                    # Runtime unit / 2: the four bytes before the tier table's first row.
+                    dscale = ld_global_nc_f32(
+                        cutlass.select_(
+                            dt_e == Int32(1),
+                            get_ptr_as_int64(t1_global, Int64(0)),
+                            get_ptr_as_int64(t0_global, Int64(0)),
+                        ) - Int64(4)
+                    )
+                else:
+                    dscale = cutlass.select_(
+                        dt_e == Int32(1),
+                        Float32(self.tier1.fc2.fitq_output_unit),
+                        Float32(self.tier0.fc2.fitq_output_unit),
+                    )
                 drs_base = cutlass.select_(
                     dt_e == Int32(1),
                     get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),

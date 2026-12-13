@@ -962,6 +962,11 @@ def test_fitq_t2p5_tables_and_tile_geometry():
             tc.validate_codebook_bits(codebook, 25)
     for key, code in tc.FITQ_CODES.items():
         assert tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 4 * ref.TILE_WORDS[code]
+        if code in _fitq.FITQ_Q_SPECS:
+            # Q codes (#752): the unit is data of the bound tier, no kernel constant.
+            assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
+            assert _fitq.FITQ_Q_DEFAULT_UNIT_BITS[code] == ref.UNIT_BITS[code]
+            continue
         assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
                                                      else ref.UNIT_BITS[code] - (1 << 23))
     assert _fitq.FITQ_SYAV_KS == ref.SYAV_KS
