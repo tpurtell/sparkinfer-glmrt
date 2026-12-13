@@ -35,10 +35,12 @@ TRELLIS_CASES = (
     ("k8_opt_split1", 1024, 8192, 8, "mul1", 1),
     ("k8_wide", 16384, 6144, 8, "mcg", 1),
     ("k4_legacy", 4096, 4096, 4, "mul1", 1),
+    ("k4_qkv", 2048, 9216, 4, "mcg", 1),
+    ("k4_tp2_input_units", 6144, 4096, 4, "mul1", 2),
 )
 # Kernel census subset: every live kernel family without the vocabulary head's compile time.
 CENSUS_CASES = ("k6_low_route_wide_verify", "k6_folded_parallel_k128", "k6_verify_folded",
-                "k6_pair", "k8_mult", "k8_opt_split1", "k8_wide", "k4_legacy")
+                "k6_pair", "k8_mult", "k8_opt_split1", "k8_wide", "k4_legacy", "k4_qkv", "k4_tp2_input_units")
 FP8_CASES = ((4096, 16384, "bf16"), (8192, 1536, "bf16"), (6144, 2048, "f32"))
 BF16_CASES = ((4096, 4096, "bf16"), (2048, 6144, "f32"))
 
@@ -499,3 +501,58 @@ def test_bf16_projection_live_rows_bitwise_graph(case):
         exact.launch(x, w, dst, scalars=(r,))
 
     _replay_oracle(f"bf16 n{n} k{k}", launch_live, launch_exact, d_live, (out,), buckets, bands, rows)
+
+
+def test_sm120_no_runtime_decode_dispatch():
+    """Live-row pointer must never steer host dispatch or inner compute loops on SM120."""
+    import ast
+
+    allowed_bucket_tests = {
+        "rows <= Int32(8)",
+        "rows <= Int32(16)",
+        "rows <= Int32(32)",
+        "rows <= Int32(48)",
+    }
+
+    def _find_class(tree: ast.AST, name: str) -> ast.ClassDef:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == name:
+                return node
+        raise AssertionError(f"missing class {name}")
+
+    def _find_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
+        for node in cls.body:
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return node
+        raise AssertionError(f"missing method {cls.name}.{name}")
+
+    decode_tree = ast.parse((ROOT / "b12x/gemm/trellis_linear/_sm120_decode.py").read_text())
+    decode_cls = _find_class(decode_tree, "Sm120Decode")
+    for name in ("__call__", "_launch_bucket", "launch_reduce", "_n16_par_m8_loop", "_n16_par_m16_tiled_loop"):
+        fn = _find_method(decode_cls, name)
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.If, ast.IfExp)):
+                names = {v.id for v in ast.walk(node.test) if isinstance(v, ast.Name)}
+                assert "live_rows_ptr" not in names, (name, ast.unparse(node.test))
+                if name == "__call__":
+                    if "rows" in names:
+                        assert ast.unparse(node.test) in allowed_bucket_tests, ast.unparse(node.test)
+                else:
+                    assert "rows" not in names, (name, ast.unparse(node.test))
+
+    decode_smem_fn = _find_method(decode_cls, "decode_smem")
+    for loop in ast.walk(decode_smem_fn):
+        if isinstance(loop, (ast.For, ast.While)):
+            for node in ast.walk(loop):
+                if isinstance(node, (ast.If, ast.IfExp)):
+                    names = {v.id for v in ast.walk(node.test) if isinstance(v, ast.Name)}
+                    assert not (names & {"rows", "live_rows_ptr"}), ast.unparse(node.test)
+
+    a8_tree = ast.parse((ROOT / "b12x/gemm/trellis_linear/_sm120_a8.py").read_text())
+    a8_cls = _find_class(a8_tree, "Sm120PrefillA8")
+    for name in ("launch_quantize", "launch_h128_quantize", "launch_gemm"):
+        fn = _find_method(a8_cls, name)
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.If, ast.IfExp)):
+                names = {v.id for v in ast.walk(node.test) if isinstance(v, ast.Name)}
+                assert not (names & {"rows", "live_rows_ptr"}), (name, ast.unparse(node.test))

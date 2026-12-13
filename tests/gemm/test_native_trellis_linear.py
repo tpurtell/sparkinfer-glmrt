@@ -762,3 +762,37 @@ def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side, monkeypatch):
             cand.launch(rows)
             assert torch.equal(cand.output[:rows].view(torch.int32), ref_64[:rows].view(torch.int32)), (k, n, side, rows)
             assert torch.isnan(cand.output[rows:]).all()
+
+
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+def test_bf16_k4_live_payload_above_2gib(codebook):
+    """The last 128-column unit starts exactly at the signed int32 byte limit."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
+
+    device = require_b12x()
+    k, n = 8192, 524416
+    unit_bytes = k * 128 // 2
+    assert k * n // 2 - unit_bytes == 2**31
+    wide = compile_trellis_linear_aot(
+        input_features=k, output_features=n, bits=4, codebook=codebook, input_dtype="bf16",
+        rotation_count=1, max_rows=1, live_rows=True,
+    )
+    tail = compile_trellis_linear_aot(
+        input_features=k, output_features=128, bits=4, codebook=codebook, input_dtype="bf16",
+        rotation_count=1, max_rows=1,
+    )
+    payload = torch.randint(256, (k * n // 2,), device=device, dtype=torch.uint8)
+    x = torch.randn(1, k, device=device, dtype=torch.bfloat16)
+    table = torch.tensor([x.data_ptr()], device=device, dtype=torch.int64)
+    scales = torch.rand(k // 128, device=device, dtype=torch.float16) + 0.5
+    partial = torch.empty(8 * n, device=device)
+    out = torch.full((n,), float("nan"), device=device)
+    ref = torch.empty(128, device=device)
+    live = torch.ones(1, device=device, dtype=torch.int32)
+    limit = torch.cuda.get_device_properties(device).multi_processor_count * 4
+    with kernel_resolution_guard("K4 signed byte boundary"):
+        wide.launch(table, payload, scales, partial, out, live, scalars=(1, 0, limit))
+        tail.launch(table, payload[-unit_bytes:], scales, partial[:8 * 128], ref, scalars=(1, 0, 1))
+        assert torch.isfinite(ref).all() and torch.count_nonzero(ref)
+        assert torch.equal(out[-128:].view(torch.int32), ref.view(torch.int32))
