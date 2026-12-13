@@ -64,6 +64,7 @@ from b12x._lib.intrinsics import (
     st_shared_u8,
     st_shared_u16,
     st_shared_u32,
+    st_shared_u64,
     st_shared_v4_u32,
     weight_stream_policy,
 )
@@ -78,6 +79,7 @@ from ._tp_partials import _ue8m0_scale
 from .pointwise import _view
 
 HIDDEN, EXPERTS, TOPK = 8192, 256, 8
+MAX_ROWS, SEGMENT_MAX_ROWS = 4096, 8192
 # Partial records the down epilogue writes. Not "nvfp4r" (it stores each tile as it finishes,
 # before the row maximum is known) and not "i8r" (no 128-column rotation in the epilogue).
 PARTIAL_FORMATS = ("bf16", "nvfp4", "fp8", "i8")
@@ -139,6 +141,38 @@ def _ld_shared_u16_as_u32(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
         "{ .reg .u16 h; ld.shared.u16 h, [$1]; cvt.u32.u16 $0, h; }",
         "=r,r",
         has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
+@dsl_user_op
+def _ld_global_nc_i64(address: Int64, *, loc=None, ip=None) -> Int64:
+    """Load an aligned 64-bit integer through the read-only global cache."""
+    return Int64(llvm.inline_asm(
+        T.i64(),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.s64 $0, [$1];",
+        "=l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
+@dsl_user_op
+def _ld_shared_i64(smem_addr: Int32, *, loc=None, ip=None) -> Int64:
+    """Load an aligned 64-bit integer from shared memory."""
+    return Int64(llvm.inline_asm(
+        T.i64(),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.s64 $0, [$1];",
+        "=l,r",
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -364,6 +398,27 @@ class _ErgoPrep:
 class _EpilogueMixin:
     """Shared in-register 4-lane-quad epilogue + coalesced 16B global stores."""
 
+    row_addresses: bool = False
+
+    @cute.jit
+    def _store_pair_target(self, pair_smem: Int32, tidx: Int32, pair: Int32, out: cute.Pointer):
+        if const_expr(self.row_addresses):
+            pair64 = Int64(pair)
+            region = pair64 // Int64(TOPK)
+            route = pair64 % Int64(TOPK)
+            row_base = _ld_global_nc_i64(Int64(out.toint()) + region * Int64(8))
+            stride_b = Int64(self.n * 2) if const_expr(self.writer.format == "bf16") else Int64(self.writer.stride)
+            st_shared_u64(pair_smem + tidx * Int32(8), Uint64(row_base + route * stride_b))
+        else:
+            st_shared_i32(pair_smem + tidx * Int32(4), pair)
+
+    @cute.jit
+    def _pair_out_base(self, out_base: Int64, pair_smem: Int32, row: Int32, stride_b: Int64) -> Int64:
+        if const_expr(self.row_addresses):
+            return _ld_shared_i64(pair_smem + row * Int32(8))
+        else:
+            return out_base + Int64(ld_shared_i32(pair_smem + row * Int32(4))) * stride_b
+
     @cute.jit
     def _epilogue(self, epi_smem: Int32, pair_smem: Int32, acc: cute.Tensor,
                   out: cute.Pointer, out_sf: cute.Pointer, first: Int64, n0: Int32,
@@ -482,10 +537,10 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
                     v0, v1, v2, v3 = ld_shared_v4_u32(
                         epi_smem + row * Int32(self.tile_n * 2) + ch * Int32(16))
-                    dst_p = out_base + pair * Int64(self.n * 2) + Int64(n0 * Int32(2) + ch * Int32(16))
+                    dst_p = (self._pair_out_base(out_base, pair_smem, row, Int64(self.n * 2))
+                             + Int64(n0) * Int64(2) + Int64(ch) * Int64(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
@@ -533,18 +588,18 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
                     v0, v1, v2, v3 = ld_shared_v4_u32(
                         epi_smem + row * Int32(self.tile_n) + ch * Int32(16))
-                    dst_p = out_base + pair * stride_b + Int64(n0 + ch * Int32(16))
+                    dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
+                             + Int64(n0) + Int64(ch) * Int64(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
                         st_global_v4_u32(dst_p, v0, v1, v2, v3)
             if tidx < live and tidx < Int32(self.tile_m):
-                pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
                 sf_word = ld_shared_u32(ring_sf + tidx * Int32(sf_stride_epi))
-                sf_at = out_base + pair * stride_b + Int64(self.n) + Int64(n0 // Int32(32))
+                sf_at = (self._pair_out_base(out_base, pair_smem, tidx, stride_b)
+                         + Int64(self.n) + Int64(n0 // Int32(32)))
                 if const_expr(self.tile_n == 128):
                     if const_expr(self.evict_out):
                         st_global_u32_l2hint(sf_at, sf_word, out_policy)
@@ -605,17 +660,17 @@ class _EpilogueMixin:
                 row = ci // Int32(chunks_row)
                 ch = ci % Int32(chunks_row)
                 if row < live and row < Int32(self.tile_m):
-                    pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
                     v0, v1, v2, v3 = ld_shared_v4_u32(
                         epi_smem + row * Int32(self.tile_n // 2) + ch * Int32(16))
-                    dst_p = out_base + pair * stride_b + Int64(n0 // Int32(2) + ch * Int32(16))
+                    dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
+                             + Int64(n0 // Int32(2)) + Int64(ch) * Int64(16))
                     if const_expr(self.evict_out):
                         st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                     else:
                         st_global_v4_u32(dst_p, v0, v1, v2, v3)
             if tidx < live and tidx < Int32(self.tile_m):
-                pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
-                sf_at = out_base + pair * stride_b + Int64(self.n // 2) + Int64(n0 // Int32(16))
+                sf_at = (self._pair_out_base(out_base, pair_smem, tidx, stride_b)
+                         + Int64(self.n // 2) + Int64(n0 // Int32(16)))
                 if const_expr(self.tile_n == 128):
                     lo, hi = ld_shared_v2_u32(ring_sf + tidx * Int32(8))
                     if const_expr(self.evict_out):
@@ -708,18 +763,18 @@ class _EpilogueMixin:
             row = ci // Int32(chunks_row)
             ch = ci % Int32(chunks_row)
             if row < live and row < Int32(self.tile_m):
-                pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
                 v0, v1, v2, v3 = ld_shared_v4_u32(codes + row * Int32(self.tile_n) + ch * Int32(16))
-                dst_p = out_base + pair * stride_b + Int64(n0 + ch * Int32(16))
+                dst_p = (self._pair_out_base(out_base, pair_smem, row, stride_b)
+                         + Int64(n0) + Int64(ch) * Int64(16))
                 if const_expr(self.evict_out):
                     st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
                 else:
                     st_global_v4_u32(dst_p, v0, v1, v2, v3)
         if tidx < live and tidx < Int32(self.tile_m):
-            pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
+            pair_base = self._pair_out_base(out_base, pair_smem, tidx, stride_b)
             group0 = Int64(n0 // Int32(64))
-            scale_at = out_base + pair * stride_b + Int64(width) + group0 * Int64(2)
-            zp_at = out_base + pair * stride_b + Int64(width + width // 32) + group0
+            scale_at = pair_base + Int64(width) + group0 * Int64(2)
+            zp_at = pair_base + Int64(width + width // 32) + group0
             if const_expr(self.tile_n == 128):
                 s_word = ld_shared_u32(meta_s + tidx * Int32(4))
                 z_word = _ld_shared_u16_as_u32(meta_z + tidx * Int32(4))
@@ -775,7 +830,8 @@ class _TiledMxfp4Projection(_EpilogueMixin):
                  tile_m: int, tile_n: int, k_block: int, stages: int,
                  bucket_lo: int, bucket_hi: int, warp_m_cnt: int, warp_n_cnt: int,
                  use_l2_evict: bool = True, evict_out: bool = True,
-                 preload_scales: bool = False, preload_up_sfb: bool = False):
+                 preload_scales: bool = False, preload_up_sfb: bool = False,
+                 row_addresses: bool = False):
         self.k, self.n, self.up, self.writer = int(k), int(n), bool(up), writer
         self.tile_m, self.tile_n = int(tile_m), int(tile_n)
         self.k_block, self.stages = int(k_block), int(stages)
@@ -785,6 +841,7 @@ class _TiledMxfp4Projection(_EpilogueMixin):
         self.evict_out = bool(evict_out)
         self.preload_scales = bool(preload_scales)
         self.preload_up_sfb = bool(preload_up_sfb)
+        self.row_addresses = bool(row_addresses)
         self.threads = 32 * self.warp_m_cnt * self.warp_n_cnt
         self.warp_rows = self.tile_m // self.warp_m_cnt
         self.warp_cols = self.tile_n // self.warp_n_cnt
@@ -811,6 +868,8 @@ class _TiledMxfp4Projection(_EpilogueMixin):
         self.sfb_slab_bytes = _size(self.tile_n * self.k_groups) if (
             self.preload_scales or self.preload_up_sfb) else 0
         self.smem_fp32_epi = self.warp_cols < 32
+        if not self.up and self.row_addresses and (self.smem_fp32_epi or self.threads < self.tile_m):
+            raise ValueError("row-addressed down epilogue requires >= 32 warp columns and threads >= tile_m")
         if not self.up and self.writer.format == "i8":
             _check_i8_tile(self)
         epi_bytes = _compute_epi_bytes(self.up, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
@@ -829,7 +888,8 @@ class _TiledMxfp4Projection(_EpilogueMixin):
         elif self.preload_up_sfb:
             ann["sfb_slab"] = cute.struct.Align[cute.struct.MemRange[Uint8, self.sfb_slab_bytes], 16]
         if not self.up:
-            ann["pairs"] = cute.struct.Align[cute.struct.MemRange[Int32, self.tile_m], 16]
+            pair_type = Int64 if self.row_addresses else Int32
+            ann["pairs"] = cute.struct.Align[cute.struct.MemRange[pair_type, self.tile_m], 16]
         Storage.__annotations__ = ann
         return cute.struct(Storage)
 
@@ -1152,7 +1212,7 @@ class _TiledMxfp4Projection(_EpilogueMixin):
                     as_src = Int64(act_sf.toint()) + at * Int64(self.k_groups)
             if const_expr(not self.up):
                 if tidx < live and tidx < Int32(self.tile_m):
-                    st_shared_i32(pair_smem + tidx * Int32(4), Int32(pair_indices[first + Int64(tidx)]))
+                    self._store_pair_target(pair_smem, tidx, Int32(pair_indices[first + Int64(tidx)]), out)
 
             w_row0 = Int64(expert) * Int64(self.n) + Int64(n0)
             w_base = Int64(weight.toint()) + w_row0 * Int64(self.k // 2)
@@ -1250,7 +1310,8 @@ class _LinearDownProjection(_EpilogueMixin):
     def __init__(self, *, k: int, n: int, writer: PartialWriter,
                  tile_m: int, tile_n: int, bucket_lo: int, bucket_hi: int,
                  warp_m_cnt: int, warp_n_cnt: int, group_n: int = 1,
-                 dbl_w: bool = False, persistent_ctas: int = 384):
+                 dbl_w: bool = False, persistent_ctas: int = 384,
+                 row_addresses: bool = False):
         self.k, self.n, self.up, self.writer = int(k), int(n), False, writer
         self.tile_m, self.tile_n = int(tile_m), int(tile_n)
         self.bucket_lo, self.bucket_hi = int(bucket_lo), int(bucket_hi)
@@ -1258,6 +1319,7 @@ class _LinearDownProjection(_EpilogueMixin):
         self.group_n = int(group_n)
         self.dbl_w = bool(dbl_w)
         self.persistent_ctas = int(persistent_ctas)
+        self.row_addresses = bool(row_addresses)
         self.evict_out = True
 
         self.threads = 32 * self.warp_m_cnt * self.warp_n_cnt
@@ -1277,6 +1339,8 @@ class _LinearDownProjection(_EpilogueMixin):
         self.n_groups = _ceil(self.n_blocks, self.group_n)
 
         self.smem_fp32_epi = self.warp_cols < 32
+        if self.row_addresses and (self.smem_fp32_epi or self.threads < self.tile_m):
+            raise ValueError("row-addressed linear down epilogue requires >= 32 warp columns and threads >= tile_m")
         if self.writer.format == "i8":
             _check_i8_tile(self)
         self.epi_bytes = _compute_epi_bytes(False, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
@@ -1298,7 +1362,7 @@ class _LinearDownProjection(_EpilogueMixin):
             "w_slabs": cute.struct.Align[cute.struct.MemRange[Uint8, self.w_slots * self.slot_bytes], 128],
             "sfa_slab": cute.struct.Align[cute.struct.MemRange[Uint8, self.sfa_slab_bytes], 16],
             "sfb_slabs": cute.struct.Align[cute.struct.MemRange[Uint8, self.w_slots * self.sfb_slab_bytes], 16],
-            "pairs": cute.struct.Align[cute.struct.MemRange[Int32, self.tile_m], 16],
+            "pairs": cute.struct.Align[cute.struct.MemRange[Int64 if self.row_addresses else Int32, self.tile_m], 16],
         }
         return cute.struct(Storage)
 
@@ -1472,7 +1536,7 @@ class _LinearDownProjection(_EpilogueMixin):
         l2_policy = weight_stream_policy(evict_w)
 
         if tidx < live and tidx < Int32(self.tile_m):
-            st_shared_i32(pair_smem + tidx * Int32(4), Int32(pair_indices[first + Int64(tidx)]))
+            self._store_pair_target(pair_smem, tidx, Int32(pair_indices[first + Int64(tidx)]), out)
 
         a_base = Int64(act.toint()) + first * Int64(self.row_stride)
         g0_col = block_grp * Int32(self.group_n)
@@ -1602,7 +1666,7 @@ class _LinearDownProjection(_EpilogueMixin):
 
 
 class ExpertProjection:
-    def __init__(self, k, n, up, writer):
+    def __init__(self, k, n, up, writer, *, row_addresses: bool = False):
         self.k, self.n, self.up, self.writer = k, n, up, writer
         self.mid = None
         self.wide_min_pairs = 16
@@ -1642,16 +1706,19 @@ class ExpertProjection:
                     k=k, n=n, writer=writer, tile_m=16, tile_n=128,
                     bucket_lo=0, bucket_hi=1, warp_m_cnt=1, warp_n_cnt=4,
                     group_n=1, dbl_w=False, persistent_ctas=576,
+                    row_addresses=row_addresses,
                 )
                 self.mid = _LinearDownProjection(
                     k=k, n=n, writer=writer, tile_m=128, tile_n=64,
                     bucket_lo=1, bucket_hi=3, warp_m_cnt=4, warp_n_cnt=2,
                     group_n=8, dbl_w=True, persistent_ctas=0,
+                    row_addresses=row_addresses,
                 )
                 self.wide = _LinearDownProjection(
                     k=k, n=n, writer=writer, tile_m=192, tile_n=64,
                     bucket_lo=3, bucket_hi=4, warp_m_cnt=6, warp_n_cnt=2,
                     group_n=16, dbl_w=False, persistent_ctas=0,
+                    row_addresses=row_addresses,
                 )
                 self.wide_min_pairs = 128
             elif k <= 1024:
@@ -1659,18 +1726,20 @@ class ExpertProjection:
                     k=k, n=n, writer=writer, tile_m=16, tile_n=128,
                     bucket_lo=0, bucket_hi=1, warp_m_cnt=1, warp_n_cnt=4,
                     group_n=1, dbl_w=False, persistent_ctas=576,
+                    row_addresses=row_addresses,
                 )
                 self.mid = _LinearDownProjection(
                     k=k, n=n, writer=writer, tile_m=96, tile_n=64,
                     bucket_lo=1, bucket_hi=2, warp_m_cnt=3, warp_n_cnt=2,
                     group_n=8, dbl_w=False, persistent_ctas=0,
+                    row_addresses=row_addresses,
                 )
                 self.wide = _TiledMxfp4Projection(
                     k=k, n=n, up=False, writer=writer,
                     tile_m=192, tile_n=128, k_block=256, stages=2,
                     bucket_lo=2, bucket_hi=4, warp_m_cnt=6, warp_n_cnt=2,
                     use_l2_evict=(k % 256 == 0), evict_out=True,
-                    preload_scales=True,
+                    preload_scales=True, row_addresses=row_addresses,
                 )
                 self.wide_min_pairs = 96
             else:
@@ -1679,13 +1748,14 @@ class ExpertProjection:
                     tile_m=16, tile_n=128, k_block=256, stages=3,
                     bucket_lo=0, bucket_hi=1, warp_m_cnt=1, warp_n_cnt=4,
                     use_l2_evict=False, evict_out=True, preload_scales=False,
+                    row_addresses=row_addresses,
                 )
                 self.wide = _TiledMxfp4Projection(
                     k=k, n=n, up=False, writer=writer,
                     tile_m=192, tile_n=64, k_block=256, stages=2,
                     bucket_lo=1, bucket_hi=4, warp_m_cnt=6, warp_n_cnt=2,
                     use_l2_evict=(k % 256 == 0), evict_out=True,
-                    preload_scales=False,
+                    preload_scales=False, row_addresses=row_addresses,
                 )
 
     @cute.jit
@@ -1700,13 +1770,14 @@ class ExpertProjection:
 
 
 class ErgoMxfp4Partials:
-    def __init__(self, width, input_format, format, max_rows):
+    def __init__(self, width, input_format, format, max_rows, *, row_addresses: bool = False):
         self.width, self.input_format = width, input_format
         self.max_rows = max_rows
+        self.row_addresses = bool(row_addresses)
         self.writer = PartialWriter(HIDDEN, format)
         self.prep = _ErgoPrep(max_tiles=_tiles(max_rows * TOPK))
         self.up = ExpertProjection(HIDDEN, width, True, self.writer)
-        self.down = ExpertProjection(width, HIDDEN, False, self.writer)
+        self.down = ExpertProjection(width, HIDDEN, False, self.writer, row_addresses=self.row_addresses)
 
     @cute.kernel
     def compact_ids(self, compact, meta, out: cute.Pointer, pairs: Int32):
@@ -1721,7 +1792,13 @@ class ErgoMxfp4Partials:
             while p < pairs:
                 e = compact[p]
                 if e < Int32(0) or e >= Int32(EXPERTS):
-                    row_ptr = out_base + Int64(p) * Int64(row_bytes)
+                    if const_expr(self.row_addresses):
+                        p64 = Int64(p)
+                        region = p64 // Int64(TOPK)
+                        route = p64 % Int64(TOPK)
+                        row_ptr = _ld_global_nc_i64(out_base + region * Int64(8)) + route * Int64(row_bytes)
+                    else:
+                        row_ptr = out_base + Int64(p) * Int64(row_bytes)
                     for off in cutlass.range(tidx, chunks16, 128, unroll=1):
                         st_global_v4_u32(row_ptr + Int64(off) * Int64(16),
                                          Uint32(0), Uint32(0), Uint32(0), Uint32(0))
@@ -1738,7 +1815,10 @@ class ErgoMxfp4Partials:
         if row >= Int64(0) and row < Int64(rows):
             x_base = Int64(x.toint())
             if const_expr(self.input_format == "fp8"):
-                at = x_base + row * Int64(HIDDEN + HIDDEN // 32)
+                if const_expr(self.row_addresses):
+                    at = _ld_global_nc_i64(x_base + row * Int64(8))
+                else:
+                    at = x_base + row * Int64(HIDDEN + HIDDEN // 32)
                 scale = _ue8m0_scale(ld_global_nc_u8(at + Int64(HIDDEN) + col // Int64(32)))
                 word = ld_global_nc_u32(at + col)
                 f0, f1, f2, f3 = cvt_e4m3x4_to_f32x4(word)
@@ -1747,7 +1827,11 @@ class ErgoMxfp4Partials:
                 values[2] = Float32(BFloat16(f2 * scale))
                 values[3] = Float32(BFloat16(f3 * scale))
             else:
-                w0, w1 = ld_global_nc_v2_u32(x_base + (row * Int64(HIDDEN) + col) * Int64(2))
+                if const_expr(self.row_addresses):
+                    at = _ld_global_nc_i64(x_base + row * Int64(8))
+                else:
+                    at = x_base + row * Int64(HIDDEN * 2)
+                w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
                 values[0] = _bf16_lo(w0)
                 values[1] = _bf16_hi(w0)
                 values[2] = _bf16_lo(w1)
@@ -2031,35 +2115,50 @@ def _aligned(n):
     return (n + Int64(15)) // Int64(16) * Int64(16)
 
 
-def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_rows=4096, live_rows: bool = False):
+def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_rows=4096,
+                                    live_rows: bool = False, row_addresses: bool = False):
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
+    if not isinstance(row_addresses, bool):
+        raise ValueError("row_addresses must be a bool")
+    if live_rows and row_addresses:
+        raise ValueError("Ergo MXFP4 partials do not combine live_rows with row_addresses")
     if not 32 <= slice_width <= 4096 or slice_width % 32:
         raise ValueError("Ergo intermediate slice must contain whole K32 blocks within 4096")
-    if not 1 <= max_rows <= 4096 or input_format not in ("bf16", "fp8"):
-        raise ValueError("Ergo partials require capacity 1..4096 and BF16 or FP8 K32 input")
+    row_cap = SEGMENT_MAX_ROWS if row_addresses else MAX_ROWS
+    if not 1 <= max_rows <= row_cap or input_format not in ("bf16", "fp8"):
+        raise ValueError(f"Ergo partials require capacity 1..{row_cap} and BF16 or FP8 K32 input")
     if format not in PARTIAL_FORMATS:
         # The tiled epilogue stores each tile as it finishes, before the row maximum is known.
         raise ValueError(f"Ergo MXFP4 partials write bf16, nvfp4, fp8 or i8 records, not {format}")
     width = slice_width
-    launch = (_ErgoMxfp4PartialsLive if live_rows else ErgoMxfp4Partials)(width, input_format, format, max_rows)
+    launch = (_ErgoMxfp4PartialsLive(width, input_format, format, max_rows) if live_rows
+              else ErgoMxfp4Partials(width, input_format, format, max_rows, row_addresses=row_addresses))
     record = HIDDEN if format == "bf16" else launch.writer.stride
-    return compile_program(launch, name=f"ergo_mxfp4_{input_format}_w{width}_partials_{format}",
-        operands=with_live_rows((Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
-                          "[rows,8192]" if input_format == "bf16" else "[rows,8448]"),
+    x_operand = (Operand("x", torch.int64, "[rows]", align=8) if row_addresses
+                 else Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
+                              "[rows,8192]" if input_format == "bf16" else "[rows,8448]"))
+    out_operand = (Operand("out", torch.int64, "[region_rows]", "out", align=8) if row_addresses
+                   else Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
+                                f"[region_rows,8,{record}]", "out"))
+    return compile_program(launch,
+        name=f"ergo_mxfp4_{input_format}_w{width}_partials_{format}" + ("_segments" if row_addresses else ""),
+        operands=with_live_rows((x_operand,
                   Operand("ids", torch.int32, "[rows,8]", align=4),
                   Operand("up", torch.uint8, f"[256,{width},4096]"),
                   Operand("up_scale", torch.uint8, f"[256,{width},256]"),
                   Operand("down", torch.uint8, f"[256,8192,{width//2}]"),
                   Operand("down_scale", torch.uint8, f"[256,8192,{width//32}]", align=1),
                   Operand("row_map", torch.uint32, "[region_rows]", align=4),
-                  Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
-                          f"[region_rows,8,{record}]", "out"),
+                  out_operand,
                   Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows),
         scalars=(Scalar("region_rows"), Scalar("rows")),
-        key=(width, input_format, format, max_rows) + (("live_rows",) if live_rows else ()),
+        key=(width, input_format, format, max_rows)
+            + (("live_rows",) if live_rows else ())
+            + (("row_addresses",) if row_addresses else ()),
         geometry=dict(hidden=HIDDEN, intermediate=4096, slice=width, experts=EXPERTS, top_k=TOPK,
                       max_rows=max_rows, weights="mxfp4", activations="a4", activation="relu2",
                       input_format=input_format, partial_format=format, row_bytes=launch.writer.stride,
-                      **({"live_rows": True} if live_rows else {})),
+                      **({"live_rows": True} if live_rows else {}),
+                      **({"row_addresses": True} if row_addresses else {})),
         scratch={"scratch": lambda rows: sum(_size(n) for n in _regions(rows, width))})
