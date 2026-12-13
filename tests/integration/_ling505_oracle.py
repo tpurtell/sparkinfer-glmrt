@@ -35,7 +35,7 @@ def _dtype(name: str) -> torch.dtype:
             "F8_E4M3": torch.float8_e4m3fn, "I16": torch.int16}[name]
 
 
-def read_safetensors(path: Path, names=None, *, prefix_match: bool = False) -> dict[str, torch.Tensor]:
+def read_safetensors(path: Path, names=None) -> dict[str, torch.Tensor]:
     """Bounded reads of named tensors (CPU), no full-file materialization."""
     out = {}
     with Path(path).open("rb") as stream:
