@@ -28,7 +28,14 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64
 
-from b12x._lib.intrinsics import div_rn_f32
+from b12x._lib.intrinsics import (
+    div_rn_f32,
+    ld_global_nc_v2_u32,
+    ld_global_v4_f32,
+    st_global_v4_f32,
+)
+from b12x.attention._shared.kv_int_quant import shfl_idx_f32
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._glm_kernels import _rsqrt, _warp_sum
 from ._glmf_kernels import CONV_TAPS, _conv_state, _shift_conv_state, _sigmoid
@@ -208,14 +215,15 @@ class Qwen4GdnRecurrent:
     (k)]`` (the b12x ``gdn_decode`` / delta-prefill layout), ``slots`` i32
     ``[rows]`` (negative: zero state, not stored), ``out`` BF16 ``[rows, V]``.
 
-    Grid ``(heads, 128 / 32)``: a CTA owns 32 value rows of one head, each of
-    its 8 warps 4 rows, each lane 4 key columns of those rows in registers.
+    Grid ``(heads, 128 / 8)``: a CTA owns 8 value rows of one head, each of
+    its 8 warps 1 row, each lane 4 key columns of that row in registers
+    (128-bit vectorized state loads/stores, 1-lane decay/beta broadcast).
     Rows run in order; a row whose slot differs from the previous row's stores
     the previous sequence's state and loads its own.
     """
 
     threads = 256
-    v_block = 32
+    v_block = 8
 
     def __init__(self, *, heads: int, key_heads: int, ab_stride: int, eps: float = 1.0e-6,
                  replay_rows: int = REPLAY_ROWS):
@@ -285,18 +293,26 @@ class Qwen4GdnRecurrent:
         first_cta = Int32(cute.arch.block_idx()[1]) == Int32(0)
         key_head = head % Int64(self.ratio) == Int64(0)
         lane = tidx % Int32(32)
-        v0 = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(tidx // Int32(32)) * Int64(4)
+        warp_id = tidx // Int32(32)
+        v_row = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(warp_id)
         k0 = Int64(lane) * Int64(4)
         kcol = (head // Int64(self.ratio)) * Int64(HEAD)
         vcol = Int64(2 * self.key_width) + head * Int64(HEAD)
-        s = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), Float32)
-        q = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-        k = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-        for j in cutlass.range_constexpr(4):
-            for i in cutlass.range_constexpr(4):
-                s[j, i] = Float32(0.0)
-        rate = cute.math.exp(Float32(a_log[head]), fastmath=False)
-        bias = Float32(dt_bias[head])
+        qkv_base = Int64(qkv.iterator.toint())
+        state_base = Int64(state.toint())
+        state_row_off = (v_row * Int64(HEAD) + k0) * Int64(4)
+        replay_k_base = base + Int64(layout["k"])
+        kh = head // Int64(self.ratio)
+
+        s0 = Float32(0.0)
+        s1 = Float32(0.0)
+        s2 = Float32(0.0)
+        s3 = Float32(0.0)
+        rate = Float32(0.0)
+        bias = Float32(0.0)
+        if lane == Int32(0):
+            rate = cute.math.exp(Float32(a_log[head]), fastmath=False)
+            bias = Float32(dt_bias[head])
         current = Int64(-1)
         for t in cutlass.range(live, unroll=1):
             row = Int64(t)
@@ -304,70 +320,94 @@ class Qwen4GdnRecurrent:
             if slot != current:
                 if current >= Int64(0):
                     if spec == Int32(0):
-                        old = self._state_tensor(state, current, head)
-                        for j in cutlass.range_constexpr(4):
-                            for i in cutlass.range_constexpr(4):
-                                old[v0 + Int64(j), k0 + Int64(i)] = s[j, i]
+                        old_addr = (
+                            state_base
+                            + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                            + state_row_off
+                        )
+                        st_global_v4_f32(old_addr, s0, s1, s2, s3)
                 if slot >= Int64(0):
-                    new = self._state_tensor(state, slot, head)
-                    for j in cutlass.range_constexpr(4):
-                        for i in cutlass.range_constexpr(4):
-                            s[j, i] = new[v0 + Int64(j), k0 + Int64(i)]
+                    new_addr = (
+                        state_base
+                        + ((slot * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                        + state_row_off
+                    )
+                    s0, s1, s2, s3 = ld_global_v4_f32(new_addr)
                 else:
-                    for j in cutlass.range_constexpr(4):
-                        for i in cutlass.range_constexpr(4):
-                            s[j, i] = Float32(0.0)
+                    s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                 current = slot
-            q_sq = Float32(0.0)
-            k_sq = Float32(0.0)
-            for i in cutlass.range_constexpr(4):
-                q[i] = Float32(qkv[row, kcol + k0 + Int64(i)])
-                k[i] = Float32(qkv[row, Int64(self.key_width) + kcol + k0 + Int64(i)])
-                q_sq = q_sq + q[i] * q[i]
-                k_sq = k_sq + k[i] * k[i]
+
+            row_qkv = qkv_base + row * Int64(self.qkv_width * 2)
+            qw0, qw1 = ld_global_nc_v2_u32(row_qkv + (kcol + k0) * Int64(2))
+            kw0, kw1 = ld_global_nc_v2_u32(row_qkv + (Int64(self.key_width) + kcol + k0) * Int64(2))
+            q0, q1, q2, q3 = _bf16_lo(qw0), _bf16_hi(qw0), _bf16_lo(qw1), _bf16_hi(qw1)
+            k_0, k_1, k_2, k_3 = _bf16_lo(kw0), _bf16_hi(kw0), _bf16_lo(kw1), _bf16_hi(kw1)
+            q_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3
+            k_sq = k_0 * k_0 + k_1 * k_1 + k_2 * k_2 + k_3 * k_3
             q_inv = _rsqrt(_warp_sum(q_sq) + Float32(self.eps))
             k_inv = _rsqrt(_warp_sum(k_sq) + Float32(self.eps))
-            for i in cutlass.range_constexpr(4):
-                q[i] = q[i] * q_inv * Float32(self.scale)
-                k[i] = k[i] * k_inv
-            x = Float32(a_raw[row, head]) + bias
-            softplus = x
-            if x <= Float32(20.0):
-                softplus = cute.math.log1p(cute.math.exp(x, fastmath=False), fastmath=False)
-            decay = cute.math.exp(-rate * softplus, fastmath=False)
-            beta = _bf16(_sigmoid(Float32(b_raw[row, head])))
+            q0 = q0 * q_inv * Float32(self.scale)
+            q1 = q1 * q_inv * Float32(self.scale)
+            q2 = q2 * q_inv * Float32(self.scale)
+            q3 = q3 * q_inv * Float32(self.scale)
+            k_0 = k_0 * k_inv
+            k_1 = k_1 * k_inv
+            k_2 = k_2 * k_inv
+            k_3 = k_3 * k_inv
+
+            decay_l = Float32(0.0)
+            beta_l = Float32(0.0)
+            if lane == Int32(0):
+                x = Float32(a_raw[row, head]) + bias
+                softplus = x
+                if x <= Float32(20.0):
+                    softplus = cute.math.log1p(cute.math.exp(x, fastmath=False), fastmath=False)
+                decay_l = cute.math.exp(-rate * softplus, fastmath=False)
+                beta_l = _bf16(_sigmoid(Float32(b_raw[row, head])))
+            decay = shfl_idx_f32(decay_l, Int32(0))
+            beta = shfl_idx_f32(beta_l, Int32(0))
+
             if spec != Int32(0):
                 if first_cta:
                     if key_head:
                         if tidx < Int32(32):
-                            for i in cutlass.range_constexpr(4):
-                                replay_k[row, head // Int64(self.ratio), k0 + Int64(i)] = k[i]
+                            rk_addr = (
+                                replay_k_base
+                                + ((row * Int64(self.key_heads) + kh) * Int64(HEAD) + k0) * Int64(4)
+                            )
+                            st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
                     if tidx == Int32(0):
                         replay_g[row, head, 0] = decay
                         replay_g[row, head, 1] = beta
-            for j in cutlass.range_constexpr(4):
-                v = Float32(qkv[row, vcol + v0 + Int64(j)])
+
+            v_l = Float32(0.0)
+            if lane == Int32(0):
+                v_l = Float32(qkv[row, vcol + v_row])
                 if spec != Int32(0):
-                    if lane == Int32(j):
-                        replay_v[row, head, v0 + Int64(j)] = v
-                memory = Float32(0.0)
-                for i in cutlass.range_constexpr(4):
-                    s[j, i] = s[j, i] * decay
-                    memory = memory + s[j, i] * k[i]
-                delta = (v - _warp_sum(memory)) * beta
-                o = Float32(0.0)
-                for i in cutlass.range_constexpr(4):
-                    s[j, i] = s[j, i] + k[i] * delta
-                    o = o + s[j, i] * q[i]
-                o = _warp_sum(o)
-                if lane == Int32(j):
-                    out[row, head * Int64(HEAD) + v0 + Int64(j)] = o.to(BFloat16)
+                    replay_v[row, head, v_row] = v_l
+            v = shfl_idx_f32(v_l, Int32(0))
+
+            s0 = s0 * decay
+            s1 = s1 * decay
+            s2 = s2 * decay
+            s3 = s3 * decay
+            memory = s0 * k_0 + s1 * k_1 + s2 * k_2 + s3 * k_3
+            delta = (v - _warp_sum(memory)) * beta
+            s0 = s0 + k_0 * delta
+            s1 = s1 + k_1 * delta
+            s2 = s2 + k_2 * delta
+            s3 = s3 + k_3 * delta
+            o = _warp_sum(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3)
+            if lane == Int32(0):
+                out[row, head * Int64(HEAD) + v_row] = o.to(BFloat16)
         if current >= Int64(0):
             if spec == Int32(0):
-                old = self._state_tensor(state, current, head)
-                for j in cutlass.range_constexpr(4):
-                    for i in cutlass.range_constexpr(4):
-                        old[v0 + Int64(j), k0 + Int64(i)] = s[j, i]
+                old_addr = (
+                    state_base
+                    + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                    + state_row_off
+                )
+                st_global_v4_f32(old_addr, s0, s1, s2, s3)
 
 
 class Qwen4GdnCommit:
@@ -383,7 +423,7 @@ class Qwen4GdnCommit:
     """
 
     threads = 256
-    v_block = 32
+    v_block = 8
 
     def __init__(self, *, heads: int, key_heads: int, channels: int, replay_rows: int = REPLAY_ROWS):
         self.heads, self.key_heads = int(heads), int(key_heads)
@@ -405,44 +445,42 @@ class Qwen4GdnCommit:
         seq = z % sequences
         layer = Int64(z // sequences)
         tidx = Int32(cute.arch.thread_idx()[0])
-        v0 = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(tidx // Int32(32)) * Int64(4)
-        k0 = Int64(tidx % Int32(32)) * Int64(4)
+        lane = tidx % Int32(32)
+        v_row = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(tidx // Int32(32))
+        k0 = Int64(lane) * Int64(4)
         slot = Int64(tables[0, seq])
         first = Int64(tables[1, seq])
         keep = Int32(tables[2, seq])
         if slot >= Int64(0):
-            base = Int64(state.toint()) + (((layer * Int64(slots) + slot) * Int64(self.heads) + head)
-                                           * Int64(HEAD * HEAD)) * Int64(4)
-            st = cute.make_tensor(cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16),
-                                  cute.make_layout((HEAD, HEAD), stride=(HEAD, 1)))
+            st_addr = (
+                Int64(state.toint())
+                + (((layer * Int64(slots) + slot) * Int64(self.heads) + head) * Int64(HEAD * HEAD)
+                   + v_row * Int64(HEAD) + k0) * Int64(4)
+            )
             record = Int64(replay.toint()) + layer * Int64(self.layout["bytes"])
-            keys = _replay_f32(record + Int64(self.layout["k"]), self.key_heads, HEAD, self.replay_rows)
+            keys_base = record + Int64(self.layout["k"])
             values = _replay_f32(record + Int64(self.layout["v"]), self.heads, HEAD, self.replay_rows)
             gates = _replay_f32(record + Int64(self.layout["gates"]), self.heads, 2, self.replay_rows)
             kh = head // Int64(self.ratio)
-            s = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), Float32)
-            k = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-            for j in cutlass.range_constexpr(4):
-                for i in cutlass.range_constexpr(4):
-                    s[j, i] = st[v0 + Int64(j), k0 + Int64(i)]
+            s0, s1, s2, s3 = ld_global_v4_f32(st_addr)
             for t in cutlass.range(keep, unroll=1):
                 row = first + Int64(t)
-                for i in cutlass.range_constexpr(4):
-                    k[i] = keys[row, kh, k0 + Int64(i)]
+                rk_addr = keys_base + ((row * Int64(self.key_heads) + kh) * Int64(HEAD) + k0) * Int64(4)
+                k_0, k_1, k_2, k_3 = ld_global_v4_f32(rk_addr)
                 decay = gates[row, head, 0]
                 beta = gates[row, head, 1]
-                for j in cutlass.range_constexpr(4):
-                    v = values[row, head, v0 + Int64(j)]
-                    memory = Float32(0.0)
-                    for i in cutlass.range_constexpr(4):
-                        s[j, i] = s[j, i] * decay
-                        memory = memory + s[j, i] * k[i]
-                    delta = (v - _warp_sum(memory)) * beta
-                    for i in cutlass.range_constexpr(4):
-                        s[j, i] = s[j, i] + k[i] * delta
-            for j in cutlass.range_constexpr(4):
-                for i in cutlass.range_constexpr(4):
-                    st[v0 + Int64(j), k0 + Int64(i)] = s[j, i]
+                v = values[row, head, v_row]
+                s0 = s0 * decay
+                s1 = s1 * decay
+                s2 = s2 * decay
+                s3 = s3 * decay
+                memory = s0 * k_0 + s1 * k_1 + s2 * k_2 + s3 * k_3
+                delta = (v - _warp_sum(memory)) * beta
+                s0 = s0 + k_0 * delta
+                s1 = s1 + k_1 * delta
+                s2 = s2 + k_2 * delta
+                s3 = s3 + k_3 * delta
+            st_global_v4_f32(st_addr, s0, s1, s2, s3)
 
 
 class Qwen4GdnConvCommit:
