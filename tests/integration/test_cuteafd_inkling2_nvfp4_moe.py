@@ -350,12 +350,14 @@ def _worst(acc: dict, m: dict) -> dict:
 
 def _stage_program(g, capacity):
     """The route's stages as _StreamNvfp4DynRoute runs them, with every intermediate returned by name and the
-    fused gate/up's exchange dumped (diagnostics hook); plus the standalone dynamic linears' FC1."""
+    fused gate/up's exchange dumped (diagnostics hook; the Mini prefill kernel has none, so :func:`_run`
+    judges that route from the standalone linears); plus the standalone dynamic linears' FC1."""
     key = (g, capacity)
     if key in _STAGE_PROGRAMS:
         return _STAGE_PROGRAMS[key]
     from b12x.integration.cuteafd.fp8_moe import _make_route, SMALL_GATE_CTAS_PER_SM
     from b12x.integration.cuteafd._fp8_moe_stream import STREAM_TILE_M
+    from b12x.integration.cuteafd._inkling2_mini_moe import mini_max_groups
     from b12x.integration.cuteafd._nvfp4_moe_dynamic import StreamNvfp4LinearDyn
     from b12x._lib.utils import runtime_num_sm
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
@@ -382,27 +384,35 @@ def _stage_program(g, capacity):
             route.prep(ids_i, meta, pair_row, pair_pos, rows, pairs, stream)
             route.gamma(pair_pos, weights, gamma, rows, stream)
             route.rows_in(x, pair_row, meta, xq, xs, xamax, pairs, stream)
-            dyn = dict(row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part,
-                       exchange=exch, exchange_rows=exch_rows, pair_row=pair_row)
-            sms = runtime_num_sm()
-            target = sms * Int32(SMALL_GATE_CTAS_PER_SM)
-            if Int32(k * (i // 16)) >= target:
-                route.small_gate[0](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
-            elif Int32(k * (i // 32)) >= target:
-                route.small_gate[1](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
+            if cutlass.const_expr(route.mini_prefill):
+                # One fixed pair of kernels (no small/wide split) and no exchange diagnostics.
+                max_groups = mini_max_groups(e, pairs)
+                route.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, max_groups=max_groups,
+                              row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part)
+                route.act(act16, part, meta, aq, a_s, aamax, mt, stream)
+                route.down(aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax, max_groups=max_groups)
             else:
-                route.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
-            if pairs > Int32(16):
-                route.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
-            route.act(act16, part, meta, aq, a_s, aamax, mt, stream)
-            if Int32(k * (h // 128)) >= sms * Int32(2):
-                route.small_down[2](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
-            elif Int32(k * (h // 64)) >= sms * Int32(2):
-                route.small_down[1](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
-            else:
-                route.small_down[0](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
-            if pairs > Int32(16):
-                route.down(aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
+                dyn = dict(row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part,
+                           exchange=exch, exchange_rows=exch_rows, pair_row=pair_row)
+                sms = runtime_num_sm()
+                target = sms * Int32(SMALL_GATE_CTAS_PER_SM)
+                if Int32(k * (i // 16)) >= target:
+                    route.small_gate[0](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
+                elif Int32(k * (i // 32)) >= target:
+                    route.small_gate[1](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
+                else:
+                    route.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
+                if pairs > Int32(16):
+                    route.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
+                route.act(act16, part, meta, aq, a_s, aamax, mt, stream)
+                if Int32(k * (h // 128)) >= sms * Int32(2):
+                    route.small_down[2](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
+                elif Int32(k * (h // 64)) >= sms * Int32(2):
+                    route.small_down[1](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
+                else:
+                    route.small_down[0](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
+                if pairs > Int32(16):
+                    route.down(aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
             route.combine(y, pair_pos, weights, out, rows, stream)
             lin(xq, xs, meta, w1, s1, lin_g, mt, stream, row_amax=xamax)
             lin(xq, xs, meta, w3, s3, lin_u, mt, stream, row_amax=xamax)
@@ -425,7 +435,7 @@ def _stage_program(g, capacity):
 
 def _run(g, real, capacity, rows, seed=1, hot=0, scale=1.0, gamma_spread=1.0, bimodal=False):
     """Run the route's stages on one case and judge the four strict gates; return the report dict."""
-    from b12x.integration.cuteafd.fp8_moe import meta_words, stream_max_tiles
+    from b12x.integration.cuteafd.fp8_moe import _is_inkling2_mini_prefill, meta_words, stream_max_tiles
     from b12x.integration.cuteafd._fp8_moe_stream import STREAM_TILE_M
 
     gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -476,21 +486,29 @@ def _run(g, real, capacity, rows, seed=1, hot=0, scale=1.0, gamma_spread=1.0, bi
         expert_of.append(ex)
     pi = torch.tensor(padded_of, device=dev)
     gp = pos.to(dev)
+    # The Mini prefill gate/up has no exchange dump: its FC1 is judged on the standalone linears directly, and its
+    # act rows must be the vendor SiTU of those values bit for bit.
+    dumped = not _is_inkling2_mini_prefill(g, capacity)
     # Written-row assertions (the sentinel discipline): every claimed row of every stage.
     for name, tens, idx, kind in (("xq", t["xq"], pi, "ff"), ("xs", t["xs"], pi, "ff"), ("xamax", t["xamax"], pi, "nan"),
                                   ("gamma", t["gamma"], gp, "nan"), ("act16", t["act16"], pi, "nan"), ("aq", t["aq"], pi, "ff"),
                                   ("a_s", t["a_s"], pi, "ff"), ("aamax", t["aamax"], pi, "nan"), ("y", t["y"], gp, "nan"),
-                                  ("exch", t["exch"], pi, "nan"), ("lin_g", t["lin_g"], gp, "nan"), ("lin_u", t["lin_u"], gp, "nan")):
+                                  ("lin_g", t["lin_g"], gp, "nan"), ("lin_u", t["lin_u"], gp, "nan"),
+                                  *([("exch", t["exch"], pi, "nan")] if dumped else [])):
         sel = tens[idx]
         unwritten = (sel == 0xFF).all(-1) if kind == "ff" else torch.isnan(sel.float()).any(-1) if sel.dim() > 1 else torch.isnan(sel.float())
         assert not unwritten.any(), f"{name}: {int(unwritten.sum())} claimed rows still hold their sentinel"
     assert not torch.isnan(t["out"].float()).any(), "out holds its NaN sentinel"
-    assert torch.equal(t["exch_rows"][pi, 2].cpu(), pos) and torch.equal(t["exch_rows"][pi, 3].cpu(), t["pair_row"].cpu()[pos]), \
-        "exchange row records disagree with the grouping (misaddressed rows)"
+    if dumped:
+        assert torch.equal(t["exch_rows"][pi, 2].cpu(), pos) and torch.equal(t["exch_rows"][pi, 3].cpu(), t["pair_row"].cpu()[pos]), \
+            "exchange row records disagree with the grouping (misaddressed rows)"
+    else:
+        assert torch.isnan(t["exch"].float()).all() and (t["exch_rows"] == -1).all(), "this route now dumps its exchange: check it"
     report = {}
     # (1) FC1 exchange: bit-exact vs the standalone linears; <= 1 BF16 ulp from the F64 FC1, per row.
-    exch_g, exch_u = t["exch"][pi, :i], t["exch"][pi, i:]
-    assert torch.equal(exch_g, t["lin_g"][gp]) and torch.equal(exch_u, t["lin_u"][gp]), "fused exchange differs from the standalone linears"
+    fc1_g, fc1_u = t["lin_g"][gp], t["lin_u"][gp]
+    if dumped:
+        assert torch.equal(t["exch"][pi, :i], fc1_g) and torch.equal(t["exch"][pi, i:], fc1_u), "fused exchange differs from the standalone linears"
     xd = x.double()
     _, _, am_x, xgrid = quantize_rows(xd)
     x_outer = (am_x.double() / 1536.0)[:, None]
@@ -504,7 +522,7 @@ def _run(g, real, capacity, rows, seed=1, hot=0, scale=1.0, gamma_spread=1.0, bi
         wu, fu = _grid_expert(m3, ex, dev)
         og = ((xgrid[rr] @ wg.T) * x_outer[rr] * fg).float()
         ou = ((xgrid[rr] @ wu.T) * x_outer[rr] * fu).float()
-        kg, ku = exch_g[sel].float(), exch_u[sel].float()
+        kg, ku = fc1_g[sel].float(), fc1_u[sel].float()
         fc1 = _worst(_worst(fc1, _bf16_ulps(kg, og)), _bf16_ulps(ku, ou))
         # (3) from the kernel's own exchange: vendor SiTU (GPU) -> oracle act-quant -> F64 down.
         slots = torch.tensor([p % k for p in sel], device=dev)
