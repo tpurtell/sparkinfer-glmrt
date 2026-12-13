@@ -44,7 +44,7 @@ def test_region_score_pointer_abi_signed_visibility_and_graph(groups):
     summaries = torch.randn(2, capacity, 256, device="cuda").to(torch.float8_e4m3fn)
     requests = torch.tensor([0, 1, 0, 1], device="cuda", dtype=torch.int32)
     positions = torch.tensor([0, 8, 17, 8 * capacity], device="cuda", dtype=torch.int64)
-    expected = torch.empty(rows, groups, capacity, device="cuda")
+    expected = torch.full((rows, groups, capacity), 123., device="cuda")
     score_regions(query=query, weights=weights, summaries=summaries, requests=requests,
                   positions=positions, output=expected)
     output = torch.full_like(expected, 123.)
