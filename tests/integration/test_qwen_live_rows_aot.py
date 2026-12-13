@@ -43,9 +43,8 @@ def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = No
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        # -P: without it the working directory shadows PYTHONPATH and the baseline run imports this tree.
-        [sys.executable, "-P", "-c", code],
-        cwd=ROOT,
+        [sys.executable, "-c", code],
+        cwd=tmp_path,  # python -c imports from the working directory first: ROOT would shadow the baseline tree
         env=env,
         capture_output=True,
         text=True,
@@ -409,9 +408,11 @@ def subset_cases(include_live: bool):
     ]
 """
 
-    def make_export_code(out_dir: Path, include_live: bool, export_live: bool) -> str:
+    def make_export_code(out_dir: Path, include_live: bool, export_live: bool, tree: Path = ROOT) -> str:
         return (
             "from pathlib import Path\n"
+            "import b12x\n"
+            f"assert Path(b12x.__file__).is_relative_to({str(tree)!r}), b12x.__file__\n"
             "import torch\n"
             "from b12x._lib.aot_target import describe_target\n"
             "from b12x.integration.cuteafd._common import exportable_compilation\n"
@@ -445,7 +446,7 @@ print("OK")
     shared_cache.mkdir(parents=True, exist_ok=True)
 
     res_base = _run_cpu_py(
-        make_export_code(base_out, include_live=False, export_live=False),
+        make_export_code(base_out, include_live=False, export_live=False, tree=base_repo),
         tmp_path,
         extra_env={
             "PYTHONPATH": str(base_repo),
