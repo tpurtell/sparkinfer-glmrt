@@ -55,12 +55,14 @@ from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen
     qwen4moe_decode_tiles, qwen4moe_split_k
 from . import _qwen4moe_splitk as splitk
 from ._live_rows import with_live_rows
+from ._qwen4_hc_fused import (
+    Qwen4HcNormFast,
+    Qwen4TmaHcUpMix,
+)
 from ._qwen4_kernels import (
     Qwen4Add,
     Qwen4AddPostNorm,
     Qwen4HcGate,
-    Qwen4HcMix,
-    Qwen4HcNorm,
     Qwen4HcPost,
     Qwen4MtpNorm,
     Qwen4PleConv,
@@ -162,27 +164,34 @@ class _Hc:
         self.g, self.post, self.inject = g, post, inject
         c, r = g.hc_width, g.hc_lowrank
         self.d_width = r + (g.hc_count if inject else 0)
-        self.norm = Qwen4HcNorm(g.hidden, g.hc_count, g.norm_eps, post)
         self.splits = _hc_splits(g, inject)
+        self.norm = Qwen4HcNormFast(g.hidden, g.hc_count, g.norm_eps, post, use_pdl=True)
         if self.splits > 1:
-            # Fixed K partition; the fold computes d and absorbs Qwen4HcGate.
-            self.di = splitk.SplitKBf16Projection(self.d_width, c, self.splits, qwen4moe_decode_tiles(self.d_width, c))
-            self.gate = splitk.FoldHcGate(r, g.hc_count, self.splits, inject)
+            # Fixed K partition; FoldHcGate computes d and absorbs Qwen4HcGate
+            # uniformly across all row counts (singleton, batched, and live_rows).
+            self.di = splitk.SplitKBf16Projection(
+                self.d_width, c, self.splits, qwen4moe_decode_tiles(self.d_width, c), use_pdl=True
+            )
+            self.gate = splitk.FoldHcGate(r, g.hc_count, self.splits, inject, use_pdl=True)
         else:
             self.di = _projection(self.d_width, c, geometry=g)
-            self.gate = Qwen4HcGate(r, g.hc_count, inject)
-        self.up = _projection(c, r, geometry=g)
-        self.mix = Qwen4HcMix(g.hidden, g.hc_count)
+            self.gate = Qwen4HcGate(r, g.hc_count, inject, use_pdl=True)
+        self.up_mix = Qwen4TmaHcUpMix(
+            g.hidden, g.hc_count, r, tile_m=16, tile_n_h=16, tile_k=64, num_stages=4, use_pdl=True
+        )
 
     def key(self) -> tuple:
-        return (self.g, self.post, self.inject, _key(self.di), _key(self.up))
+        return (self.g, self.post, self.inject, self.norm.key(), _key(self.di), self.up_mix.key())
 
     @cute.jit
     def body(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, norm: cute.Pointer,
              w_di: cute.Pointer, w_up: cute.Pointer, residual_out: cute.Pointer, y: cute.Pointer,
              scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
              live_rows_ptr: cute.Pointer | None = None):
-        normed = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
+        g = self.g
+        m = Int64(rows)
+        base = Int64(scratch.toint())
+        normed = _ptr(cutlass.BFloat16, base)
         self.norm._launch(delta, residual, inject, norm, residual_out, normed, rows, stream,
                           live_rows_ptr=live_rows_ptr)
         self._tail(normed, inject, w_di, w_up, y, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
@@ -191,7 +200,7 @@ class _Hc:
     def _tail(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
               y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
               live_rows_ptr: cute.Pointer | None = None):
-        """Everything after the norm: down projection, gate (writes ``inject``), up projection, mix."""
+        """Everything after the norm: down projection, gate (writes ``inject``), fused up projection + mix."""
         g = self.g
         m = Int64(rows)
         base = Int64(scratch.toint())
@@ -207,8 +216,7 @@ class _Hc:
             self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
                               live_rows_ptr=live_rows_ptr)
-        self.up(_ptr(bf16, a_off), w_up, _ptr(bf16, u_off), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.mix._launch(_ptr(bf16, u_off), normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _HcPre(_Hc):
@@ -286,10 +294,10 @@ class _HcNormedLive:
 class _AddPostNorm:
     def __init__(self, g: Qwen4Geometry):
         self.g = g
-        self.kernel = Qwen4AddPostNorm(g.hidden, g.hc_count, g.norm_eps)
+        self.kernel = Qwen4AddPostNorm(g.hidden, g.hc_count, g.norm_eps, use_pdl=True)
 
     def key(self) -> tuple:
-        return ("add_post_norm", self.g)
+        return ("add_post_norm_pdl_v6", self.g)
 
     @cute.jit
     def __call__(self, a: cute.Pointer, b: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer,

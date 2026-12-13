@@ -147,6 +147,32 @@ def _cp_async_load_128b_zfill(
 
 
 @dsl_user_op
+def _cp_async_load_32b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _vote_ballot_sync(predicate: Int32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.inline_asm(
@@ -562,6 +588,7 @@ class _SelectedPositionPagedForwardKernel:
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
         int_value_layout=None,
+        implicit_row_tables: bool = False,
     ) -> None:
         self.q_heads = int(q_heads)
         self.selection_width = int(selection_width)
@@ -580,7 +607,8 @@ class _SelectedPositionPagedForwardKernel:
         self.kv_is_fp8 = bool(kv_is_fp8)
         self.int_layout = int_layout
         self.int_value_layout = int_value_layout
-        self.async_kv = not self.kv_is_fp8
+        self.async_fp8 = bool(self.kv_is_fp8 and self.int_layout is None and int(kv_warps) <= 2)
+        self.async_kv = (not self.kv_is_fp8) or self.async_fp8
         self.k_is_bms = False
         self.v_is_bms = False
         self.k_hdr_layout = None
@@ -675,8 +703,11 @@ class _SelectedPositionPagedForwardKernel:
             and (self.v_hdr_layout is not None)
             and (self.k_hdr_layout.header_bytes == self.v_hdr_layout.header_bytes)
         )
-        if self.head_dim == 256 and self.heads_per_kv < 16:
-            self.slot_m = 8 if self.heads_per_kv <= 8 else 16
+        self.implicit_row_tables = bool(implicit_row_tables)
+        if self.implicit_row_tables and (self.head_dim != 256 or self.heads_per_kv != 8):
+            raise ValueError("implicit_row_tables requires D256 and GQA8")
+        if self.head_dim == 256 and 8 < self.heads_per_kv < 16:
+            self.slot_m = 16
             self.qk_warps = 2
         else:
             self.slot_m = 16 if self.heads_per_kv <= 16 else 32
@@ -761,6 +792,12 @@ class _SelectedPositionPagedForwardKernel:
                 _alloc(self.bms_f32_cap * self.head_dim * 4, 16)
             if self.v_is_bms:
                 _alloc(self.bms_f32_cap * self.head_dim * 4, 16)
+        elif self.async_fp8:
+            _alloc(self.tile_n * self.head_dim, 16)
+            _alloc(self.tile_n * self.head_dim, 16)
+            if self.inline_scale_offsets is not None:
+                _alloc(self.tile_n * 4, 16)
+                _alloc(self.tile_n * 4, 16)
         if self.rows_per_cta != 1:
             _alloc(self.pv_warps * 4, 16)
         return offset
@@ -849,6 +886,93 @@ class _SelectedPositionPagedForwardKernel:
         )
         st_shared_v4_u32(destination0, y00, y01, y10, y11)
         st_shared_v4_u32(destination1, y20, y21, y30, y31)
+
+    @cute.jit
+    def _issue_fp8_async_copy(
+        self,
+        stage: Int32,
+        kv_head: Int32,
+        source: cute.Pointer,
+        bases: cute.Tensor,
+        raw_addr: Int32,
+        meta_addr: Int32,
+        thread: Int32,
+        head_stride: cutlass.Constexpr,
+        scale_offset: cutlass.Constexpr,
+    ) -> None:
+        vectors_per_row = self.head_dim // 16
+        total_vectors = self.tile_n * vectors_per_row
+        for vector_iter in cutlass.range_constexpr(
+            (total_vectors + self.threads - 1) // self.threads
+        ):
+            linear_vector = thread + Int32(vector_iter * self.threads)
+            if const_expr(total_vectors % self.threads == 0) or (linear_vector < Int32(total_vectors)):
+                token = linear_vector // Int32(vectors_per_row)
+                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+                base = Int64(bases[stage, token])
+                valid = base >= Int64(0)
+                safe_base = Int64(cutlass.select_(valid, base, Int64(0)))
+                src_bytes = cutlass.select_(valid, Int32(16), Int32(0))
+                _cp_async_load_128b_zfill(
+                    raw_addr + linear_vector * Int32(16),
+                    _pointer_as_int64(source, safe_base + dimension_base.to(Int64)),
+                    src_bytes,
+                )
+        if const_expr(self.inline_scale_offsets is not None):
+            if thread < Int32(self.tile_n):
+                base = Int64(bases[stage, thread])
+                valid = base >= Int64(0)
+                safe_base = Int64(cutlass.select_(valid, base, Int64(0)))
+                valid_scale_addr = (
+                    _pointer_as_int64(source, safe_base)
+                    - kv_head.to(Int64) * Int64(head_stride)
+                    + Int64(scale_offset)
+                    + kv_head.to(Int64) * Int64(4)
+                )
+                fallback_addr = _pointer_as_int64(source, Int64(0))
+                scale_addr = Int64(cutlass.select_(valid, valid_scale_addr, fallback_addr))
+                scale_bytes = cutlass.select_(valid, Int32(4), Int32(0))
+                _cp_async_load_32b_zfill(
+                    meta_addr + thread * Int32(4),
+                    scale_addr,
+                    scale_bytes,
+                )
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _widen_fp8_plane(
+        self,
+        raw_addr: Int32,
+        meta_addr: Int32,
+        destination: cute.Tensor,
+        worker_tid: Int32,
+        worker_threads: cutlass.Constexpr,
+    ) -> None:
+        vectors_per_row = self.head_dim // 16
+        total_vectors = self.tile_n * vectors_per_row
+        # Inline per-token FP32 K/V scales are folded post-QK-MMA and post-Softmax,
+        # so widening is exact E4M3 -> BF16 with zero FP32 scale ALU or BF16 repacks.
+        iters = (total_vectors + worker_threads - 1) // worker_threads
+        for vector_iter in cutlass.range_constexpr(iters):
+            linear_vector = worker_tid + Int32(vector_iter * worker_threads)
+            if const_expr(total_vectors % worker_threads == 0) or (linear_vector < Int32(total_vectors)):
+                token = linear_vector // Int32(vectors_per_row)
+                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+                x0, x1, x2, x3 = ld_shared_v4_u32(raw_addr + linear_vector * Int32(16))
+                y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
+                y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
+                y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
+                y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
+                destination0 = shared_ptr_to_u32(
+                    destination.iterator
+                    + cute.crd2idx((token, dimension_base), destination.layout)
+                )
+                destination1 = shared_ptr_to_u32(
+                    destination.iterator
+                    + cute.crd2idx((token, dimension_base + Int32(8)), destination.layout)
+                )
+                st_shared_v4_u32(destination0, y00, y01, y10, y11)
+                st_shared_v4_u32(destination1, y20, y21, y30, y31)
 
     def _shared_layouts(
         self,
@@ -1751,6 +1875,20 @@ class _SelectedPositionPagedForwardKernel:
                 self.int_layout,
                 True,
             )
+        elif const_expr(self.async_fp8):
+            self._issue_fp8_async_copy(
+                stage,
+                kv_head,
+                key_cache,
+                key_bases,
+                s_k_raw_addr,
+                s_k_meta_addr,
+                thread,
+                self.key_head_stride,
+                self.inline_scale_offsets[0]
+                if self.inline_scale_offsets is not None
+                else 0,
+            )
         elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
             sub_token = thread // Int32(8)
@@ -1862,6 +2000,21 @@ class _SelectedPositionPagedForwardKernel:
                 v_eff_layout,
                 v_eff_is_k,
             )
+        elif const_expr(self.async_fp8):
+            v_bases = key_bases if const_expr(self.shared_cache_strides) else value_bases
+            self._issue_fp8_async_copy(
+                stage,
+                kv_head,
+                value_cache,
+                v_bases,
+                s_v_raw_addr,
+                s_v_meta_addr,
+                thread,
+                self.value_head_stride,
+                self.inline_scale_offsets[1]
+                if self.inline_scale_offsets is not None
+                else 0,
+            )
         elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
             sub_token = thread // Int32(8)
@@ -1968,6 +2121,8 @@ class _SelectedPositionPagedForwardKernel:
         copy_source_query: cute.Tensor,
         copy_source_key: cute.Tensor,
         softmax: Softmax,
+        s_k_meta_addr: Int32,
+        s_v_meta_addr: Int32,
         is_first: cutlass.Constexpr,
     ) -> None:
         if thread < Int32(self.qk_warps * 32):
@@ -1995,13 +2150,18 @@ class _SelectedPositionPagedForwardKernel:
                     cute.make_identity_tensor((self.tile_m, self.tile_n))
                 )
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+            for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                tok_n = score_coordinates[0, n][1]
+                k_tok_scale = Float32(1.0)
+                if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                    k_tok_scale = ld_shared_f32(s_k_meta_addr + tok_n * Int32(4))
+                tok_invalid = Int64(key_bases[stage, tok_n]) < Int64(0)
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                     coordinate = score_coordinates[m, n]
+                    if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                        score_mn[m, n] = score_mn[m, n] * k_tok_scale
                     if const_expr(self.rows_per_cta == 1):
-                        if (coordinate[0] >= Int32(self.heads_per_kv)) | (
-                            Int64(key_bases[stage, coordinate[1]]) < Int64(0)
-                        ):
+                        if (coordinate[0] >= Int32(self.heads_per_kv)) | tok_invalid:
                             score_mn[m, n] = -Float32.inf
                     else:
                         m_row = coordinate[0]
@@ -2010,7 +2170,7 @@ class _SelectedPositionPagedForwardKernel:
                         if (
                             (slot >= slots_per_pass)
                             | (local_head >= Int32(self.heads_per_kv))
-                            | (Int64(key_bases[stage, coordinate[1]]) < Int64(0))
+                            | tok_invalid
                         ):
                             score_mn[m, n] = -Float32.inf
 
@@ -2019,12 +2179,18 @@ class _SelectedPositionPagedForwardKernel:
                 is_first=is_first,
                 check_inf=True,
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+            for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                tok_n = score_coordinates[0, n][1]
+                v_tok_scale = Float32(1.0)
+                if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                    v_tok_scale = ld_shared_f32(s_v_meta_addr + tok_n * Int32(4))
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                     coordinate = score_coordinates[m, n]
-                    shared_probability[coordinate[0], coordinate[1]] = BFloat16(
-                        score_mn[m, n]
-                    )
+                    p_val = score_mn[m, n]
+                    if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                        p_val = p_val * v_tok_scale
+                    shared_probability[coordinate[0], coordinate[1]] = BFloat16(p_val)
+            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                 if score_coordinates[m, 0][1] == Int32(0):
                     shared_row_scale[score_coordinates[m, 0][0]] = row_scale[m]
 
@@ -2219,7 +2385,10 @@ class _SelectedPositionPagedForwardKernel:
         softmax: Softmax,
         rht_v_signs: cute.Pointer | None = None,
     ) -> None:
-        request_id = request_ids[pass_row].to(Int64)
+        if const_expr(self.implicit_row_tables):
+            request_id = cutlass.select_(table_batch == Int64(1), Int64(0), pass_row.to(Int64))
+        else:
+            request_id = request_ids[pass_row].to(Int64)
         query_position = query_positions[pass_row].to(Int64)
         request_valid = (request_id >= Int64(0)) & (request_id < table_batch)
         position_base = (
@@ -2368,7 +2537,9 @@ class _SelectedPositionPagedForwardKernel:
                 self.k_hdr_plane,
                 self.k_hdr_plane_offset,
             )
-        if const_expr(self.async_kv):
+        if const_expr(self.async_fp8):
+            cute.arch.cp_async_wait_group(0)
+        elif const_expr(self.async_kv):
             cute.arch.cp_async_wait_group(1)
         cute.arch.sync_threads()
         if const_expr(self.int_layout is not None):
@@ -2388,6 +2559,9 @@ class _SelectedPositionPagedForwardKernel:
                 unroll_fast=False,
             )
             cute.arch.sync_threads()
+        elif const_expr(self.async_fp8):
+            self._widen_fp8_plane(s_k_raw_addr, s_k_meta_addr, shared_key, thread, self.threads)
+            cute.arch.sync_threads()
 
         self._selected_qk_softmax(
             Int32(0),
@@ -2404,6 +2578,8 @@ class _SelectedPositionPagedForwardKernel:
             copy_source_query,
             copy_source_key,
             softmax,
+            s_k_meta_addr,
+            s_v_meta_addr,
             is_first=True,
         )
         if thread >= Int32(self.qk_warps * 32):
@@ -2489,7 +2665,15 @@ class _SelectedPositionPagedForwardKernel:
                         self.v_hdr_plane,
                         self.v_hdr_plane_offset,
                     )
-        if const_expr(self.async_kv):
+                elif const_expr(self.async_fp8):
+                    self._widen_fp8_plane(
+                        s_v_raw_addr,
+                        s_v_meta_addr,
+                        shared_value,
+                        thread - Int32((self.qk_warps + 1) * 32),
+                        self.threads - (self.qk_warps + 1) * 32,
+                    )
+        if const_expr(self.async_kv and not self.async_fp8):
             cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
@@ -2505,6 +2689,18 @@ class _SelectedPositionPagedForwardKernel:
                 s_k_meta_addr,
                 thread,
             )
+            if const_expr(self.async_fp8):
+                self._issue_value_load(
+                    Int32(1),
+                    kv_head,
+                    value_cache,
+                    key_bases,
+                    value_bases,
+                    shared_value,
+                    s_v_raw_addr,
+                    s_v_meta_addr,
+                    thread,
+                )
             if const_expr(self.k_is_bms):
                 self._predecode_bms_hdrs_f32_warps(
                     Int32(1),
@@ -2575,7 +2771,7 @@ class _SelectedPositionPagedForwardKernel:
                 if const_expr(self.k_is_bms)
                 else (extra_idx & Int32(1))
             )
-            if const_expr(self.int_layout is None):
+            if const_expr(self.int_layout is None and not self.async_fp8):
                 cute.arch.sync_threads()
                 self._issue_value_load(
                     stage,
@@ -2588,7 +2784,9 @@ class _SelectedPositionPagedForwardKernel:
                     s_v_meta_addr,
                     thread,
                 )
-            if const_expr(self.async_kv):
+            if const_expr(self.async_fp8):
+                cute.arch.cp_async_wait_group(0)
+            elif const_expr(self.async_kv):
                 cute.arch.cp_async_wait_group(1)
             cute.arch.sync_threads()
             if const_expr(self.int_layout is not None):
@@ -2607,6 +2805,9 @@ class _SelectedPositionPagedForwardKernel:
                     True,
                 )
                 cute.arch.sync_threads()
+            elif const_expr(self.async_fp8):
+                self._widen_fp8_plane(s_k_raw_addr, s_k_meta_addr, shared_key, thread, self.threads)
+                cute.arch.sync_threads()
 
             self._selected_qk_softmax(
                 stage,
@@ -2623,6 +2824,8 @@ class _SelectedPositionPagedForwardKernel:
                 copy_source_query,
                 copy_source_key,
                 softmax,
+                s_k_meta_addr,
+                s_v_meta_addr,
                 is_first=False,
             )
             if thread >= Int32(self.qk_warps * 32):
@@ -2733,7 +2936,15 @@ class _SelectedPositionPagedForwardKernel:
                             self.v_hdr_plane,
                             self.v_hdr_plane_offset,
                         )
-            if const_expr(self.async_kv):
+                    elif const_expr(self.async_fp8):
+                        self._widen_fp8_plane(
+                            s_v_raw_addr,
+                            s_v_meta_addr,
+                            shared_value,
+                            thread - Int32((self.qk_warps + 1) * 32),
+                            self.threads - (self.qk_warps + 1) * 32,
+                        )
+            if const_expr(self.async_kv and not self.async_fp8):
                 cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
@@ -2748,6 +2959,18 @@ class _SelectedPositionPagedForwardKernel:
                     s_k_meta_addr,
                     thread,
                 )
+                if const_expr(self.async_fp8):
+                    self._issue_value_load(
+                        next_stage,
+                        kv_head,
+                        value_cache,
+                        key_bases,
+                        value_bases,
+                        shared_value,
+                        s_v_raw_addr,
+                        s_v_meta_addr,
+                        thread,
+                    )
             if const_expr(self.int_layout is not None):
                 self._widen_int_plane(
                     stage,
@@ -3188,6 +3411,33 @@ class _SelectedPositionPagedForwardKernel:
                     byte_alignment=16,
                 )
                 s_v_mu_f32_addr = shared_ptr_to_u32(shared_value_mu_f32.iterator)
+        elif const_expr(self.async_fp8):
+            fp8_raw_bytes = self.tile_n * self.head_dim
+            shared_key_raw = allocator.allocate_tensor(
+                element_type=Uint8,
+                layout=cute.make_layout((fp8_raw_bytes,), stride=(1,)),
+                byte_alignment=16,
+            )
+            shared_value_raw = allocator.allocate_tensor(
+                element_type=Uint8,
+                layout=cute.make_layout((fp8_raw_bytes,), stride=(1,)),
+                byte_alignment=16,
+            )
+            s_k_raw_addr = shared_ptr_to_u32(shared_key_raw.iterator)
+            s_v_raw_addr = shared_ptr_to_u32(shared_value_raw.iterator)
+            if const_expr(self.inline_scale_offsets is not None):
+                shared_key_meta = allocator.allocate_tensor(
+                    element_type=Float32,
+                    layout=cute.make_layout((self.tile_n,), stride=(1,)),
+                    byte_alignment=16,
+                )
+                shared_value_meta = allocator.allocate_tensor(
+                    element_type=Float32,
+                    layout=cute.make_layout((self.tile_n,), stride=(1,)),
+                    byte_alignment=16,
+                )
+                s_k_meta_addr = shared_ptr_to_u32(shared_key_meta.iterator)
+                s_v_meta_addr = shared_ptr_to_u32(shared_value_meta.iterator)
 
         tile_count = Int32(self.tile_count)
         tiles_per_split = (tile_count - split + splits - Int32(1)) // splits

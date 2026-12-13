@@ -689,8 +689,8 @@ QWEN4_MOE = Qwen4MoeGeometry()
 # ``prefill_config`` at every row count. Measured by
 # benchmarks/bench_cuteafd_qwen4moe_decode_tiles.py (RTX PRO 6000, L2-cold).
 QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
-    (260, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
-    (256, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
+    (260, 8192): ((64, 2, 2, 32, 16, 8),),
+    (256, 8192): ((64, 2, 2, 32, 16, 8),),
     (8192, 256): ((16, 1, 4, 16, 64, 9), (32, 2, 2, 32, 64, 8), (64, 2, 2, 64, 64, 6)),
     (2048, 4096): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (1025, 2048): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
@@ -701,6 +701,9 @@ QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
     (12352, 2048): ((16, 1, 2, 16, 32, 6, 128),),  # GDN in_proj: 38.9 -> 36.9 us at 1-8 rows
     (9856, 2048): ((16, 1, 4, 16, 64, 6, 64),),    # attention in_proj: 32.8 -> 28.7 us
     (10240, 2048): ((16, 1, 1, 16, 32, 6, 64),),   # PLE key|value: 32.8 -> 30.7 us
+    # Compact-core GDN a|b projection [64, 2048]: uniform tile_m=16, tile_n=8, tile_k=128
+    # across all decode/verify widths (Q=1..64 and live_cap64), keeping exact K16 MMA order.
+    (64, 2048): ((64, 1, 1, 16, 8, 8, 128),),
 }
 
 
