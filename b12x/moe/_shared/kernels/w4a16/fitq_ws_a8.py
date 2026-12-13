@@ -1782,6 +1782,13 @@ def compile_fitq_topk_sum_a8(
 # ---------------------------------------------------------------------------
 
 
+# SM120 (hidden, intermediate, top_k) whose shared-SUH K4/K6 programs decode each weight tile once
+# for two route blocks of an expert, above this many average routes per expert (CuteAFD #750):
+# Qwen4-35B-A3B, and GLM 5.3 Flash as a whole layer and as one of two TP ranks.
+_SM120_SHARED_SUH_DECODE_SHAPES = ((2048, 512, 8), (4096, 2048, 8), (4096, 1024, 8))
+_SM120_SHARED_SUH_DECODE_MIN_ROUTES = 64
+
+
 class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
@@ -1814,6 +1821,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         fc2_ep_rows: int | None = None,
         shared_fc1_rotation: bool = False,
         row_addresses: bool = False,
+        route_num_experts: int | None = None,
     ):
         super().__init__(
             driver=driver,
@@ -2111,13 +2119,24 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # for K4/K6 FC2 (avg_routes >= 64), and >=4 blocks/expert (avg_routes >= 256 -> ~90%
         # pairing) to outperform SM120 SyAv M=64 WS FC1 and 3-CTA/SM cooperative FC2 on K2/K3.
         avg_routes = (int(d.size_m) * int(d.top_k)) // max(1, int(d.num_experts))
+        # One SUH shared by every expert (CuteAFD #750): with it the shared decode measured faster
+        # at 76 and 113 average routes per expert and even at 56 (RTX PRO 6000 Max-Q).
+        # This counts real experts: ``d.num_experts`` sums both tier capacities, and an exporter
+        # that sizes each tier for every expert doubles it. K4/K6 only.
+        shared_suh_routes = (int(d.size_m) * int(d.top_k)) // max(
+            1, int(d.num_experts if route_num_experts is None else route_num_experts)
+        )
+        shared_suh_decode = (
+            cc == (12, 0) and block == 64 and self.broadcast_suh and self.ws_bits == (4, 6)
+            and (hidden, inter, int(d.top_k)) in _SM120_SHARED_SUH_DECODE_SHAPES
+            and shared_suh_routes > _SM120_SHARED_SUH_DECODE_MIN_ROUTES
+        )
         m128_ovr = _SM120_M128_A8_OVERRIDE.get() or {}
         m128_fc2_tile_n = int(m128_ovr.get("fc2_tile_n", 128))
         m128_fc1_req = bool(
             m128_ovr.get(
                 "m128_fc1",
-                long_sm120
-                and avg_routes >= (256 if self.ws_has_syav else 128)
+                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 128)))
                 and self.ws_prerotate_a8
                 and not self.ws_shared_rot
                 and not self.row_addresses
@@ -2127,8 +2146,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc2_req = bool(
             m128_ovr.get(
                 "m128_fc2",
-                long_sm120
-                and avg_routes >= (256 if self.ws_has_syav else 64)
+                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 64)))
                 and not self.ws_fc2_in_kernel_finalize
                 and self.ws_fc2_n_slices == 1
                 and not self.ws_fc2_split

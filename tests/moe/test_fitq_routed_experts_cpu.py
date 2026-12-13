@@ -1233,6 +1233,7 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
         broadcast_suh: bool = False,
         shared_fc1_rotation: bool = False,
         row_addresses: bool = False,
+        both_tiers_full: bool = False,
     ):
         tgt = target_for(arch)
         slots = max_packed_route_slots(capacity * topk, block, experts)
@@ -1245,7 +1246,8 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
             patch.setattr(mixed_trellis_mod.W4A16MixedTrellisKernel, "__cache_key__", property(capture))
             mixed_trellis_mod.compile_mixed_trellis(
                 size_m=capacity, hidden_size=hidden, intermediate_size=inter,
-                tier0_num_experts=experts - 1, tier1_num_experts=1, route_num_experts=experts,
+                tier0_num_experts=experts if both_tiers_full else experts - 1,
+                tier1_num_experts=experts if both_tiers_full else 1, route_num_experts=experts,
                 top_k=topk, max_m_blocks=(slots + block - 1) // block,
                 sms=int(tgt.multi_processor_count),
                 max_shared_mem=int(tgt.shared_memory_per_block_optin),
@@ -1284,7 +1286,7 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
     # Controls: m=256, H=4096, row_addresses, and SM121 all stay off.
     for kw in (
         dict(inter=512, experts=256, topk=8, bits=(4, 6), capacity=256, block=32),
-        dict(hidden=4096, inter=1024, experts=288, topk=8, bits=(4, 6), capacity=4096, broadcast_suh=True),
+        dict(hidden=4096, inter=1024, experts=288, topk=8, bits=(4, 6), capacity=4096),
         dict(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096, row_addresses=True),
         dict(arch=121, inter=512, experts=256, topk=8, bits=(4, 6), capacity=4096),
         dict(arch=121, inter=1536, experts=64, topk=4, bits=(2, 3), capacity=4096),
@@ -1292,6 +1294,21 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
     ):
         k = plan(**kw)
         assert (k.ws_m128_fc1, k.ws_m128_fc2) == (False, False), kw
+
+    # One SUH shared by every expert (CuteAFD #750) decodes once for two blocks above 64 real routes
+    # per expert: GLM Flash whole layer and TP2 rank, 76 at m=2752 and 113 at m=4096 but 56 at 2048.
+    for inter in (2048, 1024):
+        for capacity, on in ((2048, False), (2752, True), (4096, True)):
+            glmf = dict(hidden=4096, inter=inter, experts=288, topk=8, bits=(4, 6), capacity=capacity)
+            k = plan(**glmf, broadcast_suh=True)
+            assert (k.ws_m128_fc1, k.ws_m128_fc2) == (on, on), glmf
+            # Exporters size both tiers for every expert; the policy still counts the real ones.
+            k = plan(**glmf, broadcast_suh=True, both_tiers_full=True)
+            assert (k.ws_m128_fc1, k.ws_m128_fc2) == (on, on), glmf
+    qwen4 = dict(inter=512, experts=256, topk=8, bits=(4, 6), both_tiers_full=True)
+    assert [(k.ws_m128_fc1, k.ws_m128_fc2) for k in (
+        plan(**qwen4, capacity=4096, broadcast_suh=True), plan(**qwen4, capacity=4096),
+        plan(**qwen4, capacity=2048, broadcast_suh=True))] == [(True, True), (False, True), (False, False)]
 
     # Override toggles M=128 cleanly and distinguishes __cache_key__ (using real __cache_key__).
     k_def = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
