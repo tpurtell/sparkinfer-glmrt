@@ -151,6 +151,8 @@ __all__ = [
 _ALIGN = 1024
 SPLIT_MAX_ROWS = 64
 TOPK_CHUNK_ROWS = 256
+# Prefill scorer CTAs per row. Decode keeps one CTA per tile of max_context: at 1M tokens any fixed count is slower.
+TOPK_PREFILL_ROW_CTAS = 8
 
 
 def _align(value: int) -> int:
@@ -810,12 +812,13 @@ class _IndexTopK:
         self.layout = _topk_layout(g, max_rows, max_context)
         groups = self.layout["groups"]
         self.score = _RepresentativeScoreKernel(g.index_heads, g.index_head_dim, g.index_block, g.page_rows,
-                                                groups, g.index_blocks)
+                                                groups, g.index_blocks,
+                                                row_ctas=TOPK_PREFILL_ROW_CTAS if max_rows > TOPK_CHUNK_ROWS else None)
         self.topk = Qwen4BlockTopK(k=g.index_blocks, block=g.index_block, max_groups=groups)
         self.tables = Qwen4RowTables()
 
     def key(self) -> tuple:
-        return (tuple(sorted(self.layout.items())), self.g)
+        return (tuple(sorted(self.layout.items())), self.g, self.score.row_ctas)
 
     @cute.jit
     def body(self, index_q: cute.Pointer, positions: cute.Pointer, index_cache: cute.Pointer,
