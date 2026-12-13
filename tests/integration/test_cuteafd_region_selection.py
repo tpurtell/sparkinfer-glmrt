@@ -75,8 +75,9 @@ def test_selection_export_abi(tmp_path, operation):
     check_export(program, tmp_path, "region_selection_" + operation)
 
 
-def test_region_selection_capacity_extent_and_masked_tail():
-    """1M-extent rows at capacity 131072: short/full/invalid mixes stay exact.
+@pytest.mark.parametrize("capacity", [65537, 131072])
+def test_region_selection_capacity_extent_and_masked_tail(capacity):
+    """Full-extent rows past 65,536 regions: short/full/invalid mixes stay exact.
 
     The shared top-k bounds every read by ``lengths``, so the masked capacity
     tail is unreachable; poison it with NaN/+inf/777 and require the candidate
@@ -88,7 +89,7 @@ def test_region_selection_capacity_extent_and_masked_tail():
     from b12x.integration.cuteafd.region_selection import compile_region_selection_aot
 
     torch.manual_seed(274)
-    groups, capacity, rows = 4, 131072, 6
+    groups, rows = 4, 6
     # The oracle keeps arrival order past 65,536 regions, so its full rows are sorted first;
     # the program returns every row by position.
     positions = torch.tensor([0, 7, 8232, 8 * capacity - 1, 8 * capacity + 3, 1048576],
