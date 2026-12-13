@@ -26,8 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE_COMMIT = "9bd444322b76e24f3728914e7fbdccc7d8451228"
 # Programs whose ABI or kernels changed on purpose after the baseline: still exported and held to
 # cold/warm cache determinism, but not byte-compared with it. qwen4moe_router_scores gained a scratch
-# operand and the fixed split-K + fold kernels (#552 stage 2).
-BASELINE_CHANGED = ("qwen4moe_router_scores_",)
+# operand and the fixed split-K + fold kernels (#552 stage 2), qwen4moe_w8a8 its pipelined, warp-split
+# project kernel (#552 stage 7).
+BASELINE_CHANGED = ("qwen4moe_router_scores_", "qwen4moe_w8a8_")
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -42,7 +43,8 @@ def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = No
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        [sys.executable, "-c", code],
+        # -P: without it the working directory shadows PYTHONPATH and the baseline run imports this tree.
+        [sys.executable, "-P", "-c", code],
         cwd=ROOT,
         env=env,
         capture_output=True,
