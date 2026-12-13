@@ -652,11 +652,10 @@ print("OK")
     base_cubins = sorted(p.name for p in base_out.glob("*.cubin"))
     head_cubins = sorted(p.name for p in head_out.glob("*.cubin"))
     assert base_cubins == head_cubins and base_cubins
-    for name in base_cubins:
-        if name.startswith(BASELINE_CHANGED):
-            continue
+    compared = [name for name in base_cubins if not name.startswith(BASELINE_CHANGED)]
+    for name in compared:
         assert (head_out / name).read_bytes() == (base_out / name).read_bytes(), f"{arch} cubin drift in {name}"
-    print(f"BYTE-EXACT {arch}: {len(base_headers)} headers, {len(base_cubins)} cubins matched {BASELINE_COMMIT}")
+    print(f"BYTE-EXACT {arch}: {len(base_headers)} headers, {len(compared)} cubins matched {BASELINE_COMMIT}")
 
 
 # ---------------------------------------------------------------------------
