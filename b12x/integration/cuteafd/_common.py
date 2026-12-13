@@ -682,6 +682,18 @@ QWEN38_27B = QwenDenseGeometry(name="qwen38_27b", hidden=5120, intermediate=1740
 QWEN38_FLASH_NEXT = Qwen4Geometry()
 QWEN4_MOE = Qwen4MoeGeometry()
 
+def qwen4moe_sm120(g: Qwen4Geometry) -> bool:
+    """Resolve the offline target before touching the CUDA driver."""
+    from b12x._lib.aot_target import active_target
+
+    if not isinstance(g, Qwen4MoeGeometry):
+        return False
+    target = active_target()
+    if target is not None:
+        return target.compute_capability == (12, 0)
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)
+
+
 # Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]
 # (``RowTiledBf16Projection`` entries). Every entry retiles ``prefill_config``'s K16 MMA
 # accumulation, so a single token, verify rows and prefill keep one per-element K order
@@ -689,8 +701,8 @@ QWEN4_MOE = Qwen4MoeGeometry()
 # ``prefill_config`` at every row count. Measured by
 # benchmarks/bench_cuteafd_qwen4moe_decode_tiles.py (RTX PRO 6000, L2-cold).
 QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
-    (260, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
-    (256, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
+    (260, 8192): ((16, 1, 2, 16, 16, 8), (32, 2, 2, 32, 16, 8), (64, 2, 2, 64, 32, 6)),
+    (256, 8192): ((16, 1, 2, 16, 16, 8), (32, 2, 2, 32, 16, 8), (64, 2, 2, 64, 32, 6)),
     (8192, 256): ((16, 1, 4, 16, 64, 9), (32, 2, 2, 32, 64, 8), (64, 2, 2, 64, 64, 6)),
     (2048, 4096): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (1025, 2048): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
@@ -701,6 +713,9 @@ QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
     (12352, 2048): ((16, 1, 2, 16, 32, 6, 128),),  # GDN in_proj: 38.9 -> 36.9 us at 1-8 rows
     (9856, 2048): ((16, 1, 4, 16, 64, 6, 64),),    # attention in_proj: 32.8 -> 28.7 us
     (10240, 2048): ((16, 1, 1, 16, 32, 6, 64),),   # PLE key|value: 32.8 -> 30.7 us
+    # Compact-core GDN a|b projection [64, 2048]: prefill_config tile_n=64 launches 1 CTA;
+    # tile_n=16 multiplies CTAs 4x while keeping the exact K16 MMA reduction order.
+    (64, 2048): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 16, 8)),
 }
 
 

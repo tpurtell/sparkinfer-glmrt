@@ -986,14 +986,18 @@ class _SparseGqa:
                       if kv_format == "fp8" else None, int_layout=self.int_layout)
         self.kv_warps = (int(split_kv_warps), int(direct_kv_warps))
         self.split = PagedForwardKernel.selected_positions(direct_output=False, kv_warps=self.kv_warps[0], **common)
-        self.direct = (PagedForwardKernel.selected_positions(direct_output=True, kv_warps=self.kv_warps[1], **common)
+        from ._common import qwen4moe_sm120
+        self.independent = (route == "prefill" and qwen4moe_sm120(g) and g.heads == 8 * g.kv_heads
+                            and self.int_layout is None)
+        self.direct = (PagedForwardKernel.selected_positions(direct_output=True, kv_warps=self.kv_warps[1],
+                                                             implicit_row_tables=self.independent, **common)
                        if route == "prefill" else None)
         self.merge = _ShapeAdaptiveSparseGqaMergeKernel(q_heads=g.heads)
         self.tables = Qwen4RowTables()
 
     def key(self) -> tuple:
         return (tuple(sorted(self.layout.items())), self.max_rows, self.kv_warps, self.g, self.kv_format,
-                self.route, self.plan_capacity_rows)
+                self.route, self.plan_capacity_rows, self.independent)
 
     @cute.jit
     def body(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
@@ -1017,7 +1021,11 @@ class _SparseGqa:
         if table_stride == Int32(0):
             shared = Int32(1)
             width = table_width
-        self.tables._launch(positions, requests, lengths, rows, shared, stream, live_rows_ptr=live_rows_ptr)
+        table_batch = Int64(rows)
+        if cutlass.const_expr(self.independent):
+            table_batch = cutlass.select_(shared != Int32(0), Int64(1), Int64(rows))
+        else:
+            self.tables._launch(positions, requests, lengths, rows, shared, stream, live_rows_ptr=live_rows_ptr)
         if cutlass.const_expr(self.int_layout is not None):
             keys = _ptr(cutlass.Uint8, Int64(kv_cache.toint()))
             values = keys
@@ -1050,7 +1058,7 @@ class _SparseGqa:
                         grid=(g.heads, rows, g.head_dim // 32), block=(128, 1, 1), stream=stream)
         else:
             self.direct._launch(query, keys, values, dummy, dummy, page_table, requests, indices, positions, partial,
-                                lse, out, pages, Int64(rows), Int64(width), scale, rows, Int32(1), stream,
+                                lse, out, pages, table_batch, Int64(width), scale, rows, Int32(1), stream,
                                 live_rows_ptr=live_rows_ptr)
 
     @cute.jit
