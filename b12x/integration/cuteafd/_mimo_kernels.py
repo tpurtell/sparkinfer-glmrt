@@ -1056,6 +1056,16 @@ class MimoGqaAttention:
             and (self.int_layout.v_fmt == "i8")
         )
 
+    def _supports_rht_v(self) -> bool:
+        # Keep this static predicate outside the CuTe preprocessor. Rewriting
+        # its long boolean chain expands the AST even for non-RHT launches.
+        return (
+            self.direct and not self.pipe2 and self.is_bms and self.v_is_bms
+            and not self.sink and not self.use_d256_verify_i8 and not self.per_row_splits
+            and not self.use_m_row0_only and self.v_head in (128, 256)
+            and self.head >= self.v_head and self.tile_m <= self.tile_n
+        )
+
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         return self.int_k_unaliased if is_k else self.int_v_unaliased
 
@@ -1096,20 +1106,7 @@ class MimoGqaAttention:
         if const_expr(live_rows_ptr is not None and self.tokens != 1):
             raise ValueError("MimoGqaAttention live_rows is supported only for decode (tokens == 1)")
         if const_expr(rht_v_signs is not None):
-            if const_expr(
-                not self.direct
-                or self.pipe2
-                or not self.is_bms
-                or not self.v_is_bms
-                or self.sink
-                or self.use_d256_verify_i8
-                or self.per_row_splits
-                or self.use_m_row0_only
-                or self.v_head not in (128, 256)
-                or self.head < self.v_head
-                or self.tile_m > self.tile_n
-                or live_rows_ptr is not None
-            ):
+            if const_expr(not self._supports_rht_v() or live_rows_ptr is not None):
                 raise ValueError(
                     "MimoGqaAttention rht_v_signs requires direct non-pipe2 sinkless BMS attention "
                     "with v_head in (128, 256), head >= v_head, tile_m <= tile_n, and live_rows=False"
