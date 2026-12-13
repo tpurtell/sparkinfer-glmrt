@@ -1,10 +1,7 @@
-"""SM120-specialized bit-exact 64x64 split-K tail + tile reduce for BF16 wide prefill.
+"""SM120-specialized bit-exact 64x64 split-K wave-tail engine for dense trellis linear.
 
 Strictly gated on SM120 (``cc == (12, 0)``) so ``_prefill_wide.py`` and ``_fitq_prefill.py``
 remain untouched and SM121 cubins stay 100% SHA256 byte-identical.
-
-Brings bit-exact 64x64 split-K tail + tile reduce to MCG and MUL1 on SM120, eliminating
-11-33% wave-tail cliffs on 188 SMs (e.g. ``wide_6k12k m=256/1024`` and ``wide_6k m=1024``).
 """
 from __future__ import annotations
 

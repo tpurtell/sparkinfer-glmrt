@@ -273,6 +273,11 @@ class FitqPrefillA8:
         self.part_off = self.bias_off + ((self.max_rows * 4 + 255) // 256) * 256
         from ._sm120_decode import resolve_target_cc
         self.is_sm120 = resolve_target_cc() == (12, 0)
+        if self.is_sm120:
+            from ._sm120_a8 import Sm120PrefillA8
+            self.sm120_a8 = Sm120PrefillA8(self)
+        else:
+            self.sm120_a8 = None
 
     def _quant_storage(self):
         class Storage:
@@ -1407,6 +1412,16 @@ class FitqPrefillA8:
         self, payload: cute.Tensor, scratch: cute.Tensor, output: cute.Tensor,
         rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self.sm120_a8 is not None):
+            self.sm120_a8.launch_gemm(payload, scratch, output, rows, cta_limit, stream)
+        else:
+            self._launch_gemm_portable(payload, scratch, output, rows, cta_limit, stream)
+
+    @cute.jit
+    def _launch_gemm_portable(
+        self, payload: cute.Tensor, scratch: cute.Tensor, output: cute.Tensor,
+        rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
         sms = max(Int32(1), cta_limit // Int32(4))
         m128 = (rows + Int32(127)) // Int32(128)
         m_main = rows // Int32(128)
@@ -1506,10 +1521,13 @@ class FitqPrefillA8:
         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            sms = max(Int32(1), cta_limit // Int32(4))
-            self.quantize_a8_k128(inputs, scales, scratch, rows, rotation_id).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
+            if cutlass.const_expr(self.sm120_a8 is not None):
+                self.sm120_a8.launch_quantize(inputs, scales, scratch, rows, rotation_id, cta_limit, stream)
+            else:
+                sms = max(Int32(1), cta_limit // Int32(4))
+                self.quantize_a8_k128(inputs, scales, scratch, rows, rotation_id).launch(
+                    grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
+                )
             self._launch_gemm(payload, scratch, output, rows, cta_limit, stream)
 
     @cute.jit
@@ -1520,10 +1538,13 @@ class FitqPrefillA8:
     ):
         """Fused H128(x * suh) -> INT8 quantize + A8 IMMA GEMM (zero BF16 rotated round-trip)."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            sms = max(Int32(1), cta_limit // Int32(4))
-            self.h128_quantize_a8_k128(x, suh, scratch, rows).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
+            if cutlass.const_expr(self.sm120_a8 is not None):
+                self.sm120_a8.launch_h128_quantize(x, suh, scratch, rows, cta_limit, stream)
+            else:
+                sms = max(Int32(1), cta_limit // Int32(4))
+                self.h128_quantize_a8_k128(x, suh, scratch, rows).launch(
+                    grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
+                )
             self._launch_gemm(payload, scratch, output, rows, cta_limit, stream)
 
     @cute.jit
@@ -1533,10 +1554,13 @@ class FitqPrefillA8:
     ):
         """Standalone fused H128(x * suh) -> INT8 quantize into shared A8 scratch."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            sms = max(Int32(1), cta_limit // Int32(4))
-            self.h128_quantize_a8_k128(x, suh, scratch, rows).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
+            if cutlass.const_expr(self.sm120_a8 is not None):
+                self.sm120_a8.launch_h128_quantize(x, suh, scratch, rows, cta_limit, stream)
+            else:
+                sms = max(Int32(1), cta_limit // Int32(4))
+                self.h128_quantize_a8_k128(x, suh, scratch, rows).launch(
+                    grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
+                )
 
     @cute.jit
     def call_prequant(
