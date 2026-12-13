@@ -1192,3 +1192,115 @@ def test_large_sm120_k4_a8_claims_dynamically_with_shared_suh(monkeypatch, broad
     assert large.ws_gather_routes is not broadcast_suh
     small = kernel(256)
     assert not small.ws_dynamic and not small.ws_gather_routes
+
+
+def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
+    """SM120 M=128 shared weight decode policy is static-only, SM120-only, and cache-keyed."""
+    from b12x._lib.aot_target import target_for
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws_a8_mod
+    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import (
+        compute_sm120_m128_fc1_layout,
+        sm120_m128_a8_override,
+    )
+    from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
+
+    # Zero-dedicated-up_tmp in-place epilogue yields a_stages=3 (FP16 gate) / 4 (s10 gate), bc_stages=3.
+    lay_k23 = compute_sm120_m128_fc1_layout(
+        block_m=64, tile_n=256, max_bits=3, use_fp16_gate=True, max_shared_mem=101376
+    )
+    lay_k46 = compute_sm120_m128_fc1_layout(
+        block_m=64, tile_n=256, max_bits=6, use_fp16_gate=False, max_shared_mem=101376
+    )
+    assert lay_k23 is not None and (lay_k23["a_stages"], lay_k23["bc_stages"], lay_k23["up_bufs"]) == (3, 3, 0)
+    assert lay_k46 is not None and (lay_k46["a_stages"], lay_k46["bc_stages"], lay_k46["up_bufs"]) == (4, 3, 0)
+
+    class Planned(Exception):
+        pass
+
+    def capture(kernel):
+        raise Planned(kernel)
+
+    def plan(
+        *,
+        arch: int = 120,
+        hidden: int = 2048,
+        inter: int = 512,
+        experts: int = 256,
+        topk: int = 8,
+        bits: tuple[int, int] = (4, 6),
+        capacity: int = 4096,
+        block: int = 64,
+        broadcast_suh: bool = False,
+        shared_fc1_rotation: bool = False,
+        row_addresses: bool = False,
+    ):
+        tgt = target_for(arch)
+        slots = max_packed_route_slots(capacity * topk, block, experts)
+        with monkeypatch.context() as patch, pytest.raises(Planned) as exc:
+            patch.setattr(torch.cuda, "is_available", lambda: True)
+            patch.setattr(torch.cuda, "current_device", lambda: 0)
+            patch.setattr(torch.cuda, "get_device_properties", lambda device=None: tgt)
+            patch.setattr(torch.cuda, "get_device_capability", lambda device=None: tgt.compute_capability)
+            patch.setattr(ws_a8_mod, "_resolve_target_cc", lambda: tgt.compute_capability)
+            patch.setattr(mixed_trellis_mod.W4A16MixedTrellisKernel, "__cache_key__", property(capture))
+            mixed_trellis_mod.compile_mixed_trellis(
+                size_m=capacity, hidden_size=hidden, intermediate_size=inter,
+                tier0_num_experts=experts - 1, tier1_num_experts=1, route_num_experts=experts,
+                top_k=topk, max_m_blocks=(slots + block - 1) // block,
+                sms=int(tgt.multi_processor_count),
+                max_shared_mem=int(tgt.shared_memory_per_block_optin),
+                force_tile_config=(64, 256, 64, 256), tier0_bits=bits[0], tier1_bits=bits[1],
+                trellis_codebook="fitq", moe_block_size=block,
+                rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+                direct_topk_routes=False, broadcast_suh=broadcast_suh,
+                ws_shared_fc1_rotation=shared_fc1_rotation, row_addresses=row_addresses,
+                warp_specialized=True, activations="a8",
+            )
+        return exc.value.args[0]
+
+    # SM120 Qwen4 (H=2048, I=512, E=256, K=8): avg_routes=128 at m=4096, 32 at m=1024.
+    for bcast in (False, True):
+        q4_k23 = plan(inter=512, experts=256, topk=8, bits=(2, 3), capacity=4096, broadcast_suh=bcast)
+        assert (q4_k23.ws_m128_fc1, q4_k23.ws_m128_fc2) == (False, False)
+        q4_k46 = plan(inter=512, experts=256, topk=8, bits=(4, 6), capacity=4096, broadcast_suh=bcast)
+        assert (q4_k46.ws_m128_fc1, q4_k46.ws_m128_fc2) == (True, True)
+        for bits in ((2, 3), (4, 6)):
+            q4_1k = plan(inter=512, experts=256, topk=8, bits=bits, capacity=1024, broadcast_suh=bcast)
+            assert (q4_1k.ws_m128_fc1, q4_1k.ws_m128_fc2) == (False, False)
+
+        # SM120 GLM Flash (H=2048, I=1536, E=64, K=4): avg_routes=256 at m=4096, 64 at m=1024.
+        for bits in ((2, 3), (4, 6)):
+            gm_4k = plan(inter=1536, experts=64, topk=4, bits=bits, capacity=4096, broadcast_suh=bcast)
+            assert (gm_4k.ws_m128_fc1, gm_4k.ws_m128_fc2) == (True, True)
+        gm_1k_23 = plan(inter=1536, experts=64, topk=4, bits=(2, 3), capacity=1024, broadcast_suh=bcast)
+        assert (gm_1k_23.ws_m128_fc1, gm_1k_23.ws_m128_fc2) == (False, False)
+        gm_1k_46 = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=1024, broadcast_suh=bcast)
+        assert (gm_1k_46.ws_m128_fc1, gm_1k_46.ws_m128_fc2) == (False, True)
+
+    # shared_fc1_rotation disables FC1 M=128 (single-projection input) while keeping FC2 M=128.
+    k_shrot = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096, broadcast_suh=True, shared_fc1_rotation=True)
+    assert (k_shrot.ws_m128_fc1, k_shrot.ws_m128_fc2) == (False, True)
+
+    # Controls: m=256, H=4096, row_addresses, and SM121 all stay off.
+    for kw in (
+        dict(inter=512, experts=256, topk=8, bits=(4, 6), capacity=256, block=32),
+        dict(hidden=4096, inter=1024, experts=288, topk=8, bits=(4, 6), capacity=4096, broadcast_suh=True),
+        dict(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096, row_addresses=True),
+        dict(arch=121, inter=512, experts=256, topk=8, bits=(4, 6), capacity=4096),
+        dict(arch=121, inter=1536, experts=64, topk=4, bits=(2, 3), capacity=4096),
+        dict(arch=121, inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096),
+    ):
+        k = plan(**kw)
+        assert (k.ws_m128_fc1, k.ws_m128_fc2) == (False, False), kw
+
+    # Override toggles M=128 cleanly and distinguishes __cache_key__ (using real __cache_key__).
+    k_def = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
+    with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
+        k_base = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
+    with sm120_m128_a8_override({"m128_fc1": True, "m128_fc2": False}):
+        k_fc1 = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
+    with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": True}):
+        k_fc2 = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
+    keys = [k.__cache_key__ for k in (k_def, k_base, k_fc1, k_fc2)]
+    assert len(set(keys)) == 4
+    assert plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096).__cache_key__ == k_def.__cache_key__

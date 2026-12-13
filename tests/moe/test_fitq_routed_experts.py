@@ -2035,3 +2035,195 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
         for name, run in arms.items():
             assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} rows={m}")
             assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} repeat rows={m}")
+
+
+@pytest.mark.parametrize("bits", [(2, 3), (4, 6)])
+@pytest.mark.parametrize("broadcast_suh", [False, True])
+def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh):
+    """SM120 M=128 shared weight decode is bitwise identical to Base M=64 across 1..5-block runs,
+    partial tails, empty experts, heterogeneous tiers, live row counts, and frozen CUDA graphs."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import sm120_m128_a8_override
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("SM120 M=128 A8 prefill")
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, topk, experts, capacity = 2048, 1536, 4, 16, 1024
+    tile = (64, 256, 64, 256)
+
+    # Build 16 experts (8 tier0 + 8 tier1) by repeating the 4-expert heterogeneous fixture.
+    # avg_routes = 1024 * 4 // 16 = 256 -> engages BOTH ws_m128_fc1 and ws_m128_fc2 by default!
+    tiers_4, _m4, _d4, rot_4, g4, u4, d4 = _fixture(
+        hidden, inter, tile, "silu", device, seed=697_200 + bits[0], bits=bits
+    )
+    tiers = []
+    for t in tiers_4:
+        w13 = t.w13.view(2, 2, -1).repeat(1, 4, 1).flatten().contiguous()
+        w2 = t.w2.view(1, 2, -1).repeat(1, 4, 1).flatten().contiguous()
+        w13_s = t.w13_global_scale.view(2, 2, -1).repeat(1, 4, 1).flatten().contiguous()
+        w2_s = t.w2_global_scale.repeat(4).contiguous()
+        tiers.append(replace(t, num_experts=8, w13=w13, w2=w2, w13_global_scale=w13_s, w2_global_scale=w2_s))
+    rotations = MixedTrellisRotations(**{
+        nm: getattr(rot_4, nm).repeat(4, 1).contiguous()
+        for nm in ("intermediate", "gate_suh", "up_suh", "down_svh")
+    })
+    gate = list(g4) * 4
+    up = list(u4) * 4
+    down = list(d4) * 4
+    mapping, descriptor = build_projection_tiered_maps(
+        GATE_TIERS * 4, UP_TIERS * 4, DOWN_TIERS * 4, tier_slots=(8, 8), device=device
+    )
+    ref_rotations = rotations
+    if broadcast_suh:
+        suh = rotations.gate_suh[:1].contiguous()
+        rotations = replace(rotations, gate_suh=suh, up_suh=suh)
+        ref_rotations = replace(
+            ref_rotations, gate_suh=suh.expand(experts, -1), up_suh=suh.expand(experts, -1)
+        )
+
+    # Construct exact per-expert route counts exercising:
+    #   e0: 51 (1 partial singleton), e1: 64 (1 exact singleton),
+    #   e2: 128 (2 full = 1 pair), e3: 179 (3 blks = 1 pair + 1 partial odd tail),
+    #   e4: 256 (4 full = 2 pairs), e5: 301 (5 blks = 2 pairs + 1 partial odd tail),
+    #   e6: 0 (empty expert), e7..e15: evenly split remainder (~346 each <= capacity).
+    gen = torch.Generator(device="cpu").manual_seed(697_210 + bits[1])
+    x = (torch.randn(capacity, hidden, generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+    targets = [51, 64, 128, 179, 256, 301, 0]
+    leftover = capacity * topk - sum(targets)
+    n_rem = experts - len(targets)
+    base_q, extra = divmod(leftover, n_rem)
+    targets.extend(base_q + (1 if i < extra else 0) for i in range(n_rem))
+    rem = list(targets)
+    ids_rows = []
+    for _tok in range(capacity):
+        avail = sorted((e for e in range(experts) if rem[e] > 0), key=lambda e: -rem[e])
+        pick = avail[:topk]
+        for e in pick:
+            rem[e] -= 1
+        ids_rows.append(pick)
+    assert all(r == 0 for r in rem)
+    ids = torch.tensor(ids_rows, dtype=torch.int32, device=device)
+    weights = torch.softmax(torch.randn(capacity, topk, generator=gen), dim=-1).to(device)
+
+    packed = max_packed_route_slots(capacity * topk, 64, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=inter, top_k=topk,
+        tier0_num_experts=8, tier1_num_experts=8, route_num_experts=experts,
+        max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
+        max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
+        tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=64,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8",
+    )
+    launch_m128 = compile_mixed_trellis(**common)
+    with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
+        launch_base = compile_mixed_trellis(**common)
+    b_m128 = bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch_m128)
+    b_base = bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch_base)
+    buf_m128 = make_mixed_trellis_buffers(launch_m128, device=device, sms=props.multi_processor_count)
+    buf_base = make_mixed_trellis_buffers(launch_base, device=device, sms=props.multi_processor_count)
+
+    for m in (17, 131, 317, capacity):
+        buf_base.output.fill_(float("nan"))
+        buf_m128.output.fill_(float("nan"))
+        want = run_bound_mixed_trellis(x[:m], weights[:m], ids[:m], b_base, buf_base).clone()
+        got = run_bound_mixed_trellis(x[:m], weights[:m], ids[:m], b_m128, buf_m128).clone()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(got).all() and torch.count_nonzero(got) > 0
+        assert_bitwise_equal(got, want, f"M=128 bits={bits} bcast={broadcast_suh} rows={m}")
+        if m in (17, 131):
+            expected = reference_fitq_routed_moe(
+                x[:m], ids[:m], weights[:m], gate, up, down, ref_rotations,
+                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+            ).float()
+            assert (got.float() - expected).norm() / expected.norm() < 0.025
+
+    # Frozen CUDA graph replay with mutated inputs & zero replay allocations.
+    with kernel_resolution_guard(f"M=128 graph bits={bits} bcast={broadcast_suh}"):
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            run_bound_mixed_trellis(x, weights, ids, b_m128, buf_m128)
+        x.neg_()
+        mutated_want = run_bound_mixed_trellis(x, weights, ids, b_base, buf_base).clone()
+        buf_m128.output.fill_(float("nan"))
+        before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+        g.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+        assert_bitwise_equal(buf_m128.output[:capacity], mutated_want, "M=128 mutated graph replay")
+
+
+def test_fitq_sm120_m128_a8_bigpool_int64_addressing():
+    """M=128 FC1 and FC2 use 64-bit Int64 addressing for expert pools extending past 2 GiB."""
+    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import sm120_m128_a8_override
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("SM120 M=128 A8 bigpool")
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, topk, capacity = 2048, 1536, 4, 4096
+    tile = (64, 256, 64, 256)
+    tiers, _m, _d, rotations, gate, up, down = _fixture(
+        hidden, inter, tile, "silu", device, seed=697_301, bits=(4, 6)
+    )
+    prefix = 508
+    slots = (2, prefix + 2)
+
+    def tail(tensor, planes):
+        src = tensor.view(planes, 2, -1)
+        out = tensor.new_empty((planes, slots[1], src.shape[2]))
+        out[:, -2:].copy_(src)
+        return out.flatten()
+
+    high = tiers[1]
+    w13 = tail(high.w13, 2)
+    assert w13.view(2, slots[1], -1)[1, -2].data_ptr() - w13.data_ptr() > 2**31
+    tiers[1] = replace(
+        high, num_experts=slots[1], w13=w13, w2=tail(high.w2, 1),
+        w13_global_scale=high.w13_global_scale.view(2, 2, -1).repeat(1, slots[1] // 2, 1).flatten(),
+        w2_global_scale=high.w2_global_scale.repeat(slots[1] // 2),
+    )
+    rot_big = MixedTrellisRotations(**{
+        nm: getattr(rotations, nm).repeat(sum(slots) // 4, 1)
+        for nm in ("intermediate", "gate_suh", "up_suh", "down_svh")
+    })
+    mapping, descriptor = build_projection_tiered_maps(
+        *[(1,) * prefix + row for row in (GATE_TIERS, UP_TIERS, DOWN_TIERS)],
+        tier_slots=slots, device=device,
+    )
+    gen = torch.Generator().manual_seed(697_302)
+    rows = 320  # 320 * 4 / 4 = 320 routes/expert -> 5 blocks/expert (2 pairs + 1 odd tail!)
+    x = (torch.randn(rows, hidden, generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(4, generator=gen) for _ in range(rows)]).to(device, torch.int32)
+    routed_ids = ids + prefix
+    weights = torch.softmax(torch.randn(rows, topk, generator=gen), dim=-1).to(device)
+    packed = max_packed_route_slots(capacity * topk, 64, sum(slots))
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=inter, top_k=topk,
+        tier0_num_experts=slots[0], tier1_num_experts=slots[1], route_num_experts=sum(slots),
+        max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
+        max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
+        tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        warp_specialized=True, activations="a8",
+    )
+    with sm120_m128_a8_override({"m128_fc1": True, "m128_fc2": True}):
+        launch_m128 = compile_mixed_trellis(**common)
+    with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
+        launch_base = compile_mixed_trellis(**common)
+    b_m128 = bind_mixed_trellis(*tiers, mapping, descriptor, rot_big, launch_m128)
+    b_base = bind_mixed_trellis(*tiers, mapping, descriptor, rot_big, launch_base)
+    buf_m128 = make_mixed_trellis_buffers(launch_m128, device=device, sms=props.multi_processor_count)
+    buf_base = make_mixed_trellis_buffers(launch_base, device=device, sms=props.multi_processor_count)
+    for m in (17, 131, rows):
+        want = run_bound_mixed_trellis(x[:m], weights[:m], routed_ids[:m], b_base, buf_base).clone()
+        got = run_bound_mixed_trellis(x[:m], weights[:m], routed_ids[:m], b_m128, buf_m128).clone()
+        torch.cuda.synchronize(device)
+        assert_bitwise_equal(got, want, f"M=128 >2GiB bigpool rows={m}")
+        if m == 131:
+            expected = reference_fitq_routed_moe(
+                x[:m], ids[:m], weights[:m], gate, up, down, rotations,
+                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+            ).float()
+            assert (got.float() - expected).norm() / expected.norm() < 0.025
