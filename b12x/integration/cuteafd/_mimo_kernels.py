@@ -861,7 +861,8 @@ class MimoGqaAttention:
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
                  head: int = 192, v_head: int = 128, kv_warps: int = 4, kv8: str | None = None,
                  kv_group: int = 64, contiguous: bool = False, kv_int: str | None = None,
-                 per_row_splits: bool = False, split_chunk: int = 0, split_cap: int = 0):
+                 per_row_splits: bool = False, split_chunk: int = 0, split_cap: int = 0,
+                 decode_capacity: int = 0):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.contiguous = bool(contiguous)
         self.per_row_splits, self.split_chunk = bool(per_row_splits), int(split_chunk)
@@ -950,7 +951,15 @@ class MimoGqaAttention:
                 f"got tile_n={self.tile_n}"
             )
         self.tile_m = 16 * self.qk_warps
-        self.pv_warps = 4 * self.qk_warps
+        # Split only the independent V output columns. The 64-key QK tile,
+        # split assignment, softmax grouping and MMA reduction order stay fixed.
+        # Eight PV warps halve each lane's prefetch and accumulator footprint.
+        self.pv_n_warps = 8 if (
+            decode_capacity == 128 and self.tokens == 1 and self.kv8 == "e4m3"
+            and self.head == 192 and self.v_head == 128 and self.group == 16
+            and self.kv_group == 64 and self.tile_n == 64
+        ) else 4
+        self.pv_warps = self.pv_n_warps * self.qk_warps
         self.threads = 32 * self.pv_warps
         # 8-bit records: each thread loads whole 16-byte pieces (8-byte when 16 do not divide
         # across the CTA) of the next tile into registers while the current one computes.
@@ -1076,14 +1085,15 @@ class MimoGqaAttention:
                     (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v9") if self.int_layout is not None else ()) + (
                     ("bms_sealkv_i4_v1",) if self.is_bms else ()) + (
                     ("row_splits_v4", self.split_chunk, self.split_cap) if self.per_row_splits else ()) + (
-                    ("d256_mismatch_reduction_v1",) if self.use_d256_verify_i8 else ())
+                    ("d256_mismatch_reduction_v1",) if self.use_d256_verify_i8 else ()) + (
+                    ("pv_n8_v1",) if self.pv_n_warps == 8 else ())
 
     def _tiled_mma_qk(self):
         return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 1, 1),
                                    permutation_mnk=(self.tile_m, self.tile_n, 16))
 
     def _tiled_mma_pv(self):
-        return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 4, 1),
+        return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, self.pv_n_warps, 1),
                                    permutation_mnk=(self.tile_m, self.v_head, 16))
 
     def _layouts(self):

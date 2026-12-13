@@ -957,14 +957,15 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
 
 
 class _FullAttention:
-    def __init__(self, g: MiMoGeometry, route: str, max_splits: int, kv: str = "bf16", kv_group: int | None = None):
+    def __init__(self, g: MiMoGeometry, route: str, max_splits: int, kv: str = "bf16", kv_group: int | None = None,
+                 *, decode_capacity: int = 0):
         self.g, self.route = g, route
         decode = route == "decode"
         self.attn = MimoGqaAttention(
             heads=g.heads, kv_heads=g.full_kv_heads, tokens=1 if decode else prefill_tokens(g, "full"),
             window=0, paged=True, sink=False, direct=not decode, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
-            kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
+            decode_capacity=decode_capacity, kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
             kv_int=kv if kv in GQA_ALL_INT_FORMATS else None)
         self.merge = MimoSplitMerge(heads=g.heads, v_head=g.v_head_dim, sink=False) if decode else None
         self.max_splits = int(max_splits)
@@ -1090,13 +1091,14 @@ class _FullAttentionPrefillRhtV:
 
 
 class _SwaAttention:
-    def __init__(self, g: MiMoGeometry, route: str, kv: str = "bf16", kv_group: int | None = None):
+    def __init__(self, g: MiMoGeometry, route: str, kv: str = "bf16", kv_group: int | None = None,
+                 *, decode_capacity: int = 0):
         self.g, self.route = g, route
         self.attn = MimoGqaAttention(
             heads=g.heads, kv_heads=g.swa_kv_heads, tokens=1 if route == "decode" else prefill_tokens(g, "swa"),
             window=g.window, paged=False, sink=True, direct=True, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
-            kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
+            decode_capacity=decode_capacity, kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
             kv_int=kv if kv in GQA_INT_FORMATS else None)
         self.commit = MimoRingCommit(record=g.record_elems("swa"), ring_rows=g.ring_rows,
                                      record_bytes=record_bytes(g, "swa", kv, kv_group))
@@ -1190,8 +1192,11 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
                       if route == "decode" else _FullAttentionPrefillRhtV(g, kv_group))
             program_launch = launch
         else:
-            cls = _FullAttentionDecode if route == "decode" else _FullAttentionPrefillWide if wide else _FullAttentionPrefill
-            launch = cls(g, route, max_splits, kv, kv_group)
+            if route == "decode":
+                launch = _FullAttentionDecode(g, route, max_splits, kv, kv_group, decode_capacity=max_rows)
+            else:
+                cls = _FullAttentionPrefillWide if wide else _FullAttentionPrefill
+                launch = cls(g, route, max_splits, kv, kv_group)
             program_launch = _FullAttentionDecodeLive(launch) if live_rows else launch
         operands = (q, _kv_operand("kv_cache", g, kind, kv, f"pages*{g.page_rows}", "in", kv_group),
                     Operand("positions", torch.int64, "[rows]", align=8),
@@ -1207,7 +1212,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
         if wide:
             scalars += (Scalar("keys", note="the sequence's last row position + 1 (keys widened into kv_wide)"),)
     else:
-        launch = _SwaAttention(g, route, kv, kv_group)
+        launch = _SwaAttention(g, route, kv, kv_group, decode_capacity=max_rows if route == "decode" else 0)
         program_launch = _SwaAttentionLive(launch) if live_rows else launch
         operands = (q, _kv_operand("kv_step", g, kind, kv, "rows", "in", kv_group),
                     _kv_operand("ring", g, kind, kv, f"rings*{g.ring_rows}", "inout", kv_group),
