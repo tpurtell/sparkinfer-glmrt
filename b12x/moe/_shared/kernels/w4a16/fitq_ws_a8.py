@@ -124,6 +124,12 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 
+from .fitq_sm120_a8_m128 import (
+    CoopSM120M128A8Mixin,
+    _SM120_M128_A8_OVERRIDE,
+    compute_sm120_m128_fc1_layout,
+    compute_sm120_m128_fc2_layout,
+)
 from .kernel import (
     W4A16TopKSumCompileResult,
     _had_bfly_quad_fma,
@@ -1776,7 +1782,7 @@ def compile_fitq_topk_sum_a8(
 # ---------------------------------------------------------------------------
 
 
-class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
+class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
     WS_ABI_VERSION = 315
@@ -2098,7 +2104,87 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
 
         self._ws_set_phase(True)
         self.blocks_per_sm = 1
-        max_smem = max(self._layout_fc1["smem_bytes"], self._layout_fc2["smem_bytes"])
+
+        # Static average routes per expert from compile-time planned capacity & geometry
+        # (never live request dims): M=128 weight-decode sharing needs >=2 blocks/expert on
+        # average for K4/K6 FC1 (avg_routes >= 128 -> >=80% block pairing), >=1 block/expert
+        # for K4/K6 FC2 (avg_routes >= 64), and >=4 blocks/expert (avg_routes >= 256 -> ~90%
+        # pairing) to outperform SM120 SyAv M=64 WS FC1 and 3-CTA/SM cooperative FC2 on K2/K3.
+        avg_routes = (int(d.size_m) * int(d.top_k)) // max(1, int(d.num_experts))
+        m128_ovr = _SM120_M128_A8_OVERRIDE.get() or {}
+        m128_fc2_tile_n = int(m128_ovr.get("fc2_tile_n", 128))
+        m128_fc1_req = bool(
+            m128_ovr.get(
+                "m128_fc1",
+                long_sm120
+                and avg_routes >= (256 if self.ws_has_syav else 128)
+                and self.ws_prerotate_a8
+                and not self.ws_shared_rot
+                and not self.row_addresses
+                and inter % 256 == 0,
+            )
+        )
+        m128_fc2_req = bool(
+            m128_ovr.get(
+                "m128_fc2",
+                long_sm120
+                and avg_routes >= (256 if self.ws_has_syav else 64)
+                and not self.ws_fc2_in_kernel_finalize
+                and self.ws_fc2_n_slices == 1
+                and not self.ws_fc2_split
+                and not self.row_addresses
+                and hidden % m128_fc2_tile_n == 0,
+            )
+        )
+        self.ws_m128_fc1 = False
+        self._m128_fc1_layout = None
+        if (
+            cc == (12, 0)
+            and m128_fc1_req
+            and self.ws_prerotate_a8
+            and not self.ws_shared_rot
+            and not self.row_addresses
+            and block == 64
+            and inter % 256 == 0
+        ):
+            m128_fp16_gate = bool(m128_ovr.get("fp16_gate", self.ws_has_syav))
+            lay_m128_fc1 = compute_sm120_m128_fc1_layout(
+                block_m=block,
+                tile_n=256,
+                max_bits=self.ws_max_bits,
+                use_fp16_gate=m128_fp16_gate,
+                max_shared_mem=int(max_shared_mem),
+            )
+            if lay_m128_fc1 is not None:
+                self.ws_m128_fc1 = True
+                self._m128_fc1_layout = lay_m128_fc1
+
+        self.ws_m128_fc2 = False
+        self._m128_fc2_layout = None
+        if (
+            cc == (12, 0)
+            and m128_fc2_req
+            and not self.ws_fc2_in_kernel_finalize
+            and self.ws_fc2_n_slices == 1
+            and not self.ws_fc2_split
+            and not self.row_addresses
+            and block == 64
+            and hidden % m128_fc2_tile_n == 0
+        ):
+            lay_m128_fc2 = compute_sm120_m128_fc2_layout(
+                block_m=block,
+                tile_n=m128_fc2_tile_n,
+                max_bits=self.ws_max_bits,
+                max_shared_mem=int(max_shared_mem),
+            )
+            if lay_m128_fc2 is not None:
+                self.ws_m128_fc2 = True
+                self._m128_fc2_layout = lay_m128_fc2
+
+        max_smem = max(
+            self._m128_fc1_layout["smem_bytes"] if self.ws_m128_fc1 else self._layout_fc1["smem_bytes"],
+            self._m128_fc2_layout["smem_bytes"] if self.ws_m128_fc2 else self._layout_fc2["smem_bytes"],
+        )
         if max_smem > int(max_shared_mem):
             raise ValueError("FitqMixedTrellisWSA8Kernel SMEM exceeds device limit")
         self._ws_max_smem_bytes = max_smem
@@ -2132,7 +2218,30 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc2["bc_stages"],
         ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (
             ("row_addresses",) if self.row_addresses else ()
-        ) + (("gather_routes_v2",) if self.ws_gather_routes else ())
+        ) + (("gather_routes_v2",) if self.ws_gather_routes else ()) + (
+            (
+                (
+                    "ws_m128_fc1_v8",
+                    self._m128_fc1_layout["tile_n"],
+                    self._m128_fc1_layout["a_stages"],
+                    self._m128_fc1_layout["bc_stages"],
+                    self._m128_fc1_layout["use_fp16_gate"],
+                ),
+            )
+            if self.ws_m128_fc1
+            else ()
+        ) + (
+            (
+                (
+                    "coop_m128_fc2_v8",
+                    self._m128_fc2_layout["tile_n"],
+                    self._m128_fc2_layout["ctas_per_sm"],
+                    self._m128_fc2_layout["ep_rows"],
+                ),
+            )
+            if self.ws_m128_fc2
+            else ()
+        )
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2427,36 +2536,67 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             fc1_a_src = rotation_gate
 
         self._ws_set_phase(True)
-        self.ws_fc1_act_a8_kernel(
-            fc1_a_src,
-            fc1_meta_src,
-            t0_w13,
-            t1_w13,
-            t0_w13_global,
-            t1_w13_global,
-            activated,
-            intermediate_rotations,
-            topk_weights,
-            packed_route_indices,
-            block_expert_ids,
-            packed_route_count,
-            descriptor_map,
-            gate_suh,
-            up_suh,
-            tier0_num_experts,
-            tier1_num_experts,
-            tier0_gate_experts,
-            tier1_gate_experts,
-            tier0_up_experts,
-            tier1_up_experts,
-            active_m,
-            workspace,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.ws_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr(self.ws_m128_fc1):
+            fc1_lay = self._m128_fc1_layout
+            self.m128_fc1_act_a8_kernel(
+                fc1_a_src,
+                fc1_meta_src,
+                t0_w13,
+                t1_w13,
+                t0_w13_global,
+                t1_w13_global,
+                activated,
+                intermediate_rotations,
+                topk_weights,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                descriptor_map,
+                tier0_num_experts,
+                tier1_num_experts,
+                tier0_gate_experts,
+                tier1_gate_experts,
+                tier0_up_experts,
+                tier1_up_experts,
+                active_m,
+                workspace,
+            ).launch(
+                grid=(grid_x * Int32(fc1_lay["ctas_per_sm"]), 1, 1),
+                block=[fc1_lay["threads"], 1, 1],
+                min_blocks_per_mp=fc1_lay["ctas_per_sm"],
+                stream=stream,
+            )
+        else:
+            self.ws_fc1_act_a8_kernel(
+                fc1_a_src,
+                fc1_meta_src,
+                t0_w13,
+                t1_w13,
+                t0_w13_global,
+                t1_w13_global,
+                activated,
+                intermediate_rotations,
+                topk_weights,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                descriptor_map,
+                gate_suh,
+                up_suh,
+                tier0_num_experts,
+                tier1_num_experts,
+                tier0_gate_experts,
+                tier1_gate_experts,
+                tier0_up_experts,
+                tier1_up_experts,
+                active_m,
+                workspace,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.ws_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
 
         self._ws_set_phase(False)
         fc2_routes = packed_route_indices
@@ -2474,10 +2614,22 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         fc2_experts = (
             descriptor_map, tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
         )
-        self.ws_fc2_a8_kernel(
-            activated, *fc2_weights, output_out, down_svh, topk_weights,
-            fc2_routes, fc2_blocks, fc2_count, *fc2_experts, fc2_m, workspace, accum_shift,
-        ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
+        if cutlass.const_expr(self.ws_m128_fc2):
+            fc2_lay = self._m128_fc2_layout
+            self.m128_fc2_a8_kernel(
+                activated, *fc2_weights, down_svh, topk_weights,
+                fc2_routes, fc2_blocks, fc2_count, *fc2_experts, fc2_m, workspace, accum_shift,
+            ).launch(
+                grid=(grid_x * Int32(fc2_lay["ctas_per_sm"]), 1, 1),
+                block=[fc2_lay["threads"], 1, 1],
+                min_blocks_per_mp=fc2_lay["ctas_per_sm"],
+                stream=stream,
+            )
+        else:
+            self.ws_fc2_a8_kernel(
+                activated, *fc2_weights, output_out, down_svh, topk_weights,
+                fc2_routes, fc2_blocks, fc2_count, *fc2_experts, fc2_m, workspace, accum_shift,
+            ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
         if cutlass.const_expr(self.ws_fc2_split):
             tail_m = active_m - fc2_rows
             if tail_m > Int32(0):
