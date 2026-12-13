@@ -4324,6 +4324,7 @@ class PagedForwardKernel:
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
         int_value_layout=None,
+        implicit_row_tables: bool = False,
     ):
         """Build the selected-position ABI of the paged forward engine.
 
@@ -4350,6 +4351,7 @@ class PagedForwardKernel:
             inline_scale_offsets=inline_scale_offsets,
             int_layout=int_layout,
             int_value_layout=int_value_layout,
+            implicit_row_tables=implicit_row_tables,
         )
 
     def __init__(
