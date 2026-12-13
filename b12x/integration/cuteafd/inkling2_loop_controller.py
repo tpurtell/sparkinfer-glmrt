@@ -32,7 +32,8 @@ import torch
 from b12x._lib.intrinsics import div_rn_f32
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import (exit_thread, issue_live_rows, load_live_rows, load_value_held, resolve_live_rows,
+                         with_live_rows)
 
 
 class _LoopPairNorm:
@@ -318,15 +319,23 @@ class _ControllerDownSplitK:
     def fold(self, partial: cute.Pointer, out: cute.Pointer, rows: Int32,
              live_rows_ptr: cute.Pointer | None = None):
         i = Int64(cute.arch.block_idx()[0]) * self.threads + Int64(cute.arch.thread_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # One output element per thread; elements of padded rows fold nothing.
-            if i >= Int64(load_live_rows(rows, live_rows_ptr)) * self.n:
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         stride = Int64(rows) * self.n
         if i < stride:
-            acc = Float32(partial[i])
-            for part in cutlass.range_constexpr(1, self.splits):
-                acc = acc + Float32(partial[i + Int64(part) * stride])
+            if cutlass.const_expr(live_rows_ptr is None):
+                acc = Float32(partial[i])
+                for part in cutlass.range_constexpr(1, self.splits):
+                    acc = acc + Float32(partial[i + Int64(part) * stride])
+            else:
+                # One output element per thread. Its partials load with the header;
+                # elements of padded rows store nothing.
+                acc = load_value_held(partial, i)
+                for part in cutlass.range_constexpr(1, self.splits):
+                    acc = acc + load_value_held(partial, i + Int64(part) * stride)
+                if i >= Int64(resolve_live_rows(raw_live, rows)) * self.n:
+                    exit_thread()
             out[i] = BFloat16(acc)
 
 

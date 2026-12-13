@@ -14,7 +14,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ._common import Operand, Scalar, compile_program
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import exit_thread, issue_live_rows, load_row_held, resolve_live_rows, with_live_rows
 from .inkling2_convolution import _mul_rn
 
 
@@ -73,9 +73,14 @@ class _ConvolutionReplay:
                  replay: cute.Pointer, replay_row_stride_elements: Int64,
                  replay_sink: cutlass.Constexpr = True, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        begin, slot = Int64(0), Int64(0)
         if cutlass.const_expr(live_rows_ptr is not None):
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            # The row's sequence tables load with the header; their values are used (and
+            # history is addressed) only for a live row.
+            begin, slot = load_row_held(first, row), load_row_held(slots, row)
             # Padded rows neither read history nor sink a replay row.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
                 exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if row < Int64(rows) and col < Int64(self.width):
@@ -83,8 +88,9 @@ class _ConvolutionReplay:
                 # Capture the source bits before workspace reuse; absent in prefill.
                 cute.recast_ptr(replay, dtype=Uint32)[row * replay_row_stride_elements + col] = (
                     cute.recast_ptr(x, dtype=Uint32)[row * Int64(self.width) + col])
-            begin = Int64(first[row])
-            slot = Int64(slots[row])
+            if cutlass.const_expr(live_rows_ptr is None):
+                begin = Int64(first[row])
+                slot = Int64(slots[row])
             acc = Float32(0)
             for lag in cutlass.range_constexpr(self.taps):
                 value = Float32(0)
@@ -111,17 +117,28 @@ class _ConvolutionReplay:
         # Each sequence commits from its last row. A bucket's padded rows are not
         # part of any sequence, so the live count (not the bucket) ends the last one.
         extent = rows
+        begin, slot, following = Int64(0), Int64(0), Int64(-1)
         if cutlass.const_expr(live_rows_ptr is not None):
-            extent = load_live_rows(rows, live_rows_ptr)
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            # The row's sequence tables load with the header; their values are used (and
+            # history is addressed) only for a live row.
+            begin, slot = load_row_held(first, row), load_row_held(slots, row)
+            if row + Int64(1) < Int64(rows):
+                following = load_row_held(first, row + Int64(1))
+            extent = resolve_live_rows(raw_live, rows)
             if row >= Int64(extent):
                 exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if row < Int64(extent) and col < Int64(self.width):
             last = row + Int64(1) == Int64(extent)
             if row + Int64(1) < Int64(extent):
-                last = Int64(first[row + Int64(1)]) != Int64(first[row])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    last = Int64(first[row + Int64(1)]) != Int64(first[row])
+                else:
+                    last = following != begin
             if last:
-                begin, slot = Int64(first[row]), Int64(slots[row])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    begin, slot = Int64(first[row]), Int64(slots[row])
                 # Descending lags preserve old inputs when a chunk is shorter
                 # than the history: each shifted read precedes its overwrite.
                 for rev in cutlass.range_constexpr(self.taps - 1):

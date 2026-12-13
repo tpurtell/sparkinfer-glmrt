@@ -58,7 +58,8 @@ from b12x._lib.intrinsics import (
     fmin_f32,
 )
 from ._common import Operand, Scalar, compile_program
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import (exit_thread, issue_live_rows, load_live_rows, load_row_held, resolve_live_rows,
+                         with_live_rows)
 from ._glm_kernels import (
     _bf16,
     _block_sum,
@@ -143,10 +144,9 @@ class _MiniFastNorm:
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # One CTA per row: padded rows leave before any load or store.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tid = Int64(cute.arch.thread_idx()[0])
         base = row * Int64(self.width)
         storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.threads // 32))
@@ -161,6 +161,10 @@ class _MiniFastNorm:
             values[j] = value
             square = square + value * value
         total = _block_sum(square, sums, Int32(0), self.threads // 32)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # After the first reduction: the header load overlaps the row load. Padded rows store nothing.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         inv = _rsqrt(div_rn_f32(total, Float32(self.width)) + Float32(self.eps))
         for j in cutlass.range_constexpr(self.width // self.threads):
             col = tid + Int64(j * self.threads)
@@ -199,11 +203,11 @@ class _MiniResidualNorm:
     def kernel(self, arena: cute.Pointer, query: cute.Pointer, weight: cute.Pointer,
                out: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32,
                live_rows_ptr: cute.Pointer | None = None):
+        # One CTA per (row, query); the output keeps the bucket query pitch.
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # One CTA per (row, query); the output keeps the bucket query pitch.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         q = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         tid32 = Int32(cute.arch.thread_idx()[0])
@@ -235,6 +239,11 @@ class _MiniResidualNorm:
                     values[j] = value
                     square = square + value * value
                 total = _block_sum(square, sums, Int32(0), self.threads // 32)
+                if cutlass.const_expr(live_rows_ptr is not None and c == 0):
+                    # After the first reduction: the header load overlaps the first candidate's
+                    # load (``candidates >= 1``). Padded rows leave here and store nothing.
+                    if row >= Int64(resolve_live_rows(raw_live, rows)):
+                        exit_thread()
                 inv = _rsqrt(div_rn_f32(total, Float32(self.hidden)) + Float32(self.eps))
                 inverse[c] = inv
                 dot = Float32(0)
@@ -309,11 +318,11 @@ class _MiniLoopBlendNorm:
     def kernel(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
                weight: cute.Pointer, out: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
+        # One CTA per (row, slot); slot planes keep the bucket row pitch.
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # One CTA per (row, slot); slot planes keep the bucket row pitch.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         tid32 = Int32(cute.arch.thread_idx()[0])
@@ -342,6 +351,10 @@ class _MiniLoopBlendNorm:
             values[j] = blended
             blended_s[col] = blended
         cute.arch.sync_threads()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # After the barrier: the header load overlaps the row loads. Padded rows store nothing.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         # Exact 256-thread, 8-warp reduction order matching stock _LoopBlendNorm.
         if tid32 < Int32(256):
             sq = Float32(0)
@@ -396,9 +409,9 @@ class _MiniResidualPairNorm:
                rows: Int32, arena_rows: Int32, candidates: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tid = Int64(cute.arch.thread_idx()[0])
         stride = Int64(arena_rows) * Int64(self.hidden)
         base = row * Int64(self.hidden)
@@ -427,6 +440,11 @@ class _MiniResidualPairNorm:
                     values[j] = value
                     square = square + value * value
                 total = _block_sum(square, sums, Int32(0), self.threads // 32)
+                if cutlass.const_expr(live_rows_ptr is not None and c == 0):
+                    # After the first reduction: the header load overlaps the first candidate's
+                    # load (``candidates >= 1``). Padded rows leave here and store nothing.
+                    if row >= Int64(resolve_live_rows(raw_live, rows)):
+                        exit_thread()
                 inv = _rsqrt(div_rn_f32(total, Float32(self.hidden)) + Float32(self.eps))
                 inverse[c] = inv
                 dot = Float32(0)
@@ -507,11 +525,11 @@ class _MiniAttnCrossPairNorm:
                dest_out: cute.Pointer, msg_out: cute.Pointer, paired_out: cute.Pointer,
                rows: Int32, arena_rows: Int32, candidates: Int32,
                live_rows_ptr: cute.Pointer | None = None):
+        # One CTA per (row, slot): slot planes keep the bucket row pitch.
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # One CTA per (row, slot): slot planes keep the bucket row pitch.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         stride = Int64(arena_rows) * Int64(self.hidden)
@@ -539,6 +557,11 @@ class _MiniAttnCrossPairNorm:
                 values[j] = val
                 sq = sq + val * val
             tot = _block_sum(sq, sums, Int32(0), self.threads // 32)
+            if cutlass.const_expr(live_rows_ptr is not None and c == 0):
+                # After the first reduction: the header load overlaps the first candidate's
+                # load. Padded rows leave here and store nothing.
+                if row >= Int64(resolve_live_rows(raw_live, rows)):
+                    exit_thread()
             inv = _rsqrt(div_rn_f32(tot, Float32(self.hidden)) + Float32(self.eps))
             inv2[c] = inv
             dot = Float32(0)
@@ -1040,11 +1063,18 @@ class _MiniPostAttnConv:
         seg_start = Int32(cute.arch.block_idx()[1])
         # Padded rows neither start nor continue a sequence: the last live row commits.
         extent = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            extent = load_live_rows(rows, live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            start = Int32(first[Int64(seg_start)])
+        else:
+            # The row's sequence tables load with the header; their values are used (and
+            # history is addressed) only for a live row.
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            start = Int32(load_row_held(first, Int64(seg_start)))
+            live_slot = load_row_held(slots, Int64(seg_start))
+            extent = resolve_live_rows(raw_live, rows)
             if seg_start >= extent:
                 exit_thread()
-        if Int32(first[Int64(seg_start)]) == seg_start:
+        if start == seg_start:
             col = Int64(cute.arch.block_idx()[0]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
             w0 = Float32(weight[col * Int64(TAPS) + Int64(3)])
             w1 = Float32(weight[col * Int64(TAPS) + Int64(2)])
@@ -1053,7 +1083,10 @@ class _MiniPostAttnConv:
             arena_stride = Int64(arena_rows) * Int64(HIDDEN)
             mlp_slot_off = Int64(mlp_cand_idx) * arena_stride
             attn_slot_off = Int64(mlp_cand_idx - Int32(1)) * arena_stride
-            cslot = Int64(slots[Int64(seg_start)])
+            if cutlass.const_expr(live_rows_ptr is None):
+                cslot = Int64(slots[Int64(seg_start)])
+            else:
+                cslot = live_slot
             hbase = cslot * history_slot_stride + col
             h0 = Float32(history[hbase])
             h1 = Float32(history[hbase + history_lag_stride])
@@ -1154,11 +1187,18 @@ class _MiniPostMlpConvResidual:
         seg_start = Int32(cute.arch.block_idx()[1])
         # Padded rows neither start nor continue a sequence: the last live row commits.
         extent = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            extent = load_live_rows(rows, live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            start = Int32(first[Int64(seg_start)])
+        else:
+            # The row's sequence tables load with the header; their values are used (and
+            # history is addressed) only for a live row.
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            start = Int32(load_row_held(first, Int64(seg_start)))
+            live_slot = load_row_held(slots, Int64(seg_start))
+            extent = resolve_live_rows(raw_live, rows)
             if seg_start >= extent:
                 exit_thread()
-        if Int32(first[Int64(seg_start)]) == seg_start:
+        if start == seg_start:
             col = Int64(cute.arch.block_idx()[0]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
             w0 = Float32(weight[col * Int64(TAPS) + Int64(3)])
             w1 = Float32(weight[col * Int64(TAPS) + Int64(2)])
@@ -1166,7 +1206,10 @@ class _MiniPostMlpConvResidual:
             w3 = Float32(weight[col * Int64(TAPS)])
             arena_stride = Int64(arena_rows) * Int64(HIDDEN)
             mlp_slot_off = Int64(mlp_cand_idx) * arena_stride
-            cslot = Int64(slots[Int64(seg_start)])
+            if cutlass.const_expr(live_rows_ptr is None):
+                cslot = Int64(slots[Int64(seg_start)])
+            else:
+                cslot = live_slot
             hbase = cslot * history_slot_stride + col
             h0 = Float32(history[hbase])
             h1 = Float32(history[hbase + history_lag_stride])

@@ -42,8 +42,8 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, dsl_user_op
 
-__all__ = ["exit_thread", "issue_live_rows", "ld_global_i32_held", "ld_global_i64_held", "ld_global_u32_coherent",
-           "ld_global_u32_issued", "load_live_rows", "resolve_live_rows"]
+__all__ = ["exit_thread", "issue_live_rows", "ld_global_i32_held", "ld_global_i64_held", "ld_global_u16_held",
+           "ld_global_u32_coherent", "ld_global_u32_issued", "load_live_rows", "resolve_live_rows"]
 
 
 @dsl_user_op
@@ -156,6 +156,24 @@ def ld_global_i64_held(addr: Int64, *, loc=None, ip=None) -> Int64:
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.volatile.global.s64 $0, [$1];",
             "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_u16_held(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Zero-extended 16-bit ``ld_global_i32_held``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.volatile.global.u16 $0, [$1];",
+            "=r,l",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,

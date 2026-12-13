@@ -38,7 +38,8 @@ from b12x.attention._shared.kv_int_quant import (
 )
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt, _fp8_scale, _warp_max
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import (exit_thread, issue_live_rows, load_live_rows, load_row_held, resolve_live_rows,
+                         with_live_rows)
 from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
 from .inkling2_attention import (
     compile_inkling2_bms_seal_aot,
@@ -71,9 +72,9 @@ class _Norm:
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tid = Int64(cute.arch.thread_idx()[0])
         base = (Int64(row)*Int64(self.heads)+Int64(head))*Int64(self.width)
         storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.threads//32))
@@ -84,13 +85,25 @@ class _Norm:
             value = Float32(x[base+tid+Int64(j*self.threads)])
             values[j] = value
             square = square+value*value
+        if cutlass.const_expr(live_rows_ptr is not None and self.weighted):
+            scales = cute.make_rmem_tensor((self.width//self.threads,), Float32)
+            for j in cutlass.range_constexpr(self.width//self.threads):
+                scales[j] = Float32(weight[Int64(head)*Int64(self.width)+tid+Int64(j*self.threads)])
         total = _block_sum(square, sums, Int32(0), self.threads//32)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the reduction's barrier, which holds the row and weight loads
+            # ahead of it: the header load overlaps them. Padded rows store nothing.
+            if Int64(row) >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         inv = _rsqrt(div_rn_f32(total, Float32(self.width))+Float32(self.eps))
         for j in cutlass.range_constexpr(self.width//self.threads):
             col = tid+Int64(j*self.threads)
             result = values[j]*inv
             if cutlass.const_expr(self.weighted):
-                result = result*Float32(weight[Int64(head)*Int64(self.width)+col])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    result = result*Float32(weight[Int64(head)*Int64(self.width)+col])
+                else:
+                    result = result*scales[j]
             out[base+col] = result
 
 
@@ -132,11 +145,14 @@ class _Pack:
     def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+        if cutlass.const_expr(live_rows_ptr is None):
+            slot = Int64(slots[row])
+        else:
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            slot = load_row_held(slots, row)  # loads with the header, ahead of the exit
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
                 exit_thread()
         col = Int64(cute.arch.block_idx()[1])*Int64(self.threads)+Int64(cute.arch.thread_idx()[0])
-        slot = Int64(slots[row])
         if slot >= Int64(0) and col < Int64(self.width):
             cache[slot*Int64(2*self.width)+col] = Float32(k[row*Int64(self.width)+col])
             cache[slot*Int64(2*self.width)+Int64(self.width)+col] = Float32(v[row*Int64(self.width)+col])
@@ -175,11 +191,14 @@ class _PackInt:
     def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
+        if cutlass.const_expr(live_rows_ptr is None):
+            slot = Int64(slots[Int64(row)])
+        else:
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            slot = load_row_held(slots, Int64(row))  # loads with the header, ahead of the exit
+            if Int64(row) >= Int64(resolve_live_rows(raw_live, rows)):
                 exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
-        slot = Int64(slots[Int64(row)])
         if slot >= Int64(0):
             record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
             base = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.dim)
@@ -474,9 +493,9 @@ class _PackFp8:
     def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, plane = cute.arch.block_idx()
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         lane = Int64(cute.arch.thread_idx()[0])
         source = k
         if plane == Int32(1):
@@ -490,7 +509,13 @@ class _PackFp8:
         inverse = div_rn_f32(Float32(1.0), scale)
         packed = cvt_f32x4_to_e4m3x4(values[0]*inverse, values[1]*inverse,
                                     values[2]*inverse, values[3]*inverse)
-        slot = Int64(slots[Int64(row)])
+        if cutlass.const_expr(live_rows_ptr is None):
+            slot = Int64(slots[Int64(row)])
+        else:
+            # After the scale's shuffles, so the header load overlaps the value loads.
+            slot = load_row_held(slots, Int64(row))
+            if Int64(row) >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         if slot >= Int64(0):
             base = Int64(cache.toint())+slot*Int64(self.record_bytes)
             destination = cute.make_ptr(Uint32, base+(Int64(plane)*Int64(self.heads)+Int64(head))*Int64(128)
