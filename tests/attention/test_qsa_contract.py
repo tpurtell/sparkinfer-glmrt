@@ -2190,6 +2190,7 @@ def test_qsa_compressed_page_addressing_crosses_signed_int32_product() -> None:
             pytest.skip("CUDA allocator could not reserve the high-page QSA pool")
         binding.main_block_table[0, 0] = 0
         binding.compressed_block_table[0, 0] = high_page
+        binding.compressed_k_cache[high_page].fill_(float("nan"))
         binding.main_k_cache.zero_()
         binding.main_v_cache.zero_()
         binding.raw_k_ring[0, :3].normal_()
@@ -3437,6 +3438,11 @@ def test_qsa_run_reuses_draft_anchors_without_mutating_selector_state(
             main_k_cache=binding.main_k_cache,
             main_v_cache=binding.main_v_cache,
             main_block_table=binding.main_block_table,
+            compressed_k_cache=binding.compressed_k_cache,
+            raw_k_ring=binding.raw_k_ring,
+            raw_logical_positions=binding.raw_logical_positions,
+            raw_rope_positions=binding.raw_rope_positions,
+            raw_interval_start_positions=binding.raw_interval_start_positions,
             draft_selection=state,
         )
     source_rows = torch.tensor([3, 7, 11, 15], dtype=request_dtype, device=device)
