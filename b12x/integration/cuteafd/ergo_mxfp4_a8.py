@@ -61,7 +61,9 @@ from .ergo_mxfp4 import (
     CHUNK_ROWS,
     EXPERTS,
     HIDDEN,
+    MAX_ROWS,
     PARTIAL_FORMATS,
+    SEGMENT_MAX_ROWS,
     TILE_ROWS,
     TOPK,
     ErgoMxfp4Partials,
@@ -71,6 +73,7 @@ from .ergo_mxfp4 import (
     _ErgoMxfp4PartialsLive,
     _ErgoPrep,
     _ErgoPrepLive,
+    _ld_global_nc_i64,
     _size,
     _tiles,
     _TiledMxfp4Projection,
@@ -126,7 +129,8 @@ class _TiledMxfp4A8Projection(_TiledMxfp4Projection):
             from .ergo_mxfp4 import _compute_epi_bytes
             epi_bytes = _compute_epi_bytes(False, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
         self.ring_bytes = max(self.stages * self.stage_bytes, epi_bytes)
-        smem = self.ring_bytes + self.sfb_slab_bytes + (0 if self.up else 4 * self.tile_m)
+        pair_bytes = 0 if self.up else (8 if self.row_addresses else 4) * self.tile_m
+        smem = self.ring_bytes + self.sfb_slab_bytes + pair_bytes
         if smem > 99 * 1024:
             raise ValueError(f"A8 projection shared memory {smem} exceeds 99 KiB")
 
@@ -351,7 +355,7 @@ class _TiledMxfp4A8Projection(_TiledMxfp4Projection):
                 as_src = Int64(act_sf.toint()) + at * Int64(self.k_groups)
             if const_expr(not self.up):
                 if tidx < live and tidx < Int32(self.tile_m):
-                    st_shared_i32(pair_smem + tidx * Int32(4), Int32(pair_indices[first + Int64(tidx)]))
+                    self._store_pair_target(pair_smem, tidx, Int32(pair_indices[first + Int64(tidx)]), out)
 
             w_row0 = Int64(expert) * Int64(self.n) + Int64(n0)
             w_base = Int64(weight.toint()) + w_row0 * Int64(self.k // 2)
@@ -414,7 +418,7 @@ class _TiledMxfp4A8Projection(_TiledMxfp4Projection):
 class ExpertProjectionA8:
     """A8 regimes over the A4 prep buckets (1..16, 17..96, 97..128, 129..192 rows)."""
 
-    def __init__(self, k, n, up, writer):
+    def __init__(self, k, n, up, writer, *, row_addresses: bool = False):
         self.k, self.n, self.up, self.writer = k, n, up, writer
         self.wide_min_pairs = 96
         if up:
@@ -432,7 +436,7 @@ class ExpertProjectionA8:
                 tile_m=192, tile_n=64, k_block=128, stages=2, bucket_lo=2, bucket_hi=4,
                 warp_m_cnt=6, warp_n_cnt=2, **common)
         else:
-            common = dict(k=k, n=n, up=False, writer=writer, evict_out=True)
+            common = dict(k=k, n=n, up=False, writer=writer, evict_out=True, row_addresses=row_addresses)
             self.sparse = _TiledMxfp4A8Projection(
                 tile_m=16, tile_n=128, k_block=256, stages=3, bucket_lo=0, bucket_hi=1,
                 warp_m_cnt=1, warp_n_cnt=4, use_l2_evict=False, **common)
@@ -454,13 +458,14 @@ class ExpertProjectionA8:
 
 
 class ErgoMxfp4A8Partials(ErgoMxfp4Partials):
-    def __init__(self, width, input_format, format, max_rows):
+    def __init__(self, width, input_format, format, max_rows, *, row_addresses: bool = False):
         self.width, self.input_format = width, input_format
         self.max_rows = max_rows
+        self.row_addresses = bool(row_addresses)
         self.writer = PartialWriter(HIDDEN, format)
         self.prep = _ErgoPrep(max_tiles=_tiles(max_rows * TOPK))
         self.up = ExpertProjectionA8(HIDDEN, width, True, self.writer)
-        self.down = ExpertProjectionA8(width, HIDDEN, False, self.writer)
+        self.down = ExpertProjectionA8(width, HIDDEN, False, self.writer, row_addresses=self.row_addresses)
 
     @cute.jit
     def _input_a8(self, x: cute.Pointer, row: Int64, rows: Int32, col: Int64, packed: cute.Pointer,
@@ -472,7 +477,10 @@ class ErgoMxfp4A8Partials(ErgoMxfp4Partials):
             word = Uint32(0)
             code = Uint32(127)
             if row >= Int64(0) and row < Int64(rows):
-                at = Int64(x.toint()) + row * Int64(HIDDEN + HIDDEN // 32)
+                if const_expr(self.row_addresses):
+                    at = _ld_global_nc_i64(Int64(x.toint()) + row * Int64(8))
+                else:
+                    at = Int64(x.toint()) + row * Int64(HIDDEN + HIDDEN // 32)
                 word = ld_global_nc_u32(at + col)
                 code = Uint32(ld_global_nc_u8(at + Int64(HIDDEN) + col // Int64(32)))
             st_global_u32(dst, word)
@@ -482,7 +490,11 @@ class ErgoMxfp4A8Partials(ErgoMxfp4Partials):
             values = cute.make_rmem_tensor((4,), Float32)
             values.fill(0)
             if row >= Int64(0) and row < Int64(rows):
-                w0, w1 = ld_global_nc_v2_u32(Int64(x.toint()) + (row * Int64(HIDDEN) + col) * Int64(2))
+                if const_expr(self.row_addresses):
+                    at = _ld_global_nc_i64(Int64(x.toint()) + row * Int64(8))
+                    w0, w1 = ld_global_nc_v2_u32(at + col * Int64(2))
+                else:
+                    w0, w1 = ld_global_nc_v2_u32(Int64(x.toint()) + (row * Int64(HIDDEN) + col) * Int64(2))
                 values[0] = _bf16_lo(w0)
                 values[1] = _bf16_hi(w0)
                 values[2] = _bf16_lo(w1)
@@ -583,35 +595,58 @@ class _ErgoMxfp4A8PartialsLive(ErgoMxfp4A8Partials, _ErgoMxfp4PartialsLive):
 
 
 def compile_ergo_mxfp4_a8_partials_aot(*, slice_width, input_format, format, max_rows=4096,
-                                       live_rows: bool = False):
+                                       live_rows: bool = False, row_addresses: bool = False):
+    """Compile the A8 Ergo MXFP4 routed-expert partials program.
+
+    When row_addresses is True (max_rows up to 8192):
+    - `x` is an 8-byte-aligned int64[rows] device table of per-row input pointers, aligned to
+      8 B for bf16 (v2_u32 loads) or 4 B for fp8 (u32 loads).
+    - `out` is an 8-byte-aligned int64[region_rows] device table of 16-byte-aligned output
+      region-row pointers (each covering TOPK * row_bytes). Every entry in [0, region_rows)
+      must be valid even for row_map holes, because compact_ids zeroes all TOPK routes there.
+    """
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
+    if not isinstance(row_addresses, bool):
+        raise ValueError("row_addresses must be a bool")
+    if live_rows and row_addresses:
+        raise ValueError("Ergo A8 partials do not combine live_rows with row_addresses")
     if not 64 <= slice_width <= 4096 or slice_width % 32:
         raise ValueError("Ergo A8 intermediate slice must be whole K32 blocks in 64..4096")
-    if not 1 <= max_rows <= 4096 or input_format not in ("bf16", "fp8"):
-        raise ValueError("Ergo A8 partials require capacity 1..4096 and BF16 or FP8 K32 input")
+    row_cap = SEGMENT_MAX_ROWS if row_addresses else MAX_ROWS
+    if not 1 <= max_rows <= row_cap or input_format not in ("bf16", "fp8"):
+        raise ValueError(f"Ergo A8 partials require capacity 1..{row_cap} and BF16 or FP8 K32 input")
     if format not in PARTIAL_FORMATS:
         # The A4 tiled epilogue it reuses stores each tile as it finishes, before the row maximum is known.
         raise ValueError(f"Ergo A8 partials write bf16, nvfp4, fp8 or i8 records, not {format}")
     width = slice_width
-    launch = (_ErgoMxfp4A8PartialsLive if live_rows else ErgoMxfp4A8Partials)(width, input_format, format, max_rows)
+    launch = (_ErgoMxfp4A8PartialsLive(width, input_format, format, max_rows) if live_rows
+              else ErgoMxfp4A8Partials(width, input_format, format, max_rows, row_addresses=row_addresses))
     record = HIDDEN if format == "bf16" else launch.writer.stride
-    return compile_program(launch, name=f"ergo_mxfp4_a8_{input_format}_w{width}_partials_{format}",
-        operands=with_live_rows((Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
-                          "[rows,8192]" if input_format == "bf16" else "[rows,8448]"),
+    x_operand = (Operand("x", torch.int64, "[rows]", align=8) if row_addresses
+                 else Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
+                              "[rows,8192]" if input_format == "bf16" else "[rows,8448]"))
+    out_operand = (Operand("out", torch.int64, "[region_rows]", "out", align=8) if row_addresses
+                   else Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
+                                f"[region_rows,8,{record}]", "out"))
+    return compile_program(launch,
+        name=f"ergo_mxfp4_a8_{input_format}_w{width}_partials_{format}" + ("_segments" if row_addresses else ""),
+        operands=with_live_rows((x_operand,
                   Operand("ids", torch.int32, "[rows,8]", align=4),
                   Operand("up", torch.uint8, f"[256,{width},4096]"),
                   Operand("up_scale", torch.uint8, f"[256,{width},256]"),
                   Operand("down", torch.uint8, f"[256,8192,{width//2}]"),
                   Operand("down_scale", torch.uint8, f"[256,8192,{width//32}]", align=1),
                   Operand("row_map", torch.uint32, "[region_rows]", align=4),
-                  Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
-                          f"[region_rows,8,{record}]", "out"),
+                  out_operand,
                   Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows),
         scalars=(Scalar("region_rows"), Scalar("rows")),
-        key=("a8", width, input_format, format, max_rows) + (("live_rows",) if live_rows else ()),
+        key=("a8", width, input_format, format, max_rows)
+            + (("live_rows",) if live_rows else ())
+            + (("row_addresses",) if row_addresses else ()),
         geometry=dict(hidden=HIDDEN, intermediate=4096, slice=width, experts=EXPERTS, top_k=TOPK,
                       max_rows=max_rows, weights="mxfp4", activations="a8", activation="relu2",
                       input_format=input_format, partial_format=format, row_bytes=launch.writer.stride,
-                      **({"live_rows": True} if live_rows else {})),
+                      **({"live_rows": True} if live_rows else {}),
+                      **({"row_addresses": True} if row_addresses else {})),
         scratch={"scratch": lambda rows: ergo_mxfp4_a8_scratch_bytes(rows, width)})
