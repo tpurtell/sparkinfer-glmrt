@@ -796,3 +796,241 @@ def test_bf16_k4_live_payload_above_2gib(codebook):
         tail.launch(table, payload[-unit_bytes:], scales, partial[:8 * 128], ref, scalars=(1, 0, 1))
         assert torch.isfinite(ref).all() and torch.count_nonzero(ref)
         assert torch.equal(out[-128:].view(torch.int32), ref.view(torch.int32))
+
+
+# Mirrors CuteAFD's `dense_trellis::TRELLIS_PARTIAL_ROWS` / `splits_every_row` contract:
+# - MCG/MUL1 (and non-FITQ) allocate at most 129 partial rows (`min(rows, 129) * splits * N * 4`).
+# - FITQ (`fitq_t4` K4, `fitq_t6` K6, `fitq_plain8` K8) allocates all `rows` only when `splits > 1`.
+_CUTEAFD_TRELLIS_PARTIAL_ROWS = 129
+_CUTEAFD_FITQ_BITS = {"fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
+
+
+def _cuteafd_splits_every_row(codebook: str, bits: int, k: int) -> bool:
+    return _CUTEAFD_FITQ_BITS.get(codebook) == bits and ((k + 1023) // 1024) > 1
+
+
+def _cuteafd_partial_rows(codebook: str, bits: int, k: int, rows: int) -> int:
+    if _cuteafd_splits_every_row(codebook, bits, k):
+        return rows
+    return min(rows, _CUTEAFD_TRELLIS_PARTIAL_ROWS)
+
+
+def _decode_col_unit(
+    raw: torch.Tensor, codebook: str, bits: int, k: int, n: int, side: int, nb: int,
+) -> torch.Tensor:
+    from tests._reference import fitq_trellis as ft
+
+    tiles_raw = raw[: k * n * bits // 8]
+    if side == 1:
+        unit = tiles_raw.reshape(n // 128, -1)[nb]
+    else:
+        unit = tiles_raw.reshape(k // 128, n // 128, -1)[:, nb].contiguous()
+    data = unit.cpu().numpy().tobytes()
+    if codebook.startswith("fitq"):
+        tiles = ft.tile_matrix(ft.engine_fragments(data, codebook))
+        row_scales = raw[k * n * bits // 8 :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
+        return (ft.unit_matrix(tiles, "gate", k).double() * ft.engine_scale(row_scales, codebook).double()).to(raw.device)
+    return torch.from_numpy(reference(codebook).decode_unit(data, bits, "gate", k)).to(
+        device=raw.device, dtype=torch.float64,
+    )
+
+
+def test_partial_rows_contract_cpu():
+    """CPU AST contract: MCG/MUL1 prefill never uses split-K partials at rows >= 130; FITQ guards by splits > 1."""
+    import ast
+    from pathlib import Path
+
+    from b12x.gemm.trellis_linear._native import _PREFILL_MIN_ROWS
+
+    assert _PREFILL_MIN_ROWS == _CUTEAFD_TRELLIS_PARTIAL_ROWS + 1
+    pkg_dir = Path(__file__).resolve().parents[2] / "b12x" / "gemm" / "trellis_linear"
+    assert not (pkg_dir / "_sm120_prefill.py").exists()
+
+    def _find_method(path: Path, cls_name: str, fn_name: str) -> ast.FunctionDef:
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == fn_name:
+                        return item
+        raise AssertionError(f"missing {cls_name}.{fn_name} in {path}")
+
+    generic_call = _find_method(pkg_dir / "_native.py", "NativeTrellisLinear", "_generic_call")
+    prefill_if = None
+    for node in ast.walk(generic_call):
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "rows < Int32(_PREFILL_MIN_ROWS)":
+            prefill_if = node
+            break
+    assert prefill_if is not None, "expected rows < Int32(_PREFILL_MIN_ROWS) split in _generic_call"
+
+    # In the rows >= 130 else-branch of MCG/MUL1 prefill, mode=4 / tail_mode=4 and `partial` are forbidden.
+    for stmt in prefill_if.orelse:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                val = ast.unparse(node.value)
+                targets = [ast.unparse(t) for t in node.targets]
+                assert not (val == "Int32(4)" and any(t in ("mode", "tail_mode") for t in targets)), (
+                    f"MCG/MUL1 rows >= 130 must not select split-K: {ast.unparse(node)}"
+                )
+            if isinstance(node, ast.Name):
+                assert node.id != "partial", f"MCG/MUL1 rows >= 130 must not touch partial: {ast.unparse(stmt)}"
+
+    # Nowhere in NativeTrellisLinear._generic_call may tail_mode == 4 or sm120_tail_sk exist.
+    for node in ast.walk(generic_call):
+        if isinstance(node, ast.Assign) and ast.unparse(node.value) == "Int32(4)":
+            assert all(ast.unparse(t) != "tail_mode" for t in node.targets), ast.unparse(node)
+        if isinstance(node, ast.Attribute):
+            assert node.attr != "sm120_tail_sk"
+
+    # In FitqTrellisLinear._fitq_wide_prefill, every split-K launch (at any row count) and every
+    # rows >= 130 split-K route assignment must sit under a `self.splits > 1` / `>= 4` guard,
+    # matching CuteAFD's `splits_every_row = fitq_codebook(cb, bits) && ceil(K/1024) > 1`.
+    fitq_wide = _find_method(pkg_dir / "_fitq_linear.py", "FitqTrellisLinear", "_fitq_wide_prefill")
+
+    def _check_fitq_guards(stmts, splits_guarded: bool, below_prefill_min: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                test_src = ast.unparse(stmt.test)
+                branch_splits = splits_guarded or (
+                    "self.splits > 1" in test_src or "self.splits >= 4" in test_src
+                )
+                is_below = test_src == "rows < Int32(_PREFILL_MIN_ROWS)"
+                _check_fitq_guards(stmt.body, branch_splits, below_prefill_min or is_below)
+                _check_fitq_guards(stmt.orelse, splits_guarded, below_prefill_min)
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Assign):
+                    val = ast.unparse(node.value)
+                    targets = [ast.unparse(t) for t in node.targets]
+                    if val == "Int32(1)" and "use_splitk" in targets:
+                        assert splits_guarded, f"FITQ use_splitk missing self.splits guard: {ast.unparse(node)}"
+                    if val == "Int32(4)" and any(t in ("mode", "tail_mode") for t in targets):
+                        assert splits_guarded or below_prefill_min, (
+                            f"FITQ rows >= 130 split-K route missing self.splits guard: {ast.unparse(node)}"
+                        )
+                if isinstance(node, ast.Call):
+                    fn_src = ast.unparse(node.func)
+                    if any(
+                        tok in fn_src
+                        for tok in ("prefill_64_splitk", "reduce_64_splitk_tail", "launch_reduce")
+                    ):
+                        assert splits_guarded, f"FITQ split-K launch missing self.splits guard: {ast.unparse(node)}"
+
+    _check_fitq_guards(fitq_wide.body, False, False)
+
+    # Guard against dead tail_from_128 path returning to _sm120_a8.py.
+    a8_src = (pkg_dir / "_sm120_a8.py").read_text()
+    assert "tail_from_128" not in a8_src and "_tail_64x128_coord" not in a8_src
+
+
+CUTEAFD_PARTIAL_GUARD_CASES = (
+    # Review #2665 table shapes (MCG / MUL1: 129-row partial cap at all rows >= 130)
+    ("glm53_tp2_down_k6_mcg", 8192, 6144, 2, 6, "mcg"),
+    ("glm53_tp2_gu_k6_mcg", 6144, 6144, 1, 6, "mcg"),
+    ("glm53_tp1_down_k6_mcg", 16384, 6144, 1, 6, "mcg"),
+    ("glmf_tp1_k8_mul1_12k", 4096, 12288, 1, 8, "mul1"),
+    ("glmf_tp1_k8_mul1_1536", 4096, 1536, 1, 8, "mul1"),
+    ("kimi_tp2_k6_mcg", 7168, 6144, 1, 6, "mcg"),
+    ("ernie_k6_mul1", 4096, 14336, 1, 6, "mul1"),
+    # Qwen4 MCG / MUL1 K4 shapes (narrow N <= 1536 and splits >= 4)
+    ("qwen4_o_k4_mcg", 4096, 2048, 1, 4, "mcg"),
+    ("qwen4_sgu_k4_mul1", 2048, 1024, 1, 4, "mul1"),
+    # FITQ shapes: splits > 1 allocates full-row partial (native split-K mode=4 & tail_mode=4);
+    # splits == 1 allocates at most 129 partial rows and must never touch partial at rows >= 130.
+    ("qwen4_o_fitq_t4", 4096, 2048, 1, 4, "fitq_t4"),
+    ("wide6k_fitq_t6", 6144, 6144, 1, 6, "fitq_t6"),
+    ("qwen4_sgu_fitq_plain8", 2048, 1024, 1, 8, "fitq_plain8"),
+    ("fitq_single_split_plain8", 1024, 1536, 1, 8, "fitq_plain8"),
+)
+
+
+@pytest.mark.parametrize(
+    "label,k,n,side,bits,codebook",
+    CUTEAFD_PARTIAL_GUARD_CASES,
+    ids=[c[0] for c in CUTEAFD_PARTIAL_GUARD_CASES],
+)
+def test_cuteafd_partial_bytes_guard_band(label, k, n, side, bits, codebook):
+    """Exact CuteAFD partial_bytes + 0xCD guard band at 129/130/256/512/4096 rows (memcheck-clean)."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
+
+    device = require_b12x()
+    max_rows = 4096
+    splits = (k + 1023) // 1024
+    splits_every_row = _cuteafd_splits_every_row(codebook, bits, k)
+    fitq = codebook.startswith("fitq")
+
+    prog = compile_trellis_linear_aot(
+        input_features=k,
+        output_features=n,
+        sharded_side=side,
+        bits=bits,
+        codebook=codebook,
+        rotation_count=1,
+        max_rows=max_rows,
+        input_dtype="bf16",
+    )
+
+    gen = torch.Generator(device=device).manual_seed(2665 + k * 13 + n * 7 + bits * 3)
+    x = torch.randn((max_rows, k), device=device, dtype=torch.bfloat16, generator=gen) * 0.1
+    inputs = torch.tensor([x.data_ptr()], device=device, dtype=torch.int64)
+    payload_bytes = k * n * bits // 8 + (2 * n if fitq else 0)
+    payload = torch.randint(0, 256, (payload_bytes,), device=device, dtype=torch.uint8, generator=gen)
+    if fitq:
+        payload[-2 * n :].view(torch.float16).uniform_(0.2, 1.0, generator=gen)
+    scales = torch.rand((k // 128,), device=device, dtype=torch.float16, generator=gen) + 0.25
+
+    scale_k = scales.double().repeat_interleave(128)[:, None]
+    wt_first = _decode_col_unit(payload, codebook, bits, k, n, side, 0) * scale_k
+    wt_last = _decode_col_unit(payload, codebook, bits, k, n, side, n // 128 - 1) * scale_k
+
+    # Always exercise the 188-SM RTX PRO 6000 routing schedule (including tail_mode & split-K).
+    cta_limit = 188 * 4
+    guard_bytes = 4 * 1024 * 1024
+    poison_byte = 0xCD
+    out = torch.empty((max_rows, n), device=device, dtype=torch.float32)
+    out_exact = torch.empty((max_rows, n), device=device, dtype=torch.float32)
+
+    for rows in (129, 130, 256, 512, 4096):
+        partial_rows = _cuteafd_partial_rows(codebook, bits, k, rows)
+        partial_bytes = partial_rows * splits * n * 4
+
+        # 1. Guarded partial: exact CuteAFD partial_bytes followed by a 4 MiB 0xCD guard band.
+        guarded = torch.full((partial_bytes + guard_bytes,), poison_byte, device=device, dtype=torch.uint8)
+        partial_view = guarded[:partial_bytes].view(torch.float32)
+        out.fill_(float("nan"))
+        prog.launch(inputs, payload, scales, partial_view, out.flatten(), scalars=(rows, 0, cta_limit))
+        torch.cuda.synchronize()
+
+        guard_tail = guarded[partial_bytes:]
+        corrupted = int((guard_tail != poison_byte).sum().item())
+        assert corrupted == 0, f"{label} rows={rows}: overwrote {corrupted} guard-band bytes past {partial_bytes}"
+        if not splits_every_row and rows >= 130:
+            touched = int((guarded != poison_byte).sum().item())
+            assert touched == 0, f"{label} rows={rows}: touched {touched} partial bytes at rows >= 130"
+        del guarded, partial_view
+
+        # Verify numerical oracle on both leading and trailing 128-column units across all rows.
+        got = out[:rows]
+        assert torch.isfinite(got).all() and torch.count_nonzero(got) > 0, (label, rows)
+        if rows < max_rows:
+            assert torch.isnan(out[rows:]).all(), (label, rows)
+        for col_slice, wt in ((slice(0, 128), wt_first), (slice(n - 128, n), wt_last)):
+            ref = x[:rows].double() @ wt
+            err = float(torch.linalg.vector_norm(got[:, col_slice].double() - ref).item())
+            if fitq:
+                bound = max(1e-7, float(torch.linalg.vector_norm(ref).item()) * 1e-5)
+            else:
+                bf16_ref = (x[:rows].bfloat16() @ wt.bfloat16()).double()
+                bound = max(1e-6, float(torch.linalg.vector_norm(bf16_ref - ref).item()) * 1.01)
+            assert err <= bound, f"{label} rows={rows} oracle fail: err={err:.6e} > bound={bound:.6e}"
+
+        # 2. Exact-size partial (zero slack bytes) so compute-sanitizer memcheck catches any OOB read or write.
+        partial_exact = torch.empty((partial_bytes // 4,), device=device, dtype=torch.float32)
+        out_exact.fill_(float("nan"))
+        prog.launch(inputs, payload, scales, partial_exact, out_exact.flatten(), scalars=(rows, 0, cta_limit))
+        torch.cuda.synchronize()
+        assert torch.equal(out_exact[:rows].view(torch.int32), got.view(torch.int32)), (label, rows)
+        del partial_exact
+
+    del x, inputs, payload, scales, wt_first, wt_last, out, out_exact
+    torch.cuda.empty_cache()

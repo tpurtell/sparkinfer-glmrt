@@ -16,11 +16,11 @@ Architecture (Round 2 v2):
      16 IMMAs), keeping consumer regs ~164 <= 232 (``STK=0, LOC=0``).
    - **N-grouped L2 swizzle** (``sw = -8`` at ``m >= 2048``) keeps both ``A_q`` and active B
      columns L2-resident across all 188 SMs (1x DRAM weight pass instead of 8x).
-   - **Wave-tail decomposition**: splits leftover ``128x128`` wave tails into ``64x128``
-     (2 CTAs/SM, optional 2x/4x split-K) to eliminate partial-wave stragglers.
+   - **Wave-tail decomposition**: splits leftover ``128x128`` wave tails into ``64x64``
+     (``prefill_64_a8`` / ``prefill_64_a8_splitk``, 2 CTAs/SM) to eliminate partial-wave stragglers.
 2. **``prefill_64x128_tma_a8`` + ``reduce_64x128_splitk`` (2 CTAs/SM, ``1 M-warp x 4 N-warps``)**:
-   - Asynchronous 3-stage K64 TMA-B + 2-stage K128 A ring for underfilled ``m=256/1024`` shapes
-     and ``128x128`` wave tails, reusing caller ``part_off`` (zero scratch size increase).
+   - Asynchronous 3-stage K64 TMA-B + 2-stage K128 A ring for underfilled long-K medium-N
+     shapes (``K >= 8192, N >= 4096``, 2x split-K), reusing caller ``part_off`` (zero scratch size increase).
 3. **High-occupancy SM120 quantizers**:
    - 2D ``(row, k_chunk)`` quantizers for ``fitq_t4`` / ``fitq_plain8`` and 8-warp/CTA
      quantizers for ``fitq_t6`` (both A8 and fused H128 A8).
@@ -1149,33 +1149,11 @@ class Sm120PrefillA8:
                         )
         return a_step, b_step
 
-    @cute.jit
-    def _tail_64x128_coord(
-        self, local_id: Int32, m64: Int32, m_main: Int32, n128: Int32,
-        prefix_128: Int32, swizzle_cfg: Int32, tail_from_128: cutlass.Constexpr,
-    ):
-        """Map local_id -> (m_block_64, nb128) for direct grid or post-128x128 wave tail."""
-        if cutlass.const_expr(not tail_from_128):
-            return _swizzle_tile(local_id, m64, n128, swizzle_cfg)
-        rem_full_64 = (m_main * n128 - prefix_128) * Int32(2)
-        m_block = Int32(0)
-        nb128 = Int32(0)
-        if local_id < rem_full_64:
-            t128 = prefix_128 + (local_id >> Int32(1))
-            m128_b, nb128 = _swizzle_tile(t128, m_main, n128, swizzle_cfg)
-            m_block = m128_b * Int32(2) + (local_id & Int32(1))
-        else:
-            t_rem = local_id - rem_full_64
-            m_block = m_main * Int32(2) + (t_rem // n128)
-            nb128 = t_rem % n128
-        return m_block, nb128
-
     @cute.kernel
     def prefill_64x128_tma_a8(
         self, scratch: cute.Tensor, payload: cute.Tensor, output: cute.Tensor,
-        rows: Int32, m64: Int32, m_main: Int32, swizzle_cfg: Int32,
-        prefix_128: Int32, tile_count: Int32, sk_count: Int32,
-        to_partial: cutlass.Constexpr, tail_from_128: cutlass.Constexpr,
+        rows: Int32, m64: Int32, swizzle_cfg: Int32,
+        tile_count: Int32, sk_count: Int32, to_partial: cutlass.Constexpr,
     ):
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage_bytes(self.smem64_bytes))
@@ -1224,9 +1202,7 @@ class Sm120PrefillA8:
                     local_id = p_task
                     kb_lo = Int32(0)
                     kb_hi = num_kb
-                m_block, nb128 = self._tail_64x128_coord(
-                    local_id, m64, m_main, n128, prefix_128, swizzle_cfg, tail_from_128
-                )
+                m_block, nb128 = _swizzle_tile(local_id, m64, n128, swizzle_cfg)
                 p_a_step, p_b_step = self._produce_64x128_tile(
                     m_block, nb128, kb_lo, kb_hi,
                     aq_ptr, asc_ptr, payload_ptr, rows, ptid, r_p, c_p, ring, smem_a_local,
@@ -1254,9 +1230,7 @@ class Sm120PrefillA8:
                     local_id = c_task
                     kb_lo = Int32(0)
                     kb_hi = num_kb
-                m_block, nb128 = self._tail_64x128_coord(
-                    local_id, m64, m_main, n128, prefix_128, swizzle_cfg, tail_from_128
-                )
+                m_block, nb128 = _swizzle_tile(local_id, m64, n128, swizzle_cfg)
                 c_a_step, c_b_step = self._consume_64x128_tile(
                     total, tid, m_block, nb128, kb_lo, kb_hi, to_partial,
                     local_id, split_idx, sk_count,
@@ -1268,16 +1242,13 @@ class Sm120PrefillA8:
     @cute.kernel
     def reduce_64x128_splitk(
         self, scratch: cute.Tensor, payload: cute.Tensor, output: cute.Tensor,
-        rows: Int32, m64: Int32, m_main: Int32, swizzle_cfg: Int32,
-        prefix_128: Int32, sk_count: Int32, tail_from_128: cutlass.Constexpr,
+        rows: Int32, m64: Int32, swizzle_cfg: Int32, sk_count: Int32,
     ):
         """Reduce ``[local_id, sk_count, 64, 128]`` FP32 partials with fused FITQ srow + t6 bias."""
         tid = Int32(cute.arch.thread_idx()[0])
         local_id = Int32(cute.arch.block_idx()[0])
         n128 = Int32(self.n // 128)
-        m_block, nb128 = self._tail_64x128_coord(
-            local_id, m64, m_main, n128, prefix_128, swizzle_cfg, tail_from_128
-        )
+        m_block, nb128 = _swizzle_tile(local_id, m64, n128, swizzle_cfg)
         col_pair = tid & Int32(63)
         row_grp = tid >> Int32(6)
         col = nb128 * Int32(128) + col_pair * Int32(2)
@@ -1414,14 +1385,14 @@ class Sm120PrefillA8:
         ):
             # Long-K medium-N m=256 (ergo_width, step_12k): 64x128 TMA-B with 2x split-K wins 1.03-1.26x!
             self.prefill_64x128_tma_a8(
-                scratch, payload, output, rows, m64, m_main, gm64, Int32(0), tiles64_128, Int32(2), True, False,
+                scratch, payload, output, rows, m64, gm64, tiles64_128, Int32(2), True,
             ).launch(
                 grid=(min(tiles64_128 * Int32(2), min(sms * Int32(2), cta_limit)), 1, 1),
                 block=(_TMA128_CONS_THREADS + _TMA128_PROD_THREADS, 1, 1),
                 min_blocks_per_mp=2, stream=stream,
             )
             self.reduce_64x128_splitk(
-                scratch, payload, output, rows, m64, m_main, gm64, Int32(0), Int32(2), False,
+                scratch, payload, output, rows, m64, gm64, Int32(2),
             ).launch(
                 grid=(tiles64_128, 1, 1), block=(256, 1, 1), stream=stream,
             )
