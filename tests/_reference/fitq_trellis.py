@@ -32,6 +32,15 @@ CENTRE = {"fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENT
 # FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
 UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
              "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8}
+# Experimental codes of CuteAFD #751: (value function, delta, K); q = c + delta f, one coarse stream of 8 bits per
+# step, tile words C[2g], F[g], C[2g + 1] with a fine bit (K = 3) and C alone without. Marker / tier key 10vK.
+Q_CODES = {"fitq_q2k2": (2, 0, 2), "fitq_q2k3": (2, 6, 3), "fitq_q3k2": (3, 0, 2), "fitq_q3k3": (3, 8, 3)}
+BITS.update({name: k for name, (_, _, k) in Q_CODES.items()})
+CENTRE.update({name: (15 * v + delta) / 2 for name, (v, delta, _) in Q_CODES.items()})
+# Their units.
+UNIT_BITS.update({
+    "fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8,
+    "fitq_q3k2": 0x3E01896E, "fitq_q3k3": 0x3DF515B1})
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 
@@ -71,12 +80,34 @@ def syav_ring_codes(words, codebook, values=256):
     return q
 
 
+def q_codes(words, codebook):
+    """The experimental codes, with the coarse state read bit by bit from the circular 512-bit stream."""
+    value, delta, _ = Q_CODES[codebook]
+    tiles = words.shape[0]
+    coarse = words if not delta else torch.stack([words[:, 0::3], words[:, 2::3]], dim=-1).reshape(tiles, 16)
+    stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(tiles, 512)
+    q = torch.empty((tiles, 256), dtype=torch.int64)
+    for t in range(64):
+        x = torch.zeros(tiles, dtype=torch.int64)
+        for bit in range(32):
+            x = (x << 1) | stream[:, (8 * (t + 1) - 32 + bit) % 512]
+        a, b = (x * K0[t & 3]) & M32, (x * K1[t & 3]) & M32
+        for v in range(4):
+            nibbles = [a >> (8 * v), a >> (8 * v + 4), b >> (8 * v), b >> (8 * v + 4)][:value]
+            q[:, 4 * t + v] = sum(n & 15 for n in nibbles)
+            if delta:
+                q[:, 4 * t + v] += delta * ((words[:, 3 * (t >> 3) + 1] >> (8 * v + (t & 7))) & 1)
+    return q
+
+
 def decode_codes(data, codebook):
     """Unsigned codes ``q[tile, p]`` in the tile's value order, ``p = 0..255``."""
     words = tile_words(data, codebook)
     tiles = words.shape[0]
     if codebook in SYAV_KS:
         return syav_ring_codes(words, codebook)
+    if codebook in Q_CODES:
+        return q_codes(words, codebook)
     if codebook == "fitq_plain8":
         return torch.from_numpy(np.frombuffer(bytes(data), dtype=np.uint8).astype(np.int64)).reshape(tiles, 256)
     width = 2 if codebook == "fitq_t4" else 3

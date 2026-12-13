@@ -50,6 +50,7 @@ from tests.moe.test_mul1_routed_experts import (
 )
 
 CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+CODES.update({1000 + 10 * v + k: f"fitq_q{v}k{k}" for v in (2, 3) for k in (2, 3)})
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
@@ -339,6 +340,15 @@ def test_fitq_t2p5_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direc
     _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (25, 3), seed_salt=631,
                                   assign=UNIFORM_TIERS if assign == "t2p5_only" else None)
     assert built and set(built) == {"W4A16MixedTrellisKernel"}, built
+
+
+@pytest.mark.parametrize("value", [2, 3])
+@pytest.mark.parametrize("assign", ["mixed", "k2_only"])
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
+def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign, value):
+    """The experimental Q2 / Q3 codes (#751) at 2 and 3 bits in the cooperative kernel."""
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (1002 + 10 * value, 1003 + 10 * value),
+                                  seed_salt=751, assign=UNIFORM_TIERS if assign == "k2_only" else None)
 
 
 @pytest.mark.parametrize(

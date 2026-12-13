@@ -47,6 +47,7 @@ from b12x.moe._shared.kernels.activations import (
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
+    FITQ_Q_WIDTHS,
     FITQ_SYAV_WIDTHS,
     FITQ_T2P5_BITS,
     MCG,
@@ -2994,6 +2995,8 @@ def compile_mixed_trellis(
             raise ValueError(
                 "fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel "
                 "only (warp_specialized=False)")
+    if trellis_codebook == FITQ and FITQ_Q_WIDTHS.keys() & set(bits) and (activations == "a8" or warp_specialized):
+        raise ValueError("the experimental fitq q2 / q3 codes run on the cooperative A16 kernel only")
     if fitq_syav and activations == "a8" and a8_schedule == "retrofit":
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) INT8 prefill runs on the fused FITQ WS A8 "
