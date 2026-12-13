@@ -172,6 +172,7 @@ class MixedTrellisCompileResult:
     # Row-address FITQ WS A8 (#623): waves above this many rows run FC2 as two token-range
     # passes with their own route tables in ``buffers.fc2`` (0: always one FC2 pass).
     fitq_ws_a8_fc2_split_rows: int = field(default=0, kw_only=True)
+    live_rows: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2827,6 +2828,7 @@ def compile_mixed_trellis(
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
     ling_fixed64: bool = False,
+    live_rows: bool = False,
 ) -> MixedTrellisCompileResult:
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
@@ -3456,8 +3458,8 @@ def compile_mixed_trellis(
             and not row_addresses
             and str(activation).strip().lower()
             in ("silu", "silu_post_clamp", "situ")
-            and int(fc1_tile_k) == 64
-            and int(fc2_tile_k) == 64
+            and int(fc1_tile_k) in (64, 128)
+            and int(fc2_tile_k) == int(fc1_tile_k)
             and int(fc1_tile_n) in (128, 256)
             and int(fc2_tile_n) in (128, 256)
             and int(hidden_size) % 128 == 0
@@ -3483,6 +3485,7 @@ def compile_mixed_trellis(
                 descriptor_bits=descriptor_bits,
                 compact_weights=compact_weights,
                 ling_policy=ling_policy,
+                live_rows=live_rows,
             )
         if fitq_syav and is_gated and _k4_decode_override is not False:
             from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
@@ -3607,6 +3610,10 @@ def compile_mixed_trellis(
             f"required={kernel.shared_words * 4} "
             f"limit={int(max_shared_mem)}"
         )
+    if live_rows and not bool(getattr(kernel, "live_rows", False)):
+        raise ValueError(
+            f"live_rows=True is not supported by compiled mixed-Trellis kernel {type(kernel).__name__}"
+        )
     device = int(torch.cuda.current_device())
     cache_key = (
         "mixed_trellis",
@@ -3676,6 +3683,7 @@ def compile_mixed_trellis(
                 use_expert_map=True,
                 broadcast_svh=broadcast_svh,
                 row_addresses=row_addresses,
+                live_rows=bool(live_rows),
             )
     # The schedule this program runs, as built: a prefetch depth past a GEMM's
     # K tiles builds the same program as that bound, and reports the bound.
@@ -3805,6 +3813,11 @@ def compile_mixed_trellis(
             make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(syav_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
         )
+    if live_rows:
+        compile_args = (
+            *compile_args,
+            make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
@@ -3879,6 +3892,7 @@ def compile_mixed_trellis(
         activation=activation,
         fc2_dtype=fc2_dtype,
         fitq_ws_a8_fc2_split_rows=int(kernel.ws_fc2_split_rows) if use_fitq_ws_a8 else 0,
+        live_rows=bool(live_rows),
     )
     _CACHE[cache_key] = result
     return result
@@ -4009,6 +4023,10 @@ def compile_mixed_trellis3(
         raise ValueError(
             "mixed Trellis shared-memory requirement exceeds the device limit: "
             f"required={kernel.shared_words * 4} limit={int(max_shared_mem)}"
+        )
+    if live_rows and not bool(getattr(kernel, "live_rows", False)):
+        raise ValueError(
+            f"live_rows=True is not supported by compiled mixed-Trellis kernel {type(kernel).__name__}"
         )
     device = int(torch.cuda.current_device())
     cache_key = (
@@ -5541,6 +5559,8 @@ def run_bound_mixed_trellis(
     topk_ids: torch.Tensor,
     binding: MixedTrellisBinding,
     buffers: MixedTrellisBuffers,
+    *,
+    live_rows_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a graph-safe two-tier launch from a validated binding."""
 
@@ -5689,6 +5709,7 @@ def run_bound_mixed_trellis(
             packed_route_count=buffers.packed_route_count,
             expert_offsets=buffers.expert_offsets,
             expert_counts=buffers.expert_counts,
+            live_rows_ptr=live_rows_ptr if bool(getattr(launch, "live_rows", False)) else None,
         )
         raw_topk_ids = topk_ids.reshape(-1)
     stream = current_cuda_stream()
@@ -5725,6 +5746,20 @@ def run_bound_mixed_trellis(
             else {}
         )
     )
+    if live_rows_ptr is not None and not bool(getattr(launch, "live_rows", False)):
+        raise ValueError("live_rows_ptr passed to a mixed Trellis launch compiled with live_rows=False")
+    live_rows_cute_ptr = (
+        make_ptr(
+            cutlass.Int32,
+            0 if live_rows_ptr is None else live_rows_ptr.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        )
+        if bool(getattr(launch, "live_rows", False))
+        else None
+    )
+    if live_rows_cute_ptr is not None:
+        fitq_extra_kwargs = {**fitq_extra_kwargs, "live_rows_ptr": live_rows_cute_ptr}
     launch.compiled(
         make_ptr(
             cutlass.Int64 if launch.row_addresses else cutlass.Uint8 if wire_input else _cutlass_element_dtype(launch.rotation_input_dtype),
@@ -5778,6 +5813,8 @@ def run_bound_mixed_trellis(
         **fitq_extra_kwargs,
     )
     topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()
+    if live_rows_cute_ptr is not None and bool(getattr(launch.topk_sum, "live_rows", False)):
+        topk_sum_extra_args = (*topk_sum_extra_args, live_rows_cute_ptr)
     launch.topk_sum.compiled(
         make_ptr(
             cutlass.BFloat16 if fc2_is_bf16 else cutlass.Float16,
