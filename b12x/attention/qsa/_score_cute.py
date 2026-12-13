@@ -4,6 +4,10 @@ Inactive CTAs initialize their score range without loading query or cache data.
 BF16 tensor cores score 64 groups per CTA for up to eight index heads and
 16-aligned head dimensions. Other geometries use scalar FP32 reductions over
 32 groups per CTA. No live extent enters compilation keys.
+
+``row_ctas`` fixes the CTAs per row: each strides over the row's eligible tiles, and
+scores past the last eligible tile are never written (for selectors that stop at the
+eligible count). The default launches one CTA per tile of ``group_count`` and fills the rest.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ _THREADS = 128
 
 
 class _RepresentativeScoreKernel:
-    def __init__(self, heads, dim, ratio, page_size, max_groups, budget):
+    def __init__(self, heads, dim, ratio, page_size, max_groups, budget, row_ctas=None):
         self.heads = heads
         self.dim = dim
         self.ratio = ratio
@@ -45,6 +49,9 @@ class _RepresentativeScoreKernel:
         self.scale = 1.0 / math.sqrt(dim)
         self.use_mma = heads <= 8 and dim % 16 == 0
         self.groups = 64 if self.use_mma else 32
+        self.row_ctas = row_ctas
+        if row_ctas is not None and not self.use_mma:
+            raise ValueError("row_ctas requires the tensor-core scorer")
 
     @cute.jit
     def load_pair(self, pointer, offset):
@@ -175,7 +182,10 @@ class _RepresentativeScoreKernel:
         live_rows_cap: Int32 | None = None,
         row_offset: Int32 | None = None,
     ):
-        grid = ((group_count + self.groups - 1) // self.groups, rows, 1)
+        tiles = (group_count + self.groups - 1) // self.groups
+        if cutlass.const_expr(self.row_ctas is not None):
+            tiles = cutlass.min(tiles, Int32(self.row_ctas))
+        grid = (tiles, rows, 1)
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(pointers, strides, group_offset, group_count).launch(
                 grid=grid,
@@ -251,7 +261,29 @@ class _RepresentativeScoreKernel:
             )
         local_start = block * self.groups
         score_row = row.to(Int64) * score_stride
-        if group_offset + local_start >= eligible:
+        if cutlass.const_expr(self.row_ctas is not None):
+            while group_offset + local_start < eligible:
+                self.score_mma(
+                    query,
+                    cache,
+                    table,
+                    scores,
+                    request,
+                    row,
+                    page_stride,
+                    token_stride,
+                    table_stride,
+                    score_row,
+                    group_offset,
+                    group_count,
+                    local_start,
+                    eligible,
+                    carry,
+                    lane,
+                    warp,
+                )
+                local_start += Int32(self.row_ctas * self.groups)
+        elif group_offset + local_start >= eligible:
             local_group = local_start + thread
             if (thread < self.groups) & (local_group < group_count):
                 scores[score_row + (carry + local_group).to(Int64)] = Float32(

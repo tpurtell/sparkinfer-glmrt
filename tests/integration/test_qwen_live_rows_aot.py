@@ -26,8 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE_COMMIT = "9bd444322b76e24f3728914e7fbdccc7d8451228"
 # Programs whose ABI or kernels changed on purpose after the baseline: still exported and held to
 # cold/warm cache determinism, but not byte-compared with it. qwen4moe_router_scores gained a scratch
-# operand and the fixed split-K + fold kernels (#552 stage 2).
-BASELINE_CHANGED = ("qwen4moe_router_scores_",)
+# operand and the fixed split-K + fold kernels (#552 stage 2), qwen4moe_w8a8 its pipelined, warp-split
+# project kernel (#552 stage 7).
+BASELINE_CHANGED = ("qwen4moe_router_scores_", "qwen4moe_w8a8_")
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -43,7 +44,7 @@ def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = No
         env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-c", code],
-        cwd=ROOT,
+        cwd=tmp_path,  # python -c imports from the working directory first: ROOT would shadow the baseline tree
         env=env,
         capture_output=True,
         text=True,
@@ -407,9 +408,11 @@ def subset_cases(include_live: bool):
     ]
 """
 
-    def make_export_code(out_dir: Path, include_live: bool, export_live: bool) -> str:
+    def make_export_code(out_dir: Path, include_live: bool, export_live: bool, tree: Path = ROOT) -> str:
         return (
             "from pathlib import Path\n"
+            "import b12x\n"
+            f"assert Path(b12x.__file__).is_relative_to({str(tree)!r}), b12x.__file__\n"
             "import torch\n"
             "from b12x._lib.aot_target import describe_target\n"
             "from b12x.integration.cuteafd._common import exportable_compilation\n"
@@ -443,7 +446,7 @@ print("OK")
     shared_cache.mkdir(parents=True, exist_ok=True)
 
     res_base = _run_cpu_py(
-        make_export_code(base_out, include_live=False, export_live=False),
+        make_export_code(base_out, include_live=False, export_live=False, tree=base_repo),
         tmp_path,
         extra_env={
             "PYTHONPATH": str(base_repo),
