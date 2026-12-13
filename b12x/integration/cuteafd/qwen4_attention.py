@@ -834,6 +834,10 @@ class _IndexTopK:
         scores = _ptr(Float32, base + Int64(L["scores"]), 4)
         self.tables._launch(positions, requests, lengths, rows, Int32(0), stream, live_rows_ptr=live_rows_ptr)
         q_row = g.index_heads * g.index_head_dim * 2
+        # A row sees no blocks past its own page table, so decode launches no tiles there.
+        groups = Int32(L["groups"])
+        if table_stride > Int32(0):
+            groups = cutlass.min(groups, table_stride * Int32(g.page_rows))
         start = Int32(0)
         while start < rows:
             n = cutlass.min(Int32(L["chunk"]), rows - start)
@@ -845,7 +849,7 @@ class _IndexTopK:
             self.score._launch((q, pos, req, lengths, index_cache, page_table, scores, counts, merges),
                                (Int64(g.page_rows * g.index_head_dim), Int64(g.index_head_dim), Int64(table_stride),
                                 Int64(L["groups"])),
-                               n, Int32(0), Int32(L["groups"]), stream,
+                               n, Int32(0), groups, stream,
                                live_rows_ptr=live_rows_ptr, live_rows_cap=rows, row_offset=start)
             self.topk._launch(pos, scores, out, n, Int64(L["groups"]), stream,
                               live_rows_ptr=live_rows_ptr, live_rows_cap=rows, row_offset=start)
