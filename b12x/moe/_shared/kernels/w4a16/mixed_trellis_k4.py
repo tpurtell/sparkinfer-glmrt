@@ -5212,12 +5212,32 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             if decode_policy.sm120_persistent_ctas_per_sm is not None
             else _PERSISTENT_CTAS_PER_SM
         )
+        # Qwen4 35B: distribute the route blocks across four work cursors,
+        # reusing header words 0..3. Other geometries retain their own policy.
+        self.striped = (
+            (self.hidden_size, self.intermediate_size, self.top_k) == (2048, 512, 8)
+            and self.driver.activation == "silu"
+            and not self.compact_weights
+            and self.tier0.trellis_bits == 4
+        )
+        if self.striped:
+            # Even a one-token plan can route repeated IDs to several
+            # lanes of the same expert block. Preserve all eight A lanes.
+            # K4 uses three stages and K6 uses two in the same allocation.
+            self.persistent_a_slab_bytes = _A_SLAB_BYTES_FULL
+            self.persistent_stages = 3
+            self.persistent_ctas_per_sm = 4
+            self.sm120_min_blocks_per_mp = True
+            self.use_branchless_rot = True
+            self.rot_nanosleep = 16
         # Deliberately keep self.shared_words and self.blocks_per_sm unchanged
         # from super().__init__ so AOT manifest discriminators match stock.
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
-        if self.ernie_sm120:
+        if self.striped:
+            extra_opts = ("striped", 2)
+        elif self.ernie_sm120:
             extra_opts = (
                 "ernie_sm120",
                 self.medm_fc1_stages,
@@ -5387,7 +5407,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         can_persistent = Int32(0)
-        if cutlass.const_expr(self.static_persistent_dispatch):
+        if cutlass.const_expr(self.striped):
+            if Int32(_SM120_WS_HEADER + self.driver.max_m_blocks) <= ws_cap:
+                can_persistent = Int32(1)
+        elif cutlass.const_expr(self.static_persistent_dispatch):
             if (
                 cutlass.const_expr(not self.has_medm_arm)
                 and Int32(_SM120_WS_HEADER) + Int32(2) * Int32(self.driver.max_m_blocks)
@@ -7240,6 +7263,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         a_slab_bytes = self.persistent_a_slab_bytes
         rot_splits = self.rot_splits
         rot_ready_val = Int32(rot_splits * _SM120_ROT_DONE_STEP)
+        slab_bits = min(5, self.max_bits) if self.striped else self.max_bits
         (
             b_stage_bytes,
             a_off,
@@ -7247,7 +7271,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             zero16_off,
             ctrl_off,
             smem_words,
-        ) = _k4_persistent_smem_layout(self.max_bits, stages, a_slab_bytes)
+        ) = _k4_persistent_smem_layout(slab_bits, stages, a_slab_bytes)
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
@@ -7297,9 +7321,18 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             rot_nblk = self.hidden_size // 128
             blks_per_chunk = (rot_nblk + rot_splits - 1) // rot_splits
 
-            total_rot_tasks = actual_blocks * Int32(rot_splits)
-            total_fc1_tasks = actual_blocks * Int32(fc1_n_tiles)
-            total_fc2_tasks = actual_blocks * Int32(fc2_n_tiles)
+            # Each stripe owns complete route blocks, so all dependencies
+            # precede the consumer on the same cursor. Unlike static CTA
+            # assignment this remains safe with a partially resident grid.
+            blocks = actual_blocks
+            stripe = Int32(0)
+            if cutlass.const_expr(self.striped):
+                cta, _, _ = cute.arch.block_idx()
+                stripe = Int32(cta) & Int32(3)
+                blocks = (actual_blocks + Int32(3) - stripe) >> Int32(2)
+            total_rot_tasks = blocks * Int32(rot_splits)
+            total_fc1_tasks = blocks * Int32(fc1_n_tiles)
+            total_fc2_tasks = blocks * Int32(fc2_n_tiles)
 
             rot_gate_base = get_ptr_as_int64(rotation_gate, Int64(0))
             rot_up_base = get_ptr_as_int64(rotation_up, Int64(0))
@@ -7327,7 +7360,46 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     arg2_d = Int32(0)
                     got_work = Int32(0)
                     while got_work == Int32(0):
-                        if phase == Int32(0):
+                        if cutlass.const_expr(self.striped):
+                            ticket = _atomic_add_relaxed_gpu_i32(
+                                ws_base + Int64(stripe) * Int64(4), Int32(1)
+                            )
+                            fc2_begin = total_rot_tasks + total_fc1_tasks
+                            if ticket >= fc2_begin + total_fc2_tasks:
+                                got_work = Int32(1)
+                            else:
+                                index = Int32(0)
+                                tile = Int32(0)
+                                if ticket < total_rot_tasks:
+                                    index = ticket // Int32(rot_splits)
+                                    tile = ticket % Int32(rot_splits)
+                                elif ticket < fc2_begin:
+                                    index = (ticket - total_rot_tasks) // Int32(fc1_n_tiles)
+                                    tile = (ticket - total_rot_tasks) % Int32(fc1_n_tiles)
+                                else:
+                                    index = (ticket - fc2_begin) // Int32(fc2_n_tiles)
+                                    tile = (ticket - fc2_begin) % Int32(fc2_n_tiles)
+                                block = index * Int32(4) + stripe
+                                expert = block_expert_ids[block].to(Int32)
+                                first = packed_route_indices[Int64(block) * Int64(8)].to(Int32)
+                                if (
+                                    expert >= Int32(0) and expert < total_experts
+                                    and first >= Int32(0) and first < live_routes
+                                ):
+                                    arg0_d = block
+                                    arg1_d = tile
+                                    got_work = Int32(1)
+                                    if ticket < total_rot_tasks:
+                                        action_d = Int32(_ACT_ROT)
+                                    elif ticket < fc2_begin:
+                                        state = _ld_global_acquire_gpu_i32(
+                                            ws_state_base + Int64(block) * Int64(4)
+                                        ) & Int32(_SM120_ROT_MASK)
+                                        action_d = Int32(_ACT_FC1)
+                                        arg2_d = (state == rot_ready_val).to(Int32)
+                                    else:
+                                        action_d = Int32(_ACT_FC2)
+                        elif phase == Int32(0):
                             if (
                                 _ld_global_acquire_gpu_i32(
                                     ws_base + Int64(_WS_ROT_CURSOR * 4)
@@ -7754,6 +7826,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                             c_stride_elem = Int32(self.hidden_size)
                             k_slabs = live_width >> Int32(7)
                             wait_rot = Int32(0)
+                            dependency = rot_ready_val
                             if is_fc1_rt != Int32(0):
                                 a_tensor_base = rot_gate_base
                                 if proj != Int32(0):
@@ -7764,6 +7837,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 k_slabs = Int32(self.hidden_size // 128)
                                 if arg2 == Int32(0):
                                     wait_rot = Int32(1)
+                            elif cutlass.const_expr(self.striped):
+                                # Issue W2 reads before activation is ready.
+                                dependency += Int32(_SM120_ROT_DONE_STEP)
+                                wait_rot = Int32(1)
 
                             acc = [
                                 cute.make_rmem_tensor((1,), cutlass.Float32)
@@ -7886,7 +7963,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     b_l2_policy,
                                     wait_rot,
                                     ws_state_addr,
-                                    rot_ready_val,
+                                    dependency,
                                     acc,
                                 )
                             else:
@@ -7968,13 +8045,13 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     tile_n,
                                     cta_threads,
                                     n_frags,
-                                    stages,
+                                    stages - int(bits1 > slab_bits),
                                     a_slab_bytes,
                                     False,
                                     False,
                                     False,
                                     True,
-                                    b_stage_bytes,
+                                    1024 * bits1 if self.striped else b_stage_bytes,
                                     a_off,
                                     zero16_off,
                                     a_stride_bytes,
@@ -7998,7 +8075,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     b_l2_policy,
                                     wait_rot,
                                     ws_state_addr,
-                                    rot_ready_val,
+                                    dependency,
                                     acc,
                                 )
 
@@ -8053,13 +8130,22 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 )
                             cute.arch.sync_threads()
                             if tid == Int32(0):
-                                slot = _atomic_add_acq_rel_gpu_i32(
-                                    ws_base + Int64(_SM120_WS_READY_COUNT * 4), Int32(1)
-                                )
-                                _st_global_release_gpu_i32(
-                                    ws_ready_base + Int64(slot) * Int64(4),
-                                    rb + Int32(1),
-                                )
+                                if cutlass.const_expr(self.striped):
+                                    # FC1 completion implies all rotation chunks
+                                    # have published, so the next count denotes
+                                    # availability of activated rows.
+                                    _atomic_add_acq_rel_gpu_i32(
+                                        ws_state_base + Int64(rb) * Int64(4),
+                                        Int32(_SM120_ROT_DONE_STEP),
+                                    )
+                                else:
+                                    slot = _atomic_add_acq_rel_gpu_i32(
+                                        ws_base + Int64(_SM120_WS_READY_COUNT * 4), Int32(1)
+                                    )
+                                    _st_global_release_gpu_i32(
+                                        ws_ready_base + Int64(slot) * Int64(4),
+                                        rb + Int32(1),
+                                    )
 
         cute.arch.sync_threads()
         if tid == Int32(0):
@@ -8070,7 +8156,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             st_shared_i32(smem_base + Int32(ctrl_off + 16), is_last_cta)
         cute.arch.sync_threads()
         if ld_shared_i32_relaxed(smem_base + Int32(ctrl_off + 16)) != Int32(0):
-            ws_used = Int32(_SM120_WS_HEADER) + Int32(2) * max_live_blocks
+            ws_used = Int32(_SM120_WS_HEADER) + Int32(1 if self.striped else 2) * max_live_blocks
             idx = tid
             while idx < ws_used:
                 _st_global_relaxed_gpu_i32(ws_base + Int64(idx) * Int64(4), Int32(0))
