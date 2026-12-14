@@ -1267,6 +1267,50 @@ def test_large_sm120_k4_a8_claims_dynamically_with_shared_suh(monkeypatch, broad
     assert not small.ws_dynamic and not small.ws_gather_routes
 
 
+@pytest.mark.parametrize("bits", [(1022, 1023), (1032, 1033), (1033, 1022), (1032, 1032)])
+def test_fitq_q_ws_a8_kernel_selection_and_unknown_codes(monkeypatch, bits):
+    """Q codes share t2/t3's tile widths: each tier's INT8 K loop is named by its code, on the general
+    kernel for SM121 and for one shared input row, and a code the loops do not decode is refused
+    instead of decoding as t2/t3."""
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8, fitq_ws_a8_syav_sm120
+    from b12x.moe._shared.trellis_codebooks import FITQ_CODES
+
+    _dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    a8 = dict(size_m=1024, moe_block_size=64, warp_specialized=True, ws_dynamic_tiles=True, activations="a8")
+    shared = dict(broadcast_suh=True, ws_shared_fc1_rotation=True)
+    q = dict(tier0_bits=bits[0], tier1_bits=bits[1])
+    sm120, sm121 = aot_target.TARGETS["sm120"], aot_target.TARGETS["sm121"]
+    for target, rotation, kernel in (
+            (sm121, {}, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
+            (sm121, shared, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
+            (sm120, shared, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
+            (sm120, {}, fitq_ws_a8_syav_sm120.FitqMixedTrellisSM120SyAvWSA8Kernel)):
+        built, _ = _dispatch(target, **a8, **q, **rotation)
+        assert type(built) is kernel
+        assert built.ws_codes == tuple(FITQ_CODES[key] for key in bits)
+        assert built.ws_shared_rot is bool(rotation) and not built.ws_needs_row_sum
+    for tiers in ((2, 3), (4, 6)):
+        built, _ = _dispatch(sm121, **a8, **shared, tier0_bits=tiers[0], tier1_bits=tiers[1])
+        assert built.ws_codes == tuple(FITQ_CODES[key] for key in tiers)
+
+    known = dict(fitq_ws_a8._FITQ_WS_A8_CODE_BITS)
+    del known[FITQ_CODES[bits[1]]]
+    monkeypatch.setattr(fitq_ws_a8, "_FITQ_WS_A8_CODE_BITS", known)
+    for target in (sm120, sm121):
+        with pytest.raises(ValueError, match=f"no decode for code '{FITQ_CODES[bits[1]]}'"):
+            _dispatch(target, **a8, **q, **shared)
+
+
+def test_fitq_ws_a8_code_refuses_unknown_codes_and_widths():
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import fitq_ws_a8_code
+
+    assert fitq_ws_a8_code("fitq_t3", 3) == "fitq_t3" and fitq_ws_a8_code("fitq_q3k3", 3) == "fitq_q3k3"
+    for code, bits in (("fitq_q4k3", 3), ("fitq_t2p5", 25), ("fitq_q3k2", 3), (None, 2)):
+        with pytest.raises(ValueError, match="no decode for code"):
+            fitq_ws_a8_code(code, bits)
+
+
 def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
     """SM120 M=128 shared weight decode policy is static-only, SM120-only, and cache-keyed."""
     from b12x._lib.aot_target import target_for

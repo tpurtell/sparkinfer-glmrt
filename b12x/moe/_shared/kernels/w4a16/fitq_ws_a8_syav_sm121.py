@@ -252,7 +252,7 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
             fc2_in_kernel_finalize=fc2_in_kernel_finalize,
             fc2_ep_rows=fc2_ep_rows,
         )
-        if not self.ws_has_syav:
+        if not self.ws_has_syav or self.ws_q:
             raise ValueError("FitqMixedTrellisSyAvWSA8Kernel requires FITQ SyAv (t2/t3) tiers")
 
         block = int(self.ws_m)

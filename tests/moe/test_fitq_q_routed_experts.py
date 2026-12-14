@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import cuda.bindings.driver as cuda
@@ -406,10 +407,10 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
 
 
 # ---------------------------------------------------------------------------
-# INT8 prefill (SM120)
+# INT8 prefill
 # ---------------------------------------------------------------------------
 
-sm120_only = pytest.mark.skipif(not _is_sm120() if _sm12x_available() else True, reason="SM120 Q INT8 / policies")
+sm120_only = pytest.mark.skipif(not _is_sm120() if _sm12x_available() else True, reason="SM120 policies")
 
 
 def _a8_metrics(got, want):
@@ -426,7 +427,8 @@ def _a8_metrics(got, want):
 def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, units=None, seed=0, experts=4, top_k=2,
              assign=None, m128=None):
     """A16 and INT8 launches of one fixture, bound, with buffers and inputs. ``m128`` forces the SM120 M128
-    INT8 kernels on or off (None: the kernel's own static choice)."""
+    INT8 kernels on or off (None: the kernel's own static choice). ``prerotate="shared"`` gives every
+    expert one gate/up SUH and the INT8 kernel one input row per token (the Spark export)."""
     from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import sm120_m128_a8_override
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -435,6 +437,13 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
     tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
         hidden, intermediate, tile_config, "silu", device, seed=752_500 + hidden + block_m + seed, bits=bits,
         assign=assign)
+    a8_rotations, a8_options = rotations, dict(ws_prerotate=prerotate)
+    if prerotate == "shared":
+        suh = rotations.gate_suh[:1].contiguous()
+        every = suh.expand(experts, hidden).contiguous()
+        rotations = replace(rotations, gate_suh=every, up_suh=every)
+        a8_rotations = replace(rotations, gate_suh=suh, up_suh=suh)
+        a8_options = dict(broadcast_suh=True, ws_shared_fc1_rotation=True)
     slots = max_packed_route_slots(capacity * top_k, block_m, experts)
     common = dict(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
@@ -446,16 +455,16 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic)
     with sm120_m128_a8_override(None if m128 is None else {"m128_fc1": m128, "m128_fc2": m128}):
         launches = (compile_mixed_trellis(**common, activations="a16"),
-                    compile_mixed_trellis(**common, activations="a8", ws_prerotate=prerotate))
+                    compile_mixed_trellis(**common, activations="a8", **a8_options))
     assert launches[1].fitq_ws_a8_fused_reduce and launches[1].fitq_q_codes == tuple(base.CODES[b] for b in bits)
     if units is not None:
         for projections, tier_ids in zip(
                 (gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):
             for proj, tier in zip(projections, tier_ids):
                 proj.scale = _scale(proj, bits[tier], units[tier])
-    bound = [bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+    bound = [bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotation, launch,
                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
-                                fitq_units=units) for launch in launches]
+                                fitq_units=units) for launch, rotation in zip(launches, (rotations, a8_rotations))]
     buffers = [make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
                for launch in launches]
     rng = torch.Generator(device="cpu").manual_seed(7521 + hidden + seed)
@@ -473,10 +482,14 @@ _A8_CASES = [
     (256, 64, True, None, (2048, 512, (64, 256, 64, 256))),   # qwen4moe widths
     (256, 32, False, None, (2048, 512, (64, 256, 64, 256))),  # qwen4moe m256 export (32-row blocks)
     (1024, 64, True, None, (2048, 512, (64, 256, 64, 256))),  # the cooperative INT8 FC2 (m >= 1024)
+    # The Spark exports: one shared input row, at the widths of 1, 2 and 4 ranks.
+    (256, 64, True, "shared", (2048, 512, (64, 256, 64, 256))),
+    (1024, 64, True, "shared", (2048, 512, (64, 256, 64, 256))),
+    (256, 64, True, "shared", (2048, 256, (64, 256, 64, 256))),
+    (256, 64, True, "shared", (2048, 128, (64, 128, 64, 256))),
 ]
 
 
-@sm120_only
 @pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize(("capacity", "block_m", "ws_dynamic", "prerotate", "shape"), _A8_CASES)
 def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits):
@@ -516,7 +529,6 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
     assert torch.equal(buffers[1].output[:capacity], got)
 
 
-@sm120_only
 @pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
 def test_fitq_q_ws_a8_unit_is_runtime_data(bits):
     """One compiled INT8 kernel, two units: the output scales with the bound unit."""
@@ -582,18 +594,18 @@ def test_fitq_q_uniform_layer_a16_bitwise(capacity, block_m, ws, shape, code, si
     _check(capacity, block_m, False, ws, shape, bits, assign=assign)
 
 
-@sm120_only
 @pytest.mark.parametrize(("code", "sibling", "home"), _UNIFORM, ids=_UNIFORM_IDS)
+@pytest.mark.parametrize("prerotate", [None, "shared"], ids=["own", "shared"])
 @pytest.mark.parametrize(("capacity", "block_m", "shape"), [
     (256, 32, (2048, 512, (64, 256, 64, 256))),
     (1024, 64, (2048, 512, (64, 256, 64, 256))),
 ], ids=["m256", "m1024"])
-def test_fitq_q_uniform_layer_ws_a8(capacity, block_m, shape, code, sibling, home):
+def test_fitq_q_uniform_layer_ws_a8(capacity, block_m, shape, prerotate, code, sibling, home):
     """INT8 prefill with one tier empty (the judge's (256, 0) layout): within the INT8 bounds of the A16
     result, which is bitwise equal to the oracle."""
     bits, assign = _uniform(code, sibling, home)
     launches, bound, buffers, (x, weights, ids), (gate, up, down, rotations) = _a8_pair(
-        capacity, block_m, True, shape, bits, assign=assign)
+        capacity, block_m, True, shape, bits, assign=assign, prerotate=prerotate)
     for rows in (17, capacity):
         for buf in buffers:
             buf.output.fill_(float("nan"))
@@ -758,9 +770,8 @@ def test_fitq_q_frozen_resolution_and_graph_replay(bits):
             tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=blk,
             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
             warp_specialized=True, ws_dynamic_tiles=True)
-        kinds = ["a16"] + (["a8"] if _is_sm120() else [])
         x, w, ids = inputs(cap, 752_920 + cap)
-        for kind in kinds:
+        for kind in ("a16", "a8"):
             launch = compile_mixed_trellis(**common, activations=kind)
             binding, buf = bind(launch), make_mixed_trellis_buffers(launch, device=device, sms=sms)
             one = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], binding, buf).clone()
@@ -790,8 +801,6 @@ def test_fitq_q_big_offset_int64_addressing(bits):
     """The K = 3 tier's pool is padded with unused slots so its live experts start beyond 2 GiB (W13
     second plane and W2): the decode kernel and WS A16 give the bits of the unpadded pool and of the
     oracle, WS INT8 stays within its bounds of them."""
-    from dataclasses import replace
-
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations, build_projection_tiered_maps
 
     device = torch.device("cuda", torch.cuda.current_device())

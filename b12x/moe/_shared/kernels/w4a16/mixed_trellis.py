@@ -3013,11 +3013,6 @@ def compile_mixed_trellis(
     # (Q code tiers plan as their same-width SyAv pair; their kernels drop the zero point.)
     fitq_syav = trellis_codebook == FITQ and (
         bool(FITQ_SYAV_WIDTHS.intersection(bits)) or bool(fitq_q_keys))
-    if fitq_q_keys:
-        from .fitq_ws_a8 import _resolve_target_cc as _fitq_q_target_cc
-
-        if activations == "a8" and _fitq_q_target_cc() != (12, 0):
-            raise ValueError("fitq Q codes have an INT8 (A8) kernel on SM120 only")
     if fitq_syav and row_addresses:
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) tiers have no row-address (merged wave) variant"
@@ -3245,7 +3240,8 @@ def compile_mixed_trellis(
                         from .fitq_ws_a8_syav_sm120 import (
                             FitqMixedTrellisSM120SyAvWSA8Kernel as _FitqWSA8Cls,
                         )
-                    elif target_cc == (12, 1):
+                    elif target_cc == (12, 1) and not fitq_q_keys:
+                        # Q codes take the general kernel: this one decodes t2/t3 only.
                         from .fitq_ws_a8_syav_sm121 import (
                             FitqMixedTrellisSyAvWSA8Kernel as _FitqWSA8Cls,
                         )
