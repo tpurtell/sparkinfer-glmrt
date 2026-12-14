@@ -1422,7 +1422,9 @@ def test_fitq_q_reference_units_merge_a_partial_codes_json(tmp_path, monkeypatch
     from tests._reference import fitq_trellis as frozen
 
     path = tmp_path / "codes.json"
-    path.write_text(json.dumps(frozen.q_codes_json({"fitq_q3k3": 0.25})))
+    one_code = frozen.q_codes_json({"fitq_q3k3": 0.25})
+    one_code["codes"].append({"name": "fitq_t4", "unit": 1.0})  # not a Q code: ignored by the Q table
+    path.write_text(json.dumps(one_code))
     monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
     spec = importlib.util.spec_from_file_location("fitq_trellis_partial", Path(frozen.__file__))
     partial = importlib.util.module_from_spec(spec)
@@ -1459,10 +1461,13 @@ def test_fitq_q_unit_factor_must_survive_fp32_halving():
     for bad in (float("inf"), float("nan"), 0.0, -1.0):
         with pytest.raises(ValueError):
             fitq_q_bound_row_scales(rows, bad)
-    smallest = 2.0 ** -148  # its half is the smallest FP32 subnormal
-    table = fitq_q_bound_row_scales(rows, smallest)
-    header = table.untyped_storage()[12:16]
-    assert struct.unpack("<f", bytes(header.tolist()))[0] == fitq_q_unit_factor(smallest) == 2.0 ** -149
+    # 2^-149 (the smallest positive FP32 subnormal) is the only positive finite FP32 whose half rounds to
+    # zero; every larger one keeps a nonzero factor (3 * 2^-149 halves to a tie that rounds to 2^-148).
+    for unit, factor in ((2.0 ** -148, 2.0 ** -149), (3 * 2.0 ** -149, 2.0 ** -148),
+                         ((2.0 ** 23 - 1) * 2.0 ** -149, 2.0 ** -127), (0.25, 0.125)):
+        table = fitq_q_bound_row_scales(rows, unit)
+        header = table.untyped_storage()[12:16]
+        assert struct.unpack("<f", bytes(header.tolist()))[0] == fitq_q_unit_factor(unit) == factor, unit
     assert _fitq_q_code_max_mag("fitq_q3k3", 0.25) == 53 * 0.125
     bound, unit = _fitq_q_bind_tier(SimpleNamespace(w13_global_scale=rows, w2_global_scale=rows), "fitq_q2k2", 0.5)
     assert unit == 0.5 and torch.equal(bound.w13_global_scale, rows)
