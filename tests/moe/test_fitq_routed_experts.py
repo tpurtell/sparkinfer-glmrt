@@ -50,19 +50,23 @@ from tests.moe.test_mul1_routed_experts import (
 )
 
 CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+CODES.update({1000 + 10 * v + k: f"fitq_q{v}k{k}" for v in (2, 3) for k in (2, 3)})
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
 class FitqProjection:
     """One MC-FITQ projection as GPTQModel stores it, plus its CPU decode."""
 
-    def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device):
+    def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device, magnitude: bool = False):
         rng = np.random.default_rng(seed)
         code = CODES[bits]
         # Every bit pattern is a legal tile (a SyAv tile is any stream); t2p5 tiles are 40 int16.
         raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * ref.TILE_WORDS[code]), dtype=np.int16)
         self.trellis = torch.from_numpy(raw).to(device)
-        self.suh = torch.from_numpy(rng.choice([-1.0, 1.0], k).astype(np.float16)).to(device)
+        signs = rng.choice([-1.0, 1.0], k)
+        # FITQp stores input-channel scales in suh: signs times unit-RMS magnitudes (GPTQModel layout section 1).
+        suh = signs * rng.uniform(0.05, 3.0, k) if magnitude else signs
+        self.suh = torch.from_numpy(suh.astype(np.float16)).to(device)
         self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
         self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n).astype(np.float16)).to(device)
         tiles = ref.tile_matrix(ref.engine_fragments(raw.tobytes(), code))
@@ -208,16 +212,20 @@ def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(
     return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits)[:7]
 
 
-def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None):
+def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None,
+                    magnitude=False):
     """Four experts over two tiers (t4/t6, or the SyAv t2/t3 / t2p5/t3); gate, up and down of one
     expert may sit in different tiers. ``assign`` = (gate, up, down) tier ids per expert; a tier no
     projection uses holds one unreferenced slot (one dummy W13 plane and one dummy W2 expert).
     Returns the tiers, maps, rotations, projections and the per-tier ``(slots, gate, up)`` counts."""
     gate_tiers, up_tiers, down_tiers = assign or (GATE_TIERS, UP_TIERS, DOWN_TIERS)
     experts = len(gate_tiers)
-    gate = [FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 7 * e, device) for e in range(experts)]
-    up = [FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 7 * e + 1, device) for e in range(experts)]
-    down = [FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 7 * e + 2, device) for e in range(experts)]
+    gate = [FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 7 * e, device, magnitude)
+            for e in range(experts)]
+    up = [FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 7 * e + 1, device, magnitude)
+          for e in range(experts)]
+    down = [FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 7 * e + 2, device, magnitude)
+            for e in range(experts)]
     rotations = MixedTrellisRotations(
         intermediate=torch.cat((torch.stack([p.svh for p in gate]), torch.stack([p.svh for p in up]),
                                 torch.stack([p.suh for p in down])), dim=1).contiguous(),
@@ -341,6 +349,24 @@ def test_fitq_t2p5_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direc
     assert built and set(built) == {"W4A16MixedTrellisKernel"}, built
 
 
+@pytest.mark.parametrize("value", [2, 3])
+@pytest.mark.parametrize("assign", ["mixed", "k2_only"])
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
+def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign, value):
+    """The Q2 / Q3 codes at 2 and 3 bits in the cooperative kernel."""
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (1002 + 10 * value, 1003 + 10 * value),
+                                  seed_salt=751, assign=UNIFORM_TIERS if assign == "k2_only" else None)
+
+
+@pytest.mark.parametrize("bits", [(4, 6), (2, 3), (1032, 1033), (1022, 1023)])
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), [_T2P5_CASES[0], _T2P5_CASES[5]])
+def test_fitq_magnitude_suh_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, bits):
+    """suh holds input-channel scales (FITQp), not only signs: the cooperative kernel applies the stored FP16
+    magnitudes exactly as the oracle does, for the split, SyAv and Q codes."""
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, bits, k4_decode=False, seed_salt=797,
+                                  magnitude=True)
+
+
 @pytest.mark.parametrize(
     ("capacity", "shape"),
     [
@@ -433,14 +459,14 @@ def test_fitq_syav_decode_kernel_selection(monkeypatch):
 
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
-                                  assign=None):
+                                  assign=None, magnitude=False):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down, counts = _tiered_fixture(
         hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m + seed_salt, bits=bits,
-        assign=assign)
+        assign=assign, magnitude=magnitude)
     slots = capacity * top_k if direct else max_packed_route_slots(capacity * top_k, block_m, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,

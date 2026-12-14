@@ -40,13 +40,19 @@ FITQ_T2P5_BITS = 25
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
 FITQ_CODES: dict[int, str] = {
     2: "fitq_t2", FITQ_T2P5_BITS: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+# The Q codes: value function Q2 or Q3, 8 coarse bits per step and K - 2 fine
+# bits per value. The width key is the code id 1000 + 10v + K (the stored .fitq
+# marker). They run on the cooperative A16 kernel.
+FITQ_Q_WIDTHS = {1000 + 10 * v + k: f"fitq_q{v}k{k}" for v in (2, 3) for k in (2, 3)}
+FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The SyAv widths. t2/t3 run the cooperative and warp-specialized A16 kernels
 # and the fused WS A8 kernel (no A8 retrofit or K4-decode kernel); t2p5 runs
 # the cooperative A16 kernel only.
 FITQ_SYAV_WIDTHS = frozenset({2, FITQ_T2P5_BITS, 3})
 # u32 stream words per 16x16 tile of the width keys that are not bits per
 # weight (16 * rate int16); every other key K holds 8 * K words.
-_TILE_U32_BY_KEY: dict[int, int] = {FITQ_T2P5_BITS: 20}
+_TILE_U32_BY_KEY: dict[int, int] = {
+    FITQ_T2P5_BITS: 20, **{key: 8 * (key % 10) for key in FITQ_Q_WIDTHS}}
 
 
 def trellis_tile_u32(bits: int) -> int:

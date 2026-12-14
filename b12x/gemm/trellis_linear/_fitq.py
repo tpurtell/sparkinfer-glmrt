@@ -61,6 +61,22 @@ FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
 FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
                          FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
 
+# The Q codes (routed experts only; FITQp writes q3k2 / q3k3 at 2 / 3 bits, the Q2 codebook q2k2 / q2k3):
+# (value function, delta). One coarse stream of 8 bits per step; K = 3 (delta > 0) adds a fine bit f per value:
+# the tile words are C[2g], F[g], C[2g + 1] and q = c + delta * f (GPTQModel docs/exl3-fitq-layout.md 3.5).
+FITQ_Q = {"fitq_q2k2": (2, 0), "fitq_q2k3": (2, 6), "fitq_q3k2": (3, 0), "fitq_q3k3": (3, 8)}
+FITQ_Q_BITS = {name: 3 if delta else 2 for name, (_, delta) in FITQ_Q.items()}
+FITQ_CENTRE2.update({name: 15 * v + delta for name, (v, delta) in FITQ_Q.items()})
+# unit / 2 of the Q codes.
+FITQ_OUTPUT_UNIT_BITS.update({
+    "fitq_q2k2": 0x3DAD0722, "fitq_q2k3": 0x3DA073F8,
+    "fitq_q3k2": 0x3D880380, "fitq_q3k3": 0x3D7515B1})
+
+
+def is_fitq_q(codebook) -> bool:
+    """True for a Q2 / Q3 code id (``fitq_q2k2`` ... ``fitq_q3k3``)."""
+    return isinstance(codebook, str) and codebook in FITQ_Q
+
 
 def is_fitq(codebook) -> bool:
     """True for a FITQ codebook id; ``mul1`` decode flags (bools) are not."""
@@ -76,6 +92,8 @@ def fitq_tile_bytes(codebook: str) -> int:
     """Bytes of one 16x16 tile of ``codebook``: ``8 * kS`` for SyAv (80 for ``fitq_t2p5``), else ``32 * K``."""
     if codebook in FITQ_SYAV_KS:
         return 8 * FITQ_SYAV_KS[codebook]
+    if codebook in FITQ_Q_BITS:
+        return 32 * FITQ_Q_BITS[codebook]
     return 32 * FITQ_BITS[codebook]
 
 
@@ -675,6 +693,41 @@ def fitq_t6_pair_words_to_half2x4(w0: Uint32, w1: Uint32, lane: Int32):
     coarse = _shfl_idx(w0, even)
     previous = _shfl_idx(w0, (even + Int32(30)) & Int32(31))
     return fitq_split_to_half2x4(coarse, previous, w1, lane & Int32(1), FITQ_T6)
+
+
+@dsl_user_op
+def _bytes2_to_half2x2(r: Uint32, centre2: int, *, loc=None, ip=None):
+    """Two exact FP16 pairs ``2 r_v - centre2`` of the byte lanes of ``r`` (each at most 127)."""
+    lines = ["{ .reg .b32 p, kneg, kexp, d;", "mov.b32 kexp, 0x64646464;", f"mov.b32 kneg, {_half_const(centre2):#x};",
+             "shl.b32 d, $2, 1;"]
+    for pair, selector in enumerate((0x4140, 0x4342)):
+        lines += [f"prmt.b32 p, d, kexp, {selector:#x};", f"add.rn.f16x2 ${pair}, p, kneg;"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2), [Uint32(r).ir_value(loc=loc, ip=ip)], "\n".join(lines + ["}"]),
+        "=&r,=&r,r", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+def fitq_q_to_half2x4(coarse: Uint32, fine: Uint32, lane: Int32, kind: str):
+    """Plain decode of one lane of a Q2 / Q3 tile from its ``(C[j], F[j >> 1])`` words: the exact
+    FP16 fragments ``2q - 2*centre`` of steps ``2l`` and ``2l + 1``."""
+    value, delta = FITQ_Q[kind]
+    mask, odd = Uint32(0x0F0F0F0F), (lane & Int32(1)) != Int32(0)
+    previous = _shfl_idx(coarse, (lane + Int32(30)) & Int32(31))
+    out = []
+    for step in range(2):
+        right = cutlass.select_(odd, Int32(8 - 8 * step), Int32(24 - 8 * step))
+        x = cutlass.select_(right == Int32(0), coarse, (coarse >> Uint32(right)) | ((previous << Uint32(8)) << Uint32(Int32(24) - right)))
+        a = x * cutlass.select_(odd, Uint32(FITQ_K0[step + 2]), Uint32(FITQ_K0[step]))
+        r = (a & mask) + ((a >> Uint32(4)) & mask)
+        if value > 2:
+            b = x * cutlass.select_(odd, Uint32(FITQ_K1[step + 2]), Uint32(FITQ_K1[step]))
+            r = r + (b & mask)
+        if delta:
+            bit = (lane & Int32(3)) * Int32(2) + Int32(step)
+            r = r + ((fine >> Uint32(bit)) & Uint32(0x01010101)) * Uint32(delta)
+        out += _bytes2_to_half2x2(r, FITQ_CENTRE2[kind])
+    return tuple(out)
 
 
 def fitq_cf_to_half2x4(coarse: Uint32, fine: Uint32, lane: Int32, kind: str):
