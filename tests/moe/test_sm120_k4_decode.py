@@ -1140,4 +1140,3 @@ def test_compile_mixed_trellis3_and_direct_route_live_rows_validation_gpu():
         run_bound_mixed_trellis(
             x, w, ids, live_bind, live_buf, live_rows_ptr=torch.zeros((4,), dtype=torch.int32, device=device)[::2]
         )
-

@@ -3476,17 +3476,27 @@ def compile_mixed_trellis(
             == (12, 0)
         )
         if use_sm120_k4_decode:
-            from .mixed_trellis_k4 import W4A16MixedTrellisSM120K4Decode
+            from .mixed_trellis_k4_decode_sm120 import sm120_k4_decode_persistent_eligible
 
-            return W4A16MixedTrellisSM120K4Decode(
-                driver=make_kernel(total_experts, tier0_bits, **common),
-                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
-                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
-                descriptor_bits=descriptor_bits,
-                compact_weights=compact_weights,
-                ling_policy=ling_policy,
-                live_rows=live_rows,
-            )
+            if sm120_k4_decode_persistent_eligible(
+                size_m=int(size_m),
+                hidden_size=int(hidden_size),
+                intermediate_size=int(intermediate_size),
+                top_k=int(top_k),
+                fc1_tile_k=int(fc1_tile_k),
+                max_m_blocks=int(max_m_blocks),
+            ):
+                from .mixed_trellis_k4 import W4A16MixedTrellisSM120K4Decode
+
+                return W4A16MixedTrellisSM120K4Decode(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                    compact_weights=compact_weights,
+                    ling_policy=ling_policy,
+                    live_rows=live_rows,
+                )
         if fitq_syav and is_gated and _k4_decode_override is not False:
             from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
 

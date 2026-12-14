@@ -1,4 +1,4 @@
-"""CPU-only unit tests for SM120 K4 decode kernel validation & Review #2797 contracts."""
+"""CPU-only unit tests for SM120 K4 decode kernel validation, Review #2797 & Review #2808 contracts."""
 
 from __future__ import annotations
 
@@ -13,18 +13,50 @@ pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import kernel as w4a16  # noqa: E402
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_mod  # noqa: E402
+from b12x.moe._shared.kernels.w4a16 import (  # noqa: E402
+    mixed_trellis_k4_decode_sm120 as sm120_k4_mod,
+)
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (  # noqa: E402
     MixedTrellisBuffers,
+    W4A16MixedTrellisKernel,
+    compile_mixed_trellis,
     compile_mixed_trellis3,
     run_bound_mixed_trellis,
 )
+from b12x.moe._shared.kernels.w4a16.mixed_trellis_k4 import (  # noqa: E402
+    _CACHE_ACT_READY_BIT,
+    _CACHE_LW_MASK,
+    _CACHE_LW_SHIFT,
+    _CACHE_ROT_READY_BIT,
+    _CACHE_TAG_MASK,
+    _CACHE_VALID_BIT,
+)
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_k4_decode_sm120 import (  # noqa: E402
+    SM120_K4_DECODE_MAX_CACHE_BLOCKS,
+    SM120_K4_DECODE_MAX_FC1_COMPLETIONS,
+    SM120_K4_DECODE_MAX_INTERMEDIATE,
+    SM120_K4_DECODE_MAX_LIVE_WIDTH,
+    SM120_K4_DECODE_MAX_ROT_COMPLETIONS,
+    SM120_K4_DECODE_MAX_ROT_SPLITS,
     W4A16MixedTrellisSM120K4Decode,
+    _HALF_ACT_READY_BIT,
+    _HALF_FC1_MASK,
+    _HALF_ROT_MASK,
+    _HALF_ROT_STEP,
+    sm120_k4_decode_bitfield_violations,
     sm120_k4_decode_override,
+    sm120_k4_decode_persistent_eligible,
 )
 
 
-def _make_sm120_k4_subkernels(*, size_m: int = 1, hidden: int = 512, inter: int = 256, top_k: int = 8):
+def _make_sm120_k4_subkernels(
+    *,
+    size_m: int = 1,
+    hidden: int = 512,
+    inter: int = 256,
+    top_k: int = 8,
+    max_m_blocks: int | None = None,
+):
     common = dict(
         size_m=size_m,
         hidden_size=hidden,
@@ -38,7 +70,7 @@ def _make_sm120_k4_subkernels(*, size_m: int = 1, hidden: int = 512, inter: int 
         fc2_tile_n=128,
         fc2_tile_k=64,
         moe_block_size=8,
-        max_m_blocks=max(size_m * top_k, 8),
+        max_m_blocks=max(size_m * top_k, 8) if max_m_blocks is None else int(max_m_blocks),
         element_dtype="fp16",
         weight_layout="trellis_t256",
         scale_format="e4m3_k32",
@@ -289,3 +321,263 @@ def test_topk_sum_compile_result_call_forwards_live_rows_ptr():
             live_rows_ptr=torch.empty((1,), dtype=torch.int32, device="meta"),
         )
     assert len(calls) == prev_calls
+
+
+def _mock_sm120_compile_env(monkeypatch) -> list[object]:
+    """Mock SM120 CUDA device & compile hooks for CPU-only kernel-selection tests."""
+    selected: list[object] = []
+
+    def _fake_compile(kernel, *args, **kwargs):
+        selected.append(kernel)
+        return object()
+
+    monkeypatch.setattr(mixed_trellis_mod, "_CACHE", {})
+    monkeypatch.setattr(mixed_trellis_mod, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(mixed_trellis_mod, "compile_w4a16_topk_sum", lambda **kw: object())
+    monkeypatch.setattr(mixed_trellis_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mixed_trellis_mod, "_trellis256_execution_lut", lambda dev, cb: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (12, 0))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(
+            multi_processor_count=188,
+            shared_memory_per_block_optin=101376,
+        ),
+    )
+    return selected
+
+
+def test_sm120_k4_decode_bitfield_layout_and_constants():
+    """Review #2808: verify exact non-overlapping bitfield geometry & overflow collisions."""
+    # Thread-0 32-bit scheduler cache layout.
+    assert SM120_K4_DECODE_MAX_CACHE_BLOCKS == _CACHE_TAG_MASK == 2047
+    assert (_CACHE_TAG_MASK + 1) == _CACHE_VALID_BIT
+    assert SM120_K4_DECODE_MAX_LIVE_WIDTH == (_CACHE_LW_MASK >> _CACHE_LW_SHIFT) == 8191
+    assert SM120_K4_DECODE_MAX_INTERMEDIATE == 8064
+    assert (_CACHE_LW_MASK & (_CACHE_ROT_READY_BIT | _CACHE_ACT_READY_BIT)) == 0
+    # 8064 round-trips losslessly without touching ROT_READY; 8192 sets ROT_READY and decodes 0.
+    packed_8064 = 8064 << _CACHE_LW_SHIFT
+    assert (packed_8064 & _CACHE_ROT_READY_BIT) == 0
+    assert ((packed_8064 & _CACHE_LW_MASK) >> _CACHE_LW_SHIFT) == 8064
+    packed_8192 = 8192 << _CACHE_LW_SHIFT
+    assert packed_8192 == _CACHE_ROT_READY_BIT
+    assert ((packed_8192 & _CACHE_LW_MASK) >> _CACHE_LW_SHIFT) == 0
+
+    # Per-block 16-bit ws_state half-word layout (bit 15 = 0 guard).
+    assert SM120_K4_DECODE_MAX_FC1_COMPLETIONS == _HALF_FC1_MASK == 511
+    assert (_HALF_FC1_MASK + 1) == _HALF_ACT_READY_BIT
+    assert (_HALF_FC1_MASK | _HALF_ACT_READY_BIT) + 1 == _HALF_ROT_STEP
+    assert SM120_K4_DECODE_MAX_ROT_COMPLETIONS == (_HALF_ROT_MASK // _HALF_ROT_STEP) == 31
+    assert SM120_K4_DECODE_MAX_ROT_SPLITS == 16 <= SM120_K4_DECODE_MAX_ROT_COMPLETIONS
+    assert (_HALF_FC1_MASK | _HALF_ACT_READY_BIT | _HALF_ROT_MASK) == 0x7FFF
+
+
+@pytest.mark.parametrize("compact_weights", [False, True])
+@pytest.mark.parametrize("intermediate_size,eligible", [(8064, True), (8192, False), (16384, False)])
+def test_sm120_k4_decode_width_boundary_dispatch(
+    monkeypatch, compact_weights: bool, intermediate_size: int, eligible: bool
+):
+    """Review #2808: I=8064 selects SM120 K4 persistent decode; I=8192/16384 fall back cleanly."""
+    assert (
+        sm120_k4_decode_persistent_eligible(
+            size_m=16,
+            hidden_size=2048,
+            intermediate_size=intermediate_size,
+            top_k=8,
+            fc1_tile_k=64,
+            max_m_blocks=128,
+        )
+        is eligible
+    )
+    selected = _mock_sm120_compile_env(monkeypatch)
+    compile_mixed_trellis(
+        size_m=16,
+        hidden_size=2048,
+        intermediate_size=intermediate_size,
+        tier0_num_experts=8,
+        tier1_num_experts=8,
+        top_k=8,
+        max_m_blocks=128,
+        sms=188,
+        workspace_sms=188,
+        max_shared_mem=101376,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="silu",
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        compact_weights=compact_weights,
+    )
+    assert len(selected) == 1
+    assert isinstance(selected[0], W4A16MixedTrellisSM120K4Decode) is eligible
+    assert isinstance(selected[0], W4A16MixedTrellisKernel)
+
+
+@pytest.mark.parametrize("compact_weights", [False, True])
+def test_sm120_k4_decode_width_boundary_constructor(compact_weights: bool):
+    """Review #2808: direct SM120 K4 constructor accepts I=8064 and rejects I=8192 & I=16384."""
+    d_ok, t0_ok, t1_ok = _make_sm120_k4_subkernels(size_m=1, hidden=512, inter=8064, top_k=8)
+    k_ok = W4A16MixedTrellisSM120K4Decode(
+        driver=d_ok, tier0=t0_ok, tier1=t1_ok, compact_weights=compact_weights
+    )
+    assert k_ok.intermediate_size == 8064
+    assert k_ok.persistent_fc1_tile_n == 64
+
+    # Even with fc1_tile_n=32 override at I=8064, fc1_n_tiles = 504 <= 511 fits both fields.
+    with sm120_k4_decode_override({"fc1_tile_n": 32}):
+        k_ok_n32 = W4A16MixedTrellisSM120K4Decode(
+            driver=d_ok, tier0=t0_ok, tier1=t1_ok, compact_weights=compact_weights
+        )
+        assert k_ok_n32.persistent_fc1_tile_n == 32
+
+    d_8192, t0_8192, t1_8192 = _make_sm120_k4_subkernels(size_m=1, hidden=512, inter=8192, top_k=8)
+    with pytest.raises(ValueError, match="13-bit scheduler cache width limit 8191"):
+        W4A16MixedTrellisSM120K4Decode(
+            driver=d_8192, tier0=t0_8192, tier1=t1_8192, compact_weights=compact_weights
+        )
+
+    # I=16384 at N64 triggers BOTH 13-bit width overflow and 9-bit FC1 counter overflow (512 > 511).
+    d_16k, t0_16k, t1_16k = _make_sm120_k4_subkernels(size_m=1, hidden=512, inter=16384, top_k=8)
+    with pytest.raises(ValueError) as exc_info:
+        W4A16MixedTrellisSM120K4Decode(
+            driver=d_16k, tier0=t0_16k, tier1=t1_16k, compact_weights=compact_weights
+        )
+    msg = str(exc_info.value)
+    assert "13-bit scheduler cache width limit 8191" in msg
+    assert "FC1 completion count 512" in msg
+    assert "9-bit ws_state counter limit 511" in msg
+
+
+def test_sm120_k4_decode_completion_counter_boundaries(monkeypatch):
+    """Review #2808: exact FC1 (511 vs 512) and ROT (16 vs 17) completion-counter guards."""
+    # Exact 9-bit FC1 boundary: 511 accepted vs 512 rejected.
+    assert (
+        sm120_k4_decode_bitfield_violations(
+            intermediate_size=8176, fc1_tile_n=32, rot_splits=8, max_m_blocks=64
+        )
+        == ()
+    )
+    v_n32_512 = sm120_k4_decode_bitfield_violations(
+        intermediate_size=8192, fc1_tile_n=32, rot_splits=8, max_m_blocks=64
+    )
+    assert any("FC1 completion count 512" in e and "511" in e for e in v_n32_512)
+
+    v_n64_511 = sm120_k4_decode_bitfield_violations(
+        intermediate_size=16352, fc1_tile_n=64, rot_splits=8, max_m_blocks=64
+    )
+    assert all("FC1 completion count" not in e for e in v_n64_511)
+    v_n64_512 = sm120_k4_decode_bitfield_violations(
+        intermediate_size=16384, fc1_tile_n=64, rot_splits=8, max_m_blocks=64
+    )
+    assert any("FC1 completion count 512" in e and "511" in e for e in v_n64_512)
+
+    # Independent FC1 counter enforcement in BOTH dispatch selection and explicit constructor:
+    # I=8064 with N64 has 252 FC1 tiles (fits width limit 8191); tighten FC1 counter bound to 252 vs 251.
+    d_8064, t0_8064, t1_8064 = _make_sm120_k4_subkernels(size_m=16, hidden=2048, inter=8064, top_k=8)
+    for fc1_limit, expect_ok in ((252, True), (251, False)):
+        monkeypatch.setattr(sm120_k4_mod, "SM120_K4_DECODE_MAX_FC1_COMPLETIONS", fc1_limit)
+        selected = _mock_sm120_compile_env(monkeypatch)
+        compile_mixed_trellis(
+            size_m=16,
+            hidden_size=2048,
+            intermediate_size=8064,
+            tier0_num_experts=8,
+            tier1_num_experts=8,
+            top_k=8,
+            max_m_blocks=128,
+            sms=188,
+            workspace_sms=188,
+            max_shared_mem=101376,
+            force_tile_config=(64, 128, 64, 128),
+            tier0_bits=4,
+            tier1_bits=5,
+            trellis_codebook="mul1",
+            activation="silu",
+            moe_block_size=8,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+        )
+        assert len(selected) == 1
+        assert isinstance(selected[0], W4A16MixedTrellisSM120K4Decode) is expect_ok
+        if expect_ok:
+            k_inst = W4A16MixedTrellisSM120K4Decode(driver=d_8064, tier0=t0_8064, tier1=t1_8064)
+            assert k_inst.persistent_fc1_tile_n == 64
+        else:
+            with pytest.raises(ValueError, match="FC1 completion count 252.*limit 251"):
+                W4A16MixedTrellisSM120K4Decode(driver=d_8064, tier0=t0_8064, tier1=t1_8064)
+
+    # Restore exact 511 limit and test ROT completion counter (rot_splits) boundary 16 vs 17/0/32.
+    monkeypatch.setattr(sm120_k4_mod, "SM120_K4_DECODE_MAX_FC1_COMPLETIONS", _HALF_FC1_MASK)
+    d_rot, t0_rot, t1_rot = _make_sm120_k4_subkernels(size_m=1, hidden=2048, inter=512, top_k=8)
+    with sm120_k4_decode_override({"rot_splits": 16}):
+        k_rot16 = W4A16MixedTrellisSM120K4Decode(driver=d_rot, tier0=t0_rot, tier1=t1_rot)
+        assert k_rot16.rot_splits == 16
+    for bad_splits in (0, 17, 32):
+        assert not sm120_k4_decode_persistent_eligible(
+            size_m=1,
+            hidden_size=2048,
+            intermediate_size=512,
+            top_k=8,
+            fc1_tile_k=64,
+            max_m_blocks=16,
+            rot_splits=bad_splits,
+        )
+        with sm120_k4_decode_override({"rot_splits": bad_splits}):
+            with pytest.raises(ValueError, match="rot_splits"):
+                W4A16MixedTrellisSM120K4Decode(driver=d_rot, tier0=t0_rot, tier1=t1_rot)
+
+
+@pytest.mark.parametrize("max_m_blocks,eligible", [(2047, True), (2048, False)])
+def test_sm120_k4_decode_cache_tag_block_limit(monkeypatch, max_m_blocks: int, eligible: bool):
+    """Review #2808: 11-bit scheduler cache tag accepts max_m_blocks=2047 and declines/rejects 2048."""
+    assert (
+        sm120_k4_decode_persistent_eligible(
+            size_m=64,
+            hidden_size=2048,
+            intermediate_size=512,
+            top_k=8,
+            fc1_tile_k=64,
+            max_m_blocks=max_m_blocks,
+        )
+        is eligible
+    )
+    selected = _mock_sm120_compile_env(monkeypatch)
+    compile_mixed_trellis(
+        size_m=64,
+        hidden_size=2048,
+        intermediate_size=512,
+        tier0_num_experts=8,
+        tier1_num_experts=8,
+        top_k=8,
+        max_m_blocks=max_m_blocks,
+        sms=188,
+        workspace_sms=188,
+        max_shared_mem=101376,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="silu",
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+    )
+    assert len(selected) == 1
+    assert isinstance(selected[0], W4A16MixedTrellisSM120K4Decode) is eligible
+    assert isinstance(selected[0], W4A16MixedTrellisKernel)
+
+    d, t0, t1 = _make_sm120_k4_subkernels(
+        size_m=64, hidden=2048, inter=512, top_k=8, max_m_blocks=max_m_blocks
+    )
+    if eligible:
+        k = W4A16MixedTrellisSM120K4Decode(driver=d, tier0=t0, tier1=t1)
+        assert k.driver.max_m_blocks == 2047
+    else:
+        with pytest.raises(ValueError, match="11-bit scheduler cache tag limit 2047"):
+            W4A16MixedTrellisSM120K4Decode(driver=d, tier0=t0, tier1=t1)

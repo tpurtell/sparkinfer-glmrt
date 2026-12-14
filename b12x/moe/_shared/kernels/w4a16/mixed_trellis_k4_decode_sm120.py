@@ -145,13 +145,134 @@ def _prefetch_global_l2(
 # odd rb in high 16 bits) so even 896-expert topk=16 cap=80 (944 blocks -> 472 words)
 # fits comfortably inside the stock 4*sms zeroed workspace on both RTX 5090 (680 words)
 # and RTX PRO 6000 (752 words):
-#   bits 0..8  (0x01FF): fc1_done_count (<= 511; max fc1_n_tiles <= 256)
+#   bits 0..8  (0x01FF): fc1_done_count (<= 511; max fc1_n_tiles <= 511)
 #   bit  9     (0x0200): act_ready      (added once)
-#   bits 10..14(0x7C00): rot_done_count (rot_splits <= 16 -> max 0x4000, bit 15 guard = 0)
+#   bits 10..14(0x7C00): rot_done_count (rot_splits <= 16 <= 31 -> max 0x4000, bit 15 guard = 0)
 _HALF_FC1_MASK = 0x01FF
 _HALF_ACT_READY_BIT = 0x0200
 _HALF_ROT_STEP = 0x0400
 _HALF_ROT_MASK = 0x7C00
+
+# Exact lossless bitfield capacity bounds for the 32-bit thread-0 scheduler ``cache``
+# word (bits 0..10 tag ``rb_t + 1``, bit 11 valid, bits 12..24 live width ``lw``,
+# bit 25 ``_CACHE_ROT_READY_BIT``, bit 26 ``_CACHE_ACT_READY_BIT``) and the 16-bit
+# per-block ``ws_state`` half-word above.
+SM120_K4_DECODE_MAX_CACHE_BLOCKS = _CACHE_TAG_MASK  # 2047
+SM120_K4_DECODE_MAX_LIVE_WIDTH = _CACHE_LW_MASK >> _CACHE_LW_SHIFT  # 8191
+SM120_K4_DECODE_MAX_INTERMEDIATE = (SM120_K4_DECODE_MAX_LIVE_WIDTH // 128) * 128  # 8064
+SM120_K4_DECODE_MAX_FC1_COMPLETIONS = _HALF_FC1_MASK  # 511
+SM120_K4_DECODE_MAX_ROT_COMPLETIONS = _HALF_ROT_MASK // _HALF_ROT_STEP  # 31
+SM120_K4_DECODE_MAX_ROT_SPLITS = min(16, SM120_K4_DECODE_MAX_ROT_COMPLETIONS)  # 16
+
+
+def _default_sm120_k4_persistent_fc1_tile_n(
+    *,
+    size_m: int,
+    intermediate_size: int,
+    top_k: int,
+    chains: int,
+) -> int:
+    is_m1_bucket = int(size_m) == 1
+    m1_fc1_n64_tiles = int(top_k) * ((2 * int(intermediate_size)) // 64)
+    return 32 if (is_m1_bucket and int(chains) == 2 and m1_fc1_n64_tiles <= 256) else 64
+
+
+def _default_sm120_k4_rot_splits(*, size_m: int, hidden_size: int) -> int:
+    rot_nblk = int(hidden_size) // 128
+    if int(size_m) == 1:
+        target_rot = max(1, min((rot_nblk + 1) // 2, 8))
+        if rot_nblk % target_rot != 0:
+            divs = [d for d in range(target_rot, 0, -1) if rot_nblk % d == 0]
+            if divs and divs[0] >= 4:
+                target_rot = divs[0]
+        return target_rot
+    return max(1, min((rot_nblk + 3) // 4, 8))
+
+
+def sm120_k4_decode_bitfield_violations(
+    *,
+    intermediate_size: int,
+    fc1_tile_n: int,
+    rot_splits: int,
+    max_m_blocks: int,
+) -> tuple[str, ...]:
+    """Return every scheduler-cache or ``ws_state`` bitfield bound violated by a shape."""
+    inter = int(intermediate_size)
+    tile_n = int(fc1_tile_n)
+    splits = int(rot_splits)
+    blocks = int(max_m_blocks)
+    violations: list[str] = []
+    if inter <= 0 or inter > SM120_K4_DECODE_MAX_LIVE_WIDTH:
+        violations.append(
+            f"intermediate_size={inter} exceeds 13-bit scheduler cache width limit "
+            f"{SM120_K4_DECODE_MAX_LIVE_WIDTH} (max 128-aligned: "
+            f"{SM120_K4_DECODE_MAX_INTERMEDIATE})"
+        )
+    if tile_n <= 0 or (2 * inter) % tile_n != 0:
+        violations.append(
+            f"fc1_tile_n={tile_n} must positively divide 2*intermediate_size={2 * inter}"
+        )
+    else:
+        # Worst-case completion count occurs at fc1_chunk == 1 (all N-tiles independent).
+        fc1_n_tiles = (2 * inter) // tile_n
+        if fc1_n_tiles > SM120_K4_DECODE_MAX_FC1_COMPLETIONS:
+            violations.append(
+                f"FC1 completion count {fc1_n_tiles} (2*{inter}//{tile_n}) exceeds "
+                f"9-bit ws_state counter limit {SM120_K4_DECODE_MAX_FC1_COMPLETIONS}"
+            )
+    if not (1 <= splits <= SM120_K4_DECODE_MAX_ROT_SPLITS):
+        violations.append(
+            f"rot_splits={splits} must be in 1..{SM120_K4_DECODE_MAX_ROT_SPLITS} "
+            f"(5-bit ws_state counter limit {SM120_K4_DECODE_MAX_ROT_COMPLETIONS})"
+        )
+    if blocks < 1 or blocks > SM120_K4_DECODE_MAX_CACHE_BLOCKS:
+        violations.append(
+            f"max_m_blocks={blocks} exceeds 11-bit scheduler cache tag limit "
+            f"{SM120_K4_DECODE_MAX_CACHE_BLOCKS}"
+        )
+    return tuple(violations)
+
+
+def sm120_k4_decode_persistent_eligible(
+    *,
+    size_m: int,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    fc1_tile_k: int,
+    max_m_blocks: int,
+    fc1_tile_n: int | None = None,
+    rot_splits: int | None = None,
+) -> bool:
+    """Return True iff the geometry fits losslessly in SM120 K4 persistent bitfields."""
+    if int(hidden_size) <= 0 or int(hidden_size) % 128 != 0:
+        return False
+    if int(intermediate_size) <= 0 or int(intermediate_size) % 128 != 0:
+        return False
+    if int(fc1_tile_k) not in (64, 128):
+        return False
+    chains = int(fc1_tile_k) // 32
+    resolved_fc1_tile_n = (
+        _default_sm120_k4_persistent_fc1_tile_n(
+            size_m=size_m,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            chains=chains,
+        )
+        if fc1_tile_n is None
+        else int(fc1_tile_n)
+    )
+    resolved_rot_splits = (
+        _default_sm120_k4_rot_splits(size_m=size_m, hidden_size=hidden_size)
+        if rot_splits is None
+        else int(rot_splits)
+    )
+    return not sm120_k4_decode_bitfield_violations(
+        intermediate_size=intermediate_size,
+        fc1_tile_n=resolved_fc1_tile_n,
+        rot_splits=resolved_rot_splits,
+        max_m_blocks=max_m_blocks,
+    )
 
 # Context-local override for matched SM120 K4 ablation sweeps.
 _SM120_K4_DECODE_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
@@ -622,11 +743,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         # K=8/I=512 -> 128, Hy4 TP4 K=16/I=384 -> 192, GLM Flash TP2 K=8/I=1024 -> 256), using
         # fc1_tile_n=32 doubles FC1 CTA parallelism to saturate SM120's 188 SMs while keeping
         # fc2_tile_n=64 so FC2 runs in a single compact wave.
-        m1_fc1_n64_tiles = self.top_k * ((2 * self.intermediate_size) // 64)
-        default_fc1_tile_n = (
-            32
-            if (self.is_m1_bucket and self.chains == 2 and m1_fc1_n64_tiles <= 256)
-            else 64
+        default_fc1_tile_n = _default_sm120_k4_persistent_fc1_tile_n(
+            size_m=int(self.size_m),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            chains=self.chains,
         )
         default_fc2_tile_n = 64
         if "tile_n" in ovr:
@@ -754,19 +875,22 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         if self.persistent_ctas_per_sm > max_fit_ctas:
             self.persistent_ctas_per_sm = max_fit_ctas
 
-        rot_nblk = self.hidden_size // 128
-        if self.is_m1_bucket:
-            target_rot = max(1, min((rot_nblk + 1) // 2, 8))
-            if rot_nblk % target_rot != 0:
-                divs = [d for d in range(target_rot, 0, -1) if rot_nblk % d == 0]
-                if divs and divs[0] >= 4:
-                    target_rot = divs[0]
-            default_rot_splits = target_rot
-        else:
-            default_rot_splits = max(1, min((rot_nblk + 3) // 4, 8))
+        default_rot_splits = _default_sm120_k4_rot_splits(
+            size_m=int(self.size_m),
+            hidden_size=int(self.hidden_size),
+        )
         self.rot_splits = int(ovr.get("rot_splits", default_rot_splits))
-        if not (1 <= self.rot_splits <= 16):
-            raise ValueError(f"rot_splits must be in 1..16, got {self.rot_splits}")
+        bitfield_errors = sm120_k4_decode_bitfield_violations(
+            intermediate_size=int(self.intermediate_size),
+            fc1_tile_n=int(self.persistent_fc1_tile_n),
+            rot_splits=int(self.rot_splits),
+            max_m_blocks=int(self.driver.max_m_blocks),
+        )
+        if bitfield_errors:
+            raise ValueError(
+                "W4A16MixedTrellisSM120K4Decode persistent state bitfields cannot represent "
+                f"this geometry: {'; '.join(bitfield_errors)}"
+            )
         self.wait_nanosleep = int(ovr.get("wait_nanosleep", 16))
         default_w0_fc2_cap = -1
         if self.is_m1_bucket:
