@@ -796,10 +796,9 @@ def test_grouped_i6_production_writer_is_the_checked_writer(width, mean):
             assert (gains != 0).sum() > rows and (gains == 0).sum() > 0
 
         # Non-finite inputs, one at a time, on live routes: same bytes and the same flag.
-        valid = (row_map.cpu() >= 0) & (row_map.cpu() < rows)
-        live_row = int(row_map[valid.nonzero()[0, 0]])
-        live_route = next(k for k in range(TOPK) if 0 <= int(ids[live_row, k]) < EXPERTS
-                          and 0 <= int(expert_map[ids[live_row, k]]) < local)
+        live = sorted({int(r) for r in row_map.cpu().tolist() if 0 <= r < rows})
+        live_row, live_route = next((r, k) for r in live[1:] for k in range(TOPK)
+                                    if 0 <= int(ids[r, k]) < EXPERTS and 0 <= int(expert_map[ids[r, k]]) < local)
         expert = int(expert_map[ids[live_row, live_route]])
         cases = [("fc2", (live_row, live_route, 129), float("nan")),
                  ("fc2", (live_row, live_route, 4000), float("inf")),
