@@ -95,8 +95,8 @@ def _golden_projection_factory(golden: _Golden, used: list):
     plain = base.FitqProjection
 
     class GoldenProjection(plain):
-        def __init__(self, k, n, bits, seed, device):
-            super().__init__(k, n, bits, seed, device)
+        def __init__(self, k, n, bits, seed, device, magnitude=False):
+            super().__init__(k, n, bits, seed, device, magnitude)
             got = golden.tiles(bits, (k // 16) * (n // 16))
             if got is None:
                 return
