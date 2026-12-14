@@ -55,6 +55,11 @@ def main():
     print("device", torch.cuda.get_device_name(), "sms", torch.cuda.get_device_properties(dev).multi_processor_count)
     gen = torch.Generator().manual_seed(804)
     scale = (torch.rand(EXPERTS, WIDTH, generator=gen) + 0.5).to(dev)
+    # The same routes and weights for every format (scale reads depend on them).
+    routes = {}
+    for region_rows in args.region_rows:
+        routes[region_rows] = (torch.randint(0, EXPERTS, (region_rows, TOPK), dtype=torch.int32, generator=gen).to(dev),
+                               torch.rand(region_rows, TOPK, generator=gen).to(dev))
     for fmt in args.formats:
         program = compile_ergo_tp_combine_aot(format=fmt)
         stride = {"i8": WIDTH + WIDTH // 32 + WIDTH // 64, "i6": 6416}[fmt]
@@ -62,8 +67,7 @@ def main():
             records = _records(fmt, region_rows, stride, gen).to(dev)
             regions = torch.tensor([records[r].data_ptr() for r in range(RANKS)], dtype=torch.int64, device=dev)
             row_map = torch.arange(region_rows, dtype=torch.int32, device=dev).view(torch.uint32)
-            ids = torch.randint(0, EXPERTS, (region_rows, TOPK), dtype=torch.int32, generator=gen).to(dev)
-            weights = torch.rand(region_rows, TOPK, generator=gen).to(dev)
+            ids, weights = routes[region_rows]
             out = torch.empty(region_rows, WIDTH, dtype=torch.bfloat16, device=dev)
 
             def call():
