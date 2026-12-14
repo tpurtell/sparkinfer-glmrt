@@ -65,10 +65,9 @@ from b12x.gemm.trellis_linear._fitq import (
     _split_decode_step_ptx,
     fitq_lane_decode_consts,
     fitq_lane_words,
-    fitq_q_a8_zero_point,
     fitq_q_lane_consts,
     fitq_q_lane_words,
-    fitq_q_to_codes,
+    fitq_q_to_s8x4x2,
     fitq_split_to_s8x4x2_hoisted,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
@@ -689,7 +688,7 @@ class CoopSM120M128A8Mixin:
         """Accumulate SyAv ZP (bits 2/3) or K6 row bias (bits 6) for 32 rows into SMEM."""
         from .fitq_ws_a8 import _f32_as_u32, _s32_bits_to_f32_rn
 
-        if cutlass.const_expr(bits in (2, 3)):
+        if cutlass.const_expr(bits in (2, 3) and not self.ws_q):  # Q codes have no zero point
             if tid < Int32(32):
                 su_z, ru_z = ld_shared_v2_u32(a_meta_base + tid * Int32(8))
                 prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_q_base + tid * Int32(4))))
@@ -709,17 +708,13 @@ class CoopSM120M128A8Mixin:
     @cute.jit
     def _m128_q_unit(self, tier: Int32, t0_table: cute.Tensor, t1_table: cute.Tensor) -> Float32:
         """A Q code tier's row factor unit: ``fp32(unit) / 2`` from the four bytes before the bound
-        row-scale table's first row, times the scale of the tier's INT8 code bytes."""
+        row-scale table's first row."""
         return ld_global_nc_f32(
             cutlass.select_(
                 tier == Int32(1),
                 get_ptr_as_int64(t1_table, Int64(0)),
                 get_ptr_as_int64(t0_table, Int64(0)),
             ) - Int64(4)
-        ) * cutlass.select_(
-            tier == Int32(1),
-            Float32(fitq_q_a8_zero_point(self.ws_q_kinds[1])[1]),
-            Float32(fitq_q_a8_zero_point(self.ws_q_kinds[0])[1]),
         )
 
     @cute.jit
@@ -761,11 +756,8 @@ class CoopSM120M128A8Mixin:
         """Fold SyAv zero point (bits 2/3) or K6 row bias (bits 6) into ``facc[8,4,4]``."""
         from .fitq_ws_a8 import FITQ_WS_A8_SYAV_ZERO_POINT
 
-        if cutlass.const_expr(bits in (2, 3, 6)):
+        if cutlass.const_expr(bits in (2, 3, 6) and not self.ws_q):
             zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
-            if cutlass.const_expr(self.ws_q):
-                # Q codes: the code bytes' exact integer zero point (fitq_q_a8_zero_point).
-                zp = Float32(-fitq_q_a8_zero_point(self.ws_q_kinds[self.ws_bits.index(bits)])[0])
             for mb in cutlass.range_constexpr(8):
                 do_mb = Int32(1)
                 if cutlass.const_expr(mb in (2, 3)):
@@ -1143,7 +1135,7 @@ class CoopSM120M128A8Mixin:
         if cutlass.const_expr(bits in (2, 3)):
             if cutlass.const_expr(self.ws_q):
                 # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
-                # code bytes are the INT8 fragments (zero point folded with the SyAv row sums).
+                # INT8 fragments are the exact 2q - 2*centre (no zero point).
                 kind = self.ws_q_kinds[self.ws_bits.index(bits)]
                 wp, wc, wf = fitq_q_lane_words(lane, kind)
                 w0_b, w1_b = wp * Int32(4), wc * Int32(4)
@@ -1168,8 +1160,8 @@ class CoopSM120M128A8Mixin:
                 )
 
                 if cutlass.const_expr(self.ws_q):
-                    b0_0, b1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
-                    b0_1, b1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
+                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 else:
                     x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
                     x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
@@ -1196,8 +1188,8 @@ class CoopSM120M128A8Mixin:
                     iacc[h, 0], iacc[h, 1], iacc[h, 2], iacc[h, 3] = d0, d1, d2, d3
 
                 if cutlass.const_expr(self.ws_q):
-                    c0_0, c1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
-                    c0_1, c1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
+                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 else:
                     x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
                     x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
@@ -2275,7 +2267,7 @@ class CoopSM120M128A8Mixin:
         if cutlass.const_expr(bits in (2, 3)):
             if cutlass.const_expr(self.ws_q):
                 # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
-                # code bytes are the INT8 fragments (zero point folded with the SyAv row sums).
+                # INT8 fragments are the exact 2q - 2*centre (no zero point).
                 kind = self.ws_q_kinds[self.ws_bits.index(bits)]
                 wp, wc, wf = fitq_q_lane_words(lane, kind)
                 w0_b, w1_b = wp * Int32(4), wc * Int32(4)
@@ -2303,8 +2295,8 @@ class CoopSM120M128A8Mixin:
                 )
 
                 if cutlass.const_expr(self.ws_q):
-                    b0_0, b1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
-                    b0_1, b1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
+                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 else:
                     x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
                     x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
@@ -2336,8 +2328,8 @@ class CoopSM120M128A8Mixin:
                         iacc[m_loc, h, 0], iacc[m_loc, h, 1], iacc[m_loc, h, 2], iacc[m_loc, h, 3] = d0, d1, d2, d3
 
                 if cutlass.const_expr(self.ws_q):
-                    c0_0, c1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
-                    c0_1, c1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
+                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 else:
                     x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
                     x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)

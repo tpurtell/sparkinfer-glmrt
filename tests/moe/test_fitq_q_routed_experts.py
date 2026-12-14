@@ -52,9 +52,14 @@ FORMAT_DIR = os.environ.get("FITQ_Q_FORMAT_DIR")
 
 
 @pytest.fixture(autouse=True)
-def _builtin_units(monkeypatch):
-    """These tests pass their units explicitly or expect the built-in codes.json ones."""
-    monkeypatch.delenv("B12X_FITQ_CODES_JSON", raising=False)
+def _codes_json(monkeypatch, tmp_path):
+    """The engine holds no unit: binds without explicit units read the codes.json named by the
+    environment. These tests name one with the frozen format's units (the reference decoder's)."""
+    path = tmp_path / "codes.json"
+    path.write_text(json.dumps({"codes": [
+        {"name": name, "unit": float(np.array(bits, dtype="<u4").view("<f4"))}
+        for name, bits in ref.Q_UNIT_BITS.items()]}))
+    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
 
 
 def _is_sm120() -> bool:
@@ -321,7 +326,7 @@ def test_fitq_q_golden_tiles_bitwise(capacity, block_m, ws, k4_decode, bits, mon
 # Lane decode: every decode variant against the reference and the golden codes
 # ---------------------------------------------------------------------------
 
-_LANE_VARIANTS = ["half", "half_seq", "codes", "codes_lean", "a8", "a8_lean"]
+_LANE_VARIANTS = ["half", "half_seq", "codes", "codes_lean", "s8", "s8_lean"]
 
 
 @pytest.mark.parametrize("variant", _LANE_VARIANTS)
@@ -329,18 +334,16 @@ _LANE_VARIANTS = ["half", "half_seq", "codes", "codes_lean", "a8", "a8_lean"]
 def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
     """One lane's two steps of every tile, for each decode the kernels use: the FP16 fragments
     (interleaved and sequential), the two-stage code words (hoisted and lean constants) and the INT8
-    fragments. The FP16 ones are the exact integers ``2q - 2*centre``. The INT8 ones are the code bytes
-    (``q`` or ``2q``, valid s8) with the exact integer zero point and scale of ``fitq_q_a8_zero_point``:
-    ``(byte - zero point) * scale`` is ``2q - 2*centre`` for every value, so INT8 loses nothing on the
-    weight side. Tiles: zero, ones, random and (with FITQ_Q_FORMAT_DIR) every golden tile, whose expected
-    values come from the stored golden ``q``."""
+    fragments. All are the exact integers ``2q - 2*centre``: the INT8 weight zero point is exactly zero
+    and INT8 loses nothing on the weight side. Tiles: zero, ones, random and (with FITQ_Q_FORMAT_DIR)
+    every golden tile, whose expected values come from the stored golden ``q``."""
     from b12x.gemm.trellis_linear._fitq import (
         fitq_q_codes_to_half2x4,
         fitq_q_lane_consts,
         fitq_q_lane_words,
         fitq_q_to_codes,
-        fitq_q_a8_zero_point,
         fitq_q_to_half2x4,
+        fitq_q_to_s8x4x2,
     )
 
     code = base.CODES[code_id]
@@ -368,7 +371,7 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
 
     device = torch.device("cuda", torch.cuda.current_device())
     words = torch.from_numpy(words_np.astype(np.int64).astype(np.int32).reshape(-1)).to(device)
-    int8 = variant.startswith("a8")
+    int8 = variant.startswith("s8")
     out = torch.zeros(count * (64 if int8 else 128), dtype=torch.int32, device=device)
     lean = variant.endswith("lean")
 
@@ -385,7 +388,7 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
             fine = cutlass.Uint32(w_t[first + wf])
         consts = fitq_q_lane_consts(lane, code, lean=lean)
         if cutlass.const_expr(int8):
-            frags = fitq_q_to_codes(prev, coarse, fine, consts, code, not lean)
+            frags = fitq_q_to_s8x4x2(prev, coarse, fine, consts, code)
         elif cutlass.const_expr(variant.startswith("codes")):
             r0, r1 = fitq_q_to_codes(prev, coarse, fine, consts, code, not lean)
             frags = fitq_q_codes_to_half2x4(r0, r1, code)
@@ -401,11 +404,6 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
     _launch(from_dlpack(words), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     torch.cuda.synchronize(device)
     got = out.view(torch.int8 if int8 else torch.float16).cpu().to(torch.int64).reshape(count, 256)
-    if int8:
-        zero_point, scale = fitq_q_a8_zero_point(code)
-        assert isinstance(zero_point, int) and scale in (1.0, 2.0)
-        assert int(got.min()) >= 0 and int(got.max()) <= 106
-        got = (got - zero_point) * int(scale)
     assert torch.equal(got, expected), f"{code} {variant}"
 
 
@@ -611,27 +609,27 @@ def test_fitq_q_uniform_layer_ws_a8(capacity, block_m, shape, code, sibling, hom
 
 
 def test_fitq_q_default_unit_reads_the_codes_json_named_by_the_environment(tmp_path, monkeypatch):
-    """The bind-time default unit comes from B12X_FITQ_CODES_JSON when set (read at every bind), else
-    from the built-in codes.json values."""
-    import json
-
-    builtin = fitq_q_default_unit("fitq_q2k2")
-    path = tmp_path / "codes.json"
-    path.write_text(json.dumps({"codes": [{"name": "fitq_q2k2", "unit": builtin * 1.05}]}))
+    """A bind without explicit units takes them from the codes.json named by B12X_FITQ_CODES_JSON, read
+    at every call; without one there is no unit to fall back on."""
+    frozen = fitq_q_default_unit("fitq_q2k2")
+    assert frozen == float(np.array(ref.Q_UNIT_BITS["fitq_q2k2"], dtype="<u4").view("<f4"))
+    path = tmp_path / "other.json"
+    path.write_text(json.dumps({"codes": [{"name": "fitq_q2k2", "unit": frozen * 1.05}]}))
     monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
-    assert fitq_q_default_unit("fitq_q2k2") == float(np.float32(builtin * 1.05))
+    assert fitq_q_default_unit("fitq_q2k2") == float(np.float32(frozen * 1.05))
     with pytest.raises(ValueError, match="no unit"):
         fitq_q_default_unit("fitq_q3k3")
     monkeypatch.delenv("B12X_FITQ_CODES_JSON")
-    assert fitq_q_default_unit("fitq_q2k2") == builtin
+    with pytest.raises(ValueError, match="B12X_FITQ_CODES_JSON"):
+        fitq_q_default_unit("fitq_q2k2")
 
 
 @sm120_only
 @pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
     """The SM120 M128 INT8 kernels (one weight decode shared by two 64-row blocks of an expert) with Q
-    codes: within the INT8 bounds of the A16 result and next to the M64 INT8 kernels, with paired, odd
-    and partial blocks, a non-default unit, and stable under graph replay."""
+    codes: within the INT8 bounds of the A16 result and bitwise equal to the M64 INT8 kernels, with
+    paired, odd and partial blocks, a non-default unit, and stable under graph replay."""
     from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8
 
     built = []
@@ -668,8 +666,7 @@ def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
             assert torch.equal(buffers[1].output[:320], outs[True, 320])
     assert built == [(True, True), (False, False)], built
     for rows in (17, 131, 320):
-        rel_l2, cos, _ = _a8_metrics(outs[True, rows], outs[False, rows])
-        assert rel_l2 < 2e-3 and cos > 0.99999, (bits, rows, rel_l2, cos)
+        assert_bitwise_equal(outs[True, rows], outs[False, rows], f"fitq q {bits} M128 vs M64 rows{rows}")
 
 
 # ---------------------------------------------------------------------------

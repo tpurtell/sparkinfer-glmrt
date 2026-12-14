@@ -14,13 +14,12 @@ belong to the serving framework; B12X owns only the prepared kernel path.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import os
-import dataclasses
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
 import math
-import struct
 from typing import Protocol, Sequence
 
 import cuda.bindings.driver as cuda
@@ -4796,18 +4795,18 @@ def _row_scale_table_address(table: torch.Tensor) -> int:
 
 
 def fitq_q_default_unit(code: str) -> float:
-    """The ``codes.json`` unit (fp32) of one Q code: the bind-time default."""
-    from b12x.gemm.trellis_linear._fitq import FITQ_Q_DEFAULT_UNIT_BITS
-
+    """The fp32 ``unit`` of one Q code from the artifact's ``codes.json``, named by
+    ``B12X_FITQ_CODES_JSON`` and read at every bind. The engine holds no unit of its own."""
     path = os.environ.get("B12X_FITQ_CODES_JSON")
-    if path:
-        # The artifact's own codes.json, read at every bind: the unit stays runtime data.
-        with open(path, encoding="utf-8") as handle:
-            for entry in json.load(handle)["codes"]:
-                if entry["name"] == code:
-                    return float(torch.tensor(float(entry["unit"]), dtype=torch.float32).item())
-        raise ValueError(f"{path} has no unit for {code}")
-    return struct.unpack("<f", struct.pack("<I", FITQ_Q_DEFAULT_UNIT_BITS[code]))[0]
+    if not path:
+        raise ValueError(
+            "fitq Q code units are data of the bound artifact: pass fitq_units to bind_mixed_trellis, "
+            "set the tier's fitq_unit, or name its codes.json in B12X_FITQ_CODES_JSON")
+    with open(path, encoding="utf-8") as handle:
+        for entry in json.load(handle)["codes"]:
+            if entry["name"] == code:
+                return float(torch.tensor(float(entry["unit"]), dtype=torch.float32).item())
+    raise ValueError(f"{path} has no unit for {code}")
 
 
 def _fitq_q_bind_tier(tier, code: str, unit: float | None):
@@ -5095,7 +5094,8 @@ def bind_mixed_trellis(
     """Validate immutable two-tier artifacts and bind their launch pointers.
 
     ``fitq_units`` (Q code tiers only): each tier's fp32 ``unit``; None takes the
-    tier's ``fitq_unit`` attribute, else the code's ``codes.json`` default."""
+    tier's ``fitq_unit`` attribute, else the unit in the ``codes.json`` named by
+    ``B12X_FITQ_CODES_JSON`` (:func:`fitq_q_default_unit`)."""
 
     fitq_q_codes = getattr(launch, "fitq_q_codes", (None, None))
     if any(fitq_q_codes):

@@ -988,10 +988,9 @@ def fitq_syav_windows_to_s8x4x2_pair(
 #   f = (F[t >> 3] >> (t & 7)) & 0x01010101;  q = c + delta*f
 #
 # Lane ``l`` holds steps ``2l`` and ``2l + 1``. Fragments are the exact integers
-# ``2q - 2*centre`` (as fitq_t4): |fragment| <= 53, exact in FP16. The INT8
-# kernels multiply the code bytes and carry the centre as an exact integer
-# zero point in the INT32 accumulator (``fitq_q_a8_zero_point``): the same
-# integers. The row factor is ``fp32(srow) * unit / 2``.
+# ``2q - 2*centre`` (as fitq_t4): |fragment| <= 53, so they are exact in FP16
+# and fit INT8 with a zero point of exactly zero. The row factor is
+# ``fp32(srow) * unit / 2``.
 FITQ_Q2K2 = "fitq_q2k2"
 FITQ_Q2K3 = "fitq_q2k3"
 FITQ_Q3K2 = "fitq_q3k2"
@@ -1003,9 +1002,6 @@ FITQ_Q_SPECS = {
     FITQ_Q3K2: (1032, True, 2, 0, 45),
     FITQ_Q3K3: (1033, True, 3, 8, 53),
 }
-# Host-side default units (fp32 bits, codes.json). Bind-time data only.
-FITQ_Q_DEFAULT_UNIT_BITS = {
-    FITQ_Q2K2: 0x3E24C9D7, FITQ_Q2K3: 0x3E2073F8, FITQ_Q3K2: 0x3E01896E, FITQ_Q3K3: 0x3DF515B1}
 
 
 def is_fitq_q(codebook) -> bool:
@@ -1193,24 +1189,35 @@ def fitq_q_to_half2x4(prev: Uint32, coarse: Uint32, fine, consts, kind: str, int
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
 
 
-def fitq_q_a8_zero_point(kind: str) -> tuple[int, float]:
-    """INT8 form of a Q code: ``(zero point, scale)`` of the :func:`fitq_q_to_codes` bytes.
-
-    The INT8 kernels multiply the code bytes themselves (``q`` for Q2 codes, ``2q`` for Q3 codes: at most
-    106, a valid s8) and start each row's INT32 accumulator at ``-zero_point * sum(activations)`` (the
-    activation block's exact row sum), so the accumulator holds ``sum(a * (byte - zero_point))`` exactly.
-    ``(byte - zero_point) * scale`` is the fragment ``2q - 2*centre``; ``scale`` multiplies the row factor."""
+@dsl_user_op
+def fitq_q_to_s8x4x2(prev: Uint32, coarse: Uint32, fine, consts, kind: str, *, loc=None, ip=None):
+    """One lane's two Q-code steps as exact signed INT8x4 words ``2q - 2*centre`` in IMMA B-fragment order
+    (word ``h`` = step ``h``). ``|2q - 2*centre| <= 53``: no zero point and no weight error."""
     _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
-    return (centre2, 1.0) if q3 else (centre2 // 2, 2.0)
+    inputs, ops = _fitq_q_inputs(prev, coarse, fine, consts, kind, 2, loc, ip)
+    bias = (128 - centre2) * 0x01010101
+    lines = ["{ " + _FITQ_Q_REGS]
+    code0, code1 = _fitq_q_code_ptx(kind, ops, not ops.get("lean"))
+    lines += code0 + code1
+    if q3:
+        lines += [f"add.u32 r0, r0, {bias:#x};", f"add.u32 r1, r1, {bias:#x};"]
+    else:
+        lines += [f"mad.lo.u32 r0, r0, 2, {bias:#x};", f"mad.lo.u32 r1, r1, 2, {bias:#x};"]
+    lines += ["xor.b32 $0, r0, 0x80808080;", "xor.b32 $1, r1, 0x80808080;", "}"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]), inputs, "\n".join(lines),
+        "=&r,=&r," + ",".join(["r"] * len(inputs)), has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)))
 
 
 @dsl_user_op
 def fitq_q_to_codes(prev: Uint32, coarse: Uint32, fine, consts, kind: str, interleave: bool = True,
                     *, loc=None, ip=None):
     """One lane's two Q-code steps as packed u8x4 code words ``(r0, r1)``: ``q`` per byte for Q2 codes, ``2q``
-    for Q3 codes, in MMA B-fragment order (word ``h`` = step ``h``). They are the input of
-    :func:`fitq_q_codes_to_half2x4` (the two-stage A16 decodes) and, as they are, the INT8 kernels' B
-    fragments (:func:`fitq_q_a8_zero_point`)."""
+    for Q3 codes (the input of :func:`fitq_q_codes_to_half2x4`). The cooperative kernel decodes in two stages:
+    this at B-register load, the FP16 conversion in its K loop."""
     inputs, ops = _fitq_q_inputs(prev, coarse, fine, consts, kind, 2, loc, ip)
     code0, code1 = _fitq_q_code_ptx(kind, ops, bool(interleave) and not ops.get("lean"))
     lines = ["{ " + _FITQ_Q_REGS] + code0 + code1 + ["mov.b32 $0, r0;", "mov.b32 $1, r1;", "}"]

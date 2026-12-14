@@ -965,7 +965,6 @@ def test_fitq_t2p5_tables_and_tile_geometry():
         if code in _fitq.FITQ_Q_SPECS:
             # Q codes (#752): the unit is data of the bound tier, no kernel constant.
             assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
-            assert _fitq.FITQ_Q_DEFAULT_UNIT_BITS[code] == ref.UNIT_BITS[code]
             continue
         assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
                                                      else ref.UNIT_BITS[code] - (1 << 23))
