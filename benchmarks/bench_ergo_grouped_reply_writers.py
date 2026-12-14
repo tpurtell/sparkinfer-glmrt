@@ -96,7 +96,12 @@ def main() -> None:
 
             call()
             torch.cuda.synchronize()
-            outs[name] = out
+            if flag.view(torch.int32).item() != 0:
+                raise SystemExit(f"{name}: non-finite flag set on finite inputs")
+            outs[name] = out.clone()
+            for fast, checked in (("i6", "i6_checked"), ("i6_mean", "i6_mean_checked")):
+                if name == fast and checked in outs and not torch.equal(outs[fast], outs[checked]):
+                    raise SystemExit(f"{fast} differs from {checked} at {region_rows} rows ({where})")
             times = _time(call, args.warmup, args.iters)
             med = statistics.median(times)
             moved = fc2.numel() * 2 + out.numel() + (EXPERTS * HIDDEN * 2 * (2 if mean else 1))
