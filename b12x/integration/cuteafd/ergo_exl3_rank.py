@@ -287,3 +287,9 @@ def compile_ergo_exl3_rot_partial_aot(*, format, fc2_dtype="bf16"):
         fc2_dtype=fc2_dtype,
         check_nonfinite=True,
     )
+
+
+def compile_ergo_exl3_rot_partial_i6_ref_aot():
+    """Checked grouped BF16 FC2 -> i6 with the RFC #573 direction and gain."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6_ref import compile_expert_partial_rot_i6_ref_aot
+    return compile_expert_partial_rot_i6_ref_aot(width=HIDDEN, topk=TOPK, fc2_dtype="bf16")
