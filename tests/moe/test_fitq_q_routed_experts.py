@@ -440,7 +440,7 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
     a8_rotations, a8_options = rotations, dict(ws_prerotate=prerotate)
     if prerotate == "shared":
         suh = rotations.gate_suh[:1].contiguous()
-        every = suh.expand(experts, hidden).contiguous()
+        every = suh.expand(rotations.gate_suh.shape).contiguous()  # an empty tier adds a slot
         rotations = replace(rotations, gate_suh=every, up_suh=every)
         a8_rotations = replace(rotations, gate_suh=suh, up_suh=suh)
         a8_options = dict(broadcast_suh=True, ws_shared_fc1_rotation=True)
