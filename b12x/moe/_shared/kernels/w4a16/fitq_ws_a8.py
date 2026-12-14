@@ -2152,7 +2152,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc1_req = bool(
             m128_ovr.get(
                 "m128_fc1",
-                (shared_suh_decode or (long_sm120 and not self.ws_q and avg_routes >= (256 if self.ws_has_syav else 128)))
+                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 128)))
                 and self.ws_prerotate_a8
                 and not self.ws_shared_rot
                 and not self.row_addresses
@@ -2162,7 +2162,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc2_req = bool(
             m128_ovr.get(
                 "m128_fc2",
-                (shared_suh_decode or (long_sm120 and not self.ws_q and avg_routes >= (256 if self.ws_has_syav else 64)))
+                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 64)))
                 and not self.ws_fc2_in_kernel_finalize
                 and self.ws_fc2_n_slices == 1
                 and not self.ws_fc2_split
@@ -2170,8 +2170,6 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
-        if self.ws_q and (m128_fc1_req or m128_fc2_req):
-            raise ValueError("fitq Q codes have no M128 INT8 kernel")
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
         if (
@@ -4002,7 +4000,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         t0_unit = self.tier0.fc1.fitq_output_unit if is_fc1 else self.tier0.fc2.fitq_output_unit
         t1_unit = self.tier1.fc1.fitq_output_unit if is_fc1 else self.tier1.fc2.fitq_output_unit
         if cutlass.const_expr(self.ws_q):
-            # Runtime units: fp32(unit) / 2 sits in the four bytes before each tier table's first row.
+            # Runtime units: fp32(unit) / 2 sits in the four bytes before each tier table's first row
+            # (an empty tier's table keeps its header: mixed_trellis._row_scale_table_address).
             t0_unit = ld_global_nc_f32(get_ptr_as_int64(t0_global, Int64(0)) - Int64(4))
             t1_unit = ld_global_nc_f32(get_ptr_as_int64(t1_global, Int64(0)) - Int64(4))
 

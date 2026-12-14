@@ -31,7 +31,8 @@ BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6
 # Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
 Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
            "fitq_q3k2": (1032, True, 0), "fitq_q3k3": (1033, True, 8)}
-Q_UNIT_BITS = {}
+# The frozen format's codes.json units (fp32 bits); a codes.json named by B12X_FITQ_CODES_JSON replaces them.
+Q_UNIT_BITS = {"fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E01896E, "fitq_q3k3": 0x3DF515B1}
 if "B12X_FITQ_CODES_JSON" in os.environ:
     with open(os.environ["B12X_FITQ_CODES_JSON"], encoding="utf8") as source:
         Q_UNIT_BITS = {r["name"]: np.float32(r["unit"]).view(np.uint32).item()
@@ -53,6 +54,19 @@ UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35
              "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, **Q_UNIT_BITS}
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
+
+
+def q_codes_json(units=None):
+    """A ``codes.json`` document of the Q codes (FORMAT.md section 1): ``units`` maps code names to fp32 units
+    (default: ``Q_UNIT_BITS``, every code)."""
+    if units is None:
+        units = {name: float(np.array(bits, dtype="<u4").view("<f4")) for name, bits in Q_UNIT_BITS.items()}
+    codes = []
+    for name, unit in units.items():
+        marker, q3, delta = Q_CODES[name]
+        codes.append({"name": name, "code_id": marker, "value": "q3" if q3 else "q2", "K": int(BITS[name]),
+                      "delta": delta, "centre": CENTRE[name], "unit": float(unit)})
+    return {"codes": codes}
 
 
 def _f32(bits):

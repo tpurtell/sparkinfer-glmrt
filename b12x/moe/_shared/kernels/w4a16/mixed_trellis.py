@@ -4814,21 +4814,41 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     return rows
 
 
+def _row_scale_table_address(table: torch.Tensor) -> int:
+    """Device address of a row-scale table's first row.
+
+    A tier with no experts has an empty table, for which ``data_ptr()`` is 0;
+    a Q code tier's empty table still sits 16 bytes into its own allocation
+    (the unit header of :func:`fitq_q_bound_row_scales`), which its kernels
+    read, so the address comes from the storage there."""
+    if int(table.numel()) or int(table.untyped_storage().nbytes()) == 0:
+        return int(table.data_ptr())
+    return int(table.untyped_storage().data_ptr()) + int(table.storage_offset()) * int(table.element_size())
+
+
 def fitq_q_default_unit(code: str) -> float:
-    """The ``codes.json`` unit (fp32) of one Q code: the bind-time default."""
+    """The fp32 ``unit`` of one Q code from the artifact's ``codes.json``, named by
+    ``B12X_FITQ_CODES_JSON`` and read at every bind. The engine holds no unit of its own.
+    The entry's code id, value function, K, delta and centre must match the code."""
     from b12x.gemm.trellis_linear._fitq import FITQ_Q_SPECS
 
-    marker, q3, k, delta, centre2 = FITQ_Q_SPECS[code]
-    with open(os.environ["B12X_FITQ_CODES_JSON"], encoding="utf8") as source:
-        entries = json.load(source)["codes"]
-    rows = [r for r in entries if r["code_id"] == marker]
-    if len(rows) != 1:
-        raise ValueError(f"missing or duplicate FITQ marker {marker}")
+    path = os.environ.get("B12X_FITQ_CODES_JSON")
+    if not path:
+        raise ValueError(
+            "fitq Q code units are data of the bound artifact: pass fitq_units to bind_mixed_trellis, "
+            "set the tier's fitq_unit, or name its codes.json in B12X_FITQ_CODES_JSON")
+    with open(path, encoding="utf-8") as handle:
+        rows = [entry for entry in json.load(handle)["codes"] if entry.get("name") == code]
+    if not rows:
+        raise ValueError(f"{path} has no unit for {code}")
+    if len(rows) > 1:
+        raise ValueError(f"{path} has more than one entry for {code}")
     row = rows[0]
-    if (row["name"], row["value"], row["K"], row["delta"], row["centre"]) != (
-            code, "q3" if q3 else "q2", k, delta, centre2 / 2):
-        raise ValueError(f"incompatible FITQ code {marker}")
-    return row["unit"]
+    marker, q3, k, delta, centre2 = FITQ_Q_SPECS[code]
+    if (row.get("code_id"), row.get("value"), row.get("K"), row.get("delta"), row.get("centre")) != (
+            marker, "q3" if q3 else "q2", k, delta, centre2 / 2):
+        raise ValueError(f"{path}: the entry of {code} does not describe code {marker}")
+    return struct.unpack("<f", struct.pack("<f", float(row["unit"])))[0]
 
 
 def _fitq_q_bind_tier(tier, code: str, unit: float | None):
@@ -5061,13 +5081,9 @@ def _mixed_trellis_projection_counts(
 
 
 def _mixed_trellis_tier_pointers(tier: MixedTrellisTier, *, q_headers: bool = False) -> tuple[object, ...]:
+    # Q code kernels read both tiers' unit headers before any tile, an empty tier's too.
     def scale_ptr(rows: torch.Tensor) -> int:
-        # Torch returns a null data_ptr for a zero-length view. WS-A8 reads
-        # both units before claiming any tiles. Bind the actual view address
-        # so the preceding header remains readable without adding a fake row.
-        if q_headers and rows.numel() == 0:
-            return rows.untyped_storage().data_ptr() + rows.storage_offset() * rows.element_size()
-        return rows.data_ptr()
+        return _row_scale_table_address(rows) if q_headers else rows.data_ptr()
 
     return (
         make_ptr(
@@ -5124,7 +5140,8 @@ def bind_mixed_trellis(
     """Validate immutable two-tier artifacts and bind their launch pointers.
 
     ``fitq_units`` (Q code tiers only): each tier's fp32 ``unit``; None takes the
-    tier's ``fitq_unit`` attribute, else the entry in ``B12X_FITQ_CODES_JSON``."""
+    tier's ``fitq_unit`` attribute, else the unit in the ``codes.json`` named by
+    ``B12X_FITQ_CODES_JSON`` (:func:`fitq_q_default_unit`)."""
 
     fitq_q_codes = getattr(launch, "fitq_q_codes", (None, None))
     if any(fitq_q_codes):

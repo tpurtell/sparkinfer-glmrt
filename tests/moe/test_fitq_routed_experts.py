@@ -17,6 +17,7 @@ its partial before the chains reduce; the row factor is ``fp32(srow) * unit``.
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -349,6 +350,15 @@ def test_fitq_t2p5_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direc
     assert built and set(built) == {"W4A16MixedTrellisKernel"}, built
 
 
+@pytest.fixture
+def q_codes_json(monkeypatch, tmp_path):
+    """Q code units are data of the bound artifact: name a codes.json with the reference units."""
+    path = tmp_path / "codes.json"
+    path.write_text(json.dumps(ref.q_codes_json()))
+    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
+
+
+@pytest.mark.usefixtures("q_codes_json")
 @pytest.mark.parametrize("value", [2, 3])
 @pytest.mark.parametrize("assign", ["mixed", "k2_only"])
 @pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
@@ -358,6 +368,7 @@ def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, 
                                   seed_salt=751, assign=UNIFORM_TIERS if assign == "k2_only" else None)
 
 
+@pytest.mark.usefixtures("q_codes_json")
 @pytest.mark.parametrize("bits", [(4, 6), (2, 3), (1032, 1033), (1022, 1023)])
 @pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), [_T2P5_CASES[0], _T2P5_CASES[5]])
 def test_fitq_magnitude_suh_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, bits):

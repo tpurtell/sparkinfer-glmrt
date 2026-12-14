@@ -285,8 +285,11 @@ def resolve_k4_mul1_ws_policy(
     capacity: int,
     block: int,
     capability: tuple[int, int] | None = None,
+    fitq_q: bool = False,
 ) -> K4Mul1WSPolicy:
-    """Resolve the static warp-specialized prefill kernel policy."""
+    """Resolve the static warp-specialized prefill kernel policy.
+
+    ``fitq_q``: the tiers are FITQ Q codes (fitq_q2k2 ...), planned as their same-width SyAv pair."""
     if compact_weights or row_addresses or ws_wire or activations != "a16":
         return K4Mul1WSPolicy()
     cc = _resolve_capability(capability)
@@ -537,6 +540,12 @@ def resolve_k4_mul1_ws_policy(
         prerot_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
         fc2_bytes = int(capacity) * int(top_k) * int(hidden_size) * 2
         in_tile_rot = prerot_bytes > 128 * 1024 * 1024
+        # Q codes on the long Qwen4 shape (64-row blocks, m >= 1024: where the WS kernel gathers its
+        # row scales) differ in three measured choices, see below (#752 R2, all four codes).
+        q_long = (
+            bool(fitq_q) and int(capacity) >= 1024 and int(block) == 64
+            and (int(hidden_size), int(intermediate_size), int(top_k)) == (2048, 512, 8)
+        )
         pol = K4Mul1WSPolicy(
             profile_id="fitq_syav_sm120",
             use_k4_pipe=False,
@@ -544,13 +553,18 @@ def resolve_k4_mul1_ws_policy(
             bidir_claim=True,
             stream_store=(int(capacity) >= 1024),
             stream_store_fc1=False,
-            stream_store_fc2=(fc2_bytes > 64 * 1024 * 1024),
+            # q_long keeps plain FC2 stores and (below) 64 x 256 FC1 tiles: 2-3% faster than streaming
+            # stores + 32 x 512 tiles for three of the four codes, equal for the fourth (m4096).
+            stream_store_fc2=(fc2_bytes > 64 * 1024 * 1024 and not q_long),
             override_prerotate=(False if in_tile_rot else None),
             # When prerotating (m <= 1024), fused FC1+Act avoids the extra global round-trip.
             # When rotating in-tile (m >= 4096, prerot_bytes > 128 MiB), unfused FC1 gives
             # a_stages=3, bc_stages=6..8 while L2 holds the 67 MiB fc1 buffer (-43 us!).
+            # q_long (no zero-point work in the consumers) does not fuse: the unfused FC1 is 3-4%
+            # faster for all four codes (m1024).
             fused_fc1_act=(
                 (not in_tile_rot)
+                and not q_long
                 and int(block) in (32, 64)
                 and int(intermediate_size) % 256 == 0
                 and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
@@ -564,6 +578,7 @@ def resolve_k4_mul1_ws_policy(
                 in_tile_rot
                 and int(block) == 64
                 and int(intermediate_size) % 512 == 0
+                and not q_long
             ),
         )
         return replace(pol, **ws_override) if ws_override else pol
