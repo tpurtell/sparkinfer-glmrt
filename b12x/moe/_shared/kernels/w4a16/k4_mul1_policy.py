@@ -547,7 +547,10 @@ def resolve_k4_mul1_ws_policy(
             bidir_claim=True,
             stream_store=(int(capacity) >= 1024),
             stream_store_fc1=False,
-            stream_store_fc2=(fc2_bytes > 64 * 1024 * 1024),
+            # Q codes keep plain FC2 stores and (below) 64 x 256 FC1 tiles at every size: measured
+            # 2-3% faster than streaming stores + 32 x 512 tiles for three of the four codes and
+            # equal for the fourth (Qwen4 m4096, #752 R2).
+            stream_store_fc2=(fc2_bytes > 64 * 1024 * 1024 and not fitq_q),
             override_prerotate=(False if in_tile_rot else None),
             # When prerotating (m <= 1024), fused FC1+Act avoids the extra global round-trip.
             # When rotating in-tile (m >= 4096, prerot_bytes > 128 MiB), unfused FC1 gives
@@ -569,6 +572,7 @@ def resolve_k4_mul1_ws_policy(
                 in_tile_rot
                 and int(block) == 64
                 and int(intermediate_size) % 512 == 0
+                and not fitq_q
             ),
         )
         return replace(pol, **ws_override) if ws_override else pol
