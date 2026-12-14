@@ -49,11 +49,11 @@ FITQ_SYAV_WIDTHS = frozenset({2, FITQ_T2P5_BITS, 3})
 # value function and ``K - 2`` uncoded fine bits per value, at K = 2 and 3. The
 # width key is the ``fitq`` marker (code id ``10vk``); a kernel takes the code
 # from that id, never from the tile width (which equals t2's / t3's).
-FITQ_Q_CODES: dict[int, str] = {
+FITQ_Q_WIDTHS = {
     1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
 # Stored bits per weight K of each Q code id (its tile holds 8 * K words).
 FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
-FITQ_CODES.update(FITQ_Q_CODES)
+FITQ_CODES.update(FITQ_Q_WIDTHS)
 # u32 stream words per 16x16 tile of the width keys that are not bits per
 # weight (16 * rate int16); every other key K holds 8 * K words.
 _TILE_U32_BY_KEY: dict[int, int] = {

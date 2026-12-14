@@ -52,7 +52,7 @@ from b12x.moe._shared.kernels.activations import (
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
-    FITQ_Q_CODES,
+    FITQ_Q_WIDTHS,
     FITQ_Q_STREAM_BITS,
     FITQ_SYAV_WIDTHS,
     FITQ_T2P5_BITS,
@@ -209,7 +209,7 @@ def _normalize_mixed_trellis_format(
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
     # A uniform Q plan reserves the second slot for the empty projection.
-    uniform_q = normalized == FITQ and len(tiers) == 2 and tiers[0] in FITQ_Q_CODES
+    uniform_q = normalized == FITQ and len(tiers) == 2 and tiers[0] in FITQ_Q_WIDTHS
     if len(set(tiers)) != len(tiers) and not uniform_q:
         raise ValueError(
             "mixed Trellis tiers must be distinct; "
@@ -2986,8 +2986,8 @@ def compile_mixed_trellis(
     # Q pair takes the kernels and policies of the same-width SyAv pair.
     fitq_q_keys: dict[int, int] = {}
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
-    if trellis_codebook == FITQ and any(value in FITQ_Q_CODES for value in bits):
-        if not all(value in FITQ_Q_CODES for value in bits):
+    if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
+        if not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         q_stream = tuple(FITQ_Q_STREAM_BITS[value] for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
@@ -2997,7 +2997,7 @@ def compile_mixed_trellis(
                 "fitq Q codes run gated resident routed experts only "
                 "(no compact or row-address variant)")
         fitq_q_keys = dict(zip(q_stream, bits))
-        fitq_q_codes = tuple(FITQ_Q_CODES[value] for value in bits)
+        fitq_q_codes = tuple(FITQ_Q_WIDTHS[value] for value in bits)
         tier0_bits, tier1_bits = q_stream
     if trellis_codebook == FITQ and (
         compact_weights or paired_boundary is not None

@@ -116,7 +116,7 @@ from b12x.moe._shared.kernels.trellis_ring import (
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
-    FITQ_Q_CODES,
+    FITQ_Q_WIDTHS,
     FITQ_Q_STREAM_BITS,
     MCG,
     MUL1,
@@ -1182,8 +1182,8 @@ class W4A16GemmKernel:
         # A Q code id (1022 / 1023 / 1032 / 1033) selects the decode; every
         # tile size and address below uses its stored bits per weight K.
         fitq_q_code = None
-        if weight_layout == "trellis_t256" and trellis_codebook == FITQ and trellis_bits in FITQ_Q_CODES:
-            fitq_q_code = FITQ_Q_CODES[trellis_bits]
+        if weight_layout == "trellis_t256" and trellis_codebook == FITQ and trellis_bits in FITQ_Q_WIDTHS:
+            fitq_q_code = FITQ_Q_WIDTHS[trellis_bits]
             trellis_bits = FITQ_Q_STREAM_BITS[trellis_bits]
         trellis_pair_kind = (
             None if trellis_pair_kind is None else str(trellis_pair_kind).upper()
@@ -7241,7 +7241,7 @@ class W4A16FusedMoeKernel:
         # The FC1 / FC2 GEMMs take the width key (a Q code id names their
         # decode); this kernel's own tile arithmetic uses the stored bits K.
         gemm_trellis_bits = self.trellis_bits
-        if weight_layout == "trellis_t256" and self.trellis_codebook == FITQ and self.trellis_bits in FITQ_Q_CODES:
+        if weight_layout == "trellis_t256" and self.trellis_codebook == FITQ and self.trellis_bits in FITQ_Q_WIDTHS:
             self.trellis_bits = FITQ_Q_STREAM_BITS[self.trellis_bits]
         self.trellis_tile_u32 = trellis_tile_u32(self.trellis_bits)
         if self.weight_layout == "trellis_t256":

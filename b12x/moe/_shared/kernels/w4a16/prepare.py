@@ -9,7 +9,7 @@ import torch
 
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
-    FITQ_Q_CODES,
+    FITQ_Q_WIDTHS,
     FITQ_Q_STREAM_BITS,
     FITQ_T2P5_BITS,
     MCG,
@@ -1728,7 +1728,7 @@ def prepare_trellis256_moe_weights(
         raise ValueError("fitq trellis tiles take no mcg=/mul1= marker")
     # A Q code id (the tensor's ``fitq`` marker, e.g. 1022) names the code; its
     # tile width is that of K = 2 or 3 and is only checked against it.
-    native_bits = (2, 3, 4, 5, 6) + ((FITQ_T2P5_BITS, *FITQ_Q_CODES) if fitq else ())
+    native_bits = (2, 3, 4, 5, 6) + ((FITQ_T2P5_BITS, *FITQ_Q_WIDTHS) if fitq else ())
     requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
     if requested_trellis_bits is not None and requested_trellis_bits not in native_bits:
         raise ValueError(
