@@ -383,6 +383,23 @@ def _run_down(program, x, w, rows):
 
 
 @pytest.mark.parametrize("width", (640, 768))
+def test_grouped_down_matches_packed_rank_bitwise(width):
+    """Same K4 tile bytes in the two storage orders, exact one-row derivation."""
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_down import compile_ergo_exl3_down_aot
+    gen = torch.Generator().manual_seed(width)
+    w = _exl3_operands(width, gen)
+    x = randn(1, width, generator=gen).cuda()
+    x *= 2.0 ** -torch.floor(torch.log2(x.abs().max()))
+    # K16,N16 -> K128,N128,K16,N16. Keep each 128-byte tile intact.
+    packed = w["down_trellis"].view(width // 128, 8, 64, 8, 128).transpose(1, 2).contiguous().flatten()
+    expected = _run_down(compile_ergo_exl3_down_aot(width=width), x, dict(w, down_trellis=packed), 1)
+    actual = _run_down(compile_ergo_exl3_down_aot(width=width, grouped=True), x, w, 1)
+    assert actual.isfinite().all() and actual.abs().max() > 0
+    assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
+
+
+@pytest.mark.parametrize("width", (640, 768))
 def test_standalone_down_is_the_rank_programs_down_chain(width):
     """ergo_exl3_down on the fused rank program's own BF16 activation reproduces its output
     bit for bit (same down_in -> down -> down_out chain)."""
