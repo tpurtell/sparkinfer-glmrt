@@ -54,6 +54,23 @@ def _cuda_graph() -> torch.cuda.CUDAGraph:
     _resources().callback(graph.reset)
     return graph
 
+
+def _bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+    """Compare tensor contents bit-for-bit across any dtype, including NaN payloads."""
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return False
+
+    def _raw_bytes(tensor: torch.Tensor) -> torch.Tensor:
+        flat = tensor.contiguous().reshape(-1)
+        # Size-1/0 tensors can report is_contiguous() with stride != 1 (e.g.
+        # shared-pool strided metadata views), which view(torch.uint8) rejects.
+        if flat.stride(0) != 1:
+            flat = flat.clone(memory_format=torch.contiguous_format)
+        return flat.view(torch.uint8)
+
+    return torch.equal(_raw_bytes(actual), _raw_bytes(expected))
+
+
 def _caps(
     device: torch.device | str | None = None,
     **changes: object,
@@ -697,6 +714,54 @@ def test_qsa_cache_requirements_are_pure_and_describe_shared_page_layout() -> No
         position_axes=3,
     )
     assert not too_small.shared_compressed_raw_storage_legal
+
+
+def test_qsa_bitwise_equal_handles_nan_payloads_dtypes_and_strides() -> None:
+    for dtype in (
+        torch.float8_e4m3fn,
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        nan_tensor = torch.full((2, 4), float("nan"), dtype=dtype)
+        assert not torch.equal(nan_tensor, nan_tensor.clone())
+        assert _bitwise_equal(nan_tensor, nan_tensor.clone())
+        assert _bitwise_equal(nan_tensor.transpose(0, 1), nan_tensor.transpose(0, 1).clone())
+
+        pos_zero = torch.zeros((2, 4), dtype=dtype)
+        neg_zero = torch.full((2, 4), -0.0, dtype=dtype)
+        assert not _bitwise_equal(pos_zero, neg_zero)
+
+    canonical_nan = torch.full((4,), float("nan"), dtype=torch.bfloat16)
+    alt_nan = canonical_nan.clone()
+    alt_nan.view(torch.uint8)[0::2].fill_(0xFF)
+    alt_nan.view(torch.uint8)[1::2].fill_(0x7F)
+    assert torch.isnan(alt_nan).all()
+    assert _bitwise_equal(alt_nan, alt_nan.clone())
+    assert not _bitwise_equal(canonical_nan, alt_nan)
+
+    for dtype in (torch.uint8, torch.int32, torch.int64, torch.bool):
+        sample = torch.tensor([[1, 0], [0, 1]], dtype=dtype)
+        assert _bitwise_equal(sample, sample.clone())
+        assert _bitwise_equal(sample[:, ::2], sample[:, ::2].clone())
+
+    scalar = torch.tensor(float("nan"), dtype=torch.bfloat16)
+    assert _bitwise_equal(scalar, scalar.clone())
+    strided_single = torch.arange(512, dtype=torch.int64).as_strided((1,), (256,))
+    assert strided_single.is_contiguous() and strided_single.stride() == (256,)
+    assert _bitwise_equal(strided_single, strided_single.clone())
+    strided_empty = torch.arange(512, dtype=torch.int64).as_strided((0,), (256,))
+    assert _bitwise_equal(strided_empty, strided_empty.clone())
+    empty = torch.empty((0, 4), dtype=torch.bfloat16)
+    assert _bitwise_equal(empty, empty.clone())
+    assert not _bitwise_equal(
+        torch.zeros((2, 2), dtype=torch.int32),
+        torch.zeros((2, 4), dtype=torch.bfloat16),
+    )
+    assert not _bitwise_equal(
+        torch.zeros((2, 2), dtype=torch.bfloat16),
+        torch.zeros((2, 2), dtype=torch.float16),
+    )
 
 
 
@@ -1465,7 +1530,7 @@ def test_qsa_packed_speculative_rejection_replaces_stale_groups_before_use() -> 
     replacement["raw_index_key"].copy_(replacement_keys)
     qsa.run(binding, **replacement)
     assert int(binding.raw_interval_start_positions[0]) == 2
-    assert torch.equal(binding.compressed_k_cache[0, 1], stale_group_one)
+    assert _bitwise_equal(binding.compressed_k_cache[0, 1], stale_group_one)
     assert torch.equal(
         binding.selected_positions[2, :5],
         torch.arange(5, dtype=torch.int32, device=device),
@@ -1497,12 +1562,12 @@ def test_qsa_packed_speculative_rejection_replaces_stale_groups_before_use() -> 
     )
 
     assert int(binding.raw_interval_start_positions[0]) == 5
-    assert not torch.equal(binding.compressed_k_cache[0, 1], stale_group_one)
+    assert not _bitwise_equal(binding.compressed_k_cache[0, 1], stale_group_one)
     torch.testing.assert_close(
         binding.compressed_k_cache[0, 1], expected_group_one, rtol=0.0, atol=2e-2
     )
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
 
 
 def test_qsa_production_page_boundary_after_speculative_rollback_graph_replay() -> None:
@@ -1888,7 +1953,7 @@ def test_qsa_cute_scores_preserve_chunked_selection_and_attention_graph_replay(
                 actual, expected_output, rtol=0, atol=0, equal_nan=True
             )
             for name, value in expected_state.items():
-                assert torch.equal(getattr(binding, name), value)
+                assert _bitwise_equal(getattr(binding, name), value)
 
 
 def test_qsa_paged_representative_scores_match_fp32_reference() -> None:
@@ -2336,8 +2401,8 @@ def test_qsa_checkpoint_geometry_executes_integrated_interleaved_mrope_decode(
         dynamic["query_positions"],
     )
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=2e-2)
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
     assert torch.isfinite(binding.compressed_k_cache[0, 0]).all()
 
 
@@ -2477,8 +2542,8 @@ def test_qsa_tp4_geometry_matches_reference_under_cuda_graph_replay() -> None:
 
     assert captured.data_ptr() == binding.output.data_ptr()
     torch.testing.assert_close(captured, expected, rtol=0.0, atol=2e-2)
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
 
 
 @pytest.mark.parametrize(
@@ -2759,8 +2824,8 @@ def test_qsa_prefill_handoff_completes_the_trailing_open_group() -> None:
     assert int(binding.raw_interval_start_positions[0]) == 7
     assert int(binding.raw_logical_positions[0, 3]) == 7
     assert int(binding.raw_rope_positions[0, 3, 0]) == 7
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
 
 
 def test_qsa_negative_one_anchor_initializes_position_zero() -> None:
@@ -2947,8 +3012,8 @@ def test_qsa_checkpoint_geometry_matches_eight_step_mrope_ring_oracle() -> None:
 
     assert binding.raw_logical_positions[0].tolist() == [4, 5, 6, 7]
     assert len(expected_representatives) == 2
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
 
 
 def test_qsa_decode_full_path_matches_exact_gqa_and_keeps_main_cache_read_only() -> (
@@ -2984,9 +3049,19 @@ def test_qsa_decode_full_path_matches_exact_gqa_and_keeps_main_cache_read_only()
     binding.raw_rope_positions[0, :3, 0].copy_(
         torch.arange(3, dtype=torch.int64, device=device)
     )
+    # Poison the untouched padded request's ring slot with explicit NaN bit
+    # patterns (canonical qNaN, non-canonical 0x7fff/0xffff bytes, and -0.0)
+    # so the read-only assertion exercises leftover NaNs deterministically
+    # instead of depending on recycled GPU allocator history.
+    binding.raw_k_ring[1].fill_(float("nan"))
+    binding.raw_k_ring[1, 0].view(torch.uint8).fill_(0xFF)
+    binding.raw_k_ring[1, 1].view(torch.uint8)[0::2].fill_(0xFF)
+    binding.raw_k_ring[1, 1].view(torch.uint8)[1::2].fill_(0x7F)
+    binding.raw_k_ring[1, 2].fill_(-0.0)
     main_k_before = binding.main_k_cache.clone()
     main_v_before = binding.main_v_cache.clone()
     dummy_ring_before = binding.raw_k_ring[1].clone()
+    assert torch.isnan(dummy_ring_before).any()
 
     actual = qsa.run(binding, **dynamic)
     expected = sparse_paged_gqa_reference(
@@ -3001,9 +3076,9 @@ def test_qsa_decode_full_path_matches_exact_gqa_and_keeps_main_cache_read_only()
 
     torch.testing.assert_close(actual[0], expected[0], rtol=0.0, atol=2e-2)
     assert torch.count_nonzero(actual[1]) == 0
-    assert torch.equal(binding.main_k_cache, main_k_before)
-    assert torch.equal(binding.main_v_cache, main_v_before)
-    assert torch.equal(binding.raw_k_ring[1], dummy_ring_before)
+    assert _bitwise_equal(binding.main_k_cache, main_k_before)
+    assert _bitwise_equal(binding.main_v_cache, main_v_before)
+    assert _bitwise_equal(binding.raw_k_ring[1], dummy_ring_before)
     assert torch.equal(
         binding.selected_positions[0, :4],
         torch.arange(4, dtype=torch.int32, device=device),
@@ -3208,7 +3283,7 @@ def test_qsa_run_streams_fullgraph_preserves_state_and_alias_checks(
         before = binding.raw_interval_start_positions.clone()
         with pytest.raises(ValueError, match="output.*query"):
             launch(binding.output)
-        assert torch.equal(binding.raw_interval_start_positions, before)
+        assert _bitwise_equal(binding.raw_interval_start_positions, before)
     binding.raw_interval_start_positions.fill_(-1)
     graph = _cuda_graph()
     with torch.cuda.graph(graph):
@@ -3516,7 +3591,7 @@ def test_qsa_run_reuses_draft_anchors_without_mutating_selector_state(
             assert torch.all(binding._draft_work_positions[0] == -1)
             requests[0] = 2
     for tensor, expected in zip(persistent, snapshots, strict=True):
-        assert torch.equal(tensor, expected)
+        assert _bitwise_equal(tensor, expected)
     assert pointers == tuple(
         t.data_ptr()
         for t in (
@@ -3648,7 +3723,7 @@ def test_qsa_draft_storage_binding_is_caller_owned_and_preserves_contents():
     state = storage_plan.bind(storage=storage)
     rebound = _rebind(binding, draft_selection=state)
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
-    assert torch.equal(storage, expected)
+    assert _bitwise_equal(storage, expected)
     assert rebound.draft_selection is state
     assert state.selected_positions.shape == (8, caps.selection_width)
     for tensor in (
