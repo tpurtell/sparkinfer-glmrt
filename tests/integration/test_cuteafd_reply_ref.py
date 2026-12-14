@@ -618,3 +618,59 @@ def test_grouped_i6_edges_and_int64_offsets():
     assert flag.item() == 0
     assert np.array_equal(out[dst].cpu().numpy(), expected)
     assert (out[dst - 1] == 0xA5).all() and (out[dst + 1] == 0xA5).all()
+
+
+def test_grouped_i6_mean_checked_writer_matches_oracle():
+    """Every byte, including the canonical F32 gain, for remapped grouped FC2 rows."""
+    require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_i6_ref_aot
+    from .test_cuteafd_tp_replies import _unrotate
+
+    rows = 5
+    y, ids, expert_map, q, routed, has, local = _case(5730 + rows, rows)
+    fc2 = torch.from_numpy(y).bfloat16()
+    scales = O.fixture_rows(1, local, WIDTH)[1]
+    svh = torch.from_numpy(O.bf16(scales)).half()
+    index = expert_map[ids.clamp(0, EXPERTS - 1).long()].clamp_min(0).long()
+    restored = _unrotate(fc2) * svh[index].float()
+    restored[~has] = 0
+    expected, gains = O.send("i6", restored.numpy(), routed)
+    assert (gains[has] != 0).any()
+    fc2[0, 0, 0] = float("nan")  # masked route
+    expert_map[ids[0, 1]] = local  # out-of-range mapped expert
+    row_map = torch.tensor([4, 0, -1, rows, 1, 4, 2, 3], dtype=torch.int32)
+    out = torch.full((len(row_map) + 1, TOPK, 6416), 0xA5, dtype=torch.uint8, device="cuda")
+    flag = torch.full((1,), 2, dtype=torch.int32, device="cuda")
+    directions = torch.from_numpy(q.view(np.int16)).view(torch.bfloat16)
+    program = compile_ergo_exl3_rot_partial_i6_ref_aot()
+    assert program.geometry["reference"] and program.geometry["gain_offset"] == 6404
+
+    def launch(count):
+        program.launch(fc2.cuda(), svh.cuda(), ids.cuda(), expert_map.cuda(),
+                       row_map.cuda().view(torch.uint32), directions.cuda(), out[:-1],
+                       flag.view(torch.uint32), scalars=[count, rows, local, EXPERTS])
+        torch.cuda.synchronize()
+
+    with pytest.raises(ValueError, match="grid.x overflow"):
+        launch(program.geometry["max_region_rows"] + 1)
+    launch(0)
+    assert (out == 0xA5).all()
+    launch(len(row_map))
+    assert flag.item() == 2
+    got = out.cpu().numpy()
+    assert np.array_equal(got[[0, 1, 4, 5, 6, 7]], expected[[4, 0, 1, 4, 2, 3]])
+    assert (got[[2, 3, 8]] == 0xA5).all()
+    out.fill_(0xA5)
+    with kernel_resolution_guard("grouped i6 mean live row reuse"):
+        launch(1)
+    assert np.array_equal(out[0].cpu().numpy(), expected[4])
+    assert (out[1:] == 0xA5).all()
+    directions[index[4, 0], -1] = float("inf")
+    launch(1)
+    assert flag.item() == 3
+    flag.fill_(2)
+    directions[index[4, 0], -1] = 0
+    fc2[4, 0, 0] = float("nan")
+    launch(1)
+    assert flag.item() == 3
