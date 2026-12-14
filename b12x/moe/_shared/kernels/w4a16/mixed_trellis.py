@@ -4793,6 +4793,18 @@ def fitq_row_scale_table(row_scales: Sequence[torch.Tensor], *, device: torch.de
     return torch.cat([s.reshape(-1).to(device) for s in row_scales]).contiguous()
 
 
+def fitq_q_unit_factor(unit: float) -> float:
+    """The FP32 factor a Q code tier's kernels apply, ``fp32(unit) / 2`` rounded to FP32, as written into
+    the bound row-scale table's header. It must be positive and finite: a unit whose halved FP32 value
+    rounds to zero (or overflows) would silently zero (or poison) every output of the tier."""
+    half_unit = float((torch.tensor(float(unit), dtype=torch.float32) * 0.5).item())
+    if not (math.isfinite(half_unit) and half_unit > 0.0):
+        raise ValueError(
+            f"fitq Q code unit must have a positive finite fp32 factor unit / 2, got unit {unit!r} "
+            f"(factor {half_unit!r})")
+    return half_unit
+
+
 def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tensor:
     """A Q code tier's FP16 ``fitq_srow`` table as its kernels read it.
 
@@ -4804,11 +4816,12 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     """
     if row_scales.dtype != torch.float16:
         raise ValueError("fitq_srow must be FP16")
+    half_unit = fitq_q_unit_factor(unit)
     count = row_scales.numel()
     # Preserve an addressable, aligned payload pointer even for a header-only tier.
     table = torch.empty(8 + (count or 8), dtype=torch.float16, device=row_scales.device)
     table[:8] = 0
-    table[:8].view(torch.float32)[3] = torch.tensor(float(unit), dtype=torch.float32) * 0.5
+    table[:8].view(torch.float32)[3] = half_unit
     rows = table[8:8 + count]
     rows.copy_(row_scales.reshape(-1))
     return rows
@@ -4861,6 +4874,7 @@ def _fitq_q_bind_tier(tier, code: str, unit: float | None):
     unit = struct.unpack("<f", struct.pack("<f", float(unit)))[0]
     if not (math.isfinite(unit) and unit > 0.0):
         raise ValueError(f"fitq Q code unit must be a positive finite fp32, got {unit!r}")
+    fitq_q_unit_factor(unit)
     tables = {
         "w13_global_scale": fitq_q_bound_row_scales(tier.w13_global_scale, unit),
         "w2_global_scale": fitq_q_bound_row_scales(tier.w2_global_scale, unit),
@@ -4878,8 +4892,7 @@ def _fitq_q_code_max_mag(code: str, unit: float) -> float:
     table's unit factor): ``q`` lies in ``[0, 2*centre]``."""
     from b12x.gemm.trellis_linear._fitq import FITQ_Q_SPECS
 
-    half_unit = float((torch.tensor(float(unit), dtype=torch.float32) * 0.5).item())
-    return float(FITQ_Q_SPECS[code][4]) * half_unit
+    return float(FITQ_Q_SPECS[code][4]) * fitq_q_unit_factor(unit)
 
 
 def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descriptor_bits=9):

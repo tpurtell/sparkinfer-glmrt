@@ -1409,3 +1409,61 @@ def test_q_unit_from_contract(marker):
     assert _normalize_mixed_trellis_format("fitq", (marker, marker))[1] == (marker, marker)
     name = FITQ_CODES[marker]
     assert np.float32(fitq_q_default_unit(name)).view(np.uint32) == ref.UNIT_BITS[name]
+
+
+def test_fitq_q_reference_units_merge_a_partial_codes_json(tmp_path, monkeypatch):
+    """A codes.json may list only some Q codes (an artifact with one routed-expert code): the reference keeps
+    the frozen units of the others and takes the listed ones, so fixtures built from it stay complete."""
+    import importlib.util
+    import json
+    import numpy as np
+    from pathlib import Path
+
+    from tests._reference import fitq_trellis as frozen
+
+    path = tmp_path / "codes.json"
+    path.write_text(json.dumps(frozen.q_codes_json({"fitq_q3k3": 0.25})))
+    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
+    spec = importlib.util.spec_from_file_location("fitq_trellis_partial", Path(frozen.__file__))
+    partial = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(partial)
+    assert set(partial.Q_UNIT_BITS) == set(partial.Q_CODES)
+    assert partial.Q_UNIT_BITS["fitq_q3k3"] == np.float32(0.25).view(np.uint32).item()
+    assert partial.UNIT_BITS["fitq_q3k3"] == partial.Q_UNIT_BITS["fitq_q3k3"]
+    defaults = {"fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E01896E}
+    assert {name: partial.Q_UNIT_BITS[name] for name in defaults} == defaults
+    assert [entry["name"] for entry in partial.q_codes_json()["codes"]] == list(partial.Q_CODES)
+
+
+def test_fitq_q_unit_factor_must_survive_fp32_halving():
+    """The header holds fp32(unit) / 2: a unit that is a positive finite fp32 but whose half rounds to zero
+    (2^-149) would zero every output of the tier, so binding refuses it; the factor written is the
+    validated one, and the A8 magnitude bound uses the same factor."""
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
+        _fitq_q_bind_tier,
+        _fitq_q_code_max_mag,
+        fitq_q_bound_row_scales,
+        fitq_q_unit_factor,
+    )
+
+    rows = torch.ones(4, dtype=torch.float16)
+    tiny = 2.0 ** -149
+    for call in (lambda: fitq_q_unit_factor(tiny), lambda: fitq_q_bound_row_scales(rows, tiny),
+                 lambda: _fitq_q_code_max_mag("fitq_q3k3", tiny),
+                 lambda: _fitq_q_bind_tier(SimpleNamespace(w13_global_scale=rows, w2_global_scale=rows),
+                                           "fitq_q3k3", tiny)):
+        with pytest.raises(ValueError, match="positive finite fp32 factor"):
+            call()
+    for bad in (float("inf"), float("nan"), 0.0, -1.0):
+        with pytest.raises(ValueError):
+            fitq_q_bound_row_scales(rows, bad)
+    smallest = 2.0 ** -148  # its half is the smallest FP32 subnormal
+    table = fitq_q_bound_row_scales(rows, smallest)
+    header = table.untyped_storage()[12:16]
+    assert struct.unpack("<f", bytes(header.tolist()))[0] == fitq_q_unit_factor(smallest) == 2.0 ** -149
+    assert _fitq_q_code_max_mag("fitq_q3k3", 0.25) == 53 * 0.125
+    bound, unit = _fitq_q_bind_tier(SimpleNamespace(w13_global_scale=rows, w2_global_scale=rows), "fitq_q2k2", 0.5)
+    assert unit == 0.5 and torch.equal(bound.w13_global_scale, rows)
+
