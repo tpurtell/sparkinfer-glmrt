@@ -1909,6 +1909,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
         # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
         self.ws_q = bool(tier0.fc1.fitq_q)
+        # Q fragments are centered exactly. Skip SyAv's row-sum reduction
+        # on both the FC1 and FC2 producers.
+        self.ws_needs_row_sum = self.ws_has_syav and not self.ws_q
         if self.ws_q != bool(tier1.fc1.fitq_q):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
@@ -2738,7 +2741,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             for st in cutlass.range_constexpr(5):
                 s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << st)
             t6_b = -Float32(s_sum) * a_sc
-        if cutlass.const_expr(self.ws_has_syav):
+        if cutlass.const_expr(self.ws_needs_row_sum):
             s_sum = dp4a_s8_ones(nat, Int32(0))
             for st in cutlass.range_constexpr(5):
                 s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << st)
@@ -2824,7 +2827,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         suh_bases[proj] + blk_col * Int64(2) + Int64(16 * i)
                     )
                     sw.extend((s0, s1, s2, s3))
-                q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_has_syav)
+                q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum)
                 out_ptr = row_rot + (Int64(0) if cutlass.const_expr(proj == 0) else h_i64) + blk_col
                 for ch in cutlass.range_constexpr(2):
                     st_global_v4_u32(
@@ -3003,7 +3006,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                             + Int64(16 * i)
                         )
                         sw.extend((s0, s1, s2, s3))
-                    q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_has_syav)
+                    q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum)
                     if ok != Int32(0):
                         out_ptr = (
                             row_rot
@@ -3856,7 +3859,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         )
         if tier0_u != Int32(0):
             q, a_sc, bias = _a8_rot16_h2(
-                xh, sw_p, lane, bool(self.ws_bits[0] == 6), self.ws_has_syav
+                xh, sw_p, lane, bool(self.ws_bits[0] == 6), self.ws_needs_row_sum
             )
             st_shared_v4_u32(
                 a_dst + row * Int32(128) + ((chunk ^ row) & Int32(7)) * Int32(16),
@@ -3864,13 +3867,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             )
             if chunk == Int32(0):
                 meta_addr = a_dst + Int32(self.ws_a_payload_bytes) + row * Int32(8)
-                if cutlass.const_expr(self.ws_bits[0] == 6 or self.ws_has_syav):
+                if cutlass.const_expr(self.ws_bits[0] == 6 or self.ws_needs_row_sum):
                     st_shared_v2_u32_a8(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(bias))
                 else:
                     st_shared_f32(meta_addr, a_sc)
         else:
             q, a_sc, bias = _a8_rot16_h2(
-                xh, sw_p, lane, bool(self.ws_bits[1] == 6), self.ws_has_syav
+                xh, sw_p, lane, bool(self.ws_bits[1] == 6), self.ws_needs_row_sum
             )
             st_shared_v4_u32(
                 a_dst + row * Int32(128) + ((chunk ^ row) & Int32(7)) * Int32(16),
@@ -3878,7 +3881,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             )
             if chunk == Int32(0):
                 meta_addr = a_dst + Int32(self.ws_a_payload_bytes) + row * Int32(8)
-                if cutlass.const_expr(self.ws_bits[1] == 6 or self.ws_has_syav):
+                if cutlass.const_expr(self.ws_bits[1] == 6 or self.ws_needs_row_sum):
                     st_shared_v2_u32_a8(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(bias))
                 else:
                     st_shared_f32(meta_addr, a_sc)

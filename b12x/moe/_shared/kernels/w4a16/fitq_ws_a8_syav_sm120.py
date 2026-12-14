@@ -843,7 +843,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             w1_b = wc * Int32(4)
             w2_b = None if wf is None else wf * Int32(4)
             cross = None
-            qc = fitq_q_lane_consts(lane, kind, lean=active >= 4)
+            mixed = self.ws_bits[0] != self.ws_bits[1]
+            qc = fitq_q_lane_consts(lane, kind, lean=mixed and active >= 4)
             t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
         else:
             w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)

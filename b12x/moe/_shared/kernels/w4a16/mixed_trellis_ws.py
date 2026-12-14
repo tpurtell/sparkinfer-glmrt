@@ -3775,8 +3775,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         off_p = t_off + wp * Int32(4)
         off_c = t_off + wc * Int32(4)
         off_f = t_off + wf * Int32(4) if has_fine else None
-        # Four M16 blocks per warp (block 64) leave no registers for the hoisted multipliers.
-        qc = fitq_q_lane_consts(lane, kind, lean=mb_count >= 4)
+        # A uniform plan has one decoder. Hoist its multipliers and shifts
+        # out of the K loop. Wide mixed plans still rematerialize the keys.
+        mixed = self.ws_bits[0] != self.ws_bits[1]
+        qc = fitq_q_lane_consts(lane, kind, lean=mixed and mb_count >= 4)
 
         b = Int32(0)
         while b < blocks:
