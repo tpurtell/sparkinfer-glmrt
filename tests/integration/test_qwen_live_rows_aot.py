@@ -23,12 +23,14 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "9bd444322b76e24f3728914e7fbdccc7d8451228"
+BASELINE_COMMIT = "6d71feba475ebd6ca2306a22f2ad0987f04090f2"
 # Programs whose ABI or kernels changed on purpose after the baseline: still exported and held to
-# cold/warm cache determinism, but not byte-compared with it. qwen4moe_router_scores gained a scratch
-# operand and the fixed split-K + fold kernels (#552 stage 2), qwen4moe_w8a8 its pipelined, warp-split
-# project kernel (#552 stage 7).
-BASELINE_CHANGED = ("qwen4moe_router_scores_", "qwen4moe_w8a8_")
+# cold/warm cache determinism, but not byte-compared with it. Baseline 6d71feba (#717 merge)
+# incorporates both the #552 Qwen4-MoE kernels (qwen4moe_router_scores, qwen4moe_w8a8) and the #717
+# verified Qwen4/Qwen4-MoE kernels (gdn_w8_m64, hc_pre, mtp_feedback, ple_fp8, sparse_gqa_fp8_m64,
+# qwen4moe_sparse_gqa_fp8_m64), so all Qwen4/Qwen4-MoE non-live programs in the subset are strictly
+# byte-exact checked going forward.
+BASELINE_CHANGED: tuple[str, ...] = ()
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -368,7 +370,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_qwen_nonlive_byte_exact_and_warm_cache_determinism(tmp_path: Path, arch: str):
-    """Verify non-live .h/.cubin byte-exactness against baseline 9bd44432 and warm disk-cache determinism."""
+    """Verify non-live .h/.cubin byte-exactness against baseline 6d71feba and warm disk-cache determinism."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
