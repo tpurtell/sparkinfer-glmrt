@@ -42,13 +42,19 @@ def _partial_stride(width):
     return max(8 * width, ((width + 1023) // 1024) * HIDDEN)
 
 
+class _GroupedDownM16(NativeTrellisLinear):
+    # Only the tile address changes. Use the same rank M16 K fold and F32 output.
+    legacy_k16_n16 = True
+
+
 class _Down:
-    def __init__(self, g, identity=False):
+    def __init__(self, g, identity=False, grouped=False):
         self.g, self.identity = g, identity
         w, cap = g.width, g.max_rows
         self.down_in = _Transform(w, cap, True, fixed_schedule=True)
         self.down_out = _Output(HIDDEN, cap, fixed_schedule=True)
-        self.down = NativeTrellisLinear(geometry(w, HIDDEN, bits=BITS,
+        linear = _GroupedDownM16 if grouped else NativeTrellisLinear
+        self.down = linear(geometry(w, HIDDEN, bits=BITS,
             codebook="mul1", max_rows=cap, sharded_side=2, rotation_count=1))
 
     @cute.jit
@@ -89,7 +95,9 @@ class _Down:
             col += Int32(128)
 
 
-def _down_program(width, max_rows, identity):
+def _down_program(width, max_rows, identity, grouped=False):
+    if grouped and (identity or width not in (640, 768)):
+        raise ValueError("grouped down requires a TP6 width (640 or 768) and a mean input")
     g = RankGeometry(width, max_rows)
     w, h = width, HIDDEN
     stride = _partial_stride(w)
@@ -125,18 +133,20 @@ def _down_program(width, max_rows, identity):
         if not 0 < rows <= max_rows:
             raise ValueError(f"ergo_exl3_down_{w}: rows {rows} outside 1..={max_rows}")
 
-    return compile_program(_Down(g, identity), name="ergo_exl3_dequant" if identity else "ergo_exl3_down",
-        operands=op, scalars=(Scalar("rows"), Scalar("cta_limit")), key=(w, max_rows, identity),
+    name = "ergo_exl3_dequant" if identity else "ergo_exl3_down_grouped" if grouped else "ergo_exl3_down"
+    return compile_program(_Down(g, identity, grouped), name=name,
+        operands=op, scalars=(Scalar("rows"), Scalar("cta_limit")), key=(w, max_rows, identity, grouped),
         geometry=dict(hidden=h, width=w, units=g.units, max_rows=max_rows, codebook="mul1",
                       multiplier=MUL1, bits=BITS, projections=["down"], payload_bytes=g.payload_bytes,
-                      arithmetic_route="native_legacy_m16", input_dtype="f32", output_dtype="f32",
+                      arithmetic_route="native_legacy_m16_k16n16" if grouped else "native_legacy_m16",
+                      input_dtype="f32", output_dtype="f32",
                       identity=identity, **({"launch_rows": w} if identity else {})),
         scratch=scratch, doc=__doc__, validate_scalars=_validate_scalars)
 
 
-def compile_ergo_exl3_down_aot(*, width, max_rows=256):
+def compile_ergo_exl3_down_aot(*, width, max_rows=256, grouped=False):
     """``ergo_exl3_down``: output [rows, 8192] F32 = W_r x for x [rows, width] F32."""
-    return _down_program(width, max_rows, False)
+    return _down_program(width, max_rows, False, grouped)
 
 
 def compile_ergo_exl3_dequant_aot(*, width):
