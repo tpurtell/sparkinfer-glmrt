@@ -52,6 +52,8 @@ def main() -> None:
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--only", nargs="*", default=None)
+    p.add_argument("--out", choices=("device", "host"), nargs="+", default=["device", "host"],
+                   help="records in device memory, or in mapped pinned host memory (the RDMA send frame)")
     args = p.parse_args()
 
     from b12x.integration.cuteafd import ergo_exl3_rank as R
@@ -75,13 +77,16 @@ def main() -> None:
     print("device", torch.cuda.get_device_name(), "sms",
           torch.cuda.get_device_properties(dev).multi_processor_count)
     results = []
-    for region_rows in args.region_rows:
+    for where, region_rows in ((w, r) for w in args.out for r in args.region_rows):
         fc2, svh, ids, expert_map, q = _inputs(region_rows, region_rows, dev)
         row_map = torch.arange(region_rows, dtype=torch.int32, device=dev).view(torch.uint32)
         outs = {}
         for name, (prog, mean) in programs.items():
             stride = prog.geometry["row_bytes"]
-            out = torch.empty((region_rows, TOPK, stride), dtype=torch.uint8, device=dev)
+            if where == "host":
+                out = torch.empty((region_rows, TOPK, stride), dtype=torch.uint8, pin_memory=True)
+            else:
+                out = torch.empty((region_rows, TOPK, stride), dtype=torch.uint8, device=dev)
             flag = torch.zeros(1, dtype=torch.int32, device=dev).view(torch.uint32)
             ptrs = (fc2, svh, ids, expert_map, row_map, *((q,) if mean else ()), out, flag)
             scalars = [region_rows, region_rows, EXPERTS, EXPERTS]
@@ -95,7 +100,7 @@ def main() -> None:
             times = _time(call, args.warmup, args.iters)
             med = statistics.median(times)
             moved = fc2.numel() * 2 + out.numel() + (EXPERTS * HIDDEN * 2 * (2 if mean else 1))
-            row = dict(arm=name, region_rows=region_rows, records=region_rows * TOPK, row_bytes=stride,
+            row = dict(arm=name, out=where, region_rows=region_rows, records=region_rows * TOPK, row_bytes=stride,
                        median_ms=round(med, 4), min_ms=round(min(times), 4),
                        gbps=round(moved / med / 1e6, 1), flag=int(flag.view(torch.int32).item()))
             print(json.dumps(row), flush=True)
@@ -103,7 +108,7 @@ def main() -> None:
         for fast, checked in (("i6", "i6_checked"), ("i6_mean", "i6_mean_checked")):
             if fast in outs and checked in outs:
                 same = torch.equal(outs[fast], outs[checked])
-                print(json.dumps(dict(region_rows=region_rows, exact=f"{fast}=={checked}", equal=same)), flush=True)
+                print(json.dumps(dict(out=where, region_rows=region_rows, exact=f"{fast}=={checked}", equal=same)), flush=True)
                 if not same:
                     raise SystemExit(f"{fast} differs from {checked} at {region_rows} rows")
     print(json.dumps(dict(summary=results)))

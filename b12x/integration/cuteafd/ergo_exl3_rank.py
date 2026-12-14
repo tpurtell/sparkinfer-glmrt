@@ -271,8 +271,10 @@ def compile_ergo_exl3_rot_partial_aot(*, format, fc2_dtype="bf16"):
     """
     fmt = str(format).strip().lower()
     if fmt == "i6":
-        from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6 import compile_expert_partial_rot_i6_aot
-        return compile_expert_partial_rot_i6_aot(width=HIDDEN, topk=TOPK, fc2_dtype=fc2_dtype)
+        from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6_fused import (
+            compile_expert_partial_rot_i6_fused_aot,
+        )
+        return compile_expert_partial_rot_i6_fused_aot(width=HIDDEN, topk=TOPK, fc2_dtype=fc2_dtype, mean=False)
     if fmt not in _ERGO_ROT_PARTIAL_FORMATS:
         raise ValueError(
             f"unsupported rotated Ergo EXL3 partial format {format!r}; "
@@ -290,6 +292,19 @@ def compile_ergo_exl3_rot_partial_aot(*, format, fc2_dtype="bf16"):
 
 
 def compile_ergo_exl3_rot_partial_i6_ref_aot():
-    """Checked grouped BF16 FC2 -> i6 with the RFC #573 direction and gain."""
+    """Grouped BF16 FC2 -> i6 with the RFC #573 direction and gain (the fused production writer)."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6_fused import compile_expert_partial_rot_i6_fused_aot
+    return compile_expert_partial_rot_i6_fused_aot(width=HIDDEN, topk=TOPK, fc2_dtype="bf16", mean=True)
+
+
+def compile_ergo_exl3_rot_partial_i6_check_aot(*, fc2_dtype="bf16"):
+    """The checked plain grouped i6 writer: the oracle of the production ``format="i6"`` writer."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6 import compile_expert_partial_rot_i6_aot
+    return compile_expert_partial_rot_i6_aot(width=HIDDEN, topk=TOPK, fc2_dtype=fc2_dtype)
+
+
+def compile_ergo_exl3_rot_partial_i6_ref_check_aot():
+    """The checked grouped i6 writer with the direction and gain: the oracle of
+    ``compile_ergo_exl3_rot_partial_i6_ref_aot``."""
     from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6_ref import compile_expert_partial_rot_i6_ref_aot
     return compile_expert_partial_rot_i6_ref_aot(width=HIDDEN, topk=TOPK, fc2_dtype="bf16")
