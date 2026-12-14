@@ -572,6 +572,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             activations=str(activations),
             capacity=int(d.size_m),
             block=block,
+            fitq_q=bool(tier0.fc1.fitq_q),
         )
         if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
             self.ws_prerotate = bool(ws_policy.override_prerotate)

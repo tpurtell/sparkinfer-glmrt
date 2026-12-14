@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import inspect
 import threading
 from types import SimpleNamespace
@@ -898,3 +899,23 @@ def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation
         with pytest.raises(ValueError, match="Ling fixed64"):
             ling3_fixed64_decode_policy(**{**args, "activation": bad_activation,
                                           "swiglu_limit": bad_limit})
+
+
+def test_fitq_q_ws_policy_fuses_fc1_at_32_row_blocks_only():
+    """FITQ Q codes take the SM120 SyAv WS recipe, except that at 64-row blocks their FC1 stays unfused
+    (#752 R2: 3-4% faster for all four codes at Qwen4 m1024). The SyAv recipe itself is unchanged."""
+    common = dict(
+        hidden_size=2048, intermediate_size=512, top_k=8, tier0_bits=2, tier1_bits=3, codebook="fitq",
+        activation="silu", has_swiglu_limit=False, compact_weights=False, row_addresses=False,
+        ws_wire=False, activations="a16", capability=(12, 0),
+    )
+    for capacity, block, syav_fused, q_fused in ((256, 32, True, True), (1024, 64, True, False),
+                                                 (4096, 64, False, False)):
+        syav = resolve_k4_mul1_ws_policy(**common, capacity=capacity, block=block)
+        q = resolve_k4_mul1_ws_policy(**common, capacity=capacity, block=block, fitq_q=True)
+        assert syav.profile_id == q.profile_id == "fitq_syav_sm120"
+        assert (syav.fused_fc1_act, q.fused_fc1_act) == (syav_fused, q_fused)
+        assert q == dataclasses.replace(syav, fused_fc1_act=q_fused)
+    sm121 = dict(common, capability=(12, 1))
+    assert resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64, fitq_q=True) == \
+        resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64)

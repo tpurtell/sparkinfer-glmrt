@@ -285,8 +285,11 @@ def resolve_k4_mul1_ws_policy(
     capacity: int,
     block: int,
     capability: tuple[int, int] | None = None,
+    fitq_q: bool = False,
 ) -> K4Mul1WSPolicy:
-    """Resolve the static warp-specialized prefill kernel policy."""
+    """Resolve the static warp-specialized prefill kernel policy.
+
+    ``fitq_q``: the tiers are FITQ Q codes (fitq_q2k2 ...), planned as their same-width SyAv pair."""
     if compact_weights or row_addresses or ws_wire or activations != "a16":
         return K4Mul1WSPolicy()
     cc = _resolve_capability(capability)
@@ -549,9 +552,11 @@ def resolve_k4_mul1_ws_policy(
             # When prerotating (m <= 1024), fused FC1+Act avoids the extra global round-trip.
             # When rotating in-tile (m >= 4096, prerot_bytes > 128 MiB), unfused FC1 gives
             # a_stages=3, bc_stages=6..8 while L2 holds the 67 MiB fc1 buffer (-43 us!).
+            # Q codes (no zero-point work in the consumers) fuse at 32-row blocks only: at 64-row
+            # blocks the unfused FC1 measured 3-4% faster for all four codes (Qwen4 m1024, #752 R2).
             fused_fc1_act=(
                 (not in_tile_rot)
-                and int(block) in (32, 64)
+                and int(block) in ((32,) if fitq_q else (32, 64))
                 and int(intermediate_size) % 256 == 0
                 and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
             ),
