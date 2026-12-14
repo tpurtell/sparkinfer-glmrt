@@ -902,31 +902,34 @@ def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation
 
 
 def test_fitq_q_ws_policy_differs_from_syav_in_three_measured_choices():
-    """FITQ Q codes take the SM120 SyAv WS recipe with three measured differences (#752 R2, Qwen4, all four
-    codes): FC1 unfused at 64-row blocks (m1024: 3-4% faster), and at in-tile-rotation sizes plain FC2
-    stores and 64 x 256 FC1 tiles (m4096: 2-3% faster for three codes, equal for the fourth). The SyAv
-    recipe itself is unchanged."""
+    """FITQ Q codes take the SM120 SyAv WS recipe. On the long Qwen4 shape (64-row blocks, m >= 1024) three
+    choices differ, each measured on all four codes (#752 R2): FC1 unfused (m1024: 3-4% faster), and at
+    in-tile-rotation sizes plain FC2 stores and 64 x 256 FC1 tiles (m4096: 2-3% faster for three codes,
+    equal for the fourth). Everywhere else, and for SyAv itself, the recipe is unchanged."""
     common = dict(
-        hidden_size=2048, intermediate_size=512, top_k=8, tier0_bits=2, tier1_bits=3, codebook="fitq",
-        activation="silu", has_swiglu_limit=False, compact_weights=False, row_addresses=False,
-        ws_wire=False, activations="a16", capability=(12, 0),
+        top_k=8, tier0_bits=2, tier1_bits=3, codebook="fitq", activation="silu", has_swiglu_limit=False,
+        compact_weights=False, row_addresses=False, ws_wire=False, activations="a16", capability=(12, 0),
     )
-    expected = {
-        (256, 32): dict(fused_fc1_act=True, stream_store_fc2=False, syav_fc1_32x512=False),
-        (1024, 64): dict(fused_fc1_act=False, stream_store_fc2=False, syav_fc1_32x512=False),
-        (4096, 64): dict(fused_fc1_act=False, stream_store_fc2=False, syav_fc1_32x512=False),
+    qwen4 = dict(common, hidden_size=2048, intermediate_size=512)
+    names = ("fused_fc1_act", "stream_store_fc2", "syav_fc1_32x512")
+    cases = {  # (capacity, block): (SyAv, Q)
+        (256, 32): ((True, False, False), (True, False, False)),
+        (512, 64): ((True, False, False), (True, False, False)),
+        (1024, 64): ((True, False, False), (False, False, False)),
+        (4096, 64): ((False, True, True), (False, False, False)),
     }
-    syav_expected = {
-        (256, 32): dict(fused_fc1_act=True, stream_store_fc2=False, syav_fc1_32x512=False),
-        (1024, 64): dict(fused_fc1_act=True, stream_store_fc2=False, syav_fc1_32x512=False),
-        (4096, 64): dict(fused_fc1_act=False, stream_store_fc2=True, syav_fc1_32x512=True),
-    }
-    for (capacity, block), want in expected.items():
-        syav = resolve_k4_mul1_ws_policy(**common, capacity=capacity, block=block)
-        q = resolve_k4_mul1_ws_policy(**common, capacity=capacity, block=block, fitq_q=True)
+    for (capacity, block), (syav_want, q_want) in cases.items():
+        syav = resolve_k4_mul1_ws_policy(**qwen4, capacity=capacity, block=block)
+        q = resolve_k4_mul1_ws_policy(**qwen4, capacity=capacity, block=block, fitq_q=True)
         assert syav.profile_id == q.profile_id == "fitq_syav_sm120"
-        assert {name: getattr(syav, name) for name in want} == syav_expected[capacity, block]
-        assert q == dataclasses.replace(syav, **want)
-    sm121 = dict(common, capability=(12, 1))
+        assert tuple(getattr(syav, name) for name in names) == syav_want
+        assert q == dataclasses.replace(syav, **dict(zip(names, q_want)))
+    for shape in (dict(hidden_size=512, intermediate_size=512), dict(hidden_size=2048, intermediate_size=1536, top_k=4),
+                  dict(hidden_size=4096, intermediate_size=1024)):
+        other = {**common, **shape}
+        for capacity in (1024, 4096):
+            assert resolve_k4_mul1_ws_policy(**other, capacity=capacity, block=64, fitq_q=True) == \
+                resolve_k4_mul1_ws_policy(**other, capacity=capacity, block=64)
+    sm121 = dict(qwen4, capability=(12, 1))
     assert resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64, fitq_q=True) == \
         resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64)
