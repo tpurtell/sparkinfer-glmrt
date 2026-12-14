@@ -128,10 +128,12 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_T4,
     FITQ_T6,
     fitq_cf_to_half2x4,
+    fitq_q_to_half2x4,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
     fitq_syav_windows,
     fitq_syav_windows_to_half2x4,
+    is_fitq_q,
     is_fitq_syav,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
@@ -1336,6 +1338,7 @@ class W4A16GemmKernel:
         # _SYAV_ZP_SLOTS trailing accumulator slots and folded in before the
         # cross-warp reduction (see _syav_fold_zero_point).
         self.fitq_syav = self.fitq and is_fitq_syav(FITQ_CODES[self.trellis_bits])
+        self.fitq_q = self.fitq and is_fitq_q(FITQ_CODES[self.trellis_bits])
         self.trellis_pair_dynamic = trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
         self.trellis_pair_compact_offsets = trellis_pair_kind == "P33_P43"
         static_pair_rates = {
@@ -4684,6 +4687,17 @@ class W4A16GemmKernel:
             return ld_shared_v2_u32(
                 b_region + (tile_base_u32 + (lane & Int32(30))) * Int32(4)
             )
+        if cutlass.const_expr(self.fitq_q):
+            # C[j] and F[j >> 1], j = lane >> 1; the tile is C alone, or C[2g], F[g], C[2g + 1].
+            j = lane >> Int32(1)
+            if cutlass.const_expr(self.trellis_tile_u32 == 16):
+                coarse = ld_shared_u32(b_region + (tile_base_u32 + j) * Int32(4))
+                return coarse, coarse
+            group = tile_base_u32 + (j >> Int32(1)) * Int32(3)
+            return (
+                ld_shared_u32(b_region + (group + (j & Int32(1)) * Int32(2)) * Int32(4)),
+                ld_shared_u32(b_region + (group + Int32(1)) * Int32(4)),
+            )
         coarse_idx = tile_base_u32 + (lane >> Int32(1)) * Int32(3)
         fine_idx = coarse_idx + Int32(1) + (lane & Int32(1))
         return (
@@ -4696,6 +4710,8 @@ class W4A16GemmKernel:
         """Exact FP16 fragments ``2q - 2*centre`` of the lane's FITQ words
         (warp-collective: 1 shuffle + optimized split-trellis decode)."""
         lane = cute.arch.lane_idx()
+        if cutlass.const_expr(self.fitq_q):
+            return fitq_q_to_half2x4(win_a, win_b, lane, FITQ_CODES[int(bits)])
         kind = FITQ_T4 if int(bits) == 4 else FITQ_T6
         return fitq_cf_to_half2x4(win_a, win_b, lane, kind)
 
