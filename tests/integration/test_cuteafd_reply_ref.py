@@ -510,11 +510,21 @@ def test_dequant_has_one_full_width_launch(width):
     assert torch.isnan(out).all()
 
 
-def test_grouped_i6_checked_writer_matches_oracle():
+def _grouped_i6_writer(kind, mean, fc2_dtype="bf16"):
+    """The production (fused) or the checked grouped i6 writer, plain or with the mean."""
+    from b12x.integration.cuteafd import ergo_exl3_rank as R
+    if mean:
+        return (R.compile_ergo_exl3_rot_partial_i6_ref_aot() if kind == "production"
+                else R.compile_ergo_exl3_rot_partial_i6_ref_check_aot())
+    return (R.compile_ergo_exl3_rot_partial_aot(format="i6", fc2_dtype=fc2_dtype) if kind == "production"
+            else R.compile_ergo_exl3_rot_partial_i6_check_aot(fc2_dtype=fc2_dtype))
+
+
+@pytest.mark.parametrize("kind", ("production", "checked"))
+def test_grouped_i6_checked_writer_matches_oracle(kind):
     """BF16 grouped FC2 -> inverse rotation in F32 -> PR4 plain i6 record."""
     require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_aot
     from .test_cuteafd_tp_replies import _unrotate
 
     case = json.loads(FIXTURE.read_text())["cases"]["fixture-s1-n24"]
@@ -531,7 +541,7 @@ def test_grouped_i6_checked_writer_matches_oracle():
     restored[-1, -2:] = 0
     expected = O.i6_encode(restored.numpy())
 
-    program = compile_ergo_exl3_rot_partial_aot(format="i6")
+    program = _grouped_i6_writer(kind, False)
     assert program.geometry["row_bytes"] == 6416
     assert program.geometry["check_nonfinite"] and program.geometry["rotated"]
     row_map = torch.tensor([2, -1, 0, rows, 1, 2], dtype=torch.int32)
@@ -608,13 +618,13 @@ def _grouped_i6_edges():
     return fc2, svh, O.i6_encode(restored)
 
 
-def test_grouped_i6_edges_and_int64_offsets():
+@pytest.mark.parametrize("kind", ("production", "checked"))
+def test_grouped_i6_edges_and_int64_offsets(kind):
     """Both live FC2 and the packed destination start beyond the signed 32-bit limit."""
     require_b12x()
-    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_aot
 
     fc2, svh, expected = _grouped_i6_edges()
-    program = compile_ergo_exl3_rot_partial_aot(format="i6", fc2_dtype=" BF16 ")
+    program = _grouped_i6_writer(kind, False, fc2_dtype=" BF16 ")
     stride = program.geometry["row_bytes"]
     # Cross 2^31 FC2 elements (not just bytes), and 2^31 output bytes. Only the
     # tail region is live. All other CTAs see the sentinel and must skip the store.
@@ -637,11 +647,11 @@ def test_grouped_i6_edges_and_int64_offsets():
     assert (out[dst - 1] == 0xA5).all() and (out[dst + 1] == 0xA5).all()
 
 
-def test_grouped_i6_mean_checked_writer_matches_oracle():
+@pytest.mark.parametrize("kind", ("production", "checked"))
+def test_grouped_i6_mean_checked_writer_matches_oracle(kind):
     """Every byte, including the canonical F32 gain, for remapped grouped FC2 rows."""
     require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_i6_ref_aot
     from .test_cuteafd_tp_replies import _unrotate
 
     rows = 5
@@ -660,7 +670,7 @@ def test_grouped_i6_mean_checked_writer_matches_oracle():
     out = torch.full((len(row_map) + 1, TOPK, 6416), 0xA5, dtype=torch.uint8, device="cuda")
     flag = torch.full((1,), 2, dtype=torch.int32, device="cuda")
     directions = torch.from_numpy(q.view(np.int16)).view(torch.bfloat16)
-    program = compile_ergo_exl3_rot_partial_i6_ref_aot()
+    program = _grouped_i6_writer(kind, True)
     assert program.geometry["reference"] and program.geometry["gain_offset"] == 6404
 
     def launch(count):
@@ -691,3 +701,161 @@ def test_grouped_i6_mean_checked_writer_matches_oracle():
     fc2[4, 0, 0] = float("nan")
     launch(1)
     assert flag.item() == 3
+
+
+# -- GPU: the fused production grouped i6 writers against the checked writers (#804) ---------
+
+def _grouped_directions(width, gen):
+    """Per-expert BF16 directions shaped like a TP6 rank's: the grouped down program of this rank
+    width over random inputs, each output row normalized (as the derivation's unit mean)."""
+    from b12x.integration.cuteafd.ergo_exl3_down import compile_ergo_exl3_down_aot
+    w = _exl3_operands(width, gen)
+    x = randn(EXPERTS, width, generator=gen).cuda()
+    y = _run_down(compile_ergo_exl3_down_aot(width=width, grouped=True), x, w, EXPERTS)
+    assert y.isfinite().all()
+    q = (y / y.norm(dim=-1, keepdim=True)).bfloat16()
+    q[3].zero_()  # a zero direction: g = 0
+    return q
+
+
+def _grouped_rows(rows, q, expert_map, ids, gen):
+    """Rotated BF16 FC2 over many octaves with a component along each route's local direction,
+    and the hand, all-zero, subnormal and near-overflow rows of _grouped_i6_edges as row 0."""
+    local = len(q)
+    octave = torch.exp2(-torch.randint(0, 40, (rows, TOPK, 1), generator=gen).float())
+    y = randn(rows, TOPK, WIDTH, generator=gen) * octave
+    mapped = expert_map[ids.clamp(0, EXPERTS - 1).long()].long()
+    along = (torch.rand(rows, TOPK, 1, generator=gen) * 64 - 32) * octave
+    along[(mapped < 0) | (mapped >= local)] = 0
+    y = y + along * q.float().cpu()[mapped.clamp(0, local - 1)]
+    fc2 = y.bfloat16()
+    fc2[0] = _grouped_i6_edges()[0]
+    return fc2
+
+
+def _grouped_case(width, local):
+    """Rows, the global -> local expert map (with unowned and out-of-range entries), ids (masked,
+    invalid and unowned slots), svh and the local direction table for one TP6 rank width."""
+    gen = torch.Generator().manual_seed(8040 + width + local)
+    rows = 41
+    q = _grouped_directions(width, gen)[:local].contiguous()
+    expert_map = torch.randperm(EXPERTS, generator=gen).to(torch.int32)
+    expert_map[expert_map >= local] = -1
+    expert_map[torch.randint(0, EXPERTS, (3,), generator=gen)] = local  # out of range on this rank
+    ids = torch.randint(0, EXPERTS, (rows, TOPK), generator=gen, dtype=torch.int32)
+    ids[1, 0], ids[2, 7], ids[3, 3] = -1, EXPERTS, EXPERTS + 77  # masked and invalid global ids
+    ids[4, 2] = int((expert_map == local).nonzero()[0])
+    if (expert_map == -1).any():
+        ids[4, 5] = int((expert_map == -1).nonzero()[0])
+    fc2 = _grouped_rows(rows, q, expert_map, ids, gen)
+    svh = (torch.rand(local, WIDTH, generator=gen) * 1.5 + 0.25).half()
+    svh[5] = torch.from_numpy(_hand_row(WIDTH)).half()
+    return gen, rows, fc2, svh, ids, expert_map, q
+
+
+def _launch_pair(programs, fc2, svh, ids, expert_map, row_map, q, rows, local, mean, count=None):
+    """Both writers on the same inputs: their records (over a 0xA5 sentinel) and flags."""
+    count = len(row_map) if count is None else count
+    results = []
+    for program in programs:
+        out = torch.full((len(row_map) + 1, TOPK, 6416), 0xA5, dtype=torch.uint8, device="cuda")
+        flag = torch.full((1,), 2, dtype=torch.int32, device="cuda")
+        pointers = [fc2, svh, ids, expert_map, row_map.view(torch.uint32), *((q,) if mean else ()),
+                    out[:-1], flag.view(torch.uint32)]
+        program.launch(*pointers, scalars=[count, rows, local, EXPERTS])
+        torch.cuda.synchronize()
+        results.append((out.cpu(), flag.item()))
+    return results
+
+
+@pytest.mark.parametrize("mean", (False, True), ids=("plain", "mean"))
+@pytest.mark.parametrize("width", (640, 768))
+def test_grouped_i6_production_writer_is_the_checked_writer(width, mean):
+    """Every record byte (codes, scales, row scale, gain) and the failure flag of the fused
+    writer equal the checked writer's: both TP6 widths' directions, every local-expert
+    count shape, masked and invalid routes, sentinel and out-of-range region rows, every region
+    row count, and non-finite FC2, svh and direction values."""
+    require_b12x()
+    programs = [_grouped_i6_writer("production", mean), _grouped_i6_writer("checked", mean)]
+    for local in (EXPERTS, 43):
+        gen, rows, fc2, svh, ids, expert_map, q = _grouped_case(width, local)
+        fc2, svh, ids, expert_map, q = (t.cuda() for t in (fc2, svh, ids, expert_map, q))
+        order = torch.randperm(rows, generator=gen).to(torch.int32)
+        row_map = torch.cat([order, torch.tensor([-1, rows, rows + 5, 0, 0], dtype=torch.int32)])
+        row_map = row_map[torch.randperm(len(row_map), generator=gen)].cuda()
+        for count in (1, 2, 3, 7, 8, 31, len(row_map)):
+            (got, got_flag), (want, want_flag) = _launch_pair(
+                programs, fc2, svh, ids, expert_map, row_map, q, rows, local, mean, count)
+            assert torch.equal(got, want), (local, count)
+            assert got_flag == want_flag == 2, (local, count)
+            assert (got[count:] == 0xA5).all()
+        full = got
+        assert (full[:-1] != 0xA5).any(dim=(1, 2)).sum() >= rows
+        if mean:
+            gains = full[:-1, :, 6404:6408].contiguous().view(torch.float32)
+            assert (gains != 0).sum() > rows and (gains == 0).sum() > 0
+
+        # Non-finite inputs, one at a time, on live routes: same bytes and the same flag.
+        valid = (row_map.cpu() >= 0) & (row_map.cpu() < rows)
+        live_row = int(row_map[valid.nonzero()[0, 0]])
+        live_route = next(k for k in range(TOPK) if 0 <= int(ids[live_row, k]) < EXPERTS
+                          and 0 <= int(expert_map[ids[live_row, k]]) < local)
+        expert = int(expert_map[ids[live_row, live_route]])
+        cases = [("fc2", (live_row, live_route, 129), float("nan")),
+                 ("fc2", (live_row, live_route, 4000), float("inf")),
+                 ("fc2", (live_row, live_route, 7), -float("inf")),
+                 ("svh", (expert, 8191), float("inf"))]
+        if mean:
+            cases.append(("q", (expert, 77), float("inf")))
+        for name, at, bad in cases:
+            tensor = {"fc2": fc2, "svh": svh, "q": q}[name]
+            keep = tensor[at].clone()
+            tensor[at] = bad
+            (got, got_flag), (want, want_flag) = _launch_pair(
+                programs, fc2, svh, ids, expert_map, row_map, q, rows, local, mean)
+            tensor[at] = keep
+            assert got_flag == want_flag == 3, (name, at, bad)
+            assert torch.equal(got, want), (name, at, bad)
+
+
+@pytest.mark.parametrize("mean", (False, True), ids=("plain", "mean"))
+def test_grouped_i6_production_writer_int64_offsets(mean):
+    """FC2 past 2^31 elements and records past 2^31 bytes: the production writer's bytes are the
+    checked writer's, and every other region stays untouched."""
+    require_b12x()
+    gen, rows, fc2, svh, ids, expert_map, q = _grouped_case(768, EXPERTS)
+    stride = 6416
+    src = (1 << 31) // (TOPK * WIDTH) + 1
+    dst = (1 << 31) // (TOPK * stride) + 1
+    pool = torch.empty((src + 1, TOPK, WIDTH), dtype=torch.bfloat16, device="cuda")
+    pool[src].copy_(fc2[0])
+    pool[src - 1].copy_(fc2[1])
+    big_ids = torch.empty((src + 1, TOPK), dtype=torch.int32, device="cuda")
+    big_ids[src].copy_(ids[6])
+    big_ids[src - 1].copy_(ids[7])
+    row_map = torch.full((dst + 2,), -1, dtype=torch.int32, device="cuda")
+    row_map[dst], row_map[dst + 1] = src, src - 1
+    outs = []
+    for program in (_grouped_i6_writer("production", mean), _grouped_i6_writer("checked", mean)):
+        out = torch.empty((dst + 3, TOPK, stride), dtype=torch.uint8, device="cuda")
+        out[dst - 1:].fill_(0xA5)
+        flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+        program.launch(pool, svh.cuda(), big_ids, expert_map.cuda(), row_map.view(torch.uint32),
+                       *((q.cuda(),) if mean else ()), out[:-1], flag.view(torch.uint32),
+                       scalars=[dst + 2, src + 1, EXPERTS, EXPERTS])
+        torch.cuda.synchronize()
+        assert flag.item() == 0
+        assert (out[dst - 1] == 0xA5).all() and (out[dst + 2] == 0xA5).all()
+        outs.append(out[dst:dst + 2].cpu())
+        del out
+    assert torch.equal(outs[0], outs[1])
+    assert (outs[0] != 0xA5).any()
+
+
+def test_grouped_i6_production_geometry_is_the_checked_writers():
+    """The engine binds the same names, ABI and geometry (it validates the manifest)."""
+    require_b12x()
+    for mean in (False, True):
+        fused, checked = _grouped_i6_writer("production", mean), _grouped_i6_writer("checked", mean)
+        assert fused.geometry == checked.geometry
+        assert fused.abi == checked.abi
