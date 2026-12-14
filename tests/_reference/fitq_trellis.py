@@ -20,6 +20,9 @@ function and ``K - 2`` fine bits; their engine contract is t4's (``2q - 2*centre
 factor ``fp32(srow) * unit / 2``). ``unit`` is runtime data there: ``Q_UNIT_BITS`` are the
 ``codes.json`` defaults.
 """
+import json
+import os
+
 import numpy as np
 import torch
 
@@ -28,7 +31,11 @@ BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6
 # Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
 Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
            "fitq_q3k2": (1032, True, 0), "fitq_q3k3": (1033, True, 8)}
-Q_UNIT_BITS = {"fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E01896E, "fitq_q3k3": 0x3DF515B1}
+Q_UNIT_BITS = {}
+if "B12X_FITQ_CODES_JSON" in os.environ:
+    with open(os.environ["B12X_FITQ_CODES_JSON"], encoding="utf8") as source:
+        Q_UNIT_BITS = {r["name"]: np.float32(r["unit"]).view(np.uint32).item()
+                       for r in json.load(source)["codes"]}
 K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # FORMAT.md 6.2: one 4-constant table, one mask and one centre for the whole SyAv family; kS bits per step.

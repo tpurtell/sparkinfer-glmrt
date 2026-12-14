@@ -966,7 +966,6 @@ def test_fitq_t2p5_tables_and_tile_geometry():
         if code in _fitq.FITQ_Q_SPECS:
             # Q codes (#752): the unit is data of the bound tier, no kernel constant.
             assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
-            assert _fitq.FITQ_Q_DEFAULT_UNIT_BITS[code] == ref.UNIT_BITS[code]
             continue
         assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
                                                      else ref.UNIT_BITS[code] - (1 << 23))
@@ -1395,3 +1394,17 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
     keys = [k.__cache_key__ for k in (k_def, k_base, k_fc1, k_fc2)]
     assert len(set(keys)) == 4
     assert plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096).__cache_key__ == k_def.__cache_key__
+
+
+@pytest.mark.parametrize("marker", [1022, 1023, 1032, 1033])
+def test_q_unit_from_contract(marker):
+    import numpy as np
+    import os
+    if not os.environ.get("B12X_FITQ_CODES_JSON"):
+        pytest.skip("requires sealed Q format")
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import fitq_q_default_unit
+    from b12x.moe._shared.trellis_codebooks import FITQ_CODES
+    from tests._reference import fitq_trellis as ref
+
+    name = FITQ_CODES[marker]
+    assert np.float32(fitq_q_default_unit(name)).view(np.uint32) == ref.UNIT_BITS[name]

@@ -1002,9 +1002,6 @@ FITQ_Q_SPECS = {
     FITQ_Q3K2: (1032, True, 2, 0, 45),
     FITQ_Q3K3: (1033, True, 3, 8, 53),
 }
-# Host-side default units (fp32 bits, codes.json). Bind-time data only.
-FITQ_Q_DEFAULT_UNIT_BITS = {
-    FITQ_Q2K2: 0x3E24C9D7, FITQ_Q2K3: 0x3E2073F8, FITQ_Q3K2: 0x3E01896E, FITQ_Q3K3: 0x3DF515B1}
 
 
 def is_fitq_q(codebook) -> bool:

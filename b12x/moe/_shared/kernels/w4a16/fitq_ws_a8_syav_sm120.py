@@ -951,8 +951,13 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                         for mb in cutlass.range_constexpr(active):
                             r0 = Int32(16 * mb) + (lane >> Int32(2))
                             r1 = r0 + Int32(8)
-                            su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
-                            su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
+                            if cutlass.const_expr(is_q):
+                                # Exact signed fragments never consume a row-sum correction.
+                                su0 = ld_shared_u32(meta_base + r0 * Int32(8))
+                                su1 = ld_shared_u32(meta_base + r1 * Int32(8))
+                            else:
+                                su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
+                                su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
                             for h in cutlass.range_constexpr(2):
                                 o = ((mb * 2 + 1) * 2 + h) * 4
                                 ic0, ic1, ic2, ic3 = (

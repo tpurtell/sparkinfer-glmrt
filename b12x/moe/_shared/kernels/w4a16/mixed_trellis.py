@@ -17,7 +17,9 @@ import copy
 import dataclasses
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
+import json
 import math
+import os
 import struct
 from typing import Protocol, Sequence
 
@@ -2986,8 +2988,8 @@ def compile_mixed_trellis(
         if not all(value in FITQ_Q_CODES for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         q_stream = tuple(FITQ_Q_STREAM_BITS[value] for value in bits)
-        if q_stream[0] == q_stream[1]:
-            raise ValueError("two fitq Q code tiers must differ in bits per weight")
+        if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
+            raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
         if not is_gated or compact_weights or row_addresses:
             raise ValueError(
                 "fitq Q codes run gated resident routed experts only "
@@ -4800,18 +4802,31 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     """
     if row_scales.dtype != torch.float16:
         raise ValueError("fitq_srow must be FP16")
-    table = torch.empty(8 + int(row_scales.numel()), dtype=torch.float16, device=row_scales.device)
+    count = row_scales.numel()
+    # Preserve an addressable, aligned payload pointer even for a header-only tier.
+    table = torch.empty(8 + (count or 8), dtype=torch.float16, device=row_scales.device)
     table[:8] = 0
     table[:8].view(torch.float32)[3] = torch.tensor(float(unit), dtype=torch.float32) * 0.5
-    table[8:] = row_scales.reshape(-1)
-    return table[8:]
+    rows = table[8:8 + count]
+    rows.copy_(row_scales.reshape(-1))
+    return rows
 
 
 def fitq_q_default_unit(code: str) -> float:
     """The ``codes.json`` unit (fp32) of one Q code: the bind-time default."""
-    from b12x.gemm.trellis_linear._fitq import FITQ_Q_DEFAULT_UNIT_BITS
+    from b12x.gemm.trellis_linear._fitq import FITQ_Q_SPECS
 
-    return struct.unpack("<f", struct.pack("<I", FITQ_Q_DEFAULT_UNIT_BITS[code]))[0]
+    marker, q3, k, delta, centre2 = FITQ_Q_SPECS[code]
+    with open(os.environ["B12X_FITQ_CODES_JSON"], encoding="utf8") as source:
+        entries = json.load(source)["codes"]
+    rows = [r for r in entries if r["code_id"] == marker]
+    if len(rows) != 1:
+        raise ValueError(f"missing or duplicate FITQ marker {marker}")
+    row = rows[0]
+    if (row["name"], row["value"], row["K"], row["delta"], row["centre"]) != (
+            code, "q3" if q3 else "q2", k, delta, centre2 / 2):
+        raise ValueError(f"incompatible FITQ code {marker}")
+    return row["unit"]
 
 
 def _fitq_q_bind_tier(tier, code: str, unit: float | None):
@@ -4821,7 +4836,7 @@ def _fitq_q_bind_tier(tier, code: str, unit: float | None):
         unit = getattr(tier, "fitq_unit", None)
     if unit is None:
         unit = fitq_q_default_unit(code)
-    unit = float(unit)
+    unit = struct.unpack("<f", struct.pack("<f", float(unit)))[0]
     if not (math.isfinite(unit) and unit > 0.0):
         raise ValueError(f"fitq Q code unit must be a positive finite fp32, got {unit!r}")
     tables = {
@@ -5043,7 +5058,15 @@ def _mixed_trellis_projection_counts(
     return tuple(int(value) for value in values)
 
 
-def _mixed_trellis_tier_pointers(tier: MixedTrellisTier) -> tuple[object, ...]:
+def _mixed_trellis_tier_pointers(tier: MixedTrellisTier, *, q_headers: bool = False) -> tuple[object, ...]:
+    def scale_ptr(rows: torch.Tensor) -> int:
+        # Torch returns a null data_ptr for a zero-length view. WS-A8 reads
+        # both units before claiming any tiles. Bind the actual view address
+        # so the preceding header remains readable without adding a fake row.
+        if q_headers and rows.numel() == 0:
+            return rows.untyped_storage().data_ptr() + rows.storage_offset() * rows.element_size()
+        return rows.data_ptr()
+
     return (
         make_ptr(
             cutlass.Int32,
@@ -5071,13 +5094,13 @@ def _mixed_trellis_tier_pointers(tier: MixedTrellisTier) -> tuple[object, ...]:
         ),
         make_ptr(
             cutlass.Float32,
-            tier.w13_global_scale.data_ptr(),
+            scale_ptr(tier.w13_global_scale),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
             cutlass.Float32,
-            tier.w2_global_scale.data_ptr(),
+            scale_ptr(tier.w2_global_scale),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -5099,7 +5122,7 @@ def bind_mixed_trellis(
     """Validate immutable two-tier artifacts and bind their launch pointers.
 
     ``fitq_units`` (Q code tiers only): each tier's fp32 ``unit``; None takes the
-    tier's ``fitq_unit`` attribute, else the code's ``codes.json`` default."""
+    tier's ``fitq_unit`` attribute, else the entry in ``B12X_FITQ_CODES_JSON``."""
 
     fitq_q_codes = getattr(launch, "fitq_q_codes", (None, None))
     if any(fitq_q_codes):
@@ -5311,7 +5334,7 @@ def bind_mixed_trellis(
         total_experts=total_experts,
         route_num_experts=route_num_experts,
         device=device,
-        tier_pointers=tuple(_mixed_trellis_tier_pointers(tier) for tier in tiers),
+        tier_pointers=tuple(_mixed_trellis_tier_pointers(tier, q_headers=any(fitq_q_codes)) for tier in tiers),
         descriptor_map_ptr=make_ptr(
             cutlass.Int32,
             descriptor_map.data_ptr(),
