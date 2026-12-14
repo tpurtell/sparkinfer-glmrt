@@ -1212,6 +1212,8 @@ def decode_tile_from_base(base: Int64, lane: Int32,
 
 
 class NativeTrellisLinear:
+    # Only the legacy M16 multiply supports reading unpermuted checkpoint tiles.
+    legacy_k16_n16 = False
     ABI_VERSION = 1
     CTAS_PER_SM = 4
 
@@ -2464,7 +2466,9 @@ class NativeTrellisLinear:
                             a1, a3 = ld_global_nc_u32(addr), ld_global_nc_u32(addr + Int64(16))
                         for n16 in cutlass.range_constexpr(2):
                             tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
-                            if cutlass.const_expr(self.input_units):
+                            if cutlass.const_expr(self.legacy_k16_n16):
+                                tile = (kb * Int32(8) + Int32(k16)) * Int32(self.n // 16) + nb * Int32(8) + warp * Int32(2) + Int32(n16)
+                            elif cutlass.const_expr(self.input_units):
                                 tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
                             if cutlass.const_expr(self.bits == 8 and use_k8_shfl):
                                 b0, b1, b2, b3 = decode_tile_k8(payload.iterator.toint(), tile, lane, self.e4m3, self.codec, policy)
