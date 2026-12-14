@@ -208,7 +208,9 @@ def _normalize_mixed_trellis_format(
     tiers = tuple(int(value) for value in bits)
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
-    if len(set(tiers)) != len(tiers):
+    # A uniform Q plan reserves the second slot for the empty projection.
+    uniform_q = normalized == FITQ and len(tiers) == 2 and tiers[0] in FITQ_Q_CODES
+    if len(set(tiers)) != len(tiers) and not uniform_q:
         raise ValueError(
             "mixed Trellis tiers must be distinct; "
             f"got {tuple(f'K{value}' for value in tiers)}"

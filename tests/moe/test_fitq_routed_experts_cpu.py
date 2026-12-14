@@ -1402,9 +1402,10 @@ def test_q_unit_from_contract(marker):
     import os
     if not os.environ.get("B12X_FITQ_CODES_JSON"):
         pytest.skip("requires sealed Q format")
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import fitq_q_default_unit
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _normalize_mixed_trellis_format, fitq_q_default_unit
     from b12x.moe._shared.trellis_codebooks import FITQ_CODES
     from tests._reference import fitq_trellis as ref
 
+    assert _normalize_mixed_trellis_format("fitq", (marker, marker))[1] == (marker, marker)
     name = FITQ_CODES[marker]
     assert np.float32(fitq_q_default_unit(name)).view(np.uint32) == ref.UNIT_BITS[name]
