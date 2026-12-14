@@ -14,6 +14,8 @@ belong to the serving framework; B12X owns only the prepared kernel path.
 from __future__ import annotations
 
 import copy
+import json
+import os
 import dataclasses
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
@@ -4781,10 +4783,30 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     return table[8:]
 
 
+def _row_scale_table_address(table: torch.Tensor) -> int:
+    """Device address of a row-scale table's first row.
+
+    A tier with no experts has an empty table, for which ``data_ptr()`` is 0;
+    a Q code tier's empty table still sits 16 bytes into its own allocation
+    (the unit header of :func:`fitq_q_bound_row_scales`), which its kernels
+    read, so the address comes from the storage there."""
+    if int(table.numel()) or int(table.untyped_storage().nbytes()) == 0:
+        return int(table.data_ptr())
+    return int(table.untyped_storage().data_ptr()) + int(table.storage_offset()) * int(table.element_size())
+
+
 def fitq_q_default_unit(code: str) -> float:
     """The ``codes.json`` unit (fp32) of one Q code: the bind-time default."""
     from b12x.gemm.trellis_linear._fitq import FITQ_Q_DEFAULT_UNIT_BITS
 
+    path = os.environ.get("B12X_FITQ_CODES_JSON")
+    if path:
+        # The artifact's own codes.json, read at every bind: the unit stays runtime data.
+        with open(path, encoding="utf-8") as handle:
+            for entry in json.load(handle)["codes"]:
+                if entry["name"] == code:
+                    return float(torch.tensor(float(entry["unit"]), dtype=torch.float32).item())
+        raise ValueError(f"{path} has no unit for {code}")
     return struct.unpack("<f", struct.pack("<I", FITQ_Q_DEFAULT_UNIT_BITS[code]))[0]
 
 
@@ -5045,13 +5067,13 @@ def _mixed_trellis_tier_pointers(tier: MixedTrellisTier) -> tuple[object, ...]:
         ),
         make_ptr(
             cutlass.Float32,
-            tier.w13_global_scale.data_ptr(),
+            _row_scale_table_address(tier.w13_global_scale),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
             cutlass.Float32,
-            tier.w2_global_scale.data_ptr(),
+            _row_scale_table_address(tier.w2_global_scale),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),

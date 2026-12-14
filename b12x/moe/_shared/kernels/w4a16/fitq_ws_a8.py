@@ -113,6 +113,7 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_T6,
     fitq_lane_decode_consts,
     fitq_lane_words,
+    fitq_q_a8_zero_point,
     fitq_split_to_s8x4x2_hoisted,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
@@ -1898,8 +1899,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_has_t6 = 6 in self.ws_bits
         # FITQ SyAv (t2/t3) tiers: metadata word 1 is the block's exact INT32 row sum.
         self.ws_has_syav = all(b in FITQ_WS_A8_SYAV_BITS for b in self.ws_bits)
-        # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
-        # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
+        # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata). Their INT8
+        # fragments are the code bytes; the centre is an exact integer zero point applied to the INT32
+        # accumulators through the metadata row sums, and the unit is read from the bound table.
         self.ws_q = bool(tier0.fc1.fitq_q)
         if self.ws_q != bool(tier1.fc1.fitq_q):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
@@ -2130,7 +2132,6 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             m128_ovr.get(
                 "m128_fc1",
                 long_sm120
-                and not self.ws_q
                 and avg_routes >= (256 if self.ws_has_syav else 128)
                 and self.ws_prerotate_a8
                 and not self.ws_shared_rot
@@ -2142,7 +2143,6 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             m128_ovr.get(
                 "m128_fc2",
                 long_sm120
-                and not self.ws_q
                 and avg_routes >= (256 if self.ws_has_syav else 64)
                 and not self.ws_fc2_in_kernel_finalize
                 and self.ws_fc2_n_slices == 1
@@ -2151,8 +2151,6 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
-        if self.ws_q and (m128_fc1_req or m128_fc2_req):
-            raise ValueError("fitq Q codes have no M128 INT8 kernel")
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
         if (
@@ -2235,7 +2233,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             self._layout_fc2["bc_stages"],
         ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (
             ("row_addresses",) if self.row_addresses else ()
-        ) + (("gather_routes_v2",) if self.ws_gather_routes else ()) + (
+        ) + (("fitq_q_a8_v2",) if self.ws_q else ()) + (("gather_routes_v2",) if self.ws_gather_routes else ()) + (
             (
                 (
                     "ws_m128_fc1_v8",
@@ -3983,9 +3981,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         t0_unit = self.tier0.fc1.fitq_output_unit if is_fc1 else self.tier0.fc2.fitq_output_unit
         t1_unit = self.tier1.fc1.fitq_output_unit if is_fc1 else self.tier1.fc2.fitq_output_unit
         if cutlass.const_expr(self.ws_q):
-            # Runtime units: fp32(unit) / 2 sits in the four bytes before each tier table's first row.
-            t0_unit = ld_global_nc_f32(get_ptr_as_int64(t0_global, Int64(0)) - Int64(4))
-            t1_unit = ld_global_nc_f32(get_ptr_as_int64(t1_global, Int64(0)) - Int64(4))
+            # Runtime units: fp32(unit) / 2 sits in the four bytes before each tier table's first row
+            # (an empty tier's table keeps its header); times the scale of the tier's INT8 code bytes.
+            t0_unit = ld_global_nc_f32(get_ptr_as_int64(t0_global, Int64(0)) - Int64(4)) * Float32(
+                fitq_q_a8_zero_point(self.ws_q_kinds[0])[1])
+            t1_unit = ld_global_nc_f32(get_ptr_as_int64(t1_global, Int64(0)) - Int64(4)) * Float32(
+                fitq_q_a8_zero_point(self.ws_q_kinds[1])[1])
 
         if cutlass.const_expr(use_direct_int8):
             rows = cute.make_rmem_tensor((self.ws_m // 16 + 1,), Int32)

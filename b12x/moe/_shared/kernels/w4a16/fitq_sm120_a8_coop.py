@@ -42,7 +42,8 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_T3,
     fitq_q_lane_consts,
     fitq_q_lane_words,
-    fitq_q_to_s8x4x2,
+    fitq_q_a8_zero_point,
+    fitq_q_to_codes,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
     fitq_syav_windows,
@@ -262,7 +263,7 @@ class CoopSM120SyAvA8Mixin:
         accum_shift: Int32,
     ):
         """Pipelined 3-CTA/SM cooperative-A8 FC2 K-loop (zero mbarriers, reg=167, STACK=0)."""
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4, _q_iacc_start
 
         eff_m = lay["eff_m"]
         tile_n = lay["tile_n"]
@@ -298,8 +299,10 @@ class CoopSM120SyAvA8Mixin:
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
         if cutlass.const_expr(is_q):
-            # Q codes: exact INT8 fragments, no zero point. w0_b / w1_b / w2_b hold the lane's
-            # previous-coarse / coarse / fine word offsets.
+            # Q codes: the code bytes are the INT8 fragments; their exact integer zero point times the
+            # activation block's row sum starts each K128 block's INT32 accumulators.
+            # w0_b / w1_b / w2_b hold the lane's previous-coarse / coarse / fine word offsets.
+            q_zero = fitq_q_a8_zero_point(kind)[0]
             wp, wc, wf = fitq_q_lane_words(lane, kind)
             w0_b = wp * Int32(4)
             w1_b = wc * Int32(4)
@@ -376,14 +379,14 @@ class CoopSM120SyAvA8Mixin:
                     ra0 = b_base + Int32((2 * ks) * b_row_bytes)
                     ra1 = ra0 + Int32(b_row_bytes)
                     if cutlass.const_expr(is_q):
-                        b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                        b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                        b0_0, b1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
+                        b0_1, b1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
                         t_off1 = t_off0 + Int32(tile_bytes)
                         a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
                             ra0 + t_off1, ra1 + t_off1, w0_b, w1_b, w2_b
                         )
-                        c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                        c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                        c0_0, c1_0 = fitq_q_to_codes(a0, b0, c0, qc, kind)
+                        c0_1, c1_1 = fitq_q_to_codes(a1, b1, c1, qc, kind)
                     else:
                         x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
                         x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
@@ -485,10 +488,17 @@ class CoopSM120SyAvA8Mixin:
                                 ar0, ar1, ar2, ar3 = ldmatrix_m8n8x4_b16(
                                     a_base + row * Int32(128) + pos * Int32(16)
                                 )
+                                if cutlass.const_expr(ks == 0 and is_q):
+                                    zrow = a_base + Int32(eff_m * 128 + 16 * mb * 8 + 4) + (
+                                        lane >> Int32(2)) * Int32(8)
+                                    zi0 = _q_iacc_start(zrow, q_zero)
+                                    zi1 = _q_iacc_start(zrow + Int32(64), q_zero)
                                 for jj in cutlass.range_constexpr(2):
                                     for h in cutlass.range_constexpr(2):
                                         o = ((mb * 2 + jj) * 2 + h) * 4
-                                        if cutlass.const_expr(ks == 0):
+                                        if cutlass.const_expr(ks == 0 and is_q):
+                                            ic0, ic1, ic2, ic3 = zi0, zi0, zi1, zi1
+                                        elif cutlass.const_expr(ks == 0):
                                             ic0, ic1, ic2, ic3 = magic, magic, magic, magic
                                         else:
                                             ic0, ic1, ic2, ic3 = (
@@ -807,13 +817,18 @@ class CoopSM120SyAvA8Mixin:
                 dl_e = ld_shared_i32_relaxed(base + Int32(meta_off + 16))
                 ep_st_base = base + w_n * Int32(128) + q * Int32(8)
                 if cutlass.const_expr(self.ws_q):
-                    # Runtime unit / 2: the four bytes before the tier table's first row.
+                    # Runtime unit / 2: the four bytes before the tier table's first row, times the scale
+                    # of the tier's INT8 code bytes.
                     dscale = ld_global_nc_f32(
                         cutlass.select_(
                             dt_e == Int32(1),
                             get_ptr_as_int64(t1_global, Int64(0)),
                             get_ptr_as_int64(t0_global, Int64(0)),
                         ) - Int64(4)
+                    ) * cutlass.select_(
+                        dt_e == Int32(1),
+                        Float32(fitq_q_a8_zero_point(self.ws_q_kinds[1])[1]),
+                        Float32(fitq_q_a8_zero_point(self.ws_q_kinds[0])[1]),
                     )
                 else:
                     dscale = cutlass.select_(
