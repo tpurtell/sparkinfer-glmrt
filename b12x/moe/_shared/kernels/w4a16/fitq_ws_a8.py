@@ -78,6 +78,7 @@ from b12x._lib.intrinsics import (
     f16x2_to_f32x2,
     fmax_f32,
     get_ptr_as_int64,
+    ld_global_nc_f32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
@@ -1294,8 +1295,12 @@ def compute_fitq_w2_scale_bound(
     descriptor_map: torch.Tensor | None = None,
     descriptor_bits: int = 9,
     total_experts: int | None = None,
+    code_max_mag: tuple[float, float] | None = None,
 ) -> tuple[float, float]:
     """Compute immutable tight block-coupled FC2 weight-scale envelope once at bind time.
+
+    ``code_max_mag`` (Q code tiers: the unit is bound data) replaces the per-width table of
+    ``C_t * u_t`` with each tier's own value.
 
     Fails closed on any non-finite ``w2_srow`` or ``down_svh`` element.
     Returns ``(B_w2, B_eff)`` where:
@@ -1393,9 +1398,11 @@ def compute_fitq_w2_scale_bound(
             tier_bounds[t_idx] = float((srow_blk * svh_max_blk).amax().item())
 
     b_w2 = max(tier_bounds[0], tier_bounds[1])
+    if code_max_mag is None:
+        code_max_mag = (FITQ_WS_A8_CODE_MAX_MAG[tier_bits[0]], FITQ_WS_A8_CODE_MAX_MAG[tier_bits[1]])
     b_eff = max(
-        FITQ_WS_A8_CODE_MAX_MAG[tier_bits[0]] * tier_bounds[0],
-        FITQ_WS_A8_CODE_MAX_MAG[tier_bits[1]] * tier_bounds[1],
+        float(code_max_mag[0]) * tier_bounds[0],
+        float(code_max_mag[1]) * tier_bounds[1],
     )
     if not (math.isfinite(b_w2) and math.isfinite(b_eff)) or b_w2 < 0.0 or b_eff < 0.0:
         raise ValueError(f"FITQ WS A8 invalid weight-scale bound: B_w2={b_w2}, B_eff={b_eff}")
@@ -1899,6 +1906,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_has_t6 = 6 in self.ws_bits
         # FITQ SyAv (t2/t3) tiers: metadata word 1 is the block's exact INT32 row sum.
         self.ws_has_syav = all(b in FITQ_WS_A8_SYAV_BITS for b in self.ws_bits)
+        # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
+        # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
+        self.ws_q = bool(tier0.fc1.fitq_q)
+        if self.ws_q != bool(tier1.fc1.fitq_q):
+            raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
+        self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
         self.ws_fitq = True
         self.ws_a8 = True
         self.ws_wire = False
@@ -2136,7 +2149,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc1_req = bool(
             m128_ovr.get(
                 "m128_fc1",
-                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 128)))
+                (shared_suh_decode or (long_sm120 and not self.ws_q and avg_routes >= (256 if self.ws_has_syav else 128)))
                 and self.ws_prerotate_a8
                 and not self.ws_shared_rot
                 and not self.row_addresses
@@ -2146,7 +2159,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc2_req = bool(
             m128_ovr.get(
                 "m128_fc2",
-                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_has_syav else 64)))
+                (shared_suh_decode or (long_sm120 and not self.ws_q and avg_routes >= (256 if self.ws_has_syav else 64)))
                 and not self.ws_fc2_in_kernel_finalize
                 and self.ws_fc2_n_slices == 1
                 and not self.ws_fc2_split
@@ -2154,6 +2167,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
+        if self.ws_q and (m128_fc1_req or m128_fc2_req):
+            raise ValueError("fitq Q codes have no M128 INT8 kernel")
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
         if (
@@ -3983,6 +3998,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         use_direct_int8 = (not is_fc1) or self.ws_prerotate_a8
         t0_unit = self.tier0.fc1.fitq_output_unit if is_fc1 else self.tier0.fc2.fitq_output_unit
         t1_unit = self.tier1.fc1.fitq_output_unit if is_fc1 else self.tier1.fc2.fitq_output_unit
+        if cutlass.const_expr(self.ws_q):
+            # Runtime units: fp32(unit) / 2 sits in the four bytes before each tier table's first row.
+            t0_unit = ld_global_nc_f32(get_ptr_as_int64(t0_global, Int64(0)) - Int64(4))
+            t1_unit = ld_global_nc_f32(get_ptr_as_int64(t1_global, Int64(0)) - Int64(4))
 
         if cutlass.const_expr(use_direct_int8):
             rows = cute.make_rmem_tensor((self.ws_m // 16 + 1,), Int32)

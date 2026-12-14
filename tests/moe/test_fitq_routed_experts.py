@@ -49,8 +49,8 @@ from tests.moe.test_mul1_routed_experts import (
     assert_bitwise_equal,
 )
 
-CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
-CODES.update({1000 + 10 * v + k: f"fitq_q{v}k{k}" for v in (2, 3) for k in (2, 3)})
+CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
+         1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 

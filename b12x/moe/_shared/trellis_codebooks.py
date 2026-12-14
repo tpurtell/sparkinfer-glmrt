@@ -40,19 +40,24 @@ FITQ_T2P5_BITS = 25
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
 FITQ_CODES: dict[int, str] = {
     2: "fitq_t2", FITQ_T2P5_BITS: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
-# The Q codes: value function Q2 or Q3, 8 coarse bits per step and K - 2 fine
-# bits per value. The width key is the code id 1000 + 10v + K (the stored .fitq
-# marker). They run on the cooperative A16 kernel.
-FITQ_Q_WIDTHS = {1000 + 10 * v + k: f"fitq_q{v}k{k}" for v in (2, 3) for k in (2, 3)}
-FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The SyAv widths. t2/t3 run the cooperative and warp-specialized A16 kernels
 # and the fused WS A8 kernel (no A8 retrofit or K4-decode kernel); t2p5 runs
 # the cooperative A16 kernel only.
 FITQ_SYAV_WIDTHS = frozenset({2, FITQ_T2P5_BITS, 3})
+# Experimental Q codes (#751; format contract ``fitq-q2-k2/format/FORMAT.md``):
+# the split trellis (L = 32, 8 shared bits per 4-value step) with the Q2 or Q3
+# value function and ``K - 2`` uncoded fine bits per value, at K = 2 and 3. The
+# width key is the ``fitq`` marker (code id ``10vk``); a kernel takes the code
+# from that id, never from the tile width (which equals t2's / t3's).
+FITQ_Q_CODES: dict[int, str] = {
+    1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
+# Stored bits per weight K of each Q code id (its tile holds 8 * K words).
+FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
+FITQ_CODES.update(FITQ_Q_CODES)
 # u32 stream words per 16x16 tile of the width keys that are not bits per
 # weight (16 * rate int16); every other key K holds 8 * K words.
 _TILE_U32_BY_KEY: dict[int, int] = {
-    FITQ_T2P5_BITS: 20, **{key: 8 * (key % 10) for key in FITQ_Q_WIDTHS}}
+    FITQ_T2P5_BITS: 20, **{key: 8 * k for key, k in FITQ_Q_STREAM_BITS.items()}}
 
 
 def trellis_tile_u32(bits: int) -> int:
@@ -123,4 +128,4 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
             "fitq routed experts are defined only for K2 (t2), K2.5 (t2p5, key 25), "
-            "K3 (t3), K4 (t4) and K6 (t6)")
+            "K3 (t3), K4 (t4), K6 (t6) and the Q code ids 1022, 1023, 1032 and 1033")

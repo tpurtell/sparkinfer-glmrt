@@ -13,11 +13,22 @@ stream words in order (layout section 3.3). ``fitq_t2p5`` (2.5 bits) is an MC
 width with ``.fitq`` marker 25 (its code id, also the kernels' tier key) and a
 tile of 20 words (40 int16, 80 bytes); its engine contract is the SyAv one
 (``q - 128`` fragments, zero point ``421/256``, row factor ``fp32(srow) * unit``).
+
+The experimental Q codes (#751 ``FORMAT.md``: ``fitq_q2k2`` / ``fitq_q2k3`` / ``fitq_q3k2`` /
+``fitq_q3k3``, markers 1022 / 1023 / 1032 / 1033) are the split trellis with the Q2 or Q3 value
+function and ``K - 2`` fine bits; their engine contract is t4's (``2q - 2*centre`` fragments, row
+factor ``fp32(srow) * unit / 2``). ``unit`` is runtime data there: ``Q_UNIT_BITS`` are the
+``codes.json`` defaults.
 """
 import numpy as np
 import torch
 
-BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
+BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
+        "fitq_q2k2": 2, "fitq_q2k3": 3, "fitq_q3k2": 2, "fitq_q3k3": 3}
+# Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
+Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
+           "fitq_q3k2": (1032, True, 0), "fitq_q3k3": (1033, True, 8)}
+Q_UNIT_BITS = {"fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E01896E, "fitq_q3k3": 0x3DF515B1}
 K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # FORMAT.md 6.2: one 4-constant table, one mask and one centre for the whole SyAv family; kS bits per step.
@@ -28,19 +39,11 @@ SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 SYAV_M = 0x87878787
 SYAV_CENTRE = 32347 / 256
 CENTRE = {"fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
-          "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0}
+          "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0,
+          "fitq_q2k2": 15.0, "fitq_q2k3": 18.0, "fitq_q3k2": 22.5, "fitq_q3k3": 26.5}
 # FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
 UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
-             "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8}
-# The Q codes: (value function, delta, K); q = c + delta f, one coarse stream of 8 bits per step, tile words
-# C[2g], F[g], C[2g + 1] with a fine bit (K = 3) and C alone without. Marker / tier key 1000 + 10v + K.
-Q_CODES = {"fitq_q2k2": (2, 0, 2), "fitq_q2k3": (2, 6, 3), "fitq_q3k2": (3, 0, 2), "fitq_q3k3": (3, 8, 3)}
-BITS.update({name: k for name, (_, _, k) in Q_CODES.items()})
-CENTRE.update({name: (15 * v + delta) / 2 for name, (v, delta, _) in Q_CODES.items()})
-# Their units.
-UNIT_BITS.update({
-    "fitq_q2k2": 0x3E2D0722, "fitq_q2k3": 0x3E2073F8,
-    "fitq_q3k2": 0x3E080380, "fitq_q3k3": 0x3DF515B1})
+             "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, **Q_UNIT_BITS}
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 
@@ -80,36 +83,16 @@ def syav_ring_codes(words, codebook, values=256):
     return q
 
 
-def q_codes(words, codebook):
-    """The Q codes, with the coarse state read bit by bit from the circular 512-bit stream."""
-    value, delta, _ = Q_CODES[codebook]
-    tiles = words.shape[0]
-    coarse = words if not delta else torch.stack([words[:, 0::3], words[:, 2::3]], dim=-1).reshape(tiles, 16)
-    stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(tiles, 512)
-    q = torch.empty((tiles, 256), dtype=torch.int64)
-    for t in range(64):
-        x = torch.zeros(tiles, dtype=torch.int64)
-        for bit in range(32):
-            x = (x << 1) | stream[:, (8 * (t + 1) - 32 + bit) % 512]
-        a, b = (x * K0[t & 3]) & M32, (x * K1[t & 3]) & M32
-        for v in range(4):
-            nibbles = [a >> (8 * v), a >> (8 * v + 4), b >> (8 * v), b >> (8 * v + 4)][:value]
-            q[:, 4 * t + v] = sum(n & 15 for n in nibbles)
-            if delta:
-                q[:, 4 * t + v] += delta * ((words[:, 3 * (t >> 3) + 1] >> (8 * v + (t & 7))) & 1)
-    return q
-
-
 def decode_codes(data, codebook):
     """Unsigned codes ``q[tile, p]`` in the tile's value order, ``p = 0..255``."""
     words = tile_words(data, codebook)
     tiles = words.shape[0]
     if codebook in SYAV_KS:
         return syav_ring_codes(words, codebook)
-    if codebook in Q_CODES:
-        return q_codes(words, codebook)
     if codebook == "fitq_plain8":
         return torch.from_numpy(np.frombuffer(bytes(data), dtype=np.uint8).astype(np.int64)).reshape(tiles, 256)
+    if codebook in Q_CODES:
+        return q_codes(words, codebook)
     width = 2 if codebook == "fitq_t4" else 3
     coarse = words[:, 0::width]
     stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(tiles, 512)
@@ -127,6 +110,33 @@ def decode_codes(data, codebook):
         else:
             f = (words[:, 3 * j + 1 + (i >> 1)] >> (4 * (i & 1))) & 0x0F0F0F0F
             r = 4 * c + 3 * f
+        for v in range(4):
+            q[:, 4 * t + v] = (r >> (8 * v)) & 255
+    return q
+
+
+def q_codes(words, codebook):
+    """Q codes (FORMAT.md section 2): the coarse stream is read bit by bit, as for t4 / t6; K = 3 tiles
+    interleave it with the fine words as ``C[2g], F[g], C[2g+1]``."""
+    _, q3, delta = Q_CODES[codebook]
+    tiles = words.shape[0]
+    if BITS[codebook] == 2:
+        coarse, fine = words, None
+    else:
+        coarse = torch.stack((words[:, 0::3], words[:, 2::3]), dim=2).reshape(tiles, 16)
+        fine = words[:, 1::3]
+    stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(tiles, 512)
+    q = torch.empty((tiles, 256), dtype=torch.int64)
+    for t in range(64):
+        x = torch.zeros(tiles, dtype=torch.int64)
+        for bit in range(32):
+            x = (x << 1) | stream[:, (8 * (t + 1) - 32 + bit) % 512]
+        a = (x * K0[t & 3]) & M32
+        r = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F)
+        if q3:
+            r = r + (((x * K1[t & 3]) & M32) & 0x0F0F0F0F)
+        if fine is not None:
+            r = r + delta * ((fine[:, t >> 3] >> (t & 7)) & 0x01010101)
         for v in range(4):
             q[:, 4 * t + v] = (r >> (8 * v)) & 255
     return q

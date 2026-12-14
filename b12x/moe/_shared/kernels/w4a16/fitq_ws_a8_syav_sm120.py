@@ -48,6 +48,9 @@ from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_T2,
     FITQ_T3,
+    fitq_q_lane_consts,
+    fitq_q_lane_words,
+    fitq_q_to_s8x4x2,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
     fitq_syav_windows,
@@ -792,6 +795,21 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         return a0, b0, c0, a1, b1, c1
 
     @cute.jit
+    def _ws_load_q_pair(self, row_addr0: Int32, row_addr1: Int32, off_p: Int32, off_c: Int32, off_f):
+        """The lane's ``(previous coarse, coarse, fine)`` words of one Q tile in each of two K16 rows
+        (``off_f`` is None at K = 2: no fine word)."""
+        p0 = ld_shared_u32(row_addr0 + off_p)
+        c0 = ld_shared_u32(row_addr0 + off_c)
+        p1 = ld_shared_u32(row_addr1 + off_p)
+        c1 = ld_shared_u32(row_addr1 + off_c)
+        f0 = c0
+        f1 = c1
+        if cutlass.const_expr(off_f is not None):
+            f0 = ld_shared_u32(row_addr0 + off_f)
+            f1 = ld_shared_u32(row_addr1 + off_f)
+        return p0, c0, f0, p1, c1, f1
+
+    @cute.jit
     def _ws_kloop_syav_a8(
         self,
         tier_idx: cutlass.Constexpr,
@@ -805,7 +823,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         blk: Int32,
     ):
         bits = self.ws_bits[tier_idx]
-        kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+        is_q = self.ws_q
+        kind = self.ws_q_kinds[tier_idx] if is_q else (FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3)
         tile_bytes = 32 * bits
         row_bytes = self.ws_n16 * tile_bytes
         lane = tid & Int32(31)
@@ -816,16 +835,27 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
 
-        w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-        w0_b = w0 * Int32(4)
-        w1_b = w1 * Int32(4)
-        w2_b = w2 * Int32(4)
-        k0, k1 = fitq_syav_lane_keys(lane)
-        t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
+        if cutlass.const_expr(is_q):
+            # Q codes: exact INT8 fragments 2q - 2*centre, no zero point (the metadata row sum is unused).
+            # w0_b / w1_b / w2_b hold the lane's previous-coarse / coarse / fine word offsets.
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            w0_b = wp * Int32(4)
+            w1_b = wc * Int32(4)
+            w2_b = None if wf is None else wf * Int32(4)
+            cross = None
+            qc = fitq_q_lane_consts(lane, kind, lean=active >= 4)
+            t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
+        else:
+            w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
+            w0_b = w0 * Int32(4)
+            w1_b = w1 * Int32(4)
+            w2_b = w2 * Int32(4)
+            k0, k1 = fitq_syav_lane_keys(lane)
+            t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
 
-        zr = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
-        for i in cutlass.range_constexpr(2 * active):
-            zr[i][0] = Float32(0.0)
+            zr = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
+            for i in cutlass.range_constexpr(2 * active):
+                zr[i][0] = Float32(0.0)
         n_kblocks = k_size // 128
 
         for _kb_idx in cutlass.range(n_kblocks, unroll=1):
@@ -845,9 +875,14 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
-            a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                cross, bc0, bc0 + Int32(row_bytes), t_off_base, w0_b, w1_b, w2_b
-            )
+            if cutlass.const_expr(is_q):
+                a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                    bc0 + t_off_base, bc0 + t_off_base + Int32(row_bytes), w0_b, w1_b, w2_b
+                )
+            else:
+                a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
+                    cross, bc0, bc0 + Int32(row_bytes), t_off_base, w0_b, w1_b, w2_b
+                )
             for ks in cutlass.range_constexpr(4):
                 q0 = 2 * ks
                 q1 = 2 * ks + 1
@@ -863,12 +898,21 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                     )
 
                 for jj in cutlass.range_constexpr(2):
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    b0_q0, b1_q0, b0_q1, b1_q1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
-                    if cutlass.const_expr(jj == 0):
+                    if cutlass.const_expr(is_q):
+                        b0_q0, b1_q0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                        b0_q1, b1_q1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                    else:
+                        x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
+                        x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
+                        b0_q0, b1_q0, b0_q1, b1_q1 = fitq_syav_windows_to_s8x4x2_pair(
+                            x0_0, x1_0, x0_1, x1_1, k0, k1
+                        )
+                    if cutlass.const_expr(jj == 0 and is_q):
+                        t_off_1 = t_off_base + Int32(tile_bytes)
+                        a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                            ra0 + t_off_1, ra1 + t_off_1, w0_b, w1_b, w2_b
+                        )
+                    elif cutlass.const_expr(jj == 0):
                         a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
                             cross, ra0, ra1, t_off_base + Int32(tile_bytes), w0_b, w1_b, w2_b
                         )
@@ -890,9 +934,14 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                             nra1 = (bc0 if cutlass.const_expr(nq1 < 4) else bc1) + Int32(
                                 (nq1 % 4) * row_bytes
                             )
-                            a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                                cross, nra0, nra1, t_off_base, w0_b, w1_b, w2_b
-                            )
+                            if cutlass.const_expr(is_q):
+                                a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                                    nra0 + t_off_base, nra1 + t_off_base, w0_b, w1_b, w2_b
+                                )
+                            else:
+                                a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
+                                    cross, nra0, nra1, t_off_base, w0_b, w1_b, w2_b
+                                )
                     if cutlass.const_expr(ks == 3 and jj == 1):
                         # Pipelined mb-interleaved IMMA + _a8_rescale_x4 (zero s_rows array, STACK=0):
                         # overlaps mb-1 rescales directly with mb final IMMAs on the Tensor Core pipe.
@@ -936,8 +985,9 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                         )
                             prev_s0 = u32_as_f32(su0)
                             prev_s1 = u32_as_f32(su1)
-                            zr[2 * mb][0] = zr[2 * mb][0] + _s32_bits_to_f32_rn(ru0) * prev_s0
-                            zr[2 * mb + 1][0] = zr[2 * mb + 1][0] + _s32_bits_to_f32_rn(ru1) * prev_s1
+                            if cutlass.const_expr(not is_q):
+                                zr[2 * mb][0] = zr[2 * mb][0] + _s32_bits_to_f32_rn(ru0) * prev_s0
+                                zr[2 * mb + 1][0] = zr[2 * mb + 1][0] + _s32_bits_to_f32_rn(ru1) * prev_s1
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                         _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
                         mb_last = active - 1
@@ -978,18 +1028,19 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             step += Int32(8)
             blk += Int32(1)
 
-        # Fold exact SyAv zero point once per tile.
-        zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
-        for mb in cutlass.range_constexpr(active):
-            z0 = zr[2 * mb][0] * zp
-            z1 = zr[2 * mb + 1][0] * zp
-            for jj in cutlass.range_constexpr(2):
-                for h in cutlass.range_constexpr(2):
-                    o = ((mb * 2 + jj) * 2 + h) * 4
-                    facc[o][0] = facc[o][0] + z0
-                    facc[o + 1][0] = facc[o + 1][0] + z0
-                    facc[o + 2][0] = facc[o + 2][0] + z1
-                    facc[o + 3][0] = facc[o + 3][0] + z1
+        # Fold exact SyAv zero point once per tile (Q codes have none).
+        if cutlass.const_expr(not is_q):
+            zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
+            for mb in cutlass.range_constexpr(active):
+                z0 = zr[2 * mb][0] * zp
+                z1 = zr[2 * mb + 1][0] * zp
+                for jj in cutlass.range_constexpr(2):
+                    for h in cutlass.range_constexpr(2):
+                        o = ((mb * 2 + jj) * 2 + h) * 4
+                        facc[o][0] = facc[o][0] + z0
+                        facc[o + 1][0] = facc[o + 1][0] + z0
+                        facc[o + 2][0] = facc[o + 2][0] + z1
+                        facc[o + 3][0] = facc[o + 3][0] + z1
         return step, blk
 
     # ------------------------------------------------------------------

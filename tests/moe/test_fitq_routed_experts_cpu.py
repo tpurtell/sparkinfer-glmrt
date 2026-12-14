@@ -963,6 +963,11 @@ def test_fitq_t2p5_tables_and_tile_geometry():
             tc.validate_codebook_bits(codebook, 25)
     for key, code in tc.FITQ_CODES.items():
         assert tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 4 * ref.TILE_WORDS[code]
+        if code in _fitq.FITQ_Q_SPECS:
+            # Q codes (#752): the unit is data of the bound tier, no kernel constant.
+            assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
+            assert _fitq.FITQ_Q_DEFAULT_UNIT_BITS[code] == ref.UNIT_BITS[code]
+            continue
         assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
                                                      else ref.UNIT_BITS[code] - (1 << 23))
     assert _fitq.FITQ_SYAV_KS == ref.SYAV_KS
@@ -988,40 +993,33 @@ def test_fitq_t2p5_tables_and_tile_geometry():
         w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="mul1")
 
 
-Q_CODES = {1022: ("fitq_q2k2", 0x3E2D0722, 30), 1023: ("fitq_q2k3", 0x3E2073F8, 36),
-           1032: ("fitq_q3k2", 0x3E080380, 45), 1033: ("fitq_q3k3", 0x3DF515B1, 53)}
+Q_CODES = {1022: ("fitq_q2k2", 30), 1023: ("fitq_q2k3", 36), 1032: ("fitq_q3k2", 45), 1033: ("fitq_q3k3", 53)}
 
 
 def test_fitq_q_tables_and_tile_geometry():
-    """The Q codes are keyed by their marker 1000 + 10v + K: K = 2 tiles are 16 words, K = 3 tiles 24, with the
-    format2 units (half of them applied with the row scale) and centres; the GEMM stages them at that width."""
+    """The Q codes are keyed by their marker 1000 + 10v + K: K = 2 tiles are 16 words, K = 3 tiles 24, with
+    their centres; the unit is data of the bound tier, never a kernel constant. The GEMM stages them at the
+    t2 / t3 width."""
     from b12x.gemm.trellis_linear import _fitq
     from b12x.moe._shared import trellis_codebooks as tc
     from tests._reference import fitq_trellis as ref
 
-    assert tc.FITQ_Q_WIDTHS == {key: code for key, (code, _, _) in Q_CODES.items()}
-    for key, (code, unit, qmax) in Q_CODES.items():
+    assert tc.FITQ_Q_WIDTHS == {key: code for key, (code, _) in Q_CODES.items()}
+    for key, (code, qmax) in Q_CODES.items():
         k = key % 10
         assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code) and not _fitq.is_fitq_syav(code)
         assert tc.trellis_tile_u32(key) == 8 * k and tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 32 * k
-        assert ref.UNIT_BITS[code] == unit and _fitq.FITQ_OUTPUT_UNIT_BITS[code] == unit - (1 << 23)
-        assert _fitq.FITQ_CENTRE2[code] == 2 * ref.CENTRE[code] and 2 * ref.CENTRE[code] == qmax
+        assert _fitq.FITQ_Q_SPECS[code][0] == key and _fitq.FITQ_Q_SPECS[code][2] == k
+        assert _fitq.FITQ_Q_SPECS[code][4] == 2 * ref.CENTRE[code] == qmax
+        assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
         tc.validate_codebook_bits(tc.FITQ, key)
         gemm = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": key}, trellis_codebook="fitq",
                                          mixed_fitq_row_scales=True).fc1
-        assert gemm.fitq_q and not gemm.fitq_syav and gemm.trellis_tile_u32 == 8 * k
-        assert gemm.fitq_output_unit == struct.unpack("<f", struct.pack("<I", unit - (1 << 23)))[0]
+        assert gemm.fitq_q and gemm.fitq_code == code and not gemm.fitq_syav and gemm.fitq_output_unit is None
+        assert gemm.trellis_tile_u32 == 8 * k
     for codebook in ("mcg", "mul1"):
         with pytest.raises(ValueError):
             tc.validate_codebook_bits(codebook, 1032)
-
-
-@pytest.mark.parametrize("option", [{"warp_specialized": True, "ws_dynamic_tiles": True},
-                                    {"activations": "a8", "warp_specialized": True}])
-def test_fitq_q_runs_on_the_cooperative_a16_kernel_only(option):
-    kw = {**_SYAV_MIXED, "size_m": 1024, "max_m_blocks": 64, "tier0_bits": 1032, "tier1_bits": 1033, **option}
-    with pytest.raises(ValueError, match="cooperative A16 kernel only"):
-        mixed_trellis_mod.compile_mixed_trellis(**kw)
 
 
 def _q_decode_by_words(words, value, delta):
@@ -1050,7 +1048,8 @@ def test_fitq_q_oracle_matches_the_word_level_decode(key):
     from tests._reference import fitq_trellis as ref
 
     code = Q_CODES[key][0]
-    value, delta, k = ref.Q_CODES[code]
+    _, q3, delta = ref.Q_CODES[code]
+    value, k = 3 if q3 else 2, key % 10
     rng = np.random.default_rng(key)
     words = rng.integers(0, 1 << 32, size=(5, 8 * k), dtype=np.uint64)
     words[0] = 0
@@ -1059,7 +1058,7 @@ def test_fitq_q_oracle_matches_the_word_level_decode(key):
     decoded = ref.decode_codes(data, code)
     for tile in range(5):
         assert decoded[tile].tolist() == _q_decode_by_words([int(w) for w in words[tile]], value, delta)
-    assert int(decoded.max()) <= Q_CODES[key][2]
+    assert int(decoded.max()) <= Q_CODES[key][1]
 
 
 def test_fitq_t2p5_tier_storage_is_sized_by_its_tile_width():

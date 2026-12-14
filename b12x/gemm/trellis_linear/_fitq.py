@@ -61,22 +61,6 @@ FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
 FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
                          FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
 
-# The Q codes (routed experts only; FITQp writes q3k2 / q3k3 at 2 / 3 bits, the Q2 codebook q2k2 / q2k3):
-# (value function, delta). One coarse stream of 8 bits per step; K = 3 (delta > 0) adds a fine bit f per value:
-# the tile words are C[2g], F[g], C[2g + 1] and q = c + delta * f (GPTQModel docs/exl3-fitq-layout.md 3.5).
-FITQ_Q = {"fitq_q2k2": (2, 0), "fitq_q2k3": (2, 6), "fitq_q3k2": (3, 0), "fitq_q3k3": (3, 8)}
-FITQ_Q_BITS = {name: 3 if delta else 2 for name, (_, delta) in FITQ_Q.items()}
-FITQ_CENTRE2.update({name: 15 * v + delta for name, (v, delta) in FITQ_Q.items()})
-# unit / 2 of the Q codes.
-FITQ_OUTPUT_UNIT_BITS.update({
-    "fitq_q2k2": 0x3DAD0722, "fitq_q2k3": 0x3DA073F8,
-    "fitq_q3k2": 0x3D880380, "fitq_q3k3": 0x3D7515B1})
-
-
-def is_fitq_q(codebook) -> bool:
-    """True for a Q2 / Q3 code id (``fitq_q2k2`` ... ``fitq_q3k3``)."""
-    return isinstance(codebook, str) and codebook in FITQ_Q
-
 
 def is_fitq(codebook) -> bool:
     """True for a FITQ codebook id; ``mul1`` decode flags (bools) are not."""
@@ -92,8 +76,8 @@ def fitq_tile_bytes(codebook: str) -> int:
     """Bytes of one 16x16 tile of ``codebook``: ``8 * kS`` for SyAv (80 for ``fitq_t2p5``), else ``32 * K``."""
     if codebook in FITQ_SYAV_KS:
         return 8 * FITQ_SYAV_KS[codebook]
-    if codebook in FITQ_Q_BITS:
-        return 32 * FITQ_Q_BITS[codebook]
+    if codebook in FITQ_Q_SPECS:
+        return 32 * FITQ_Q_SPECS[codebook][2]
     return 32 * FITQ_BITS[codebook]
 
 
@@ -695,41 +679,6 @@ def fitq_t6_pair_words_to_half2x4(w0: Uint32, w1: Uint32, lane: Int32):
     return fitq_split_to_half2x4(coarse, previous, w1, lane & Int32(1), FITQ_T6)
 
 
-@dsl_user_op
-def _bytes2_to_half2x2(r: Uint32, centre2: int, *, loc=None, ip=None):
-    """Two exact FP16 pairs ``2 r_v - centre2`` of the byte lanes of ``r`` (each at most 127)."""
-    lines = ["{ .reg .b32 p, kneg, kexp, d;", "mov.b32 kexp, 0x64646464;", f"mov.b32 kneg, {_half_const(centre2):#x};",
-             "shl.b32 d, $2, 1;"]
-    for pair, selector in enumerate((0x4140, 0x4342)):
-        lines += [f"prmt.b32 p, d, kexp, {selector:#x};", f"add.rn.f16x2 ${pair}, p, kneg;"]
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 2), [Uint32(r).ir_value(loc=loc, ip=ip)], "\n".join(lines + ["}"]),
-        "=&r,=&r,r", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
-    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(2))
-
-
-def fitq_q_to_half2x4(coarse: Uint32, fine: Uint32, lane: Int32, kind: str):
-    """Plain decode of one lane of a Q2 / Q3 tile from its ``(C[j], F[j >> 1])`` words: the exact
-    FP16 fragments ``2q - 2*centre`` of steps ``2l`` and ``2l + 1``."""
-    value, delta = FITQ_Q[kind]
-    mask, odd = Uint32(0x0F0F0F0F), (lane & Int32(1)) != Int32(0)
-    previous = _shfl_idx(coarse, (lane + Int32(30)) & Int32(31))
-    out = []
-    for step in range(2):
-        right = cutlass.select_(odd, Int32(8 - 8 * step), Int32(24 - 8 * step))
-        x = cutlass.select_(right == Int32(0), coarse, (coarse >> Uint32(right)) | ((previous << Uint32(8)) << Uint32(Int32(24) - right)))
-        a = x * cutlass.select_(odd, Uint32(FITQ_K0[step + 2]), Uint32(FITQ_K0[step]))
-        r = (a & mask) + ((a >> Uint32(4)) & mask)
-        if value > 2:
-            b = x * cutlass.select_(odd, Uint32(FITQ_K1[step + 2]), Uint32(FITQ_K1[step]))
-            r = r + (b & mask)
-        if delta:
-            bit = (lane & Int32(3)) * Int32(2) + Int32(step)
-            r = r + ((fine >> Uint32(bit)) & Uint32(0x01010101)) * Uint32(delta)
-        out += _bytes2_to_half2x2(r, FITQ_CENTRE2[kind])
-    return tuple(out)
-
-
 def fitq_cf_to_half2x4(coarse: Uint32, fine: Uint32, lane: Int32, kind: str):
     """Split-trellis decode from direct ``(coarse, fine)`` words (1 shuffle only)."""
     previous = _shfl_idx(coarse, (lane + Int32(30)) & Int32(31))
@@ -1020,4 +969,285 @@ def fitq_syav_windows_to_s8x4x2_pair(
         loc=loc,
         ip=ip,
     )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+# ---------------------------------------------------------------------------
+# Experimental Q codes (#751 / #752): Q2 and Q3 value functions at 2 and 3 bits
+# ---------------------------------------------------------------------------
+#
+# Format contract: ``fitq-q2-k2/format/FORMAT.md`` (frozen: bit layout, constants,
+# value functions, code ids, delta, centre; ``unit`` is NOT frozen and never
+# appears in a kernel: it rides the bound row-scale table, see
+# ``mixed_trellis.fitq_q_bound_row_scales``).
+#
+#   K = 2 tile (16 words):  T[j] = C[j]                               (the t2 layout)
+#   K = 3 tile (24 words):  T[3g] = C[2g], T[3g+1] = F[g], T[3g+2] = C[2g+1]
+#   x_t = low32((C[j-1]:C[j]) >> 8*(3 - i)),  j = t >> 2,  i = t & 3
+#   A = x*K0[i]; c = (A & m) + ((A >> 4) & m)  [+ (x*K1[i] & m) for Q3],  m = 0x0F0F0F0F
+#   f = (F[t >> 3] >> (t & 7)) & 0x01010101;  q = c + delta*f
+#
+# Lane ``l`` holds steps ``2l`` and ``2l + 1``. Fragments are the exact integers
+# ``2q - 2*centre`` (as fitq_t4): |fragment| <= 53, so they are exact in FP16
+# and fit INT8 with a zero point of exactly zero. The row factor is
+# ``fp32(srow) * unit / 2``.
+FITQ_Q2K2 = "fitq_q2k2"
+FITQ_Q2K3 = "fitq_q2k3"
+FITQ_Q3K2 = "fitq_q3k2"
+FITQ_Q3K3 = "fitq_q3k3"
+# code -> (code id, uses the second multiply (Q3), K, delta, 2 * centre)
+FITQ_Q_SPECS = {
+    FITQ_Q2K2: (1022, False, 2, 0, 30),
+    FITQ_Q2K3: (1023, False, 3, 6, 36),
+    FITQ_Q3K2: (1032, True, 2, 0, 45),
+    FITQ_Q3K3: (1033, True, 3, 8, 53),
+}
+# Host-side default units (fp32 bits, codes.json). Bind-time data only.
+FITQ_Q_DEFAULT_UNIT_BITS = {
+    FITQ_Q2K2: 0x3E24C9D7, FITQ_Q2K3: 0x3E2073F8, FITQ_Q3K2: 0x3E01896E, FITQ_Q3K3: 0x3DF515B1}
+
+
+def is_fitq_q(codebook) -> bool:
+    """True for an experimental Q code id (``fitq_q2k2`` / ``q2k3`` / ``q3k2`` / ``q3k3``)."""
+    return isinstance(codebook, str) and codebook in FITQ_Q_SPECS
+
+
+def fitq_q_lane_words(lane: Int32, kind: str):
+    """Tile word indices ``(previous coarse, coarse, fine)`` of one lane (``fine`` is None at K = 2).
+
+    At K = 3 the three words are consecutive in the tile, cyclically: ``T[3g-1], T[3g], T[3g+1]`` for an
+    even group ``j = 2g`` and ``T[3g], T[3g+1], T[3g+2]`` (coarse last) for an odd one."""
+    group = lane >> Int32(1)
+    if FITQ_Q_SPECS[kind][2] == 2:
+        return (group + Int32(15)) & Int32(15), group, None
+    g3 = (lane >> Int32(2)) * Int32(3)
+    odd_group = group & Int32(1)
+    previous = g3 + odd_group - Int32(1)
+    previous = previous + Int32(24) * (previous < Int32(0)).to(Int32)
+    return previous, g3 + odd_group * Int32(2), g3 + Int32(1)
+
+
+def fitq_q_lane_consts(lane: Int32, kind: str, lean: bool = False):
+    """Hoisted per-lane decode constants ``(k0_0, k0_1, k1_0, k1_1, sh0, sh1, fsh)`` of a Q code.
+
+    ``k1_*`` are ``2 * K1`` (mod 2^32) so ``(x * k1) & 0x1E1E1E1E`` is twice the Q3 term; they are None for
+    Q2. ``fsh`` is the fine shift of step ``2l`` (None at K = 2).
+
+    ``lean`` keeps one value in a register, ``fsh`` at K = 3 and ``sh1`` at K = 2 (the rest None): the
+    decode then selects its multipliers and shifts from immediates on the lane parity (a few more
+    instructions for five or six fewer registers held across the K loop: the widest warp-specialized
+    shapes)."""
+    _, q3, k, _, _ = FITQ_Q_SPECS[kind]
+    odd = (lane & Int32(1)) != Int32(0)
+    if lean:
+        if k == 3:
+            return (None, None, None, None, None, None, (lane & Int32(3)) << Int32(1))
+        return (None, None, None, None, None, cutlass.select_(odd, Int32(0), Int32(16)), None)
+    k0_0 = cutlass.select_(odd, Uint32(FITQ_K0[2]), Uint32(FITQ_K0[0]))
+    k0_1 = cutlass.select_(odd, Uint32(FITQ_K0[3]), Uint32(FITQ_K0[1]))
+    k1_0 = k1_1 = None
+    if q3:
+        d = [(2 * v) & 0xFFFFFFFF for v in FITQ_K1]
+        k1_0 = cutlass.select_(odd, Uint32(d[2]), Uint32(d[0]))
+        k1_1 = cutlass.select_(odd, Uint32(d[3]), Uint32(d[1]))
+    sh0 = cutlass.select_(odd, Int32(8), Int32(24))
+    sh1 = cutlass.select_(odd, Int32(0), Int32(16))
+    fsh = (lane & Int32(3)) << Int32(1) if k == 3 else None
+    return k0_0, k0_1, k1_0, k1_1, sh0, sh1, fsh
+
+
+def _fitq_q_code_ptx(kind: str, ops: dict[str, str], interleave: bool = True) -> tuple[list[str], list[str]]:
+    """PTX computing both steps' packed codes into ``r0`` / ``r1`` (registers x*, A*, t*, B*, fs, f* declared by
+    the caller): Q2 codes leave ``q`` per byte, Q3 codes leave ``2q`` (the doubled Q3 term and fine bits).
+    Returned in two parts: everything (interleaved), or the lines up to ``r0`` and the lines of ``r1``.
+
+    ``interleave`` alternates the two steps' instructions (two independent chains for the scheduler);
+    off, step 1 follows step 0, which holds fewer values live (the wide warp-specialized K loops)."""
+    _, q3, k, delta, _ = FITQ_Q_SPECS[kind]
+    if k == 3 and not q3 and delta % 2:
+        raise ValueError("Q2 fine delta must be even")
+    steps = []
+    lean = bool(ops.get("lean"))
+
+    def mul(dst: str, x: str, operand: str) -> list[str]:
+        if not operand.startswith("selp:"):
+            return [f"mul.lo.u32 {dst}, {x}, {operand};"]
+        even, odd = operand[5:].split(",")
+        return [f"selp.u32 km, {even}, {odd}, pe;", f"mul.lo.u32 {dst}, {x}, km;"]
+
+    for s in range(2):
+        lines = [f"shf.r.wrap.b32 x{s}, {ops['coarse']}, {ops['prev']}, {ops[f'sh{s}']};"]
+        lines += mul(f"A{s}", f"x{s}", ops[f"k0_{s}"])
+        if q3:
+            lines += mul(f"B{s}", f"x{s}", ops[f"k1_{s}"])
+        lines += [
+            f"shr.u32 t{s}, A{s}, 4;",
+            f"and.b32 t{s}, t{s}, 0x0f0f0f0f;",
+            f"mad.lo.u32 r{s}, t{s}, 0xfffffff1, A{s};",
+        ]
+        if k == 3:
+            # f0 holds the fine bit of each value, f1 twice the bit.
+            lines.append(f"and.b32 f{s}, fs, {0x01010101 << s:#x};")
+        if q3:
+            lines.append(f"and.b32 B{s}, B{s}, 0x1e1e1e1e;")
+            if k == 3:
+                lines.append(f"mad.lo.u32 B{s}, f{s}, {(2 * delta) >> s}, B{s};")
+            lines.append(f"mad.lo.u32 r{s}, r{s}, 2, B{s};")
+        elif k == 3:
+            lines.append(f"mad.lo.u32 r{s}, f{s}, {delta >> s}, r{s};")
+        steps.append(lines)
+    head = [f"shr.u32 fs, {ops['fine']}, {ops['fsh']};"] if k == 3 else []
+    if lean:
+        if interleave:
+            raise ValueError("the lean Q decode is sequential")
+        if ops["sh1"] == "ksh1":
+            # K = 3: the lane parity is bit 1 of fsh = 2 * (lane & 3).
+            pre = [f"and.b32 ksh, {ops['fsh']}, 2;", "setp.eq.u32 pe, ksh, 0;",
+                   "selp.u32 ksh1, 16, 0, pe;", "selp.u32 ksh, 24, 8, pe;"]
+        else:
+            pre = [f"setp.ne.u32 pe, {ops['sh1']}, 0;", f"add.u32 ksh, {ops['sh1']}, 8;"]
+        head = pre + head
+    if interleave:
+        return head + [line for pair in zip(*steps) for line in pair], []
+    return head + steps[0], steps[1]
+
+
+_FITQ_Q_REGS = (".reg .b32 x0, x1, A0, A1, B0, B1, t0, t1, r0, r1, fs, f0, f1, p0, p1, p2, p3, kexp, kneg, km, ksh, ksh1;"
+                " .reg .pred pe;")
+
+
+def _fitq_q_inputs(prev, coarse, fine, consts, kind, first: int, loc, ip):
+    """Inline-asm inputs and operand names of one Q decode (operands start at ``$first``)."""
+    _, q3, k, _, _ = FITQ_Q_SPECS[kind]
+    k0_0, k0_1, k1_0, k1_1, sh0, sh1, fsh = consts
+    lean = k0_0 is None
+    named = [("prev", Uint32(prev)), ("coarse", Uint32(coarse))]
+    if sh1 is not None:
+        named.append(("sh1", Int32(sh1)))
+    if not lean:
+        named += [("k0_0", Uint32(k0_0)), ("k0_1", Uint32(k0_1)), ("sh0", Int32(sh0))]
+        if q3:
+            named += [("k1_0", Uint32(k1_0)), ("k1_1", Uint32(k1_1))]
+    if k == 3:
+        named += [("fine", Uint32(fine)), ("fsh", Int32(fsh))]
+    ops = {name: f"${first + i}" for i, (name, _) in enumerate(named)}
+    if lean:
+        # Multipliers and sh0 come from immediates under the lane-parity predicate (sh1 != 0: even lane).
+        d = [(2 * v) & 0xFFFFFFFF for v in FITQ_K1]
+        ops["lean"] = True
+        ops["sh0"] = "ksh"
+        ops.setdefault("sh1", "ksh1")
+        for i in range(2):
+            ops[f"k0_{i}"] = f"selp:{FITQ_K0[i]:#x},{FITQ_K0[2 + i]:#x}"
+            ops[f"k1_{i}"] = f"selp:{d[i]:#x},{d[2 + i]:#x}"
+    return [value.ir_value(loc=loc, ip=ip) for _, value in named], ops
+
+
+@dsl_user_op
+def fitq_q_to_half2x4(prev: Uint32, coarse: Uint32, fine, consts, kind: str, interleave: bool = True,
+                      *, loc=None, ip=None):
+    """One lane's two Q-code steps as four exact FP16 pairs of ``2q - 2*centre``.
+
+    Outputs are ``(step 0 values 0-1, step 0 values 2-3, step 1 values 0-1, step 1 values 2-3)``, the order of
+    :func:`fitq_split_to_half2x4`. Q2 codes hold ``q`` per byte and take the factor two from the FP16 exponent
+    (``0x68``: ``2048 + 2q``, their ``2*centre`` is even); Q3 codes hold ``2q`` (``0x64``: ``1024 + 2q``)."""
+    _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
+    inputs, ops = _fitq_q_inputs(prev, coarse, fine, consts, kind, 4, loc, ip)
+    if q3:
+        kexp, kneg = 0x64646464, _half_const(centre2)
+    else:
+        kexp, kneg = 0x68686868, (0xE800 | (centre2 // 2)) * 0x10001
+    lines = ["{ " + _FITQ_Q_REGS, f"mov.b32 kexp, {kexp:#x};", f"mov.b32 kneg, {kneg:#x};"]
+    interleave = bool(interleave) and not ops.get("lean")
+    code, code_step1 = _fitq_q_code_ptx(kind, ops, interleave)
+    if interleave:
+        lines += code + [
+            "prmt.b32 p0, r0, kexp, 0x4140;",
+            "prmt.b32 p1, r0, kexp, 0x4342;",
+            "prmt.b32 p2, r1, kexp, 0x4140;",
+            "prmt.b32 p3, r1, kexp, 0x4342;",
+            "add.rn.f16x2 $0, p0, kneg;",
+            "add.rn.f16x2 $1, p1, kneg;",
+            "add.rn.f16x2 $2, p2, kneg;",
+            "add.rn.f16x2 $3, p3, kneg;",
+        ]
+    else:
+        # Step 0 finishes (its two FP16 pairs written) before step 1 starts.
+        lines += code + [
+            "prmt.b32 p0, r0, kexp, 0x4140;",
+            "add.rn.f16x2 $0, p0, kneg;",
+            "prmt.b32 p1, r0, kexp, 0x4342;",
+            "add.rn.f16x2 $1, p1, kneg;",
+        ] + code_step1 + [
+            "prmt.b32 p2, r1, kexp, 0x4140;",
+            "add.rn.f16x2 $2, p2, kneg;",
+            "prmt.b32 p3, r1, kexp, 0x4342;",
+            "add.rn.f16x2 $3, p3, kneg;",
+        ]
+    lines.append("}")
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4), inputs, "\n".join(lines),
+        "=&r,=&r,=&r,=&r," + ",".join(["r"] * len(inputs)), has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def fitq_q_to_s8x4x2(prev: Uint32, coarse: Uint32, fine, consts, kind: str, *, loc=None, ip=None):
+    """One lane's two Q-code steps as exact signed INT8x4 words ``2q - 2*centre`` in IMMA B-fragment order
+    (word ``h`` = step ``h``). ``|2q - 2*centre| <= 53``: no zero point and no weight error."""
+    _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
+    inputs, ops = _fitq_q_inputs(prev, coarse, fine, consts, kind, 2, loc, ip)
+    bias = (128 - centre2) * 0x01010101
+    lines = ["{ " + _FITQ_Q_REGS]
+    code0, code1 = _fitq_q_code_ptx(kind, ops, not ops.get("lean"))
+    lines += code0 + code1
+    if q3:
+        lines += [f"add.u32 r0, r0, {bias:#x};", f"add.u32 r1, r1, {bias:#x};"]
+    else:
+        lines += [f"mad.lo.u32 r0, r0, 2, {bias:#x};", f"mad.lo.u32 r1, r1, 2, {bias:#x};"]
+    lines += ["xor.b32 $0, r0, 0x80808080;", "xor.b32 $1, r1, 0x80808080;", "}"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]), inputs, "\n".join(lines),
+        "=&r,=&r," + ",".join(["r"] * len(inputs)), has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def fitq_q_to_codes(prev: Uint32, coarse: Uint32, fine, consts, kind: str, interleave: bool = True,
+                    *, loc=None, ip=None):
+    """One lane's two Q-code steps as packed u8x4 code words ``(r0, r1)``: ``q`` per byte for Q2 codes, ``2q``
+    for Q3 codes (the input of :func:`fitq_q_codes_to_half2x4`). The cooperative kernel decodes in two stages:
+    this at B-register load, the FP16 conversion in its K loop."""
+    inputs, ops = _fitq_q_inputs(prev, coarse, fine, consts, kind, 2, loc, ip)
+    code0, code1 = _fitq_q_code_ptx(kind, ops, bool(interleave) and not ops.get("lean"))
+    lines = ["{ " + _FITQ_Q_REGS] + code0 + code1 + ["mov.b32 $0, r0;", "mov.b32 $1, r1;", "}"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]), inputs, "\n".join(lines),
+        "=&r,=&r," + ",".join(["r"] * len(inputs)), has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=None):
+    """:func:`fitq_q_to_codes` words as four exact FP16 pairs of ``2q - 2*centre``."""
+    _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
+    if q3:
+        kexp, kneg = 0x64646464, _half_const(centre2)
+    else:
+        kexp, kneg = 0x68686868, (0xE800 | (centre2 // 2)) * 0x10001
+    lines = ["{ .reg .b32 p, kexp, kneg;", f"mov.b32 kexp, {kexp:#x};", f"mov.b32 kneg, {kneg:#x};"]
+    for step in range(2):
+        for pair, selector in enumerate((0x4140, 0x4342)):
+            lines += [f"prmt.b32 p, ${4 + step}, kexp, {selector:#x};",
+                      f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Uint32(r0).ir_value(loc=loc, ip=ip), Uint32(r1).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,=&r,=&r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
