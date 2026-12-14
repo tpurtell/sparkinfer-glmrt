@@ -1432,9 +1432,30 @@ def test_fitq_q_reference_units_merge_a_partial_codes_json(tmp_path, monkeypatch
     assert set(partial.Q_UNIT_BITS) == set(partial.Q_CODES)
     assert partial.Q_UNIT_BITS["fitq_q3k3"] == np.float32(0.25).view(np.uint32).item()
     assert partial.UNIT_BITS["fitq_q3k3"] == partial.Q_UNIT_BITS["fitq_q3k3"]
-    defaults = {"fitq_q2k2": 0x3E24C9D7, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E01896E}
+    defaults = {"fitq_q2k2": 0x3E2D0722, "fitq_q2k3": 0x3E2073F8, "fitq_q3k2": 0x3E080380}
     assert {name: partial.Q_UNIT_BITS[name] for name in defaults} == defaults
     assert [entry["name"] for entry in partial.q_codes_json()["codes"]] == list(partial.Q_CODES)
+
+
+def test_fitq_q_reference_defaults_are_the_final_units(monkeypatch):
+    """Without a codes.json the reference decodes with the final units (data/fitq_q_codes.json, the sealed format's
+    file byte for byte), not the earlier 2-bit ones, which share their code ids: tools that import the reference
+    without naming a codes.json would otherwise decode K2 artifacts about 5% too small."""
+    import hashlib
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from tests._reference import fitq_trellis as frozen
+
+    monkeypatch.delenv("B12X_FITQ_CODES_JSON", raising=False)
+    spec = importlib.util.spec_from_file_location("fitq_trellis_defaults", Path(frozen.__file__))
+    reference = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reference)
+    raw = (Path(frozen.__file__).parent / "data/fitq_q_codes.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "84d2af7d9ddda2289656077be51b4ba404bf213831f959369871ef30cab918d5"
+    assert reference.q_codes_json() == json.loads(raw)
+    assert {name: reference.UNIT_BITS[name] for name in reference.Q_CODES} == reference.Q_UNIT_BITS
 
 
 def test_fitq_q_unit_factor_must_survive_fp32_halving():
