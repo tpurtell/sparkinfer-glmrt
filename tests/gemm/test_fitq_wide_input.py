@@ -19,11 +19,17 @@ def _sm12x_available() -> bool:
 gpu = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 MAX_ROWS = 4096
 ROWS = (1, 2, 3, 4, 5, 63, 64, 130, 1000, 4095, 4096)
-# (features, rotation): 2048 is the wide input width of the Qwen4-35B-A3B FITQp packages; the others bound the code.
-WIDTHS = ((2048, 2048), (512, 512), (4096, 4096), (2048, 512))
-# The wide FITQ core projections of Qwen4-35B-A3B (k, n), every one sharded side 1, and a 512 and a 4096 input.
-SHAPES = ((2048, 512), (2048, 640), (2048, 4096), (2048, 8192), (512, 2048), (4096, 2048))
-CODES = ("fitq_plain8", "fitq_t6")
+PREFILL_ROWS = (130, 512, 1000, 4096)
+# (features, rotation) of the packages: Qwen4-35B-A3B, then GLM-5.3-Flash (q_b rotates 1536 inputs in three blocks).
+WIDTHS = [pytest.param(*w, id=f"{model}-{w[0]}r{w[1]}") for model, w in (
+    ("qwen", (2048, 2048)), ("glm", (4096, 4096)), ("glm", (1536, 512)))]
+# Wide core projections (k, n, rotation), every one sharded side 1. Qwen4: shared gate / up and k / v, index q / k, z,
+# qkv (the LM head has the same input step and a 248320-wide core). GLM: an attention or MLP input, q_b.
+SHAPES = [pytest.param(*s, id=f"{model}-{s[0]}x{s[1]}r{s[2]}") for model, s in (
+    ("qwen", (2048, 512, 2048)), ("qwen", (2048, 640, 2048)), ("qwen", (2048, 4096, 2048)),
+    ("qwen", (2048, 8192, 2048)), ("glm", (4096, 4096, 4096)), ("glm", (1536, 16384, 512)))]
+CODES = ("fitq_plain8", "fitq_q4k6", "fitq_t6")
+KINDS = ("normal", "hot", "tails")
 
 
 def _limit():
@@ -101,50 +107,169 @@ def test_rotated_rows_match_dense_oracle(features, rotation, output_dtype):
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
     dtype, mantissa = (torch.bfloat16, 7) if output_dtype == "bf16" else (torch.float16, 10)
-    kernels = ("row", "block") if rotation >= 512 else ("row",)
-    programs = [compile_trellis_input_aot(features=features, max_rows=MAX_ROWS, output_dtype=output_dtype,
-                                          rotation=rotation, kernel=kernel) for kernel in kernels]
+    program = compile_trellis_input_aot(features=features, max_rows=MAX_ROWS, output_dtype=output_dtype,
+                                        rotation=rotation)
     rng = np.random.default_rng(features + rotation)
-    for kind in ("unit", "normal", "hot", "tails"):
+    for kind in ("unit", *KINDS):
         x, suh = _inputs(kind, features), _signs(rng, features, magnitude=kind == "tails")
-        total = x.shape[0]
-        exact = wide.rotate(x, suh, rotation)
-        full = None
-        for kernel, program in zip(kernels, programs):
-            out = torch.empty((total, features), dtype=dtype, device="cuda")
-            for rows in [total] + [r for r in ROWS if r < total]:
-                for limit in (_limit(), 7):
-                    out.fill_(float("nan"))
-                    blocks = torch.full((features // 128,), float("nan"), dtype=torch.float16, device="cuda")
-                    program.launch(x, suh, out, blocks, scalars=(rows, limit))
-                    if full is None:
-                        _assert_rounded(out, exact, mantissa, kind, -14 if output_dtype == "f16" else -126)
-                        full = out.clone()
-                    label = (kind, kernel, rows, limit)
-                    assert torch.equal(_bits(out[:rows]), _bits(full[:rows])), label
-                    assert torch.isnan(out[rows:]).all() and (blocks == 1).all(), label
-        _replay(lambda: programs[0].launch(x, suh, out, blocks, scalars=(total, _limit())), out, full)
+        total, full = x.shape[0], None
+        out = torch.empty((total, features), dtype=dtype, device="cuda")
+        for rows in [total] + [r for r in ROWS if r < total]:
+            for limit in (_limit(), 7):
+                out.fill_(float("nan"))
+                blocks = torch.full((features // 128,), float("nan"), dtype=torch.float16, device="cuda")
+                program.launch(x, suh, out, blocks, scalars=(rows, limit))
+                if full is None:
+                    _assert_rounded(out, wide.rotate(x, suh, rotation), mantissa, kind,
+                                    -14 if output_dtype == "f16" else -126)
+                    full = out.clone()
+                label = (kind, rows, limit)
+                assert torch.equal(_bits(out[:rows]), _bits(full[:rows])), label
+                assert torch.isnan(out[rows:]).all() and (blocks == 1).all(), label
+        _replay(lambda: program.launch(x, suh, out, blocks, scalars=(total, _limit())), out, full)
+
+
+class _Core:
+    def __init__(self, k, n, rotation, codebook):
+        self.rng = np.random.default_rng(k + 3 * n)
+        self.k, self.n, self.rotation = k, n, rotation
+        self.codebook, self.bits = codebook, ref.BITS[codebook]
+        self.w = Weight(self.rng, k, n, 1, codebook)
+        self.weight = self.w.exact().cuda()
+        self.suh, self.svh = _signs(self.rng, k), _signs(self.rng, n)
+
+    def inputs(self, kind):
+        """The rows and their F64 rotation."""
+        x = _inputs(kind, self.k)
+        return x, wide.rotate(x, self.suh, self.rotation)
+
+    def close(self, got, rotated, bound, total, label, egress=False):
+        """Relative L2 against the dense F64 product: ``bound`` for the worst row, ``total`` over all rows."""
+        want = rotated.double() @ self.weight
+        if egress:
+            want = wide.rotate(want, None, 128) * self.svh.double()
+        assert torch.isfinite(got).all(), label
+        error = got.double() - want
+        worst, mean = (error.norm(dim=-1) / want.norm(dim=-1)).max(), error.norm() / want.norm()
+        print(f"core {self.codebook} {self.k}x{self.n} {label}: worst row {float(worst):.2e}, all {float(mean):.2e}")
+        assert worst < bound and mean < total, (label, float(worst), float(mean))
+
+
+class _Chain:
+    """``trellis_input`` (wide) -> core -> ``trellis_output``, the unfused exact path."""
+
+    def __init__(self, c, cap):
+        from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
+        from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
+
+        self.c, self.cap = c, cap
+        self.ingress = compile_trellis_input_aot(features=c.k, max_rows=cap, output_dtype="bf16",
+                                                 rotation=c.rotation)
+        self.core = compile_trellis_linear_aot(input_features=c.k, output_features=c.n, bits=c.bits,
+                                               codebook=c.codebook, sharded_side=1, rotation_count=1, max_rows=cap,
+                                               input_dtype="bf16")
+        self.egress = {d: compile_trellis_output_aot(features=c.n, output_dtype=d, max_rows=cap)
+                       for d in ("f32", "bf16")}
+        self.rotated = torch.empty((cap, c.k), dtype=torch.bfloat16, device="cuda")
+        self.blocks = torch.empty(c.k // 128, dtype=torch.float16, device="cuda")
+        self.pointers = torch.tensor([self.rotated.data_ptr()], dtype=torch.int64, device="cuda")
+        self.partial = torch.empty((cap, (c.k + 1023) // 1024, c.n), dtype=torch.float32, device="cuda")
+        self.acc = torch.empty((cap, c.n), dtype=torch.float32, device="cuda")
+
+    def run(self, x, rows):
+        """Both output types of ``rows`` rows; rows past them stay NaN."""
+        self.ingress.launch(x, self.c.suh, self.rotated, self.blocks, scalars=(rows, _limit()))
+        self.core.launch(self.pointers, self.c.w.payload, self.blocks, self.partial.flatten(), self.acc.flatten(),
+                         scalars=(rows, 0, _limit()))
+        out = {}
+        for name, dtype in (("f32", torch.float32), ("bf16", torch.bfloat16)):
+            out[name] = torch.full((self.cap, self.c.n), float("nan"), dtype=dtype, device="cuda")
+            self.egress[name].launch(self.acc, self.c.svh, out[name], scalars=(rows, _limit()))
+        return out
 
 
 @gpu
-@pytest.mark.parametrize("kernel", ["row", "block"])
-def test_rotated_rows_live_count(kernel):
-    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
+@pytest.mark.parametrize("codebook", CODES)
+@pytest.mark.parametrize("k,n,rotation", SHAPES)
+def test_core_exact_chain_matches_dense_oracle(k, n, rotation, codebook):
+    """The exact path of K6, and of K8 above the fused rows: the dense product of the rotated rows, for every kind of
+    input, both output types and every row count."""
+    c = _Core(k, n, rotation, codebook)
+    chain = _Chain(c, MAX_ROWS)
+    for kind in KINDS:
+        x, rotated = c.inputs(kind)
+        stored = rotated.float().bfloat16()  # the one BF16 rounding of the path; the rest is F32 accumulation
+        first = None
+        for rows in reversed(ROWS):
+            out = chain.run(x, rows)
+            c.close(out["f32"][:rows], stored[:rows], 5e-4, 1e-4, (kind, rows), egress=True)
+            assert torch.equal(_bits(out["bf16"][:rows]), _bits(out["f32"][:rows].bfloat16())), (kind, rows)
+            assert torch.isnan(out["f32"][rows:]).all() and torch.isnan(out["bf16"][rows:]).all(), (kind, rows)
+            first = out["f32"][0].clone() if first is None else first
+            assert torch.equal(_bits(out["f32"][0]), _bits(first)), (kind, rows)
 
-    x, suh = _inputs("normal", 2048), _signs(np.random.default_rng(3), 2048)
-    options = dict(features=2048, max_rows=64, output_dtype="bf16", rotation=2048, kernel=kernel)
-    exact, live = compile_trellis_input_aot(**options), compile_trellis_input_aot(**options, live_rows=True)
-    blocks = torch.empty(16, dtype=torch.float16, device="cuda")
-    want = torch.empty((64, 2048), dtype=torch.bfloat16, device="cuda")
-    exact.launch(x[:64], suh, want, blocks, scalars=(64, _limit()))
-    _assert_rounded(want, wide.rotate(x[:64], suh, 2048), 7, kernel, -126)
-    out, count = torch.empty_like(want), torch.zeros(1, dtype=torch.int32, device="cuda")
-    for rows in (0, 1, 5, 33, 64, 90):
-        out.fill_(float("nan"))
-        count.fill_(rows)
-        live.launch(x[:64], suh, out, blocks, count, scalars=(64, _limit()))
-        kept = min(rows, 64)
-        assert torch.equal(_bits(out[:kept]), _bits(want[:kept])) and torch.isnan(out[kept:]).all(), rows
+
+@gpu
+@pytest.mark.parametrize("k,n,rotation", SHAPES)
+def test_core_fused_k8_matches_chain_and_dense_oracle(k, n, rotation):
+    """The fused K8 decode program with the wide ingress: the bits of the unfused chain, at every row count."""
+    from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
+
+    c, cap = _Core(k, n, rotation, "fitq_plain8"), 64
+    chain = _Chain(c, cap)
+    for output_dtype in ("f32", "bf16"):
+        options = dict(input_features=k, output_features=n, bits=8, codebook="fitq_plain8", sharded_side=1,
+                       max_rows=cap, output_dtype=output_dtype, rotation=rotation)
+        fused = compile_trellis_linear_fused_aot(**options)
+        live = compile_trellis_linear_fused_aot(**options, live_rows=True)
+        scratch = torch.empty(fused_scratch_bytes(cap, k, n), dtype=torch.uint8, device="cuda")
+        for kind in KINDS:
+            x, rotated = (value[:cap] for value in c.inputs(kind))
+            want = chain.run(x, cap)[output_dtype]
+            out, count = torch.empty_like(want), torch.zeros(1, dtype=torch.int32, device="cuda")
+            for rows in range(1, cap + 1):
+                scratch.fill_(0xFF)
+                out.fill_(float("nan"))
+                fused.launch(x, c.w.payload, c.suh, c.svh, scratch, out.flatten(), scalars=(rows, _limit()))
+                assert torch.equal(_bits(out[:rows]), _bits(want[:rows])), (output_dtype, kind, rows)
+                assert torch.isnan(out[rows:]).all(), (output_dtype, kind, rows)
+            for rows in (1, 7, 33, 64):
+                out.fill_(float("nan"))
+                count.fill_(rows)
+                live.launch(x, c.w.payload, c.suh, c.svh, scratch, out.flatten(), count, scalars=(cap, _limit()))
+                assert torch.equal(_bits(out[:rows]), _bits(want[:rows])) and torch.isnan(out[rows:]).all(), rows
+            if output_dtype == "f32":
+                c.close(want, rotated.float().bfloat16(), 5e-4, 1e-4, (kind, "fused"), egress=True)
+            _replay(lambda: fused.launch(x, c.w.payload, c.suh, c.svh, scratch, out.flatten(),
+                                         scalars=(cap, _limit())), out, want)
+
+
+@gpu
+@pytest.mark.parametrize("codebook", CODES)
+@pytest.mark.parametrize("k,n,rotation", SHAPES)
+def test_core_int8_prefill_matches_dense_oracle(k, n, rotation, codebook):
+    """The INT8 prefill program with the wide ingress against the dense product of the oracle's own INT8 rows."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
+
+    c = _Core(k, n, rotation, codebook)
+    program = compile_trellis_linear_h128_a8_aot(input_features=k, output_features=n, bits=c.bits, codebook=codebook,
+                                                 sharded_side=1, max_rows=MAX_ROWS, rotation=rotation)
+    scratch = torch.empty(program.scratch["scratch"](MAX_ROWS), dtype=torch.uint8, device="cuda")
+    out = torch.empty((MAX_ROWS, n), dtype=torch.float32, device="cuda")
+    for kind in KINDS:
+        x, rotated = c.inputs(kind)
+        codes, scale = wide.int8_blocks(rotated)
+        quantized = (codes.reshape(MAX_ROWS, -1, 128) * scale[..., None]).reshape(MAX_ROWS, k)
+        for rows in PREFILL_ROWS:
+            out.fill_(float("nan"))
+            program.launch(x, c.suh, c.w.payload, scratch, out.flatten(), scalars=(rows, _limit()))
+            # What is left over the oracle's INT8 rows: F32 accumulation and the few codes at a rounding tie.
+            c.close(out[:rows], quantized[:rows], 2.5e-3, 3e-4, (kind, rows, "int8"))
+            assert torch.isnan(out[rows:]).all(), (kind, rows)
+        want = out.clone()
+        _replay(lambda: program.launch(x, c.suh, c.w.payload, scratch, out.flatten(), scalars=(MAX_ROWS, _limit())),
+                out, want)
 
 
 @gpu
@@ -219,126 +344,23 @@ def test_int8_rows_match_dense_oracle(features, rotation, codebook):
                     assert torch.equal(bias, first[2][:rows]), label
 
 
-class _Core:
-    def __init__(self, k, n, codebook):
-        rng = np.random.default_rng(k + 3 * n)
-        self.k, self.n, self.codebook, self.bits = k, n, codebook, ref.BITS[codebook]
-        self.w = Weight(rng, k, n, 1, codebook)
-        self.weight = self.w.exact().cuda()
-        self.x = _inputs("normal", k)
-        self.suh, self.svh = _signs(rng, k), _signs(rng, n)
-        self.rotated = wide.rotate(self.x, self.suh, k)
-
-    def close(self, got, rotated, bound, total, label, egress=False):
-        """Relative L2 against the dense product: ``bound`` for the worst row, ``total`` over all rows."""
-        want = rotated.double() @ self.weight
-        if egress:
-            want = wide.rotate(want, None, 128) * self.svh.double()
-        assert torch.isfinite(got).all(), label
-        error = got.double() - want
-        worst, mean = (error.norm(dim=-1) / want.norm(dim=-1)).max(), error.norm() / want.norm()
-        assert worst < bound and mean < total, (label, float(worst), float(mean))
-
-
 @gpu
-@pytest.mark.parametrize("codebook", CODES)
-@pytest.mark.parametrize("k,n", SHAPES)
-def test_core_exact_chain_matches_dense_oracle(k, n, codebook):
-    """``trellis_input`` (wide) -> core -> ``trellis_output``: the exact path of K6, and of K8 above the fused rows."""
-    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
-    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
+def test_rotated_rows_live_count():
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
-    c = _Core(k, n, codebook)
-    ingress = compile_trellis_input_aot(features=k, max_rows=MAX_ROWS, output_dtype="bf16", rotation=k)
-    core = compile_trellis_linear_aot(input_features=k, output_features=n, bits=c.bits, codebook=codebook,
-                                      sharded_side=1, rotation_count=1, max_rows=MAX_ROWS, input_dtype="bf16")
-    egress = compile_trellis_output_aot(features=n, output_dtype="f32", max_rows=MAX_ROWS)
-    rotated, blocks = torch.empty_like(c.x), torch.empty(k // 128, dtype=torch.float16, device="cuda")
-    pointers = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
-    partial = torch.empty((MAX_ROWS, (k + 1023) // 1024, n), dtype=torch.float32, device="cuda")
-    acc = torch.empty((MAX_ROWS, n), dtype=torch.float32, device="cuda")
-    out, first = torch.empty_like(acc), None
-    for rows in (1, 8, 64, 130, 512, 4096):
+    x, suh = _inputs("normal", 2048)[:64], _signs(np.random.default_rng(3), 2048)
+    live = compile_trellis_input_aot(features=2048, max_rows=64, output_dtype="bf16", rotation=2048, live_rows=True)
+    blocks = torch.empty(16, dtype=torch.float16, device="cuda")
+    out, count = torch.empty_like(x), torch.zeros(1, dtype=torch.int32, device="cuda")
+    exact = wide.rotate(x, suh, 2048)
+    for rows in (0, 1, 5, 33, 64, 90):
         out.fill_(float("nan"))
-        ingress.launch(c.x, c.suh, rotated, blocks, scalars=(rows, _limit()))
-        core.launch(pointers, c.w.payload, blocks, partial.flatten(), acc.flatten(), scalars=(rows, 0, _limit()))
-        egress.launch(acc, c.svh, out, scalars=(rows, _limit()))
-        # Only the BF16 rounding of the rotated row is in the oracle; what is left is F32 accumulation.
-        c.close(out[:rows], c.rotated[:rows].float().bfloat16(), 5e-4, 1e-4, rows, egress=True)
-        first = out[0].clone() if first is None else first
-        assert torch.equal(_bits(out[0]), _bits(first)), rows
-
-
-@gpu
-@pytest.mark.parametrize("k,n", SHAPES)
-def test_core_fused_k8_matches_chain_and_dense_oracle(k, n):
-    """The fused K8 decode program with the wide ingress: the bits of the unfused chain, at every row count."""
-    from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
-    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, compile_trellis_linear_fused_aot
-    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
-
-    c, cap = _Core(k, n, "fitq_plain8"), 64
-    ingress = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16", rotation=k)
-    core = compile_trellis_linear_aot(input_features=k, output_features=n, bits=8, codebook="fitq_plain8",
-                                      sharded_side=1, rotation_count=1, max_rows=cap, input_dtype="bf16")
-    rotated, blocks = torch.empty((cap, k), dtype=torch.bfloat16, device="cuda"), torch.empty(
-        k // 128, dtype=torch.float16, device="cuda")
-    pointers = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
-    partial = torch.empty((cap, (k + 1023) // 1024, n), dtype=torch.float32, device="cuda")
-    acc = torch.empty((cap, n), dtype=torch.float32, device="cuda")
-    ingress.launch(c.x[:cap], c.suh, rotated, blocks, scalars=(cap, _limit()))
-    core.launch(pointers, c.w.payload, blocks, partial.flatten(), acc.flatten(), scalars=(cap, 0, _limit()))
-    for output_dtype in ("f32", "bf16"):
-        dtype = torch.float32 if output_dtype == "f32" else torch.bfloat16
-        want = torch.empty((cap, n), dtype=dtype, device="cuda")
-        compile_trellis_output_aot(features=n, output_dtype=output_dtype, max_rows=cap).launch(
-            acc, c.svh, want, scalars=(cap, _limit()))
-        options = dict(input_features=k, output_features=n, bits=8, codebook="fitq_plain8", sharded_side=1,
-                       max_rows=cap, output_dtype=output_dtype, rotation=k)
-        fused = compile_trellis_linear_fused_aot(**options)
-        live = compile_trellis_linear_fused_aot(**options, live_rows=True)
-        scratch = torch.empty(fused_scratch_bytes(cap, k, n), dtype=torch.uint8, device="cuda")
-        out, count = torch.empty_like(want), torch.zeros(1, dtype=torch.int32, device="cuda")
-        for rows in range(1, cap + 1):
-            scratch.fill_(0xFF)
-            out.fill_(float("nan"))
-            fused.launch(c.x[:cap], c.w.payload, c.suh, c.svh, scratch, out.flatten(), scalars=(rows, _limit()))
-            assert torch.equal(_bits(out[:rows]), _bits(want[:rows])), (output_dtype, rows)
-            assert torch.isnan(out[rows:]).all(), (output_dtype, rows)
-        for rows in (1, 7, 33, 64):
-            out.fill_(float("nan"))
-            count.fill_(rows)
-            live.launch(c.x[:cap], c.w.payload, c.suh, c.svh, scratch, out.flatten(), count, scalars=(cap, _limit()))
-            assert torch.equal(_bits(out[:rows]), _bits(want[:rows])) and torch.isnan(out[rows:]).all(), rows
-        if output_dtype == "f32":
-            c.close(want, c.rotated[:cap].float().bfloat16(), 5e-4, 1e-4, "dense", egress=True)
-        _replay(lambda: fused.launch(c.x[:cap], c.w.payload, c.suh, c.svh, scratch, out.flatten(),
-                                     scalars=(cap, _limit())), out, want)
-
-
-@gpu
-@pytest.mark.parametrize("codebook", CODES)
-@pytest.mark.parametrize("k,n", SHAPES)
-def test_core_int8_prefill_matches_dense_oracle(k, n, codebook):
-    """The INT8 prefill program with the wide ingress against the dense product of the oracle's own INT8 rows."""
-    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
-
-    c = _Core(k, n, codebook)
-    program = compile_trellis_linear_h128_a8_aot(input_features=k, output_features=n, bits=c.bits, codebook=codebook,
-                                                 sharded_side=1, max_rows=MAX_ROWS, rotation=k)
-    scratch = torch.empty(program.scratch["scratch"](MAX_ROWS), dtype=torch.uint8, device="cuda")
-    out = torch.empty((MAX_ROWS, n), dtype=torch.float32, device="cuda")
-    codes, scale = wide.int8_blocks(c.rotated)
-    quantized = (codes.reshape(MAX_ROWS, -1, 128) * scale[..., None]).reshape(MAX_ROWS, k)
-    for rows in (130, 512, 1000, 4096):
-        out.fill_(float("nan"))
-        program.launch(c.x, c.suh, c.w.payload, scratch, out.flatten(), scalars=(rows, _limit()))
-        # What is left over the oracle's INT8 rows: F32 accumulation and the few codes at a rounding tie.
-        c.close(out[:rows], quantized[:rows], 2.5e-3, 3e-4, rows)
-        assert torch.isnan(out[rows:]).all(), rows
-    want = out.clone()
-    _replay(lambda: program.launch(c.x, c.suh, c.w.payload, scratch, out.flatten(), scalars=(MAX_ROWS, _limit())),
-            out, want)
+        count.fill_(rows)
+        live.launch(x, suh, out, blocks, count, scalars=(64, _limit()))
+        kept = min(rows, 64)
+        assert torch.isnan(out[kept:]).all(), rows
+        if kept:
+            _assert_rounded(out[:kept], exact[:kept], 7, rows, -126)
 
 
 @pytest.mark.parametrize("features,rotation", [(2048, 4096), (2048, 64), (2048, 8192), (2048, 768), (2048, 2048.0),

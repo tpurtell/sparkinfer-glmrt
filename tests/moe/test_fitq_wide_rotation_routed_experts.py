@@ -23,8 +23,8 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
-PAIRS = [(4, 6), (1032, 1033)]
-IDS = ["t4+t6", "q3k2+q3k3"]
+PAIRS = [(4, 1046), (1032, 1033)]
+IDS = ["t4+q4k6", "q3k2+q3k3"]
 EXPERTS, TOP_K = 4, 2
 # The routed cells of Qwen4-35B-A3B (hidden 2048, intermediate 512): decode, then warp-specialized prefill.
 CASES = [
@@ -37,6 +37,9 @@ CASES = [
     (256, 64, "a8", (2048, 512, (64, 256, 64, 256))),
     (1024, 64, "a8", (2048, 512, (64, 256, 64, 256))),
     (4096, 64, "a8", (2048, 512, (64, 256, 64, 256))),
+    # GLM-5.3-Flash: hidden 4096.
+    (8, 8, None, (4096, 2048, (64, 256, 64, 256))),
+    (1024, 64, "a8", (4096, 2048, (64, 256, 64, 256))),
 ]
 
 
@@ -71,8 +74,9 @@ def _dense_layer(x, ids, weights, gate, up, down, suh, rotation):
 
 
 @pytest.mark.parametrize("bits", PAIRS, ids=IDS)
-@pytest.mark.parametrize(("capacity", "block_m", "prefill", "shape"), CASES,
-                         ids=[f"m{c[0]}-{c[2] or 'decode'}-k{c[3][2][0]}" for c in CASES])
+@pytest.mark.parametrize(("capacity", "block_m", "prefill", "shape"), CASES, ids=[
+    f"{'qwen' if hidden == 2048 else 'glm'}-m{m}-{prefill or 'decode'}-k{tile[0]}"
+    for m, _, prefill, (hidden, _, tile) in CASES])
 def test_mixed_rows_through_routed_kernels(capacity, block_m, prefill, shape, bits):
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_mix_aot
 
