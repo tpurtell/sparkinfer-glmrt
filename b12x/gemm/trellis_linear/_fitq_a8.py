@@ -10,6 +10,12 @@ Zero-weight-quantization-error mapping onto ``mma.sync.aligned.m16n8k32.row.col.
   exact ``sum_k x_q * (2*q - 225) = 2 * sum_k x_q * (q - 112) - sum_k x_q`` adds one
   column-independent per-row bias scalar ``C_m = -sum_kb (a_scale[m, kb] * sum(x_q[m, kb]))``
   once in the epilogue.
+- ``fitq_q4k6``: decoded ``q in [0, 240]`` maps via ``(q + 8) ^ 0x80`` to exact ``s8`` ``q - 120 in [-120, 120]``;
+  no row bias.
+
+A row's last FP32 bits may depend on the batch row count: a launch with too few tiles to fill the GPU splits the
+K sum over several CTAs and adds the parts in another order. Use this route for prefill only, never for decode or
+verify, whose bits must not move with the row count.
 
 Activations are dynamically quantized per ``(row, K128 block)`` (after H128 rotation,
 where activations are near-Gaussian) and pre-permuted into IMMA K-order
@@ -252,7 +258,7 @@ def fitq_a8_scratch_bytes(max_rows: int, k: int) -> int:
 
 
 class FitqPrefillA8:
-    """Opt-in CuTe DSL INT8 IMMA prefill engine for FITQ (plain8, t6, t4)."""
+    """Opt-in CuTe DSL INT8 IMMA prefill engine for FITQ (plain8, t6, q4k6, t4)."""
 
     def __init__(self, k: int, n: int, codebook: str, sharded_side: int = 1, max_rows: int = 4096,
                  rotation: int = 128):
