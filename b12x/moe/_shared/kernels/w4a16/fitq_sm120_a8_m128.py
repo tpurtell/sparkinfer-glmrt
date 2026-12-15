@@ -221,7 +221,7 @@ def _fitq_split_to_s8x4x2_compact(
             f"selp.u32 sh, {sh_odd}, {sh_even}, p;",
         ]
         if kind == FITQ_Q4K6:
-            lines += _q4k6_step_ptx(step, 128 - FITQ_Q4K6_CENTRE, "k0", "k1", "sh", "$2", "$3", "$4")
+            lines += _q4k6_step_ptx(step, 128 - FITQ_Q4K6_CENTRE, "k0", "k1", "sh", "$2", "$3", "$4", True)
             lines.append(f"xor.b32 ${step}, r, 0x80808080;")
             continue
         lines += _split_decode_step_ptx(step, t4, "k0", "k1", "sh", "$2", "$3", "$4")

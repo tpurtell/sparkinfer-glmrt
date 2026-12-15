@@ -187,8 +187,7 @@ _FITQ_TOPK_SUM_A8_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {
 # actually applied per column in FC2:
 #   T4: 57  * fp32(0x3D762ACF) = 3.4256668948...
 #   T6: 225 * fp32(0x3C96A4F8) = 4.1375722736...
-# Keyed by width key: the stored bits, or the code id of fitq_q4k6, whose fragments are q - 120:
-#   Q4K6: 120 * fp32(0x3D116618) = 4.2597297430...
+# Keyed by width key: the stored bits, or the code id of fitq_q4k6, whose fragments are q - 120 at the whole unit.
 FITQ_WS_A8_OUTPUT_UNIT = {
     2: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T2]))[0],
     3: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T3]))[0],
