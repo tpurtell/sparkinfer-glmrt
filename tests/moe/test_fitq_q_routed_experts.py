@@ -16,6 +16,7 @@ fragments from the stored golden ``q``: no decoder of this repository is in that
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from dataclasses import replace
@@ -886,3 +887,177 @@ def test_fitq_q_big_offset_int64_addressing(bits):
             activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64)
         assert_bitwise_equal(got, expected, f"fitq q {bits} >2 GiB pool {label} vs oracle")
         a16 = got
+
+
+# ---------------------------------------------------------------------------
+# The Spark packages of 2 and 4 ranks (CuteAFD exl3-qwen4moe-k23q3-fitq, tp2-width256 and tp4-width128)
+# ---------------------------------------------------------------------------
+
+_LAYER = (2048, 512)
+_RANK_TOP_K = 8
+# Experts 0-7 are q3k2 throughout (a K2 checkpoint's), 8-15 q3k3 (a K3 checkpoint's): one kernel runs both.
+_RANK_TIERS = ((0,) * 8 + (1,) * 8,) * 3
+_RANK_FIRST_EXPERT = {"k2": 0, "k3": 8}
+_RANK_DECODE = (1, 16, 80, 128)
+_RANK_PREFILL = (256, 1024, 2048, 2752, 4096)
+
+
+def _rank_tile(width, capacity):
+    """The exported tile: K128 at m16 of a split layer, else K64 with the widest N up to 256."""
+    n = min(width, 256)
+    return (128, 128, 128, 128) if capacity == 16 and width < _LAYER[1] else (64, n, 64, n)
+
+
+def _rank_projection(rank, width):
+    """``FitqProjection`` as one rank holds it: its slice of the full layer's intermediate axis."""
+    plain, ranks = base.FitqProjection, _LAYER[1] // width
+    part = slice(rank * width, (rank + 1) * width)
+    tiles = slice(part.start // 16, part.stop // 16)
+
+    class RankProjection:
+        def __init__(self, k, n, bits, seed, device, magnitude=False):
+            fc1 = k == _LAYER[0]
+            full = plain(k if fc1 else k * ranks, n * ranks if fc1 else n, bits, seed, device, magnitude)
+            self.zero_point = full.zero_point
+            if fc1:
+                self.trellis, self.fragments = full.trellis[:, tiles], full.fragments[:, part]
+                self.suh, self.svh, self.srow, self.scale = (
+                    full.suh, full.svh[part], full.srow[part], full.scale[part])
+            else:
+                self.trellis, self.fragments = full.trellis[tiles], full.fragments[part]
+                self.suh, self.svh, self.srow, self.scale = full.suh[part], full.svh, full.srow, full.scale
+
+    return RankProjection
+
+
+@functools.lru_cache(maxsize=None)
+def _rank_fixture(width, rank, tile, magnitude):
+    device = torch.device("cuda", torch.cuda.current_device())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(base, "FitqProjection", _rank_projection(rank, width))
+        return base._tiered_fixture(_LAYER[0], width, tile, "silu", device, seed=830_000, bits=Q3,
+                                    assign=_RANK_TIERS, magnitude=magnitude)
+
+
+@functools.lru_cache(maxsize=None)
+def _rank_launch(capacity, width, a8=False):
+    """The exported recipe: cooperative decode, warp-specialized prefill with 64-row route blocks; INT8 with
+    dynamic tile claims and one shared input row."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    block_m = 8 if capacity <= 128 else 64
+    slots = max_packed_route_slots(capacity * _RANK_TOP_K, block_m, len(_RANK_TIERS[0]))
+    options = dict(warp_specialized=True) if capacity > 128 else {}
+    if a8:
+        options.update(activations="a8", a8_schedule="fused", ws_dynamic_tiles=True, broadcast_suh=True,
+                       ws_shared_fc1_rotation=True)
+    return compile_mixed_trellis(
+        size_m=capacity, hidden_size=_LAYER[0], intermediate_size=width, tier0_num_experts=8, tier1_num_experts=8,
+        route_num_experts=len(_RANK_TIERS[0]), top_k=_RANK_TOP_K, max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=_rank_tile(width, capacity), tier0_bits=Q3[0], tier1_bits=Q3[1], trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        route_ids_dtype=torch.int32, direct_topk_routes=False, force_blocks_per_sm=1, **options)
+
+
+def _rank_inputs(capacity, code):
+    """Small enough that no FC2 value of the random experts nears FP16's 65504 (at 0.05 single values cross it)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = torch.Generator(device="cpu").manual_seed(830 + capacity)
+    x = (torch.randn((capacity, _LAYER[0]), generator=rng) * 0.03).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(8, generator=rng) for _ in range(capacity)]) + _RANK_FIRST_EXPERT[code]
+    weights = torch.softmax(torch.randn((capacity, _RANK_TOP_K), generator=rng), dim=-1).to(device)
+    return x, weights, ids.to(device=device, dtype=torch.int32)
+
+
+def _rank_reference(x, weights, ids, layer, tile, dtype=torch.bfloat16):
+    out = base.reference_fitq_routed_moe(x, ids, weights, *layer, activation="silu", swiglu_limit=None,
+                                         output_dtype=dtype, tile_k=tile[0])
+    assert torch.isfinite(out).all(), "the test's inputs overflow the oracle's FP16 FC2 values; scale them down"
+    return out
+
+
+def _rank_run(capacity, width, rank, *, a8=False):
+    """``run(x, weights, ids)`` of one rank's kernel and ``oracle(x, weights, ids, dtype)`` of the same slice."""
+    tile = _rank_tile(width, capacity)
+    tiers, mapping, descriptor, rotations, gate, up, down, counts = _rank_fixture(width, rank, tile, not a8)
+    launch, bound = _rank_launch(capacity, width, a8), rotations
+    if a8:
+        suh = rotations.gate_suh[:1].contiguous()
+        every = suh.expand(rotations.gate_suh.shape).contiguous()
+        rotations, bound = (replace(rotations, gate_suh=every, up_suh=every),
+                            replace(rotations, gate_suh=suh, up_suh=suh))
+    binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, bound, launch,
+                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]))
+    device = torch.device("cuda", torch.cuda.current_device())
+    buffers = make_mixed_trellis_buffers(
+        launch, device=device, sms=int(torch.cuda.get_device_properties(device).multi_processor_count))
+
+    def run(x, weights, ids):
+        buffers.output.fill_(float("nan"))
+        out = run_bound_mixed_trellis(x, weights, ids, binding, buffers).clone()
+        torch.cuda.synchronize()
+        return out
+
+    def oracle(x, weights, ids, dtype=torch.bfloat16):
+        return _rank_reference(x, weights, ids, (gate, up, down, rotations), tile, dtype)
+
+    return run, oracle
+
+
+@pytest.mark.parametrize("width", [256, 128], ids=["tp2", "tp4"])
+@pytest.mark.parametrize("capacity", _RANK_DECODE + _RANK_PREFILL)
+def test_fitq_q_spark_rank_a16_bitwise_matches_oracle(capacity, width):
+    """Every exported A16 capacity at one rank's width: K2 and K3 experts with real input scales, bitwise."""
+    run, oracle = _rank_run(capacity, width, rank=0)
+    for code in _RANK_FIRST_EXPERT:
+        x, weights, ids = _rank_inputs(capacity, code)
+        for rows in sorted({1, min(17, capacity), capacity // 2 + 1, capacity}):
+            part = x[:rows], weights[:rows], ids[:rows]
+            want = oracle(*part)
+            assert_bitwise_equal(run(*part), want, f"{code} width {width} m{capacity} rows{rows}")
+
+
+@pytest.mark.parametrize("width", [256, 128], ids=["tp2", "tp4"])
+@pytest.mark.parametrize("capacity", _RANK_PREFILL)
+def test_fitq_q_spark_rank_a8_accuracy(capacity, width):
+    """Every exported INT8 capacity at one rank's width: the shipped INT8 bounds against the A16 oracle (INT8
+    has no bitwise oracle), and the same bits on a second run."""
+    run, oracle = _rank_run(capacity, width, rank=0, a8=True)
+    for code in _RANK_FIRST_EXPERT:
+        x, weights, ids = _rank_inputs(capacity, code)
+        for rows in (17, capacity // 2 + 2, capacity):
+            part = x[:rows], weights[:rows], ids[:rows]
+            want, got = oracle(*part), run(*part)
+            label = f"{code} a8 width {width} m{capacity} rows{rows}"
+            assert torch.isfinite(got).all(), label
+            assert_bitwise_equal(run(*part), got, f"{label}: second run")
+            rel_l2, cos, kl = _a8_metrics(got, want)
+            assert rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, f"{label}: rel_l2={rel_l2} cos={cos} kl={kl}"
+
+
+@pytest.mark.parametrize("width", [256, 128], ids=["tp2", "tp4"])
+@pytest.mark.parametrize("capacity", [16, 80, 2752])
+def test_fitq_q_spark_ranks_sum_bitwise_matches_oracle(capacity, width, record_property):
+    """One layer split over every rank: each rank's BF16 partial, and their sum as the coordinator forms it (FP32
+    in rank order, then BF16), bitwise. The unsplit layer differs by that rounding; its distance is recorded."""
+    def total(partials):
+        acc = partials[0].float()
+        for partial in partials[1:]:
+            acc = acc + partial.float()
+        return acc.to(torch.bfloat16)
+
+    ranks = [_rank_run(capacity, width, rank) for rank in range(_LAYER[1] // width)]
+    whole_tile = _rank_tile(_LAYER[1], capacity)
+    _, _, _, rotations, gate, up, down, _ = _rank_fixture(_LAYER[1], 0, whole_tile, True)
+    for code in _RANK_FIRST_EXPERT:
+        x, weights, ids = _rank_inputs(capacity, code)
+        want = [oracle(x, weights, ids) for _, oracle in ranks]
+        got = [run(x, weights, ids) for run, _ in ranks]
+        for rank, (a, b) in enumerate(zip(got, want)):
+            assert_bitwise_equal(a, b, f"{code} width {width} m{capacity} rank {rank}")
+        assert_bitwise_equal(total(got), total(want), f"{code} width {width} m{capacity} sum")
+        whole = _rank_reference(x, weights, ids, (gate, up, down, rotations), whole_tile)
+        unrounded = total([oracle(x, weights, ids, torch.float32) for _, oracle in ranks])
+        for name, value in (("bf16_partials", total(want)), ("fp32_partials", unrounded)):
+            record_property(f"{code}.{name}", json.dumps(dict(
+                differing=float((value != whole).float().mean()), rel_l2=_a8_metrics(value, whole)[0])))
