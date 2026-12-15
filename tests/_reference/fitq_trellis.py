@@ -23,6 +23,8 @@ factor ``fp32(srow) * unit / 2``). ``unit`` is runtime data there: ``Q_UNIT_BITS
 ``fitq_q4k6`` (marker 1046) is the second 6-bit code: the ``fitq_t6`` stream with the coarse value
 ``c = nib(A) + nib(B)`` and ``q = 3c + 4f``. Its centre is the integer 120, so its engine contract is
 ``q - 120`` fragments and the row factor ``fp32(srow) * unit``.
+Its value function, value arithmetic and unit come
+from the FITQ project by Morrowmake (Apache-2.0); this decoder is ours.
 """
 import json
 import os
