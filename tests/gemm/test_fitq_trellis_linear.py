@@ -5,7 +5,7 @@ import torch
 
 from tests._reference import fitq_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_plain8")
+CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8")
 
 
 def _sm12x_available() -> bool:
@@ -87,7 +87,7 @@ def _decode_probe(codebook, staged):
     from cuda.bindings import driver as cuda
     from b12x._lib.intrinsics import ld_global_nc_u32
     from b12x.gemm.trellis_linear._fitq import (
-        fitq_t4_own_word_to_half2x4, fitq_t6_pair_words_to_half2x4)
+        fitq_k6_pair_words_to_half2x4, fitq_t4_own_word_to_half2x4)
     from b12x.gemm.trellis_linear._native import _dequant_k8_words_to_half2x4, decode_tile
 
     bits = ref.BITS[codebook]
@@ -106,8 +106,8 @@ def _decode_probe(codebook, staged):
         elif cutlass.const_expr(bits == 6):
             # The K6 producers hold tile words 3j + (l & 1) and the next one.
             first = base + ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))).to(Int64) * Int64(4)
-            values = fitq_t6_pair_words_to_half2x4(
-                ld_global_nc_u32(first), ld_global_nc_u32(first + Int64(4)), lane)
+            values = fitq_k6_pair_words_to_half2x4(
+                ld_global_nc_u32(first), ld_global_nc_u32(first + Int64(4)), lane, codebook)
         else:
             u0 = ld_global_nc_u32(base + lane.to(Int64) * Int64(8))
             u1 = ld_global_nc_u32(base + lane.to(Int64) * Int64(8) + Int64(4))
@@ -120,6 +120,10 @@ def _decode_probe(codebook, staged):
         decode(payload, output).launch(grid=(4096, 1, 1), block=(32, 1, 1), stream=stream)
 
     raw = np.random.default_rng(444).integers(0, 256, 4096 * 32 * bits, dtype=np.uint8)
+    if codebook == "fitq_q4k6":
+        # Code 240 is too rare for random tiles (about one value in two million): decode the tiles that hold it.
+        golden = np.frombuffer(ref.q4k6_golden()["trellis_i16"], dtype=np.uint8)
+        raw[:golden.size] = golden
     p = torch.tensor(raw, device="cuda")
     out = torch.empty(4096 * 128, dtype=torch.uint32, device="cuda")
     pv, ov = from_dlpack(p), from_dlpack(out)
@@ -137,7 +141,7 @@ def test_decoded_fragments_bitwise_equal_reference(codebook, staged):
     assert torch.equal(values.view(torch.int16), expected.to(torch.float16).view(torch.int16))
     # The whole code range of the code type is exercised.
     codes = ref.decode_codes(raw.tobytes(), codebook)
-    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_t6": 225, "fitq_plain8": 255}[codebook])
+    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_t6": 225, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
@@ -335,6 +339,7 @@ def test_grouped_live_rows_match_exact_rows(codebook):
 @pytest.mark.parametrize("codebook,k,n,side", [
     ("fitq_t4", 2048, 1536, 1), ("fitq_t4", 1536, 2048, 2),      # routed-expert K4 shapes
     ("fitq_t6", 2048, 6144, 1), ("fitq_t6", 6144, 2048, 2),      # K6 core projections
+    ("fitq_q4k6", 2048, 6144, 1), ("fitq_q4k6", 6144, 2048, 2),
     ("fitq_plain8", 2048, 6144, 1), ("fitq_plain8", 6144, 2048, 2),  # K8 core projections
 ])
 def test_core_shapes_against_reference(codebook, k, n, side):

@@ -32,7 +32,7 @@ from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from ._fitq import (
     FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_T4, fitq_cf_to_half2x4, fitq_lane_words,
     fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
-    fitq_t4_own_word_to_half2x4, fitq_t6_pair_words_to_half2x4, is_fitq,
+    fitq_k6_pair_words_to_half2x4, fitq_t4_own_word_to_half2x4, is_fitq,
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _e4m3_round_half2, _side_value
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import (
@@ -4560,7 +4560,7 @@ class NativeTrellisLinear:
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.fitq is not None):
-                    b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], lane)
+                    b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], lane, self.fitq)
                 elif cutlass.const_expr(self.mul1):
                     b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
                 else:
@@ -4594,7 +4594,7 @@ class NativeTrellisLinear:
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.fitq is not None):
-                    b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], lane)
+                    b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], lane, self.fitq)
                 elif cutlass.const_expr(self.mul1):
                     b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
                 else:
@@ -7270,7 +7270,7 @@ def _decode_k6_pair_shfl(
     w1 = _ld_l2_off_pure(w_kb, offset + 4, policy)
     wa, wb = _k6_align_shfl(w0, w1, prev_lane, shift)
     if cutlass.const_expr(is_fitq(mul1)):
-        b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w0, w1, (prev_lane + Int32(1)) & Int32(31))
+        b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w0, w1, (prev_lane + Int32(1)) & Int32(31), mul1)
     elif cutlass.const_expr(mul1):
         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
     else:

@@ -63,7 +63,7 @@ def test_split_trellis_matches_format_vectors(codebook):
     assert (engine.view(torch.int32) - exact.view(torch.int32)).abs().max() <= 2
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6"])
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6", "fitq_q4k6"])
 def test_all_zero_stream_decodes_to_zero_codes(codebook):
     assert not ref.decode_codes(bytes(32 * ref.BITS[codebook]), codebook).any()
 
@@ -82,7 +82,8 @@ def test_value_order_is_the_tensor_core_order():
         assert [int(matrix[row, col]) for row, col in positions] == list(range(8 * lane, 8 * lane + 8))
 
 
-@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4")])
+@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4"), (4, "fitq_q4k6"),
+                                           (8, "fitq_q4k6")])
 def test_geometry_rejects_mismatched_fitq_bitrate(bits, codebook):
     pytest.importorskip("cutlass")
     from b12x.integration.cuteafd.trellis_linear import geometry
@@ -114,6 +115,35 @@ def test_oracle_matches_quantizer_golden_tiles(codebook):
     else:
         expected = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8)
         assert ref.decode_codes(tile, codebook)[0].tolist() == expected.tolist()
+
+
+def test_q4k6_oracle_matches_quantizer_golden_tiles():
+    """64 golden tiles (a stream, zeros, ones, the largest codes, random): codes and the rotated matrix."""
+    golden = ref.q4k6_golden()
+    assert (golden["code"], golden["marker"], golden["centre"]) == ("fitq_q4k6", 1046, ref.CENTRE["fitq_q4k6"])
+    assert int(golden["unit_f32_hex"], 16) == ref.UNIT_BITS["fitq_q4k6"]
+    q = ref.decode_codes(golden["trellis_i16"], "fitq_q4k6")
+    assert q.flatten().tolist() == list(golden["q_u8"])
+    assert (int(q[1].max()), int(q[3].max())) == (0, 240)
+    srow = torch.frombuffer(bytearray(golden["srow_f16"]), dtype=torch.float16)
+    rotated = torch.frombuffer(bytearray(golden["rotated_f32"]), dtype=torch.float32).reshape(128, 128)
+    matrix = ref.tile_matrix(q).reshape(8, 8, 16, 16).permute(0, 2, 1, 3).reshape(128, 128)
+    assert torch.equal(ref.format_weight(matrix, srow[None, :], "fitq_q4k6"), rotated)
+    # The engine folds unit and srow first: within two FP32 ulps of the format's order.
+    fragments = ref.tile_matrix(ref.engine_fragments(golden["trellis_i16"], "fitq_q4k6"))
+    assert int(fragments.min()) >= -120 and int(fragments.max()) <= 120
+    engine = (fragments.reshape(8, 8, 16, 16).permute(0, 2, 1, 3).reshape(128, 128).to(torch.float32)
+              * ref.engine_scale(srow, "fitq_q4k6")[None, :])
+    assert (engine.view(torch.int32) - rotated.view(torch.int32)).abs().max() <= 2
+
+
+def test_q4k6_code_bounds():
+    """``q`` stays a byte: lane 0 depends on one stream byte per step and tops out at 228, the others at 240."""
+    nib = lambda v: (v & 15) + (v >> 4)
+    lane0 = max(3 * (nib(x * ref.K0[i] & 255) + nib(x * ref.K1[i] & 255)) + 4 * 15 for i in range(4) for x in range(256))
+    assert lane0 == 228
+    q = ref.decode_codes(ref.q4k6_golden()["trellis_i16"], "fitq_q4k6").reshape(-1, 4)
+    assert int(q[:, 0].max()) <= lane0 and int(q.max()) == 3 * 60 + 4 * 15 == 240
 
 
 def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():

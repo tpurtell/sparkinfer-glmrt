@@ -39,7 +39,7 @@ def geometry(input_features, output_features, *, bits=4, codebook="e4m3",
     if type(bits) is not int or bits not in range(1, 9) or codebook not in ("e4m3", "f16", "mcg", "mul1", *FITQ_BITS) or sharded_side not in (1, 2) or type(groups) is not int or groups not in (1, 4) or rotation_count < groups:
         raise ValueError("trellis requires K1--K8, mcg/mul1/e4m3/f16/fitq, side 1/2 and groups 1/4")
     if codebook in FITQ_BITS and bits != FITQ_BITS[codebook]:
-        raise ValueError("fitq_t4, fitq_t6 and fitq_plain8 require K4, K6 and K8")
+        raise ValueError("fitq_t4, fitq_t6, fitq_q4k6 and fitq_plain8 require K4, K6, K6 and K8")
     if input_dtype not in ("f16", "bf16"):
         raise ValueError("trellis input dtype must be f16 or bf16")
     if compact_head_shard and (input_features != 4608 or bits not in (6, 8)
