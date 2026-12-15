@@ -58,10 +58,13 @@ from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_K0,
     FITQ_K1,
+    FITQ_Q4K6,
+    FITQ_Q4K6_CENTRE,
     FITQ_T2,
     FITQ_T3,
     FITQ_T4,
     FITQ_T6,
+    _q4k6_step_ptx,
     _split_decode_step_ptx,
     fitq_lane_decode_consts,
     fitq_lane_words,
@@ -217,6 +220,10 @@ def _fitq_split_to_s8x4x2_compact(
             f"selp.u32 k1, {k1_odd}, {k1_even}, p;",
             f"selp.u32 sh, {sh_odd}, {sh_even}, p;",
         ]
+        if kind == FITQ_Q4K6:
+            lines += _q4k6_step_ptx(step, 128 - FITQ_Q4K6_CENTRE, "k0", "k1", "sh", "$2", "$3", "$4")
+            lines.append(f"xor.b32 ${step}, r, 0x80808080;")
+            continue
         lines += _split_decode_step_ptx(step, t4, "k0", "k1", "sh", "$2", "$3", "$4")
         if t4:
             lines += [
@@ -685,7 +692,7 @@ class CoopSM120M128A8Mixin:
         zr_q_base: Int32,
         tid: Int32,
     ):
-        """Accumulate SyAv ZP (bits 2/3) or K6 row bias (bits 6) for 32 rows into SMEM."""
+        """Accumulate SyAv ZP (bits 2/3) or fitq_t6 row bias for 32 rows into SMEM."""
         from .fitq_ws_a8 import _f32_as_u32, _s32_bits_to_f32_rn
 
         if cutlass.const_expr(bits in (2, 3) and not self.ws_q):  # Q codes have no zero point
@@ -696,7 +703,7 @@ class CoopSM120M128A8Mixin:
                     zr_q_base + tid * Int32(4),
                     Int32(_f32_as_u32(prev_z + _s32_bits_to_f32_rn(ru_z) * u32_as_f32(su_z))),
                 )
-        elif cutlass.const_expr(bits == 6):
+        elif cutlass.const_expr(self.fitq_code_of(bits) == FITQ_T6):
             if tid < Int32(32):
                 _su_z, bu_z = ld_shared_v2_u32(a_meta_base + tid * Int32(8))
                 prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_q_base + tid * Int32(4))))
@@ -753,10 +760,10 @@ class CoopSM120M128A8Mixin:
         has_blk1: Int32,
         has_hi1: Int32,
     ):
-        """Fold SyAv zero point (bits 2/3) or K6 row bias (bits 6) into ``facc[8,4,4]``."""
+        """Fold SyAv zero point (bits 2/3) or fitq_t6 row bias into ``facc[8,4,4]``."""
         from .fitq_ws_a8 import FITQ_WS_A8_SYAV_ZERO_POINT
 
-        if cutlass.const_expr(bits in (2, 3, 6) and not self.ws_q):
+        if cutlass.const_expr((bits in (2, 3) and not self.ws_q) or self.fitq_code_of(bits) == FITQ_T6):
             zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
             for mb in cutlass.range_constexpr(8):
                 do_mb = Int32(1)
@@ -1227,7 +1234,7 @@ class CoopSM120M128A8Mixin:
                     )
                     iacc[n, 0], iacc[n, 1], iacc[n, 2], iacc[n, 3] = d0, d1, d2, d3
         else:
-            kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+            kind = self.fitq_code_of(bits)
             ci, pi, fi = fitq_lane_words(lane, kind)
             ci_b, pi_b, fi_b = ci * Int32(4), pi * Int32(4), fi * Int32(4)
             odd_i32 = lane & Int32(1)
@@ -2407,7 +2414,7 @@ class CoopSM120M128A8Mixin:
                             )
                             iacc[m_loc, n, 0], iacc[m_loc, n, 1], iacc[m_loc, n, 2], iacc[m_loc, n, 3] = d0, d1, d2, d3
         else:
-            kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+            kind = self.fitq_code_of(bits)
             ci, pi, fi = fitq_lane_words(lane, kind)
             ci_b, pi_b, fi_b = ci * Int32(4), pi * Int32(4), fi * Int32(4)
             _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)

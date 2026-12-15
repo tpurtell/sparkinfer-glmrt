@@ -14,7 +14,7 @@ setting; four are defined:
 
 ``fitq`` (MC-FITQ, :mod:`b12x.gemm.trellis_linear._fitq`) is a routed-expert
 codebook of the mixed Trellis kernels only: K4 tiles are ``fitq_t4`` and K6
-tiles ``fitq_t6`` (split trellis), K2 ``fitq_t2``, K2.5 ``fitq_t2p5`` and K3
+tiles ``fitq_t6`` or ``fitq_q4k6`` (split trellis), K2 ``fitq_t2``, K2.5 ``fitq_t2p5`` and K3
 ``fitq_t3`` (SyAv). It is not a BTX or fused-MoE codebook, so it stays out of
 :data:`CODEBOOKS`; :func:`normalize_mixed_codebook` admits it.
 
@@ -54,10 +54,16 @@ FITQ_Q_WIDTHS = {
 # Stored bits per weight K of each Q code id (its tile holds 8 * K words).
 FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
 FITQ_CODES.update(FITQ_Q_WIDTHS)
+# The second split-trellis K6 code (its ``fitq`` marker): a ``fitq_t6`` tile with another value
+# function. The width key is the code id; every tile size, plan and policy uses the stored K = 6.
+FITQ_Q4K6_KEY = 1046
+FITQ_CODES[FITQ_Q4K6_KEY] = "fitq_q4k6"
+# Width keys that are code ids -> stored bits per weight K (such a key's tile holds 8 * K words).
+FITQ_STREAM_BITS: dict[int, int] = {**FITQ_Q_STREAM_BITS, FITQ_Q4K6_KEY: 6}
 # u32 stream words per 16x16 tile of the width keys that are not bits per
 # weight (16 * rate int16); every other key K holds 8 * K words.
 _TILE_U32_BY_KEY: dict[int, int] = {
-    FITQ_T2P5_BITS: 20, **{key: 8 * k for key, k in FITQ_Q_STREAM_BITS.items()}}
+    FITQ_T2P5_BITS: 20, **{key: 8 * k for key, k in FITQ_STREAM_BITS.items()}}
 
 
 def trellis_tile_u32(bits: int) -> int:
@@ -128,4 +134,4 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
             "fitq routed experts are defined only for K2 (t2), K2.5 (t2p5, key 25), "
-            "K3 (t3), K4 (t4), K6 (t6) and the Q code ids 1022, 1023, 1032 and 1033")
+            "K3 (t3), K4 (t4), K6 (t6) and the code ids 1022, 1023, 1032, 1033 and 1046")

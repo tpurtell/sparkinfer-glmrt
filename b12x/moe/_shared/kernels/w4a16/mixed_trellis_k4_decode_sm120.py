@@ -72,8 +72,6 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.live_rows import load_live_rows
 from b12x.gemm.trellis_linear._fitq import (
-    FITQ_T4,
-    FITQ_T6,
     fitq_cf_to_half2x4_hoisted,
     fitq_lane_decode_consts,
 )
@@ -469,6 +467,7 @@ def _consume_slab_sm120_k4(
     fsh0: Int32,
     fsh1: Int32,
     ffsh: Int32,
+    kind: cutlass.Constexpr,
     acc,
 ):
     """Consume one K128 SMEM slab across FITQ, MUL1, and MCG for 2-chain or 4-chain.
@@ -488,7 +487,6 @@ def _consume_slab_sm120_k4(
     n_steps = len(sub_steps)
 
     if cutlass.const_expr(codebook == FITQ):
-        kind = FITQ_T4 if bits == 4 else FITQ_T6
         if cutlass.const_expr(bits == 4):
             c_off = (lane & Int32(30)) * Int32(4)
             f_off = Int32(0)
@@ -1999,6 +1997,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 fsh0,
                 fsh1,
                 ffsh,
+                self.fitq_code_of(bits),
                 acc,
             )
 
@@ -2307,6 +2306,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     fsh0,
                     fsh1,
                     ffsh,
+                    self.fitq_code_of(bits),
                     acc,
                 )
 
@@ -3842,7 +3842,8 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                             a_rd_base0 + a_stage_off, a_rd_base1 + a_stage_off,
                                             a_sub_stride, warp_row, w_n, lane, prev_lane,
                                             g0_off, g1_off, g2_off, g3_off, g_s0, g_s1,
-                                            fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, acc,
+                                            fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh,
+                                            self.fitq_code_of(bits_t), acc,
                                         )
                                         if s + Int32(1) < k_slabs:
                                             _cp_async_wait_rem(k_slabs - Int32(2) - s, pref - 1)
