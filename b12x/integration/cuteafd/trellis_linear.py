@@ -254,8 +254,15 @@ def compile_trellis_linear_static_aot(*, input_features, output_features, bits,
 FUSED_SCALARS = ("rows", "cta_limit")
 
 
+def _wide_rotation(features, rotation):
+    """The geometry field of an input rotation wider than 128 (a record without it rotates in 128 blocks)."""
+    from b12x.gemm.trellis_linear._wide_input import BLOCK, check_rotation
+
+    return {} if check_rotation(features, rotation) == BLOCK else {"rotation": rotation}
+
+
 def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
-                   sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16"):
+                   sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16", rotation=128):
     from b12x.gemm.trellis_linear._fused_k8 import FUSED_DECODE_MAX_ROWS, fused_scratch_bytes
 
     values = (input_features, output_features, max_rows)
@@ -287,6 +294,7 @@ def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
         input_dtype=input_dtype,
         output_dtype=output_dtype,
         ctas_per_sm=CTAS_PER_SM,
+        **_wide_rotation(input_features, rotation),
     )
 
 
@@ -385,18 +393,19 @@ class _FusedRawPointersLive:
 def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                                      codebook="mul1", sharded_side=1, max_rows=64,
                                      input_dtype="bf16", output_dtype="bf16",
-                                     live_rows: bool = False):
+                                     live_rows: bool = False, rotation=128):
     """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program.
 
     ``fitq_plain8`` payloads append the FP16 per-output row scales after the
     tiles (``K*N + 2*N`` bytes); the egress applies them before the output H128.
+    ``rotation`` is the input rotation block width (:mod:`b12x.gemm.trellis_linear._wide_input`).
     """
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 
     g = fused_geometry(
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, max_rows=max_rows,
-        input_dtype=input_dtype, output_dtype=output_dtype,
+        input_dtype=input_dtype, output_dtype=output_dtype, rotation=rotation,
     )
     k, n = g["input_features"], g["output_features"]
     scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n)
@@ -512,6 +521,7 @@ class _FitqH128A8Pointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
+            rotation=g.get("rotation", 128),
         )
 
     @cute.jit
@@ -539,6 +549,7 @@ class _FitqH128IngressA8Pointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
+            rotation=g.get("rotation", 128),
         )
 
     @cute.jit
@@ -580,12 +591,13 @@ class _FitqA8PrequantPointers:
 
 def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=8,
                                        codebook="fitq_plain8", sharded_side=1,
-                                       max_rows=4096, input_dtype="bf16"):
+                                       max_rows=4096, input_dtype="bf16", rotation=128):
     """Explicit opt-in fused H128 + INT8 IMMA (A8) prefill program for FITQ dense projections.
 
     Fuses ``H128(F32(x) * F32(suh))`` directly into IMMA-ordered INT8 quantization +
     per-``(row, K128)`` scales (+ ``fitq_t6`` row bias), eliminating the rotated BF16
     DRAM round-trip completely. Separate opt-in ABI; never replaces exact A16.
+    ``rotation`` is the input rotation block width; the INT8 blocks stay 128 wide.
     """
     from b12x.gemm.trellis_linear._fitq_a8 import fitq_a8_scratch_bytes
 
@@ -598,6 +610,7 @@ def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=
         sharded_side=sharded_side, rotation_count=1,
         max_rows=max_rows, groups=1, input_dtype=input_dtype,
     )
+    g.update(_wide_rotation(input_features, rotation))
     k, n = g["input_features"], g["output_features"]
     payload_bytes = k * n * bits // 8 + 2 * n
     scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, k)
@@ -619,7 +632,7 @@ def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=
     )
 
 
-def compile_trellis_input_a8_aot(*, features, codebook="fitq_plain8", max_rows=4096):
+def compile_trellis_input_a8_aot(*, features, codebook="fitq_plain8", max_rows=4096, rotation=128):
     """Standalone fused ``H128(F32(x) * F32(suh)) -> A8`` ingress for shared-input layers."""
     from b12x.gemm.trellis_linear._fitq_a8 import fitq_a8_scratch_bytes
 
@@ -629,6 +642,8 @@ def compile_trellis_input_a8_aot(*, features, codebook="fitq_plain8", max_rows=4
         features, 128, bits=FITQ_BITS[codebook], codebook=codebook,
         sharded_side=1, rotation_count=1, max_rows=max_rows, groups=1, input_dtype="bf16",
     )
+    wide = _wide_rotation(features, rotation)
+    g.update(wide)
     scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, features)
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{features}]"),
@@ -638,9 +653,9 @@ def compile_trellis_input_a8_aot(*, features, codebook="fitq_plain8", max_rows=4
     return compile_program(
         _FitqH128IngressA8Pointers(g), name="trellis_input_fitq_a8",
         operands=operands, scalars=tuple(Scalar(name) for name in FUSED_SCALARS),
-        key=(features, codebook, max_rows, "fitq_input_a8"), version=1,
+        key=(features, codebook, max_rows, "fitq_input_a8", *wide.values()), version=1,
         geometry={"input_features": features, "codebook": codebook, "max_rows": max_rows,
-                  "activation_precision": "int8_k128", "exact_row_cap": max_rows},
+                  "activation_precision": "int8_k128", "exact_row_cap": max_rows, **wide},
         scratch={"scratch": lambda rows: fitq_a8_scratch_bytes(rows, features)},
         doc=__doc__,
     )

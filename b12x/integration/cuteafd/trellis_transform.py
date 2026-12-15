@@ -190,6 +190,36 @@ class _Transform:
                 y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
 
 
+class _WideInput:
+    """``trellis_input`` with an input rotation wider than 128: same operands, one wide step."""
+
+    def __init__(self, features, rotation, max_rows, output_dtype, kernel):
+        from b12x.gemm.trellis_linear._wide_input import WideInput
+        self.max_rows = max_rows
+        self.step = WideInput(features, rotation, output_dtype, block_scales=True, kernel=kernel)
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, suh: cute.Pointer,
+                 rotated: cute.Pointer, input_block_scales: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            self.step.launch(input, suh, rotated, input_block_scales, Int64(0), rows, cta_limit, stream, live_rows_ptr)
+
+
+class _InputMix:
+    def __init__(self, features, rotation, max_rows):
+        from b12x.gemm.trellis_linear._wide_input import WideInput
+        self.max_rows = max_rows
+        self.step = WideInput(features, rotation, "mix")
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, suh: cute.Pointer, mixed: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            self.step.launch(input, suh, mixed, mixed, Int64(0), rows, cta_limit, stream)
+
+
 GROUP_NAMES = ("q", "k", "v", "g")
 
 
@@ -425,8 +455,15 @@ def _geometry(features, max_rows, groups=1):
 
 
 def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, output_dtype="f16", groups=1,
-                              live_rows: bool = False):
+                              live_rows: bool = False, rotation=128, kernel="row"):
+    """``rotation``: the input rotation block width; above 128 (one BF16 input, one projection) the same operands
+    run the wide step of :mod:`b12x.gemm.trellis_linear._wide_input`, whose ``kernel`` choices give equal bits."""
+    from b12x.gemm.trellis_linear._wide_input import BLOCK, check_rotation
+
     _geometry(features, max_rows, groups)
+    wide = check_rotation(features, rotation) != BLOCK
+    if wide and (groups != 1 or input_dtype != "bf16"):
+        raise ValueError("a wide trellis input rotation takes one BF16 input and one projection")
     if input_dtype not in ("bf16", "f32"):
         raise ValueError("trellis input transform requires bf16/f32")
     if output_dtype not in ("f16", "bf16"):
@@ -436,10 +473,13 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
         g["output_dtype"] = output_dtype
     if groups != 1:
         g["groups"] = groups
+    if wide:
+        g.update(rotation=rotation, kernel=kernel)
     in_dt = torch.bfloat16 if input_dtype == "bf16" else torch.float32
     out_dt = torch.float16 if output_dtype == "f16" else torch.bfloat16
     if groups == 1:
-        core = _Transform(features, max_rows, True)
+        core = (_WideInput(features, rotation, max_rows, output_dtype, kernel) if wide
+                else _Transform(features, max_rows, True))
         launch = _TransformLive(core) if live_rows else core
         operands = with_live_rows((Operand("input", in_dt, f"[rows,{features}]"),
                     Operand("suh", torch.float16, f"[{features}]"),
@@ -455,6 +495,23 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
         scalars=(Scalar("rows"), Scalar("cta_limit")),
         key=tuple(g.values()) + (("live_rows",) if live_rows else ()),
         geometry={**g, "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})}, doc=__doc__)
+
+
+def compile_trellis_input_mix_aot(*, features, rotation, max_rows=4096):
+    """BF16 rows ``H_m(F32(input) * F32(suh)) / sqrt(m)`` across the ``m = rotation / 128`` blocks of every
+    ``rotation``-wide group. A kernel that then rotates these rows with H128 and signs of one has applied the whole
+    ``rotation``-wide input rotation, so routed experts with one gate / up sign vector per layer need no change."""
+    from b12x.gemm.trellis_linear._wide_input import BLOCK, check_rotation
+
+    _geometry(features, max_rows)
+    if check_rotation(features, rotation) == BLOCK:
+        raise ValueError("a 128-wide input rotation has no cross-block mix")
+    g = dict(features=features, rotation=rotation, max_rows=max_rows)
+    return compile_program(_InputMix(features, rotation, max_rows), name="trellis_input_mix", operands=(
+            Operand("input", torch.bfloat16, f"[rows,{features}]"), Operand("suh", torch.float16, f"[{features}]"),
+            Operand("mixed", torch.bfloat16, f"[rows,{features}]", "out")),
+        scalars=(Scalar("rows"), Scalar("cta_limit")), key=tuple(g.values()),
+        geometry={**g, "exact_row_cap": max_rows}, doc=__doc__)
 
 
 def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, groups=1,
