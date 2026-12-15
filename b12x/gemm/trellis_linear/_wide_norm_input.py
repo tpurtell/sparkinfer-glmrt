@@ -185,9 +185,11 @@ def _rsqrt_f64_split(
 def _exact_norm_bf16x2(
     x_u32: Uint32, w_u32: Uint32, inv_hi: Float32, inv_lo: Float32, *, loc=None, ip=None
 ):
-    """Compute exact 48-bit-rounded ``BF16(x * inv_rms * w)`` pair matching ``oracle_rms_norm_f64``.
+    """Compute exact 48-bit-accumulated ``BF16(F32(x * w * inv_rms))`` pair matching ``oracle_rms_norm_f64``.
 
-    Returns ``(packed_bf16x2, f0_bf16_as_f32, f1_bf16_as_f32)`` with zero double-rounding.
+    Because BF16*BF16 has <=16 mantissa bits, ``xw = fx * fw`` is bit-exact in FP32; FMA TwoProd plus
+    ``inv_lo`` gives the exact FP32 value of ``F64(x * w * inv_rms)``, matching ``torch.double.to(bf16)``
+    bit-for-bit with zero tie-flip excess.
     """
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.f32(), T.f32()]),
@@ -199,9 +201,8 @@ def _exact_norm_bf16x2(
         ],
         "{\n"
         "  .reg .b32 out_pk;\n"
-        "  .reg .u32 xlo, xhi, wlo, whi, bhi, blo, lo16, mag_lo, sxor, adj, f0u, f1u;\n"
+        "  .reg .u32 xlo, xhi, wlo, whi, f0u, f1u;\n"
         "  .reg .f32 fx0, fx1, fw0, fw1, xw0, xw1, ph0, pl0, ph1, pl1, negp, n0, n1;\n"
-        "  .reg .pred p_tie, p_nz, p_opp;\n"
         "  shl.b32 xlo, $3, 16; and.b32 xhi, $3, 0xffff0000;\n"
         "  shl.b32 wlo, $4, 16; and.b32 whi, $4, 0xffff0000;\n"
         "  mov.b32 fx0, xlo; mov.b32 fx1, xhi;\n"
@@ -211,27 +212,13 @@ def _exact_norm_bf16x2(
         "  neg.f32 negp, ph0;\n"
         "  fma.rn.f32 pl0, xw0, $5, negp;\n"
         "  fma.rn.f32 pl0, xw0, $6, pl0;\n"
-        "  mov.b32 bhi, ph0; mov.b32 blo, pl0;\n"
-        "  and.b32 lo16, bhi, 0xffff; and.b32 mag_lo, blo, 0x7fffffff;\n"
-        "  setp.eq.u32 p_tie, lo16, 0x8000; setp.ne.u32 p_nz, mag_lo, 0;\n"
-        "  and.pred p_tie, p_tie, p_nz;\n"
-        "  xor.b32 sxor, bhi, blo; setp.lt.s32 p_opp, sxor, 0;\n"
-        "  selp.s32 adj, -1, 1, p_opp;\n"
-        "  @p_tie add.u32 bhi, bhi, adj;\n"
-        "  mov.b32 n0, bhi;\n"
+        "  add.rn.f32 n0, ph0, pl0;\n"
         "  mul.rn.f32 xw1, fx1, fw1;\n"
         "  mul.rn.f32 ph1, xw1, $5;\n"
         "  neg.f32 negp, ph1;\n"
         "  fma.rn.f32 pl1, xw1, $5, negp;\n"
         "  fma.rn.f32 pl1, xw1, $6, pl1;\n"
-        "  mov.b32 bhi, ph1; mov.b32 blo, pl1;\n"
-        "  and.b32 lo16, bhi, 0xffff; and.b32 mag_lo, blo, 0x7fffffff;\n"
-        "  setp.eq.u32 p_tie, lo16, 0x8000; setp.ne.u32 p_nz, mag_lo, 0;\n"
-        "  and.pred p_tie, p_tie, p_nz;\n"
-        "  xor.b32 sxor, bhi, blo; setp.lt.s32 p_opp, sxor, 0;\n"
-        "  selp.s32 adj, -1, 1, p_opp;\n"
-        "  @p_tie add.u32 bhi, bhi, adj;\n"
-        "  mov.b32 n1, bhi;\n"
+        "  add.rn.f32 n1, ph1, pl1;\n"
         "  cvt.rn.bf16x2.f32 out_pk, n1, n0;\n"
         "  shl.b32 f0u, out_pk, 16; and.b32 f1u, out_pk, 0xffff0000;\n"
         "  mov.b32 $0, out_pk;\n"

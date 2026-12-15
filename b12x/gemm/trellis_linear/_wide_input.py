@@ -220,10 +220,6 @@ def _pack_bf16_8(
     )
 
 
-def _load_suh_v2_u32_list(suh_addr: Int64, mix: int) -> list:
-    return [ld_global_nc_v2_u32(suh_addr + Int64(b * BLOCK * 2)) for b in range(mix)]
-
-
 def _stream_mix_quad_row(
     x_addr: Int64, suh_addr: Int64, out_addr: Int64, mix: int, sc: Float32, suh_hoisted=None
 ):
@@ -626,14 +622,11 @@ class WideInput:
 
         if cutlass.const_expr(self.groups == 1):
             col_b = (lane * Int32(4)).to(Int64) * Int64(2)
-            suh_hoisted = None
-            if cutlass.const_expr(self.mix <= 16):
-                suh_hoisted = _load_suh_v2_u32_list(suh_base + col_b, self.mix)
             while task < live_rows:
                 r_off = task.to(Int64) * row_stride
                 _stream_mix_quad_row(
                     x_base + r_off + col_b, suh_base + col_b, out_base + r_off + col_b,
-                    self.mix, sc, suh_hoisted,
+                    self.mix, sc, None,
                 )
                 task += step
         else:
