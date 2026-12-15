@@ -1038,8 +1038,13 @@ def test_fitq_q_spark_rank_a8_accuracy(capacity, width):
 @pytest.mark.parametrize("width", [256, 128], ids=["tp2", "tp4"])
 @pytest.mark.parametrize("capacity", [16, 80, 2752])
 def test_fitq_q_spark_ranks_sum_bitwise_matches_oracle(capacity, width, record_property):
-    """One layer split over every rank: each rank's BF16 partial, and their sum as the coordinator forms it (FP32
-    in rank order, then BF16), bitwise. The unsplit layer differs by that rounding; its distance is recorded."""
+    """One layer split over every rank: each rank's BF16 partial against the oracle, bitwise. ``total`` adds them in
+    the coordinator's order (FP32 in rank order, then BF16) for kernel and oracle alike, so equal sums follow from
+    equal partials; the coordinator's own reduction is not under test here.
+
+    The unsplit layer differs for three reasons: each rank rounds its partial to BF16, each rank rounds its own FC2
+    result to FP16 before the output rotation, and each rank accumulates its own chain. ``bf16_partials`` records
+    the distance with all three, ``fp32_partials`` without the BF16 rounding of the partials."""
     def total(partials):
         acc = partials[0].float()
         for partial in partials[1:]:
