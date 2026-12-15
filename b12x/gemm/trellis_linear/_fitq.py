@@ -32,6 +32,8 @@ in a separate accumulator, folded in before the row factor). The row factor is
 
 The ``fitq_q4k6`` centre is an integer: its fragments are ``q - 120`` in FP16, BF16
 and INT8 (zero point exactly zero), and the row factor is ``fp32(srow[n]) * unit``.
+Its value function, value arithmetic and unit come from the FITQ project by Morrowmake
+(Apache-2.0); the kernels are ours.
 """
 from __future__ import annotations
 
