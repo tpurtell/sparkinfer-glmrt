@@ -143,6 +143,13 @@ class _Core:
         x = _inputs(kind, self.k)
         return x, wide.rotate(x, self.suh, self.rotation)
 
+    def accumulation_bound(self):
+        """Relative L2 error of a row computed in F32 from exact operands. One F32 rounding has an RMS error of
+        ``2**-24 / sqrt(3)`` of its value. A partial sum of k of the K products is ``sqrt(k / K)`` of the final one in
+        RMS, so a sequential sum collects ``sqrt(K / 2)`` of them; the row scale, the output H128 (7 stages), its
+        normalization and the sign add about 12 more. Twice that; a split or tree sum only lowers it."""
+        return 2 * 2.0 ** -24 / 3 ** 0.5 * (self.k / 2 + 12) ** 0.5
+
     def close(self, got, rotated, bound, total, label, egress=False):
         """Relative L2 against the dense F64 product: ``bound`` for the worst row, ``total`` over all rows."""
         want = rotated.double() @ self.weight
@@ -195,14 +202,16 @@ def test_core_exact_chain_matches_dense_oracle(k, n, rotation, codebook):
     """The exact path of K6, and of K8 above the fused rows: the dense product of the rotated rows, for every kind of
     input, both output types and every row count."""
     c = _Core(k, n, rotation, codebook)
-    chain = _Chain(c, MAX_ROWS)
+    chain, bound = _Chain(c, MAX_ROWS), c.accumulation_bound()
     for kind in KINDS:
         x, rotated = c.inputs(kind)
-        stored = rotated.float().bfloat16()  # the one BF16 rounding of the path; the rest is F32 accumulation
         first = None
         for rows in reversed(ROWS):
             out = chain.run(x, rows)
-            c.close(out["f32"][:rows], stored[:rows], 5e-4, 1e-4, (kind, rows), egress=True)
+            # The stored BF16 rows are the oracle's, correctly rounded (a value at a tie may go either way); from there
+            # on the path is F32 accumulation only, so the dense product of those very rows leaves a tight bound.
+            _assert_rounded(chain.rotated[:rows], rotated[:rows], 7, (kind, rows), -126)
+            c.close(out["f32"][:rows], chain.rotated[:rows], bound, bound, (kind, rows), egress=True)
             assert torch.equal(_bits(out["bf16"][:rows]), _bits(out["f32"][:rows].bfloat16())), (kind, rows)
             assert torch.isnan(out["f32"][rows:]).all() and torch.isnan(out["bf16"][rows:]).all(), (kind, rows)
             first = out["f32"][0].clone() if first is None else first
@@ -240,7 +249,9 @@ def test_core_fused_k8_matches_chain_and_dense_oracle(k, n, rotation):
                 live.launch(x, c.w.payload, c.suh, c.svh, scratch, out.flatten(), count, scalars=(cap, _limit()))
                 assert torch.equal(_bits(out[:rows]), _bits(want[:rows])) and torch.isnan(out[rows:]).all(), rows
             if output_dtype == "f32":
-                c.close(want, rotated.float().bfloat16(), 5e-4, 1e-4, (kind, "fused"), egress=True)
+                _assert_rounded(chain.rotated, rotated, 7, (kind, "fused"), -126)
+                c.close(want, chain.rotated, c.accumulation_bound(), c.accumulation_bound(), (kind, "fused"),
+                        egress=True)
             _replay(lambda: fused.launch(x, c.w.payload, c.suh, c.svh, scratch, out.flatten(),
                                          scalars=(cap, _limit())), out, want)
 
