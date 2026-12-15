@@ -51,7 +51,8 @@ from tests.moe.test_mul1_routed_experts import (
 )
 
 CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
-         1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
+         1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3", 1046: "fitq_q4k6"}
+K6_KEYS = (6, 1046)  # fitq_t6 and fitq_q4k6: one tile layout, two decodes
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
@@ -288,8 +289,9 @@ def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed,
         (256, 32, False, "static", (512, 256, (64, 128, 64, 128))),   # WS, 32-row blocks
     ],
 )
-def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws, shape):
-    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (4, 6))
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws, shape, k6):
+    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (4, k6))
 
 
 @pytest.mark.parametrize(
@@ -369,7 +371,7 @@ def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, 
 
 
 @pytest.mark.usefixtures("q_codes_json")
-@pytest.mark.parametrize("bits", [(4, 6), (2, 3), (1032, 1033), (1022, 1023)])
+@pytest.mark.parametrize("bits", [(4, 6), (4, 1046), (2, 3), (1032, 1033), (1022, 1023)])
 @pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), [_T2P5_CASES[0], _T2P5_CASES[5]])
 def test_fitq_magnitude_suh_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, bits):
     """suh holds input-channel scales (FITQp), not only signs: the cooperative kernel applies the stored FP16
@@ -550,14 +552,15 @@ def test_fitq_routed_experts_are_k2_k3_k4_and_k6_only():
         (True, (512, 512, (64, 256, 64, 256))),
     ],
 )
-def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape, k6):
     """Opt-in FITQ WS A8 (mixed t4 + t6 tiers) matches Exact A16 within A8 noise floor and graph-replays."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     capacity, block_m, experts, top_k = 256, 64, 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=447_800 + hidden + int(ws_dynamic)
+        hidden, intermediate, tile_config, "silu", device, seed=447_800 + hidden + int(ws_dynamic), bits=(4, k6)
     )
     slots = max_packed_route_slots(capacity * top_k, block_m, experts)
     common = dict(
@@ -565,7 +568,7 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
     )
@@ -732,7 +735,8 @@ def test_fitq_a8_schedule_validation():
         compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "a8_schedule": "retrofit", "ws_accum_bits": 64})
 
 
-def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_ws_a8_direct_reduce_stress_and_determinism(k6):
     """Verify FITQ WS A8 direct fixed-point reduction for BF16 output with per-expert SUH/SVH
     under tiny inputs (5e-5), shuffled topk_ids bitwise determinism, all-invalid routes (-1),
     retrofit control parity, and workspace savings."""
@@ -741,7 +745,7 @@ def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
     hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
     capacity, block_m, experts, top_k = 128, 64, 4, 2
     tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=490_701
+        hidden, intermediate, tile_config, "silu", device, seed=490_701, bits=(4, k6)
     )
     slots = max_packed_route_slots(capacity * top_k, block_m, experts)
     common = dict(
@@ -749,7 +753,7 @@ def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
     )
@@ -820,14 +824,15 @@ def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
     assert torch.equal(got_zero, torch.zeros_like(got_zero))
 
 
-def test_fitq_ws_a8_broadcast_svh_and_fp32_output():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_ws_a8_broadcast_svh_and_fp32_output(k6):
     """Verify broadcast_svh=True + FP32 output (and broadcast_suh=True) against A16 oracle."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
     capacity, block_m, experts, top_k = 128, 64, 4, 2
     tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=490_711
+        hidden, intermediate, tile_config, "silu", device, seed=490_711, bits=(4, k6)
     )
     slots = max_packed_route_slots(capacity * top_k, block_m, experts)
     rng = torch.Generator(device="cpu").manual_seed(490_712)
@@ -850,7 +855,7 @@ def test_fitq_ws_a8_broadcast_svh_and_fp32_output():
             tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
             max_m_blocks=(slots + block_m - 1) // block_m,
             sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-            force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+            force_tile_config=tile_config, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
             moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="fp32",
             broadcast_suh=bcast_suh, broadcast_svh=bcast_svh,
             direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
@@ -891,14 +896,15 @@ def test_fitq_ws_a8_broadcast_svh_and_fp32_output():
 
 
 @pytest.mark.parametrize(("ws_dynamic", "capacity"), [(False, 256), (True, 192)])
-def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic, capacity):
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic, capacity, k6):
     """#622: one shared SUH -> one INT8 row per token, bit-identical to the SM121 in-tile producer."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
     block_m, experts, top_k = 64, 4, 2
     tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=622_000 + capacity
+        hidden, intermediate, tile_config, "silu", device, seed=622_000 + capacity, bits=(4, k6)
     )
     suh = rotations.gate_suh[:1].contiguous()
     per_expert = MixedTrellisRotations(
@@ -912,7 +918,7 @@ def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic,
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
         activations="a8", a8_schedule="fused",
@@ -979,7 +985,8 @@ def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic,
         compile_mixed_trellis(**common, ws_shared_fc1_rotation=True)
 
 
-def test_fitq_ws_a8_static_eligibility_and_retrofit_fallback():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_ws_a8_static_eligibility_and_retrofit_fallback(k6):
     """Ineligible static geometries retain retrofit under default a8_schedule=None and raise under explicit 'fused'."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -987,7 +994,7 @@ def test_fitq_ws_a8_static_eligibility_and_retrofit_fallback():
         size_m=64, tier0_num_experts=2, tier1_num_experts=2, route_num_experts=4, top_k=2,
         max_m_blocks=16, sms=int(props.multi_processor_count),
         max_shared_mem=int(props.shared_memory_per_block_optin),
-        tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+        tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq", moe_block_size=64,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
         activations="a8",
@@ -1090,7 +1097,8 @@ def test_fitq_ws_a8_scratch_contract_and_weight_certification_guards():
         run_bound_mixed_trellis(x, wts, ids, b_uncert, buf)
 
 
-def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64(k6):
     """Adversarial zero-overflow certification tests on GPU:
     - Coherent worst-case constructive signs (zero int32 wrap vs A16 oracle),
     - Wide srow (0.1..4.0), uniform srow=1000.0, max FP16 srow=65504.0,
@@ -1102,7 +1110,7 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
     hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
     capacity, block_m, experts, top_k = 64, 64, 4, 4
     tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=490_731
+        hidden, intermediate, tile_config, "silu", device, seed=490_731, bits=(4, k6)
     )
     slots = max_packed_route_slots(capacity * top_k, block_m, experts)
     common = dict(
@@ -1110,7 +1118,7 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="fp32",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
     )
@@ -1752,7 +1760,7 @@ def test_fitq_syav_decode_cap80_repeated_mutated_graph_replays(monkeypatch):
                 )
 
 
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6)])
+@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
 @pytest.mark.parametrize("budget_nt", [None, 1])
 def test_fitq_ws_a16_arrive_finalize_partial_routes(monkeypatch, budget_nt, bits):
     """SM121 WS A16 arrive-finalize FC2 (SyAv t2/t3 and t4/t6 kernels): tokens with
@@ -1843,7 +1851,8 @@ def test_fitq_ws_a16_arrive_finalize_partial_routes(monkeypatch, budget_nt, bits
 
 @pytest.mark.parametrize("mode,reply", [("a16", "bf16"), ("shared", "bf16"), ("tile", "fp32"),
                                         ("route", "bf16"), ("broadcast", "bf16")])
-def test_fitq_segments_boundary_and_replay(mode, reply):
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_segments_boundary_and_replay(mode, reply, k6):
     """A merged launch must reproduce two independent members, including high pool offsets."""
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_segment_buffers
@@ -1852,12 +1861,12 @@ def test_fitq_segments_boundary_and_replay(mode, reply):
     props = torch.cuda.get_device_properties(device)
     hidden, tile, capacity = 256, (64, 128, 64, 128), 256
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, hidden, tile, "silu", device, seed=623_000)
+        hidden, hidden, tile, "silu", device, seed=623_000, bits=(4, k6))
     broadcast = mode in ("shared", "broadcast")
     if broadcast:
         g = rotations.gate_suh[:1]
         rotations = replace(rotations, gate_suh=g, up_suh=g if mode == "shared" else rotations.up_suh[:1])
-    args = dict(_BASE, size_m=capacity, hidden_size=hidden, max_m_blocks=16, sms=props.multi_processor_count,
+    args = dict(_BASE, tier1_bits=k6, size_m=capacity, hidden_size=hidden, max_m_blocks=16, sms=props.multi_processor_count,
                 max_shared_mem=props.shared_memory_per_block_optin, full_rotation_output_dtype=reply,
                 rotation_input_dtype="bf16", warp_specialized=True, ws_dynamic_tiles=True,
                 activations="a16" if mode == "a16" else "a8", ws_prerotate=mode in ("route", "shared", "broadcast"),
@@ -1929,7 +1938,7 @@ def test_fitq_segments_boundary_and_replay(mode, reply):
             assert not torch.count_nonzero(t[1:-1])
         torch.cuda.synchronize()
         graph.reset()
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6)])
+@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
 def test_fitq_sm120_large_prefill_tail_and_replay(bits):
     """Exercise the large-capacity policies with partial and full 64-row blocks.
 
@@ -1947,7 +1956,7 @@ def test_fitq_sm120_large_prefill_tail_and_replay(bits):
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
         hidden, inter, tile, "silu", device, seed=79810, bits=bits)
     reference_rotations = rotations
-    prefix = 508 if bits == (4, 6) else 0
+    prefix = 508 if bits[0] == 4 else 0
     slots = (2, prefix + 2)
     if prefix:
         def tail(tensor, planes):
@@ -2022,7 +2031,8 @@ def test_fitq_sm120_large_prefill_tail_and_replay(bits):
             x.neg_()
 
 
-def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static(k6):
     """Shared-SUH K4 A8 claims tiles dynamically at long capacities with the static bits.
 
     The FC2 reduction is exact fixed point, so neither the claim order nor
@@ -2036,7 +2046,7 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
     hidden, inter, topk, experts = 2048, 1536, 4, 4
     tile = (64, 256, 64, 256)
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, inter, tile, "silu", device, seed=697_101)
+        hidden, inter, tile, "silu", device, seed=697_101, bits=(4, k6))
     suh = rotations.gate_suh[:1].contiguous()
     rotations = replace(rotations, gate_suh=suh, up_suh=suh)
     reference_rotations = replace(rotations, gate_suh=suh.expand(experts, -1), up_suh=suh.expand(experts, -1))
@@ -2053,7 +2063,7 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
             tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts,
             max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
             max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
-            tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+            tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq", moe_block_size=64,
             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", broadcast_suh=True,
             warp_specialized=True, activations="a8", **extra)
         binding = bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch,
@@ -2074,7 +2084,7 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
             assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} repeat rows={m}")
 
 
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6)])
+@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
 @pytest.mark.parametrize("broadcast_suh", [False, True])
 def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh):
     """SM120 M=128 shared weight decode is bitwise identical to Base M=64 across 1..5-block runs,
@@ -2191,7 +2201,8 @@ def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_su
         assert_bitwise_equal(buf_m128.output[:capacity], mutated_want, "M=128 mutated graph replay")
 
 
-def test_fitq_sm120_m128_a8_bigpool_int64_addressing():
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
     """M=128 FC1 and FC2 use 64-bit Int64 addressing for expert pools extending past 2 GiB."""
     from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import sm120_m128_a8_override
 
@@ -2202,7 +2213,7 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing():
     hidden, inter, topk, capacity = 2048, 1536, 4, 4096
     tile = (64, 256, 64, 256)
     tiers, _m, _d, rotations, gate, up, down = _fixture(
-        hidden, inter, tile, "silu", device, seed=697_301, bits=(4, 6)
+        hidden, inter, tile, "silu", device, seed=697_301, bits=(4, k6)
     )
     prefix = 508
     slots = (2, prefix + 2)
@@ -2241,7 +2252,7 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing():
         tier0_num_experts=slots[0], tier1_num_experts=slots[1], route_num_experts=sum(slots),
         max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
-        tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+        tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq", moe_block_size=64,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         warp_specialized=True, activations="a8",
     )

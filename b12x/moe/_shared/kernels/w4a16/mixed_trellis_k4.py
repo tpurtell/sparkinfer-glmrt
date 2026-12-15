@@ -94,8 +94,6 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 from b12x.gemm.trellis_linear._fitq import (
-    FITQ_T4,
-    FITQ_T6,
     fitq_cf_to_half2x4_hoisted,
     fitq_lane_decode_consts,
 )
@@ -578,13 +576,13 @@ def _consume_slab_fitq(
     fsh0: Int32,
     fsh1: Int32,
     ffsh: Int32,
+    kind: cutlass.Constexpr[str],
     acc,
 ):
     """Consume one K128 SMEM slab of FITQ K4/K6 tiles with conflict-free LDS.64 / 2xLDS.32 + 1 SHFL."""
     cta_n_blocks = tile_n // 16
     tile_bytes = 32 * bits
     k16_bytes = cta_n_blocks * tile_bytes
-    kind = FITQ_T4 if bits == 4 else FITQ_T6
 
     b_warp_base = (
         b_stage_base
@@ -1493,7 +1491,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             _consume_slab_fitq(
                 bits, tile_n, n_frags, b_stage_base, a_rd_stage0, a_rd_stage1,
                 a_sub_stride, warp_row, w_n, lane, prev_lane,
-                fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, acc,
+                fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, self.fitq_code_of(bits), acc,
             )
             return
         cta_n_blocks = tile_n // 16
