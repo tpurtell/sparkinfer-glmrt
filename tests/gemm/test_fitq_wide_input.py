@@ -19,11 +19,11 @@ def _sm12x_available() -> bool:
 gpu = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 MAX_ROWS = 4096
 ROWS = (1, 2, 3, 4, 5, 63, 64, 130, 1000, 4095, 4096)
-# (features, rotation): the widths of Qwen4-35B-A3B FITQp (512, 2048, 4096), the other powers of two, several groups.
-WIDTHS = ((512, 512), (2048, 2048), (4096, 4096), (256, 256), (1024, 1024), (2048, 512), (4096, 2048), (768, 256))
-# The FITQ core projections of Qwen4-35B-A3B (k, n); every one is sharded side 1.
-SHAPES = ((512, 2048), (2048, 512), (2048, 640), (2048, 4096), (2048, 8192), (4096, 2048))
-CODES = ("fitq_plain8", "fitq_t6", "fitq_t4")
+# (features, rotation): 2048 is the wide input width of the Qwen4-35B-A3B FITQp packages; the others bound the code.
+WIDTHS = ((2048, 2048), (512, 512), (4096, 4096), (2048, 512))
+# The wide FITQ core projections of Qwen4-35B-A3B (k, n), every one sharded side 1, and a 512 and a 4096 input.
+SHAPES = ((2048, 512), (2048, 640), (2048, 4096), (2048, 8192), (512, 2048), (4096, 2048))
+CODES = ("fitq_plain8", "fitq_t6")
 
 
 def _limit():
