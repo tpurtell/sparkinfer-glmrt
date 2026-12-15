@@ -188,16 +188,19 @@ def _split_decode_step_ptx(
     return lines
 
 
-def _q4k6_step_ptx(step: int, bias: int, k0: str, k1: str, sh: str, coarse: str, prev: str, fine: str) -> list[str]:
+def _q4k6_step_ptx(step: int, bias: int, k0: str, k1: str, sh: str, coarse: str, prev: str, fine: str,
+                   prefill: bool) -> list[str]:
     """PTX of one fitq_q4k6 step: ``r`` holds ``q + bias`` per byte (no carry: ``q + bias <= 255``).
 
     ``nib(a) = a - 15 * (a >> 4 & m)``, so ``SC * (nib(A) + nib(B)) = SC * (K0 + K1) * x - 15 * SC * t``
-    (mod 2^32) with ``t`` the sum of the two high nibbles. ``K0 + K1`` is loop-invariant and the bias,
-    divided by the odd ``SC`` mod 2^32, rides its multiply-add; ``t`` is one shift-and-add (LEA.HI)."""
-    sc_bias = bias * 0x01010101 * pow(FITQ_Q4K6_SC, -1, 1 << 32) & 0xFFFFFFFF
+    (mod 2^32) with ``t`` the sum of the two high nibbles (one shift-and-add, LEA.HI). The prefill order
+    multiplies by the loop-invariant ``K0 + K1`` and then by ``SC``, with the bias (divided by the odd ``SC``
+    mod 2^32) inside the first multiply-add. The decode order multiplies by ``SC * (K0 + K1)`` once and adds
+    the bias last. Both give the same integers; each is the faster one for its kernels."""
+    byte_bias = bias * 0x01010101
     log2_delta = FITQ_Q4K6_DELTA.bit_length() - 1
     fine_shift = 4 * step - log2_delta
-    return [
+    lines = [
         f"shf.r.wrap.b32 x, {coarse}, {prev}, {sh};",
         f"mul.lo.u32 A, x, {k0};",
         f"mul.lo.u32 B, x, {k1};",
@@ -210,9 +213,12 @@ def _q4k6_step_ptx(step: int, bias: int, k0: str, k1: str, sh: str, coarse: str,
         f"and.b32 f, f, {0x0F0F0F0F * FITQ_Q4K6_DELTA:#x};",
         f"mad.lo.u32 f, t, {-15 * FITQ_Q4K6_SC & 0xFFFFFFFF:#x}, f;",
         f"add.u32 c, {k0}, {k1};",
-        f"mad.lo.u32 c, x, c, {sc_bias:#x};",
-        f"mad.lo.u32 r, c, {FITQ_Q4K6_SC}, f;",
     ]
+    if prefill:
+        sc_bias = byte_bias * pow(FITQ_Q4K6_SC, -1, 1 << 32) & 0xFFFFFFFF
+        return lines + [f"mad.lo.u32 c, x, c, {sc_bias:#x};", f"mad.lo.u32 r, c, {FITQ_Q4K6_SC}, f;"]
+    lines += [f"mul.lo.u32 c, c, {FITQ_Q4K6_SC};", "mad.lo.u32 r, x, c, f;"]
+    return lines + [f"add.u32 r, r, {byte_bias:#x};"] if bias else lines
 
 
 def _q4k6_bf16_ptx(step: int, out: str) -> list[str]:
@@ -250,7 +256,8 @@ def _q4k6_decode(coarse: Uint32, previous: Uint32, fine: Uint32, k0_0: Uint32, k
     ops = [f"${words + i}" for i in range(9)]
     for step in range(2):
         lines += _q4k6_step_ptx(step, 0 if target == "f16" else 128 - centre,
-                                ops[3 + 2 * step], ops[4 + 2 * step], ops[7 + step], *ops[:3])
+                                ops[3 + 2 * step], ops[4 + 2 * step], ops[7 + step], *ops[:3],
+                                target in ("s8", "bf16_i2f"))
         if target == "s8":
             lines.append(f"xor.b32 ${step}, r, 0x80808080;")
             continue
