@@ -11,9 +11,7 @@ F32; the first rounding is the epilogue's:
 - ``"mix"``: BF16 of the butterfly alone, without H128. A kernel that applies H128 with signs of one to this row
   computes the ``R``-wide rotation, with this one extra BF16 rounding.
 
-Two kernels compute the same bits. ``row_kernel`` gives each row to one warp, entirely in registers.
-``block_kernel`` (rotated rows only) spreads a row over four warps through shared memory. Every value depends on its
-own row alone, never on the row count.
+Each row is one warp's work, entirely in registers; every value depends on its own row alone, never on the row count.
 """
 from __future__ import annotations
 
@@ -21,14 +19,12 @@ import math
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 from cuda.bindings import driver as cuda
 from cutlass import Float16, Float32, Int32, Int64
 
 from b12x._lib.intrinsics import (
-    f16x2_to_f32x2, ld_global_nc_v2_u32, ld_shared_v4_f32, pack_f32x2_to_f16x2, shared_ptr_to_u32, st_global_f32,
-    st_global_u32, st_global_v2_u32, st_shared_f32,
-)
+    f16x2_to_f32x2, ld_global_nc_v2_u32, pack_f32x2_to_f16x2, st_global_f32,
+    st_global_u32, st_global_v2_u32, )
 from b12x._lib.live_rows import load_live_rows
 from b12x.integration.cuteafd.pointwise import _mul
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
@@ -78,24 +74,15 @@ def _mixed_quads(x_addr, suh_addr, mix: int) -> list:
     return [tuple(column[b] for column in columns) for b in range(mix)]
 
 
-def _mixed_column(x, suh, source, column, mix: int) -> list:
-    """One position's values of ``x * suh`` in every block after the cross-block butterfly."""
-    return _butterfly([_mul(x[source + Int64(b * BLOCK)].to(Float32), suh[column + Int64(b * BLOCK)].to(Float32))
-                       for b in range(mix)])
-
-
 class WideInput:
     """One input rotation step of ``rows`` BF16 rows of ``features`` values in blocks of ``rotation``."""
 
     def __init__(self, features: int, rotation: int, epilogue: str, *, a8_offsets=(0, 0, 0),
-                 block_scales: bool = False, kernel: str = "row"):
+                 block_scales: bool = False):
         if check_rotation(features, rotation) == BLOCK:
             raise ValueError("a 128-wide rotation is the existing H128 step, not a wide one")
         if epilogue not in EPILOGUES:
             raise ValueError(f"unsupported wide input epilogue {epilogue!r}")
-        if kernel not in ("row", "block") or (kernel == "block"
-                                              and (epilogue not in ("bf16", "f16") or rotation < 4 * BLOCK)):
-            raise ValueError(f"no {kernel!r} kernel for the {epilogue} epilogue at rotation {rotation}")
         self.k, self.rotation, self.epilogue = features, rotation, epilogue
         self.mix, self.groups = rotation // BLOCK, features // rotation
         self.a8 = epilogue in ("a8", "a8_t6")
@@ -104,7 +91,6 @@ class WideInput:
         self.hadamard = epilogue != "mix"
         self.aq_off, self.asc_off, self.bias_off = a8_offsets
         self.block_scales = bool(block_scales)
-        self.kernel = kernel
 
     @cute.jit
     def launch(self, x: cute.Pointer, suh: cute.Pointer, out: cute.Pointer, block_scales: cute.Pointer,
@@ -112,12 +98,8 @@ class WideInput:
                live_rows_ptr: cute.Pointer | None = None):
         """``out_offset``: bytes from ``out`` to the first rotated row. ``block_scales`` is written (with ones) only
         when the step was built for it."""
-        if cutlass.const_expr(self.kernel == "block"):
-            self.block_kernel(x, suh, out, block_scales, out_offset, rows, live_rows_ptr).launch(
-                grid=(min(rows * Int32(self.groups), cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
-        else:
-            self.row_kernel(x, suh, out, block_scales, out_offset, rows, live_rows_ptr).launch(
-                grid=(min((rows + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+        self.row_kernel(x, suh, out, block_scales, out_offset, rows, live_rows_ptr).launch(
+            grid=(min((rows + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _store_rotated(self, base: Int64, scales: cute.Pointer, row: Int32, kb: Int32, lane: Int32,
@@ -210,48 +192,3 @@ class WideInput:
                 if lane == Int32(0):
                     st_global_f32(out_base + Int64(self.bias_off) + row.to(Int64) * Int64(4), bias)
             row += step
-
-    def _block_storage(self):
-        class Storage:
-            pass
-
-        Storage.__annotations__ = {
-            "mixed": cute.struct.Align[cute.struct.MemRange[Float32, self.rotation], 16]}
-        return cute.struct(Storage)
-
-    @cute.kernel
-    def block_kernel(self, x: cute.Pointer, suh: cute.Pointer, out: cute.Pointer, block_scales: cute.Pointer,
-                     out_offset: Int64, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
-        tid = Int32(cute.arch.thread_idx()[0])
-        lane, warp = tid & Int32(31), tid >> Int32(5)
-        task = Int32(cute.arch.block_idx()[0])
-        step = Int32(cute.arch.grid_dim()[0])
-        live_rows = load_live_rows(rows, live_rows_ptr)
-        storage = cutlass_utils.SmemAllocator().allocate(self._block_storage())
-        mixed = shared_ptr_to_u32(storage.mixed.data_ptr())
-        out_base = out.toint() + out_offset
-        total = live_rows * Int32(self.groups)
-        while task < total:
-            row = task // Int32(self.groups)
-            self._block_group(x, suh, out_base, block_scales, mixed, row,
-                              (task - row * Int32(self.groups)) * Int32(self.mix), lane, warp)
-            task += step
-            if task < total:
-                cute.arch.sync_threads()
-
-    @cute.jit
-    def _block_group(self, x: cute.Pointer, suh: cute.Pointer, out_base: Int64, scales: cute.Pointer, mixed: Int32,
-                     row: Int32, first: Int32, lane: Int32, warp: Int32):
-        """Four warps rotate one group: a thread mixes its position's values, then a warp rotates each block."""
-        position = warp * Int32(32) + lane
-        column = first.to(Int64) * Int64(BLOCK) + position.to(Int64)
-        values = _mixed_column(cute.make_tensor(x, cute.make_layout(1)), cute.make_tensor(suh, cute.make_layout(1)),
-                               row.to(Int64) * Int64(self.k) + column, column, self.mix)
-        for b in cutlass.range_constexpr(self.mix):
-            st_shared_f32(mixed + Int32(b * BLOCK * 4) + position * Int32(4), values[b])
-        cute.arch.sync_threads()
-        for i in cutlass.range_constexpr(self.mix // 4):
-            b = Int32(i * 4) + warp
-            v0, v1, v2, v3 = ld_shared_v4_f32(mixed + (b * Int32(BLOCK) + lane * Int32(4)) * Int32(4))
-            v0, v1, v2, v3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-            self._store_rotated(out_base, scales, row, first + b, lane, v0, v1, v2, v3)

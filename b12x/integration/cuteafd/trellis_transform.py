@@ -193,10 +193,10 @@ class _Transform:
 class _WideInput:
     """``trellis_input`` with an input rotation wider than 128: same operands, one wide step."""
 
-    def __init__(self, features, rotation, max_rows, output_dtype, kernel):
+    def __init__(self, features, rotation, max_rows, output_dtype):
         from b12x.gemm.trellis_linear._wide_input import WideInput
         self.max_rows = max_rows
-        self.step = WideInput(features, rotation, output_dtype, block_scales=True, kernel=kernel)
+        self.step = WideInput(features, rotation, output_dtype, block_scales=True)
 
     @cute.jit
     def __call__(self, input: cute.Pointer, suh: cute.Pointer,
@@ -455,9 +455,9 @@ def _geometry(features, max_rows, groups=1):
 
 
 def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, output_dtype="f16", groups=1,
-                              live_rows: bool = False, rotation=128, kernel="row"):
+                              live_rows: bool = False, rotation=128):
     """``rotation``: the input rotation block width; above 128 (one BF16 input, one projection) the same operands
-    run the wide step of :mod:`b12x.gemm.trellis_linear._wide_input`, whose ``kernel`` choices give equal bits."""
+    run the wide step of :mod:`b12x.gemm.trellis_linear._wide_input`."""
     from b12x.gemm.trellis_linear._wide_input import BLOCK, check_rotation
 
     _geometry(features, max_rows, groups)
@@ -474,11 +474,11 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
     if groups != 1:
         g["groups"] = groups
     if wide:
-        g.update(rotation=rotation, kernel=kernel)
+        g["rotation"] = rotation
     in_dt = torch.bfloat16 if input_dtype == "bf16" else torch.float32
     out_dt = torch.float16 if output_dtype == "f16" else torch.bfloat16
     if groups == 1:
-        core = (_WideInput(features, rotation, max_rows, output_dtype, kernel) if wide
+        core = (_WideInput(features, rotation, max_rows, output_dtype) if wide
                 else _Transform(features, max_rows, True))
         launch = _TransformLive(core) if live_rows else core
         operands = with_live_rows((Operand("input", in_dt, f"[rows,{features}]"),

@@ -137,6 +137,7 @@ def test_rotated_rows_live_count(kernel):
     blocks = torch.empty(16, dtype=torch.float16, device="cuda")
     want = torch.empty((64, 2048), dtype=torch.bfloat16, device="cuda")
     exact.launch(x[:64], suh, want, blocks, scalars=(64, _limit()))
+    _assert_rounded(want, wide.rotate(x[:64], suh, 2048), 7, kernel, -126)
     out, count = torch.empty_like(want), torch.zeros(1, dtype=torch.int32, device="cuda")
     for rows in (0, 1, 5, 33, 64, 90):
         out.fill_(float("nan"))
@@ -230,7 +231,7 @@ class _Core:
 
     def close(self, got, rotated, bound, total, label, egress=False):
         """Relative L2 against the dense product: ``bound`` for the worst row, ``total`` over all rows."""
-        want = rotated @ self.weight
+        want = rotated.double() @ self.weight
         if egress:
             want = wide.rotate(want, None, 128) * self.svh.double()
         assert torch.isfinite(got).all(), label

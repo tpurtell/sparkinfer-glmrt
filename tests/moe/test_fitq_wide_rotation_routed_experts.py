@@ -49,7 +49,7 @@ def _codes_json(monkeypatch, tmp_path):
 
 def _weight(projection):
     """F64 weight of the rotated space, row scales applied."""
-    fragments = projection.fragments.double()
+    fragments = projection.fragments.to(projection.scale.device).double()
     if projection.zero_point is not None:
         fragments = fragments + projection.zero_point
     return fragments * projection.scale.double()[None, :]
