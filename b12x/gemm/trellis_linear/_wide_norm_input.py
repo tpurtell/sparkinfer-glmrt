@@ -62,9 +62,15 @@ from ._wide_input import (
 _INV_SQRT_128 = 1.0 / math.sqrt(128.0)
 
 
-def _f64_ptx_hex(value: float) -> str:
-    bits = struct.unpack(">Q", struct.pack(">d", float(value)))[0]
-    return f"0d{bits:016x}"
+def _f32_ptx_hex(value: float) -> str:
+    bits = struct.unpack(">I", struct.pack(">f", float(value)))[0]
+    return f"0f{bits:08x}"
+
+
+def _split_f64_to_f32_hex(value: float) -> tuple[str, str]:
+    hi = struct.unpack(">f", struct.pack(">f", float(value)))[0]
+    lo = float(value) - float(hi)
+    return _f32_ptx_hex(hi), _f32_ptx_hex(lo)
 
 
 @dsl_user_op
@@ -140,33 +146,78 @@ def _warp_sum_df(hi: Float32, lo: Float32):
 
 
 @dsl_user_op
-def _rsqrt_f64_split(
-    sum_hi: Float32, sum_lo: Float32, k_hex: cutlass.Constexpr, eps_hex: cutlass.Constexpr,
+def _rsqrt_df_f32(
+    sum_hi: Float32, sum_lo: Float32,
+    ik_hi_hex: cutlass.Constexpr, ik_lo_hex: cutlass.Constexpr,
+    ep_hi_hex: cutlass.Constexpr, ep_lo_hex: cutlass.Constexpr,
     *, loc=None, ip=None,
 ):
-    """Compute exact FP64 ``1 / sqrt((sum_hi + sum_lo) / K + eps)`` and split into (inv_hi, inv_lo) FP32."""
+    """Pure-FP32 48-bit double-float ``1 / sqrt((sum_hi + sum_lo) / K + eps)`` (zero FP64 instructions!)."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32()]),
         [Float32(sum_hi).ir_value(loc=loc, ip=ip), Float32(sum_lo).ir_value(loc=loc, ip=ip)],
         "{\n"
-        "  .reg .f64 d_sum, d_lo, d_k, d_eps, d_mean, d_sq, d_inv, d_hi, d_rem;\n"
-        "  .reg .f32 f_hi, f_lo;\n"
-        "  cvt.f64.f32 d_sum, $2;\n"
-        "  cvt.f64.f32 d_lo, $3;\n"
-        "  add.rn.f64 d_sum, d_sum, d_lo;\n"
-        f"  mov.f64 d_k, {k_hex};\n"
-        f"  mov.f64 d_eps, {eps_hex};\n"
-        "  div.rn.f64 d_mean, d_sum, d_k;\n"
-        "  add.rn.f64 d_mean, d_mean, d_eps;\n"
-        "  sqrt.rn.f64 d_sq, d_mean;\n"
-        "  mov.f64 d_inv, 0d3ff0000000000000;\n"
-        "  div.rn.f64 d_inv, d_inv, d_sq;\n"
-        "  cvt.rn.f32.f64 f_hi, d_inv;\n"
-        "  cvt.f64.f32 d_hi, f_hi;\n"
-        "  sub.rn.f64 d_rem, d_inv, d_hi;\n"
-        "  cvt.rn.f32.f64 f_lo, d_rem;\n"
-        "  mov.f32 $0, f_hi;\n"
-        "  mov.f32 $1, f_lo;\n"
+        "  .reg .f32 p, np, e, mh, ml, s, bb, t, ah, al, y, y2h, y2l, r, hy, dy, yh, yl, oh, ol, c_one, c_half, c_ep;\n"
+        "  mov.f32 c_one, 0f3f800000;\n"
+        "  mov.f32 c_half, 0f3f000000;\n"
+        f"  mov.f32 c_ep, {ep_hi_hex};\n"
+        f"  mul.rn.f32 p, $2, {ik_hi_hex};\n"
+        "  neg.f32 np, p;\n"
+        f"  fma.rn.f32 e, $2, {ik_hi_hex}, np;\n"
+        f"  fma.rn.f32 e, $2, {ik_lo_hex}, e;\n"
+        f"  fma.rn.f32 e, $3, {ik_hi_hex}, e;\n"
+        "  add.rn.f32 mh, p, e;\n"
+        "  sub.rn.f32 t, mh, p;\n"
+        "  sub.rn.f32 ml, e, t;\n"
+        "  add.rn.f32 s, mh, c_ep;\n"
+        "  sub.rn.f32 bb, s, mh;\n"
+        "  sub.rn.f32 t, s, bb;\n"
+        "  sub.rn.f32 t, mh, t;\n"
+        "  sub.rn.f32 e, c_ep, bb;\n"
+        "  add.rn.f32 e, t, e;\n"
+        f"  add.rn.f32 t, ml, {ep_lo_hex};\n"
+        "  add.rn.f32 t, t, e;\n"
+        "  add.rn.f32 ah, s, t;\n"
+        "  sub.rn.f32 bb, ah, s;\n"
+        "  sub.rn.f32 e, ah, bb;\n"
+        "  sub.rn.f32 al, s, e;\n"
+        "  sub.rn.f32 e, t, bb;\n"
+        "  add.rn.f32 al, al, e;\n"
+        "  rsqrt.approx.f32 y, ah;\n"
+        "  mul.rn.f32 y2h, y, y;\n"
+        "  neg.f32 np, y2h;\n"
+        "  fma.rn.f32 y2l, y, y, np;\n"
+        "  mul.rn.f32 p, ah, y2h;\n"
+        "  neg.f32 np, p;\n"
+        "  fma.rn.f32 e, ah, y2h, np;\n"
+        "  fma.rn.f32 e, ah, y2l, e;\n"
+        "  fma.rn.f32 e, al, y2h, e;\n"
+        "  sub.rn.f32 r, c_one, p;\n"
+        "  sub.rn.f32 r, r, e;\n"
+        "  mul.rn.f32 hy, y, c_half;\n"
+        "  mul.rn.f32 dy, hy, r;\n"
+        "  add.rn.f32 yh, y, dy;\n"
+        "  sub.rn.f32 t, yh, y;\n"
+        "  sub.rn.f32 yl, dy, t;\n"
+        "  mul.rn.f32 y2h, yh, yh;\n"
+        "  neg.f32 np, y2h;\n"
+        "  fma.rn.f32 y2l, yh, yh, np;\n"
+        "  add.rn.f32 t, yh, yh;\n"
+        "  fma.rn.f32 y2l, t, yl, y2l;\n"
+        "  mul.rn.f32 p, ah, y2h;\n"
+        "  neg.f32 np, p;\n"
+        "  fma.rn.f32 e, ah, y2h, np;\n"
+        "  fma.rn.f32 e, ah, y2l, e;\n"
+        "  fma.rn.f32 e, al, y2h, e;\n"
+        "  sub.rn.f32 r, c_one, p;\n"
+        "  sub.rn.f32 r, r, e;\n"
+        "  mul.rn.f32 hy, yh, c_half;\n"
+        "  fma.rn.f32 dy, hy, r, yl;\n"
+        "  add.rn.f32 oh, yh, dy;\n"
+        "  sub.rn.f32 t, oh, yh;\n"
+        "  sub.rn.f32 ol, dy, t;\n"
+        "  mov.f32 $0, oh;\n"
+        "  mov.f32 $1, ol;\n"
         "}",
         "=f,=f,f,f",
         has_side_effects=False,
@@ -260,6 +311,64 @@ def _norm_mul_8(
         _mul(nf0, sf0), _mul(nf1, sf1), _mul(nf2, sf2), _mul(nf3, sf3),
         _mul(nf4, sf4), _mul(nf5, sf5), _mul(nf6, sf6), _mul(nf7, sf7),
     )
+
+
+@cute.jit
+def _accum_sq_2words(x0: Uint32, x1: Uint32, hi: Float32, lo: Float32):
+    f0, f1 = _bf16x2_to_f32x2(x0)
+    f2, f3 = _bf16x2_to_f32x2(x1)
+    hi, lo = _df_add_f32(hi, lo, _mul(f0, f0))
+    hi, lo = _df_add_f32(hi, lo, _mul(f1, f1))
+    hi, lo = _df_add_f32(hi, lo, _mul(f2, f2))
+    hi, lo = _df_add_f32(hi, lo, _mul(f3, f3))
+    return hi, lo
+
+
+def _prefill_wide_norm_row(
+    x_row: Int64, w_col: Int64, s_col: Int64, out_base: Int64, nout_row: Int64, rmix_row: Int64,
+    block_scales: cute.Pointer, rows: Int32, row: Int32, lane: Int32,
+    inv_hi: Float32, inv_lo: Float32,
+    k: int, mix: int, a8: bool, aq_off: int, asc_off: int,
+    write_norm_out: bool, emit_routed_mix: bool, sc_m: Float32, step2_scale: float,
+):
+    """100% contiguous 256B/warp zero-SMEM zero-barrier fused RMSNorm + H_R + optional routed_mix."""
+    from ._fused_k8 import _pack_f32x2_to_bf16x2_rn
+
+    c0, c1, c2, c3 = [], [], [], []
+    for b in range(mix):
+        off = Int64(b * BLOCK * 2)
+        x01, x23 = ld_global_nc_v2_u32(x_row + off)
+        w01, w23 = ld_global_nc_v2_u32(w_col + off)
+        s01, s23 = ld_global_nc_v2_u32(s_col + off)
+        p01, nf0, nf1 = _exact_norm_bf16x2(x01, w01, inv_hi, inv_lo)
+        p23, nf2, nf3 = _exact_norm_bf16x2(x23, w23, inv_hi, inv_lo)
+        if write_norm_out:
+            st_global_v2_u32(nout_row + off, p01, p23)
+        sf0, sf1 = f16x2_to_f32x2(s01)
+        sf2, sf3 = f16x2_to_f32x2(s23)
+        c0.append(_mul(nf0, sf0))
+        c1.append(_mul(nf1, sf1))
+        c2.append(_mul(nf2, sf2))
+        c3.append(_mul(nf3, sf3))
+    m0 = _butterfly_list(c0)
+    m1 = _butterfly_list(c1)
+    m2 = _butterfly_list(c2)
+    m3 = _butterfly_list(c3)
+    for b in range(mix):
+        v0, v1, v2, v3 = m0[b], m1[b], m2[b], m3[b]
+        if emit_routed_mix:
+            v0, v1, v2, v3 = _mul(v0, sc_m), _mul(v1, sc_m), _mul(v2, sc_m), _mul(v3, sc_m)
+            st_global_v2_u32(
+                rmix_row + Int64(b * BLOCK * 2),
+                _pack_f32x2_to_bf16x2_rn(v0, v1),
+                _pack_f32x2_to_bf16x2_rn(v2, v3),
+            )
+        h0, h1, h2, h3 = _had128_quad_scaled(v0, v1, v2, v3, lane, step2_scale)
+        kb = Int32(b)
+        if a8:
+            _store_a8_quad(out_base, k, aq_off, asc_off, rows, row, kb, lane, h0, h1, h2, h3)
+        else:
+            _store_bf16_quad(out_base, block_scales, k, False, row, kb, lane, h0, h1, h2, h3)
 
 
 @cute.jit
@@ -579,8 +688,8 @@ class WideNormInput:
         self.rotation = int(rotation)
         self.max_rows = int(max_rows)
         self.eps = float(eps)
-        self.k_hex = _f64_ptx_hex(float(self.k))
-        self.eps_hex = _f64_ptx_hex(self.eps)
+        self.ik_hi_hex, self.ik_lo_hex = _split_f64_to_f32_hex(1.0 / float(self.k))
+        self.ep_hi_hex, self.ep_lo_hex = _split_f64_to_f32_hex(self.eps)
         self.epilogue = epilogue
         self.a8 = epilogue == "a8"
         self.block_scales = bool(block_scales) and (not self.a8)
@@ -627,11 +736,24 @@ class WideNormInput:
                 self.kernel_1536(x_pre, norm_w, suh, out, block_scales, norm_out, rows, live_rows_ptr).launch(
                     grid=(min(rows, cta_limit), 1, 1), block=(96, 1, 1), stream=stream
                 )
-            else:
+            elif cutlass.const_expr(live_rows_ptr is not None):
                 self.kernel_wide(
                     x_pre, norm_w, suh, out, block_scales, norm_out, routed_mixed, rows, live_rows_ptr
                 ).launch(
                     grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream
+                )
+            elif rows <= Int32(64):
+                self.kernel_wide(
+                    x_pre, norm_w, suh, out, block_scales, norm_out, routed_mixed, rows, None
+                ).launch(
+                    grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream
+                )
+            else:
+                self.kernel_wide_prefill(
+                    x_pre, norm_w, suh, out, block_scales, norm_out, routed_mixed, rows
+                ).launch(
+                    grid=(min((rows + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                    block=(128, 1, 1), stream=stream,
                 )
 
     @cute.kernel
@@ -702,7 +824,9 @@ class WideNormInput:
                     for wi in cutlass.range_constexpr(1, 8):
                         wh, wl = _ld_shared_v2_f32(s_norm + Int32(wi * 8))
                         t_hi, t_lo = _df_add_df(t_hi, t_lo, wh, wl)
-                    inv_hi, inv_lo = _rsqrt_f64_split(t_hi, t_lo, self.k_hex, self.eps_hex)
+                    inv_hi, inv_lo = _rsqrt_df_f32(
+                        t_hi, t_lo, self.ik_hi_hex, self.ik_lo_hex, self.ep_hi_hex, self.ep_lo_hex
+                    )
                 inv_hi = cute.arch.shuffle_sync(inv_hi, Int32(0))
                 inv_lo = cute.arch.shuffle_sync(inv_lo, Int32(0))
 
@@ -766,6 +890,57 @@ class WideNormInput:
                 row += Int32(1)
                 if done < count:
                     cute.arch.sync_threads()
+
+    @cute.kernel
+    def kernel_wide_prefill(
+        self, x_pre: cute.Pointer, norm_w: cute.Pointer, suh: cute.Pointer,
+        out: cute.Pointer, block_scales: cute.Pointer, norm_out: cute.Pointer, routed_mixed: cute.Pointer,
+        rows: Int32,
+    ):
+        """Prefill (m > 64) 1-warp/row 256B-contiguous zero-SMEM zero-barrier fused RMSNorm + H_R."""
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        bid = Int32(cute.arch.block_idx()[0])
+        gdim = Int32(cute.arch.grid_dim()[0])
+
+        if cutlass.const_expr(self.block_scales):
+            if bid == Int32(0) and warp == Int32(0) and lane < Int32(self.mix):
+                ones = cute.make_tensor(block_scales, cute.make_layout(self.k // BLOCK))
+                ones[lane] = Float16(1.0)
+
+        col_b = (lane * Int32(4)).to(Int64) * Int64(2)
+        sc_m = Float32(self.inv_sqrt_m)
+        step2_scale = _INV_SQRT_128 if self.emit_routed_mix else self.inv_sqrt_r
+
+        row = bid * Int32(4) + warp
+        step = gdim * Int32(4)
+        while row < rows:
+            r_off = row.to(Int64) * Int64(self.k * 2)
+            x_row = x_pre.toint() + r_off + col_b
+            sq_hi = Float32(0.0)
+            sq_lo = Float32(0.0)
+            for b in cutlass.range(self.mix, unroll=1):
+                x01, x23 = ld_global_nc_v2_u32(x_row + b.to(Int64) * Int64(BLOCK * 2))
+                sq_hi, sq_lo = _accum_sq_2words(x01, x23, sq_hi, sq_lo)
+            sq_hi, sq_lo = _warp_sum_df(sq_hi, sq_lo)
+            inv_hi = Float32(0.0)
+            inv_lo = Float32(0.0)
+            if lane == Int32(0):
+                inv_hi, inv_lo = _rsqrt_df_f32(
+                    sq_hi, sq_lo, self.ik_hi_hex, self.ik_lo_hex, self.ep_hi_hex, self.ep_lo_hex
+                )
+            inv_hi = cute.arch.shuffle_sync(inv_hi, Int32(0))
+            inv_lo = cute.arch.shuffle_sync(inv_lo, Int32(0))
+
+            _prefill_wide_norm_row(
+                x_row, norm_w.toint() + col_b, suh.toint() + col_b,
+                out.toint(), norm_out.toint() + r_off + col_b, routed_mixed.toint() + r_off + col_b,
+                block_scales, rows, row, lane, inv_hi, inv_lo,
+                self.k, self.mix, self.a8, self.aq_off, self.asc_off,
+                self.write_norm_out, self.emit_routed_mix, sc_m, step2_scale,
+            )
+            row += step
 
     @cute.kernel
     def kernel_1536(
@@ -833,7 +1008,9 @@ class WideNormInput:
                     t_hi, t_lo = _df_add_df(t_hi, t_lo, w1h, w1l)
                     w2h, w2l = _ld_shared_v2_f32(s_norm + Int32(16))
                     t_hi, t_lo = _df_add_df(t_hi, t_lo, w2h, w2l)
-                    inv_hi, inv_lo = _rsqrt_f64_split(t_hi, t_lo, self.k_hex, self.eps_hex)
+                    inv_hi, inv_lo = _rsqrt_df_f32(
+                        t_hi, t_lo, self.ik_hi_hex, self.ik_lo_hex, self.ep_hi_hex, self.ep_lo_hex
+                    )
                 inv_hi = cute.arch.shuffle_sync(inv_hi, Int32(0))
                 inv_lo = cute.arch.shuffle_sync(inv_lo, Int32(0))
 

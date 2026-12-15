@@ -383,11 +383,11 @@ class WideInput:
                 self.mix_coalesced_1w_kernel(x, suh, out, out_offset, rows, live_rows_ptr).launch(
                     grid=(grid_ctas, 1, 1), block=(32, 1, 1), stream=stream)
             else:
-                # m=4096: 3 warps (96 threads) = 3 sequential rows/CTA -> 12 warps/SM @ 4 CTAs/SM, LDG.64/STG.64 256B.
+                # m=4096: 4 warps (128 threads) = 4 sequential rows/CTA, LDG.64/STG.64 256B.
                 total_tasks = rows * Int32(self.groups)
-                grid_ctas = min((total_tasks + Int32(2)) // Int32(3), cta_limit)
+                grid_ctas = min((total_tasks + Int32(3)) // Int32(4), cta_limit)
                 self.mix_stream_kernel(x, suh, out, out_offset, rows, live_rows_ptr).launch(
-                    grid=(grid_ctas, 1, 1), block=(96, 1, 1), stream=stream)
+                    grid=(grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
         elif cutlass.const_expr(self.mix >= 16):
             # Full H_R for R in (2048, 4096): 8-warp (256-thread) bank-conflict-free SMEM-transpose CTA per row.
             grid_ctas = min(rows, cta_limit)
@@ -606,12 +606,12 @@ class WideInput:
         self, x: cute.Pointer, suh: cute.Pointer, out: cute.Pointer,
         out_offset: Int64, rows: Int32, live_rows_ptr: cute.Pointer | None = None,
     ):
-        """Large-row (m > 128) sequential 256B LDG.64/STG.64 streaming H_m (96 threads = 3 rows/CTA, 12 warps/SM)."""
+        """Large-row (m > 128) sequential 256B LDG.64/STG.64 streaming H_m (128 threads = 4 rows/CTA)."""
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
-        warp = tid >> Int32(5)  # 0, 1, 2
-        task = Int32(cute.arch.block_idx()[0]) * Int32(3) + warp
-        step = Int32(cute.arch.grid_dim()[0]) * Int32(3)
+        warp = tid >> Int32(5)  # 0..3
+        task = Int32(cute.arch.block_idx()[0]) * Int32(4) + warp
+        step = Int32(cute.arch.grid_dim()[0]) * Int32(4)
         live_rows = load_live_rows(rows, live_rows_ptr)
 
         x_base = x.toint()
