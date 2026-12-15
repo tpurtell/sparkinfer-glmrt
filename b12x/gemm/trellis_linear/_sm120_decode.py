@@ -60,7 +60,7 @@ from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
-    FITQ_T6,
+    FITQ_SPLIT_K6,
     fitq_cf_to_bf16x2x4_hoisted,
     fitq_lane_decode_consts,
     fitq_plain8_to_bf16x2x4,
@@ -121,7 +121,7 @@ def supports_sm120_decode(g: dict) -> bool:
         return False
     if bits not in (4, 6, 8):
         return False
-    if cb not in ("mcg", "mul1", FITQ_T4, FITQ_T6, FITQ_PLAIN8):
+    if cb not in ("mcg", "mul1", FITQ_T4, *FITQ_SPLIT_K6, FITQ_PLAIN8):
         return False
     if is_fitq(cb) and bits != FITQ_BITS[cb]:
         return False
@@ -269,7 +269,7 @@ class Sm120Decode:
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
         # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%);
-        # False for FITQ_T6 (extra 4 shuffles + 6 regs hurt M16..M64) and N128.
+        # False for the FITQ K6 codes (extra 4 shuffles + 6 regs hurt M16..M64) and N128.
         self.k6_v2_override = k6_v2
         self.routes = (
             tuple(routes)
@@ -282,7 +282,7 @@ class Sm120Decode:
             return False
         if self.k6_v2_override is not None:
             return bool(self.k6_v2_override)
-        if self.fitq == FITQ_T6:
+        if self.fitq in FITQ_SPLIT_K6:
             return False
         return n16_pw == 1
 
@@ -352,14 +352,14 @@ class Sm120Decode:
     def _lane_consts(self, lane: Int32, use_k6_v2: cutlass.Constexpr):
         prev_lane = (lane + Int32(31)) & Int32(31)
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
-        if cutlass.const_expr(self.fitq in (FITQ_T4, FITQ_T6)):
+        if cutlass.const_expr(self.fitq in (FITQ_T4, *FITQ_SPLIT_K6)):
             prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
         else:
             k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
             sh0 = sh1 = fsh = Int32(0)
         lane_lt24 = (lane < Int32(24)).to(Int32)
         if cutlass.const_expr(use_k6_v2):
-            if cutlass.const_expr(self.fitq == FITQ_T6):
+            if cutlass.const_expr(self.fitq in FITQ_SPLIT_K6):
                 g = lane >> Int32(1)
                 pg = (g + Int32(15)) & Int32(15)
                 p_mod3_eq0 = (lane % Int32(3) == Int32(0)).to(Int32)
@@ -1210,7 +1210,7 @@ class Sm120Decode:
             if (
                 eff_active * n16_pw <= 2
                 or (
-                    self.fitq == FITQ_T6
+                    self.fitq in FITQ_SPLIT_K6
                     and eff_active == 4
                     and n16_pw == 1
                     and not serial_splits
@@ -1778,7 +1778,7 @@ class Sm120Decode:
             n_tiles = self.n // (16 * n_warps * n16_pw)
             tiles = Int32(n_tiles) if cutlass.const_expr(serial_splits) else Int32(n_tiles * self.splits)
             if cutlass.const_expr(n_warps == 4 and n16_pw == 1):
-                if cutlass.const_expr(active <= 1 or (active == 2 and self.fitq not in (FITQ_T4, FITQ_T6))):
+                if cutlass.const_expr(active <= 1 or (active == 2 and self.fitq not in (FITQ_T4, *FITQ_SPLIT_K6))):
                     min_bmp = 4
                 else:
                     # active >= 3 (M48/M64) and FITQ_T4/T6 active >= 2 need >128 regs: avoid

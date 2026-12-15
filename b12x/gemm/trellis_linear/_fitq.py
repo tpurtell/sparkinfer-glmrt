@@ -7,6 +7,7 @@ value order; the storage contract is GPTQModel ``docs/exl3-fitq-layout.md``:
 
 - ``fitq_t4`` (K4, 32 words): ``T[2j] = C[j]``, ``T[2j+1] = F[j]``.
 - ``fitq_t6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
+- ``fitq_q4k6`` (K6, 48 words): the ``fitq_t6`` tile with its own value function (below).
 - ``fitq_plain8`` (K8): byte ``p`` of the tile is value ``p``; ``q = u - 128``.
 - ``fitq_t2`` (K2, 16 words), ``fitq_t2p5`` (2.5 bpw, width key 25, 20 words) and
   ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream (``FORMAT.md`` 6.1/6.2, layout
@@ -28,6 +29,11 @@ GEMM adds the zero point ``(128 - centre) * sum_k x[m, k]`` per row in FP32 (an
 MMA of the activation fragment against the constant :data:`FITQ_SYAV_ZERO_POINT`
 in a separate accumulator, folded in before the row factor). The row factor is
 ``fp32(srow[n]) * unit`` (no halving).
+
+The ``fitq_q4k6`` centre is an integer: its fragments are ``q - 120`` in FP16, BF16
+and INT8 (zero point exactly zero), and the row factor is ``fp32(srow[n]) * unit``.
+Its value function, value arithmetic and unit come from the FITQ project by Morrowmake
+(Apache-2.0); the kernels are ours.
 """
 from __future__ import annotations
 
@@ -40,9 +46,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 FITQ_T4 = "fitq_t4"
 FITQ_T6 = "fitq_t6"
 FITQ_PLAIN8 = "fitq_plain8"
+FITQ_Q4K6 = "fitq_q4k6"
 # Dense-linear FITQ codes; the SyAv codes below are routed-expert-only.
-FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8}
+FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8, FITQ_Q4K6: 6}
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
+# The split-trellis K6 codes: one tile layout (``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``), two value functions.
+FITQ_SPLIT_K6 = (FITQ_T6, FITQ_Q4K6)
 FITQ_T2 = "fitq_t2"
 FITQ_T2P5 = "fitq_t2p5"
 FITQ_T3 = "fitq_t3"
@@ -60,6 +69,13 @@ FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
 # FP32 bits of the factor applied with the row scale: unit / 2, or one.
 FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
                          FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
+
+# fitq_q4k6 (marker 1046): A = x*K0, B = x*K1, q = SC * (nib(A) + nib(B)) + DELTA * f with
+# nib(a) = (a & m) + ((a >> 4) & m), m = 0x0F0F0F0F; q in [0, 240].
+FITQ_Q4K6_SC = 3
+FITQ_Q4K6_DELTA = 4
+FITQ_Q4K6_CENTRE = 120
+FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6] = 0x3D116618  # unit, not halved: fragments are q - centre
 
 
 def is_fitq(codebook) -> bool:
@@ -174,6 +190,93 @@ def _split_decode_step_ptx(
     return lines
 
 
+def _q4k6_step_ptx(step: int, bias: int, k0: str, k1: str, sh: str, coarse: str, prev: str, fine: str,
+                   prefill: bool) -> list[str]:
+    """PTX of one fitq_q4k6 step: ``r`` holds ``q + bias`` per byte (no carry: ``q + bias <= 255``).
+
+    ``nib(a) = a - 15 * (a >> 4 & m)``, so ``SC * (nib(A) + nib(B)) = SC * (K0 + K1) * x - 15 * SC * t``
+    (mod 2^32) with ``t`` the sum of the two high nibbles (one shift-and-add, LEA.HI). The prefill order
+    multiplies by the loop-invariant ``K0 + K1`` and then by ``SC``, with the bias (divided by the odd ``SC``
+    mod 2^32) inside the first multiply-add. The decode order multiplies by ``SC * (K0 + K1)`` once and adds
+    the bias last. Both give the same integers; each is the faster one for its kernels."""
+    byte_bias = bias * 0x01010101
+    log2_delta = FITQ_Q4K6_DELTA.bit_length() - 1
+    fine_shift = 4 * step - log2_delta
+    lines = [
+        f"shf.r.wrap.b32 x, {coarse}, {prev}, {sh};",
+        f"mul.lo.u32 A, x, {k0};",
+        f"mul.lo.u32 B, x, {k1};",
+        "shr.u32 B, B, 4;",
+        "and.b32 B, B, 0x0f0f0f0f;",
+        "and.b32 A, A, 0xf0f0f0f0;",
+        "shr.u32 A, A, 4;",
+        "add.u32 t, A, B;",
+        f"shl.b32 f, {fine}, {-fine_shift};" if fine_shift < 0 else f"shr.u32 f, {fine}, {fine_shift};",
+        f"and.b32 f, f, {0x0F0F0F0F * FITQ_Q4K6_DELTA:#x};",
+        f"mad.lo.u32 f, t, {-15 * FITQ_Q4K6_SC & 0xFFFFFFFF:#x}, f;",
+        f"add.u32 c, {k0}, {k1};",
+    ]
+    if prefill:
+        sc_bias = byte_bias * pow(FITQ_Q4K6_SC, -1, 1 << 32) & 0xFFFFFFFF
+        return lines + [f"mad.lo.u32 c, x, c, {sc_bias:#x};", f"mad.lo.u32 r, c, {FITQ_Q4K6_SC}, f;"]
+    lines += [f"mul.lo.u32 c, c, {FITQ_Q4K6_SC};", "mad.lo.u32 r, x, c, f;"]
+    return lines + [f"add.u32 r, r, {byte_bias:#x};"] if bias else lines
+
+
+def _q4k6_bf16_ptx(step: int, out: str) -> list[str]:
+    """``r = u`` (``u = q + 8`` per byte) to two BF16 pairs of ``u - 128``, as plain8: ``128 + (u & 127)``
+    plus -128 or -256 by the top bit."""
+    lines = ["not.b32 hi, r;", "and.b32 hi, hi, 0x80808080;", "and.b32 r, r, 0x7f7f7f7f;"]
+    for pair, (low, high) in enumerate(((0x4140, 0x5150), (0x4342, 0x5352))):
+        lines += [f"prmt.b32 p, r, kexp, {low:#x};", f"prmt.b32 t, hi, kexp, {high:#x};",
+                  f"add.bf16x2 {out}{2 * step + pair}, p, t;"]
+    return lines
+
+
+def _q4k6_i2f_ptx(step: int, out: str) -> list[str]:
+    """The pairs of :func:`_q4k6_bf16_ptx` by ``I2F.BF16.S8``: fewer instructions and live registers, the form
+    that keeps the register-capped prefill producers free of spills."""
+    lines = ["xor.b32 r, r, 0x80808080;"]
+    for pair in range(2):
+        lines += [f"bfe.s32 v, r, {16 * pair}, 8;", "cvt.rn.bf16.s32 h0, v;",
+                  f"bfe.s32 v, r, {16 * pair + 8}, 8;", "cvt.rn.bf16.s32 h1, v;",
+                  f"mov.b32 {out}{2 * step + pair}, {{h0, h1}};"]
+    return lines
+
+
+@dsl_user_op
+def _q4k6_decode(coarse: Uint32, previous: Uint32, fine: Uint32, k0_0: Uint32, k1_0: Uint32, k0_1: Uint32,
+                 k1_1: Uint32, sh0: Int32, sh1: Int32, target: str, *, loc=None, ip=None):
+    """One lane's two fitq_q4k6 steps as ``q - 120``: four FP16 (``"f16"``) or BF16 (``"bf16"``, ``"bf16_i2f"``)
+    pairs, or two INT8x4 words in IMMA B-fragment order (``"s8"``). Every target is exact."""
+    centre, words = FITQ_Q4K6_CENTRE, 2 if target == "s8" else 4
+    lines = ["{ .reg .b32 x, A, B, t, c, f, r, p, hi, kexp, kneg; .reg .s32 v; .reg .b16 h0, h1;"]
+    if target == "f16":
+        lines += ["mov.b32 kexp, 0x64646464;", f"mov.b32 kneg, {_half_const(centre):#x};"]
+    elif target == "bf16":
+        lines += ["mov.b32 kexp, 0x0000c343;"]
+    ops = [f"${words + i}" for i in range(9)]
+    for step in range(2):
+        lines += _q4k6_step_ptx(step, 0 if target == "f16" else 128 - centre,
+                                ops[3 + 2 * step], ops[4 + 2 * step], ops[7 + step], *ops[:3],
+                                target in ("s8", "bf16_i2f"))
+        if target == "s8":
+            lines.append(f"xor.b32 ${step}, r, 0x80808080;")
+            continue
+        if target in ("bf16", "bf16_i2f"):
+            lines += (_q4k6_bf16_ptx if target == "bf16" else _q4k6_i2f_ptx)(step, "$")
+            continue
+        for pair, selector in enumerate((0x4140, 0x4342)):
+            lines += [f"prmt.b32 p, r, kexp, {selector:#x};", f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * words),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (coarse, previous, fine, k0_0, k1_0, k0_1, k1_1)]
+        + [Int32(v).ir_value(loc=loc, ip=ip) for v in (sh0, sh1)],
+        "\n".join(lines + ["}"]), ",".join(["=&r"] * words + ["r"] * 9), has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(words))
+
+
 @dsl_user_op
 def fitq_split_to_half2x4(coarse: Uint32, previous: Uint32, fine: Uint32, odd: Int32,
                           kind: str, *, loc=None, ip=None):
@@ -264,6 +367,8 @@ def fitq_split_to_half2x4_hoisted(
     ip=None,
 ):
     """Hoisted-constant split-trellis decode to four exact FP16 pairs."""
+    if kind == FITQ_Q4K6:
+        return _q4k6_decode(coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, "f16", loc=loc, ip=ip)
     t4 = kind == FITQ_T4
     lines = [
         "{ .reg .b32 x, A, B, t, c, f, r, p, kneg, kexp, fb;",
@@ -335,6 +440,8 @@ def fitq_split_to_bf16x2x4_hoisted(
     ip=None,
 ):
     """Hoisted-constant split-trellis decode DIRECTLY to four exact BF16x2 pairs (zero F2F/F2FP)."""
+    if kind == FITQ_Q4K6:
+        return _q4k6_decode(coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, "bf16", loc=loc, ip=ip)
     t4 = kind == FITQ_T4
     if t4:
         lines = [
@@ -486,6 +593,8 @@ def fitq_split_to_bf16x2x4_hoisted_i2f(
     ip=None,
 ):
     """Hoisted split-trellis decode to BF16x2x4 using ``I2F.BF16.U8`` + ``HFMA2`` for t6."""
+    if kind == FITQ_Q4K6:
+        return _q4k6_decode(coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, "bf16_i2f", loc=loc, ip=ip)
     t4 = kind == FITQ_T4
     if t4:
         lines = [
@@ -590,7 +699,10 @@ def fitq_split_to_s8x4x2_hoisted(
     - ``fitq_t4``: returns exact ``2*q - 57 in [-57, +57]`` (scale matches ``FITQ_OUTPUT_UNIT_BITS``).
     - ``fitq_t6``: returns exact ``q - 112 in [-112, +113]``; caller forms ``2*dot - sum(x_q)``
       to recover exact ``sum_k x_q[k] * (2*q[k] - 225)``.
+    - ``fitq_q4k6``: returns exact ``q - 120 in [-120, +120]`` (scale matches ``FITQ_OUTPUT_UNIT_BITS``).
     """
+    if kind == FITQ_Q4K6:
+        return _q4k6_decode(coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, "s8", loc=loc, ip=ip)
     t4 = kind == FITQ_T4
     lines = ["{ .reg .b32 x, A, B, t, c, f, r, fb;"]
     if t4:
@@ -671,18 +783,26 @@ def fitq_t4_own_word_to_half2x4(word: Uint32, lane: Int32):
     return fitq_split_to_half2x4(coarse, previous, fine, odd, FITQ_T4)
 
 
-def fitq_t6_pair_words_to_half2x4(w0: Uint32, w1: Uint32, lane: Int32):
-    """fitq_t6 from the K6 staging: lane holds ``T[3j + (l & 1)]`` and the next word."""
+def fitq_k6_pair_words_to_half2x4(w0: Uint32, w1: Uint32, lane: Int32, kind: str):
+    """A split-trellis K6 code from the K6 staging: lane holds ``T[3j + (l & 1)]`` and the next word."""
     even = lane & Int32(30)
     coarse = _shfl_idx(w0, even)
     previous = _shfl_idx(w0, (even + Int32(30)) & Int32(31))
-    return fitq_split_to_half2x4(coarse, previous, w1, lane & Int32(1), FITQ_T6)
+    return _split_to_half2x4(coarse, previous, w1, lane, kind)
+
+
+def _split_to_half2x4(coarse: Uint32, previous: Uint32, fine: Uint32, lane: Int32, kind: str):
+    """:func:`fitq_split_to_half2x4`; fitq_q4k6 takes its multipliers and shifts from the lane constants."""
+    if kind == FITQ_Q4K6:
+        _, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+        return fitq_split_to_half2x4_hoisted(coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, kind)
+    return fitq_split_to_half2x4(coarse, previous, fine, lane & Int32(1), kind)
 
 
 def fitq_cf_to_half2x4(coarse: Uint32, fine: Uint32, lane: Int32, kind: str):
     """Split-trellis decode from direct ``(coarse, fine)`` words (1 shuffle only)."""
     previous = _shfl_idx(coarse, (lane + Int32(30)) & Int32(31))
-    return fitq_split_to_half2x4(coarse, previous, fine, lane & Int32(1), kind)
+    return _split_to_half2x4(coarse, previous, fine, lane, kind)
 
 
 def fitq_cf_to_half2x4_hoisted(
