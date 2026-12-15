@@ -967,7 +967,8 @@ def test_fitq_t2p5_tables_and_tile_geometry():
             # Q codes (#752): the unit is data of the bound tier, no kernel constant.
             assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
             continue
-        assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
+        # Half units go with ``2q - 2*centre`` fragments; SyAv and fitq_q4k6 (centre 120) keep the unit.
+        assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in (*ref.SYAV_KS, "fitq_q4k6")
                                                      else ref.UNIT_BITS[code] - (1 << 23))
     assert _fitq.FITQ_SYAV_KS == ref.SYAV_KS
     assert {key: tc.trellis_tile_u32(key) for key in (2, 3, 4, 5, 6, 25)} == {
@@ -990,6 +991,47 @@ def test_fitq_t2p5_tables_and_tile_geometry():
     assert fused.trellis_tile_u32 == 20
     with pytest.raises(ValueError, match="got 25"):
         w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="mul1")
+
+
+def test_fitq_q4k6_is_the_k6_tile_with_its_own_decode(monkeypatch):
+    """Key 1046 stores and plans as fitq_t6 (K = 6, 48-word tiles, the same kernel classes and schedules), but
+    every tier kernel carries its code, unit and bound, and its cache keys differ from fitq_t6's."""
+    from b12x._lib import aot_target
+    from b12x.gemm.trellis_linear import _fitq
+    from b12x.moe._shared import trellis_codebooks as tc
+    from tests._reference import fitq_trellis as ref
+
+    assert tc.FITQ_CODES[1046] == "fitq_q4k6" == ref.q4k6_golden()["code"]
+    assert tc.trellis_tile_u32(1046) == tc.trellis_tile_u32(6) == 48
+    assert _fitq.fitq_tile_bytes("fitq_q4k6") == _fitq.fitq_tile_bytes("fitq_t6") == 192
+    for codebook in ("mcg", "mul1"):
+        with pytest.raises(ValueError):
+            tc.validate_codebook_bits(codebook, 1046)
+    unit = struct.unpack("<f", struct.pack("<I", ref.UNIT_BITS["fitq_q4k6"]))[0]
+    t6, new = (w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": key}, trellis_codebook="fitq",
+                                         mixed_fitq_row_scales=True) for key in (6, 1046))
+    for a, b in ((t6.fc1, new.fc1), (t6.fc2, new.fc2)):
+        assert (a.fitq_code, b.fitq_code) == ("fitq_t6", "fitq_q4k6") and b.fitq_output_unit == unit
+        assert a.trellis_bits == b.trellis_bits == 6 and a.b_sh_stage_bytes == b.b_sh_stage_bytes
+        assert not (b.fitq_q or b.fitq_syav) and a.__cache_key__ != b.__cache_key__
+    # max |q - 120| * unit, under the row factor srow * unit.
+    assert FITQ_WS_A8_CODE_MAX_MAG[1046] == 120 * unit
+    _dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    prefill = dict(size_m=1024, moe_block_size=64, warp_specialized=True, ws_dynamic_tiles=True)
+    for name in ("sm120", "sm121"):
+        for option in (dict(size_m=1), dict(size_m=80), dict(prefill, activations="a16"), dict(prefill, activations="a8"),
+                       dict(prefill, activations="a8", a8_schedule="retrofit")):
+            (old, old_topk), (kernel, topk) = (
+                _dispatch(aot_target.TARGETS[name], tier0_bits=4, tier1_bits=key, **option) for key in (6, 1046))
+            assert type(kernel) is type(old) and topk[0] == old_topk[0], (name, option)
+            assert kernel.shared_words == old.shared_words and kernel.__cache_key__ != old.__cache_key__
+            assert [kernel.fitq_code_of(b) for b in (4, 6)] == ["fitq_t4", "fitq_q4k6"]
+            if option.get("activations") == "a8":
+                # Only fitq_t6's INT8 fragments (q - 112) need the recentering row bias.
+                flag = "ws_fitq_a8_t6" if "a8_schedule" in option else "ws_has_t6"
+                assert getattr(old, flag) and not getattr(kernel, flag)
+        with pytest.raises(ValueError, match="differ in bits per weight"):
+            _dispatch(aot_target.TARGETS[name], tier0_bits=6, tier1_bits=1046)
 
 
 Q_CODES = {1022: ("fitq_q2k2", 30), 1023: ("fitq_q2k3", 36), 1032: ("fitq_q3k2", 45), 1033: ("fitq_q3k3", 53)}

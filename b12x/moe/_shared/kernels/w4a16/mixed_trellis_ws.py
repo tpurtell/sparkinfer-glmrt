@@ -112,7 +112,6 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_SYAV_ZERO_POINT,
     FITQ_T2,
     FITQ_T3,
-    FITQ_T4,
     FITQ_T6,
     _half_const,
     fitq_lane_decode_consts,
@@ -732,6 +731,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
+        self.ws_codes = (tier0.fc1.fitq_code, tier1.fc1.fitq_code)  # None for other codebooks
         self.ws_max_bits = max(self.ws_bits)
         # Shared layout (bytes): A ring (block rows x 128 K, rows at 256-byte
         # stride), compressed-weight ring (four K16 rows x N at the widest
@@ -754,7 +754,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError(
                 "warp-specialized fc2_dtype='bf16' requires A16 non-FITQ non-row-address ungated relu2"
             )
-        self.ws_fitq_a8_t6 = bool(self.ws_a8 and self.ws_fitq and (6 in self.ws_bits))
+        self.ws_fitq_a8_t6 = bool(self.ws_a8 and self.ws_fitq and (FITQ_T6 in self.ws_codes))
         # FITQ A8 stores each row's per-K128 scale (+ t6 bias) in the unused bytes
         # 128..135 of the row's 256-byte A slot, preserving a_stages=3, bc_stages=4.
         self.ws_s_slot = (0 if self.ws_fitq else 4 * block) if self.ws_a8 else 0
@@ -3466,7 +3466,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         a_regs = []
         for mb in cutlass.range_constexpr(active):
             a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
-        kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+        kind = self.fitq_code_of(bits)
         tile_bytes = 32 * bits
         for jj in cutlass.range_constexpr(2):
             tile = row_addr + (cw * Int32(2) + Int32(jj)) * Int32(tile_bytes)
@@ -4111,7 +4111,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             for i in cutlass.range_constexpr(4 * mb_count):
                 zacc[i][0] = cutlass.Float32(0.0)
         if cutlass.const_expr(fitq_fast):
-            kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+            kind = self.ws_codes[tier_idx]
             ci, pi, fi = fitq_lane_words(lane, kind)
             ci_b = ci * Int32(4)
             pi_b = pi * Int32(4)
@@ -4202,14 +4202,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(
             self.ws_fitq and "nodecode" not in self.ws_exp and "nomma" not in self.ws_exp
         ):
-            kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+            kind = self.ws_codes[tier_idx]
             tile_bytes = 32 * bits
             ci, pi, fi = fitq_lane_words(lane, kind)
             ci_b = ci * Int32(4)
             pi_b = pi * Int32(4)
             fi_b = fi * Int32(4)
             _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
-            if cutlass.const_expr(bits == 6):
+            if cutlass.const_expr(kind == FITQ_T6):
                 rb = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(2 * active)]
                 for i in cutlass.range_constexpr(2 * active):
                     rb[i][0] = cutlass.Float32(0.0)
@@ -4306,7 +4306,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     r0 = Int32(16 * mb) + (lane >> Int32(2))
                     s0 = ld_shared_f32(a_base + r0 * Int32(256) + Int32(128))
                     s1 = ld_shared_f32(a_base + (r0 + Int32(8)) * Int32(256) + Int32(128))
-                    if cutlass.const_expr(bits == 6):
+                    if cutlass.const_expr(kind == FITQ_T6):
                         s0 = s0 * cutlass.Float32(2.0)
                         s1 = s1 * cutlass.Float32(2.0)
                         rb[2 * mb][0] = rb[2 * mb][0] + ld_shared_f32(
@@ -4326,7 +4326,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 step += Int32(8)
                 blk += Int32(1)
                 b += Int32(1)
-            if cutlass.const_expr(bits == 6):
+            if cutlass.const_expr(kind == FITQ_T6):
                 for mb in cutlass.range_constexpr(active):
                     rb0 = rb[2 * mb][0]
                     rb1 = rb[2 * mb + 1][0]

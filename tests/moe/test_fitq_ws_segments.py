@@ -31,7 +31,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     make_mixed_trellis_segment_buffers,
     run_bound_mixed_trellis,
 )
-from tests.moe.test_fitq_routed_experts import _fixture, reference_fitq_routed_moe
+from tests.moe.test_fitq_routed_experts import K6_KEYS, _fixture, reference_fitq_routed_moe
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
@@ -41,14 +41,14 @@ EXPERTS, TOP_K, BLOCK = 4, 2, 64
 
 
 def _launch(props, *, capacity, hidden, intermediate, tile, activations, row_addresses, shared,
-            mode="shared"):
+            mode="shared", k6=6):
     slots = max_packed_route_slots(capacity * TOP_K, BLOCK, EXPERTS)
     options = dict(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=EXPERTS, top_k=TOP_K,
         max_m_blocks=(slots + BLOCK - 1) // BLOCK,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile, tier0_bits=4, tier1_bits=k6, trellis_codebook="fitq",
         moe_block_size=BLOCK, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
         activations=activations, row_addresses=row_addresses)
@@ -134,7 +134,8 @@ def _check_replies(members, order, hidden, label):
         ("a16", (512, 256, (64, 128, 64, 128)), 192, 8192, (192, 130, 64)),
     ],
 )
-def test_fitq_merged_wave_members_match_singletons(activations, shape, single_capacity, maximum, lengths):
+@pytest.mark.parametrize("k6", K6_KEYS)
+def test_fitq_merged_wave_members_match_singletons(activations, shape, single_capacity, maximum, lengths, k6):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     activations, _, mode = activations.partition(":")
@@ -143,7 +144,8 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
     sm121 = (props.major, props.minor) == (12, 1)
     hidden, intermediate, tile = shape
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile, "silu", device, seed=623_000 + hidden + intermediate + int(a8))
+        hidden, intermediate, tile, "silu", device, seed=623_000 + hidden + intermediate + int(a8),
+        bits=(4, k6))
     sms = int(props.multi_processor_count)
     a16_rotations = rotations
     if a8 and mode in ("shared", "bcast"):
@@ -153,9 +155,9 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
                                           down_svh=rotations.down_svh)
         a16_rotations = replace(rotations, gate_suh=suh.expand(EXPERTS, hidden).contiguous(),
                                 up_suh=suh.expand(EXPERTS, hidden).contiguous())
-    single = _launch(props, capacity=single_capacity, hidden=hidden, intermediate=intermediate, tile=tile,
+    single = _launch(props, k6=k6, capacity=single_capacity, hidden=hidden, intermediate=intermediate, tile=tile,
                      activations=activations, row_addresses=False, shared=True, mode=mode)
-    merged = _launch(props, capacity=maximum, hidden=hidden, intermediate=intermediate, tile=tile,
+    merged = _launch(props, k6=k6, capacity=maximum, hidden=hidden, intermediate=intermediate, tile=tile,
                      activations=activations, row_addresses=True, shared=True, mode=mode)
     assert merged.row_addresses and not single.row_addresses
     assert merged.trellis_codebook == "fitq" and merged.activations == activations
@@ -173,7 +175,7 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
     members = _members(lengths, hidden, device, seed=623 + hidden + maximum)
     a16_single = a16_bind = a16_buf = None
     if a8:
-        a16_single = _launch(props, capacity=single_capacity, hidden=hidden, intermediate=intermediate,
+        a16_single = _launch(props, k6=k6, capacity=single_capacity, hidden=hidden, intermediate=intermediate,
                              tile=tile, activations="a16", row_addresses=False, shared=False)
         a16_bind = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, a16_rotations, a16_single,
                                       gate_experts=(2, 2), up_experts=(2, 2))

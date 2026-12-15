@@ -54,6 +54,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_CODES,
     FITQ_Q_WIDTHS,
     FITQ_Q_STREAM_BITS,
+    FITQ_STREAM_BITS,
     FITQ_SYAV_WIDTHS,
     FITQ_T2P5_BITS,
     MCG,
@@ -165,6 +166,8 @@ class MixedTrellisCompileResult:
     # Q code of each tier (fitq_q2k2 ...), or None: tier0_bits / tier1_bits then hold
     # the stored bits per weight K, and bind attaches each tier's runtime unit.
     fitq_q_codes: tuple[str | None, str | None] = field(default=(None, None), kw_only=True)
+    # Each tier's width key as compiled: its stored bits, or the code id naming its FITQ decode.
+    tier_keys: tuple[int, int] = field(default=(0, 0), kw_only=True)
     fitq_ws_a8_abi_version: int = field(default=0, kw_only=True)
     fitq_ws_a8_accum_bits: int = field(default=0, kw_only=True)
     fitq_ws_a8_workspace_words: int = field(default=0, kw_only=True)
@@ -486,6 +489,10 @@ class W4A16MixedTrellisKernel:
             tier0.sqg_xor_cheb_t12_smem_off,
             tier1.sqg_xor_cheb_t12_smem_off,
         )
+
+    def fitq_code_of(self, bits: int) -> str | None:
+        """The FITQ code of the tier storing ``bits`` per weight (None for other codebooks)."""
+        return next(t.fc1.fitq_code for t in (self.tier0, self.tier1) if int(t.trellis_bits) == int(bits))
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
@@ -2984,7 +2991,8 @@ def compile_mixed_trellis(
     # Q code ids (1022 / 1023 / 1032 / 1033): the ids name each tier kernel's
     # decode; everything planned below uses the stored bits per weight K, so a
     # Q pair takes the kernels and policies of the same-width SyAv pair.
-    fitq_q_keys: dict[int, int] = {}
+    fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
+    fitq_q = False
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
         if not all(value in FITQ_Q_WIDTHS for value in bits):
@@ -2996,9 +3004,15 @@ def compile_mixed_trellis(
             raise ValueError(
                 "fitq Q codes run gated resident routed experts only "
                 "(no compact or row-address variant)")
-        fitq_q_keys = dict(zip(q_stream, bits))
+        fitq_keys, fitq_q = dict(zip(q_stream, bits)), True
         fitq_q_codes = tuple(FITQ_Q_WIDTHS[value] for value in bits)
         tier0_bits, tier1_bits = q_stream
+    elif trellis_codebook == FITQ:
+        # fitq_q4k6 (1046) tiers plan as fitq_t6 tiers; only their kernels' decode differs.
+        tier0_bits, tier1_bits = (FITQ_STREAM_BITS.get(value, value) for value in bits)
+        if tier0_bits == tier1_bits:
+            raise ValueError("mixed Trellis tiers must differ in bits per weight")
+        fitq_keys = dict(zip((tier0_bits, tier1_bits), bits))
     if trellis_codebook == FITQ and (
         compact_weights or paired_boundary is not None
         or (activations == "a8" and not warp_specialized)
@@ -3012,7 +3026,7 @@ def compile_mixed_trellis(
     # in the fused FITQ WS A8 kernel (not the A8 retrofit schedule).
     # (Q code tiers plan as their same-width SyAv pair; their kernels drop the zero point.)
     fitq_syav = trellis_codebook == FITQ and (
-        bool(FITQ_SYAV_WIDTHS.intersection(bits)) or bool(fitq_q_keys))
+        bool(FITQ_SYAV_WIDTHS.intersection(bits)) or fitq_q)
     if fitq_syav and row_addresses:
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) tiers have no row-address (merged wave) variant"
@@ -3119,7 +3133,7 @@ def compile_mixed_trellis(
             weight_layout="trellis_t256",
             scale_format="e4m3_k32",
             w13_layout="trellis_t256_proj",
-            trellis_bits=fitq_q_keys.get(int(bits), bits),
+            trellis_bits=fitq_keys.get(int(bits), bits),
             trellis_codebook=trellis_codebook,
             mixed_fitq_row_scales=trellis_codebook == FITQ,
             intermediate_rotation=True,
@@ -3185,7 +3199,7 @@ def compile_mixed_trellis(
             )
 
     use_syav_ws_a16 = False
-    if warp_specialized and not use_fitq_ws_a8 and fitq_syav and not fitq_q_keys:
+    if warp_specialized and not use_fitq_ws_a8 and fitq_syav and not fitq_q:
         from .fitq_ws_a8 import _resolve_target_cc as _syav_ws_a16_cc
 
         if (
@@ -3240,7 +3254,7 @@ def compile_mixed_trellis(
                         from .fitq_ws_a8_syav_sm120 import (
                             FitqMixedTrellisSM120SyAvWSA8Kernel as _FitqWSA8Cls,
                         )
-                    elif target_cc == (12, 1) and not fitq_q_keys:
+                    elif target_cc == (12, 1) and not fitq_q:
                         # Q codes take the general kernel: this one decodes t2/t3 only.
                         from .fitq_ws_a8_syav_sm121 import (
                             FitqMixedTrellisSyAvWSA8Kernel as _FitqWSA8Cls,
@@ -3535,7 +3549,7 @@ def compile_mixed_trellis(
             from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
 
             _syav_dec_cc = _syav_dec_target_cc()
-            if fitq_q_keys and _syav_dec_cc != (12, 0):
+            if fitq_q and _syav_dec_cc != (12, 0):
                 _syav_dec_cc = None  # Q codes: SM120 decode kernel only; else cooperative
             _syav_dec_common = (
                 int(tier0_bits) in (2, 3)
@@ -3694,7 +3708,7 @@ def compile_mixed_trellis(
 
         if fitq_ws_a16_af or (
             fitq_syav
-            and not fitq_q_keys
+            and not fitq_q
             and is_gated
             and fc2_dtype == "fp16"
             and int(tier0_bits) in (2, 3)
@@ -3927,6 +3941,7 @@ def compile_mixed_trellis(
         workspace_sms=workspace_sms,
         fitq_ws_a8_fused_reduce=bool(use_fitq_ws_a8),
         fitq_q_codes=fitq_q_codes,
+        tier_keys=tuple(int(value) for value in bits),
         fitq_ws_a8_abi_version=int(kernel.WS_ABI_VERSION) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_accum_bits=int(kernel.ws_accum_bits) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_workspace_words=int(kernel.ws_workspace_words) if use_fitq_ws_a8 else 0,
@@ -5323,6 +5338,7 @@ def bind_mixed_trellis(
                 "FITQ WS A8 weight-scale envelope certification must precede graph capture"
             )
         from .fitq_ws_a8 import (
+            FITQ_WS_A8_CODE_MAX_MAG,
             compute_fitq_w2_scale_bound,
             compute_fitq_ws_a8_accum_shift,
         )
@@ -5340,7 +5356,7 @@ def bind_mixed_trellis(
             total_experts=total_experts,
             code_max_mag=(
                 tuple(_fitq_q_code_max_mag(code, unit) for code, unit in zip(fitq_q_codes, fitq_q_bound_units))
-                if any(fitq_q_codes) else None
+                if any(fitq_q_codes) else tuple(FITQ_WS_A8_CODE_MAX_MAG[key] for key in launch.tier_keys)
             ),
         )
         fitq_ws_a8_accum_shift = compute_fitq_ws_a8_accum_shift(
