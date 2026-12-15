@@ -120,6 +120,11 @@ class FusedK8TrellisDecode:
         self.input_units = int(g["sharded_side"]) == 2
         self.max_rows = int(g["max_rows"])
         self.splits = int(g["splits"])
+        # An input rotation wider than 128 replaces the ingress launch alone: the decode reads the same BF16 rows.
+        self.wide_input = None
+        if int(g.get("rotation", 128)) != 128:
+            from ._wide_input import WideInput
+            self.wide_input = WideInput(self.k, int(g["rotation"]), "bf16")
         self.output_dtype = str(g["output_dtype"])
         self.raw_f32 = self.output_dtype == "raw_f32"
         # Keep direct_raw_f32 False for FITQ (CPU contract); use fitq_direct_raw_f32
@@ -948,12 +953,17 @@ class FusedK8TrellisDecode:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        total_tasks = rows * Int32(self.k // 128)
-        self.ingress_bf16(x, suh, scratch, rows, live_rows_ptr).launch(
-            grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
-            block=(128, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(self.wide_input is not None):
+            self.wide_input.launch(x.iterator, suh.iterator, scratch.iterator, scratch.iterator,
+                                   rows.to(Int64) * Int64(self.splits * self.n * 4), rows, cta_limit, stream,
+                                   live_rows_ptr)
+        else:
+            total_tasks = rows * Int32(self.k // 128)
+            self.ingress_bf16(x, suh, scratch, rows, live_rows_ptr).launch(
+                grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                block=(128, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _launch_rot_smem(

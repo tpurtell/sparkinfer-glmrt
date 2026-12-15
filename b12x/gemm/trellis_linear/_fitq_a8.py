@@ -260,7 +260,8 @@ def fitq_a8_scratch_bytes(max_rows: int, k: int) -> int:
 class FitqPrefillA8:
     """Opt-in CuTe DSL INT8 IMMA prefill engine for FITQ (plain8, t6, q4k6, t4)."""
 
-    def __init__(self, k: int, n: int, codebook: str, sharded_side: int = 1, max_rows: int = 4096):
+    def __init__(self, k: int, n: int, codebook: str, sharded_side: int = 1, max_rows: int = 4096,
+                 rotation: int = 128):
         if codebook not in FITQ_BITS:
             raise ValueError(f"FitqPrefillA8 requires a FITQ codebook, got {codebook!r}")
         self.k = int(k)
@@ -277,6 +278,12 @@ class FitqPrefillA8:
         self.asc_off = ((self.max_rows * self.k + 255) // 256) * 256
         self.bias_off = self.asc_off + ((self.max_rows * (self.k // 128) * 4 + 255) // 256) * 256
         self.part_off = self.bias_off + ((self.max_rows * 4 + 255) // 256) * 256
+        # An input rotation wider than 128 replaces the fused H128 + quantize launch alone (``call_h128*``).
+        self.wide_input = None
+        if rotation != 128:
+            from ._wide_input import WideInput
+            self.wide_input = WideInput(self.k, rotation, "a8_t6" if self.is_t6 else "a8",
+                                        a8_offsets=(self.aq_off, self.asc_off, self.bias_off))
         from ._sm120_decode import resolve_target_cc
         self.is_sm120 = resolve_target_cc() == (12, 0)
         if self.is_sm120:
@@ -1544,7 +1551,10 @@ class FitqPrefillA8:
     ):
         """Fused H128(x * suh) -> INT8 quantize + A8 IMMA GEMM (zero BF16 rotated round-trip)."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.sm120_a8 is not None):
+            if cutlass.const_expr(self.wide_input is not None):
+                self.wide_input.launch(x.iterator, suh.iterator, scratch.iterator, scratch.iterator, Int64(0),
+                                       rows, cta_limit, stream)
+            elif cutlass.const_expr(self.sm120_a8 is not None):
                 self.sm120_a8.launch_h128_quantize(x, suh, scratch, rows, cta_limit, stream)
             else:
                 sms = max(Int32(1), cta_limit // Int32(4))
@@ -1560,7 +1570,10 @@ class FitqPrefillA8:
     ):
         """Standalone fused H128(x * suh) -> INT8 quantize into shared A8 scratch."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.sm120_a8 is not None):
+            if cutlass.const_expr(self.wide_input is not None):
+                self.wide_input.launch(x.iterator, suh.iterator, scratch.iterator, scratch.iterator, Int64(0),
+                                       rows, cta_limit, stream)
+            elif cutlass.const_expr(self.sm120_a8 is not None):
                 self.sm120_a8.launch_h128_quantize(x, suh, scratch, rows, cta_limit, stream)
             else:
                 sms = max(Int32(1), cta_limit // Int32(4))
