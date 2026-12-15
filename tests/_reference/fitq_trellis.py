@@ -19,6 +19,10 @@ The experimental Q codes (#751 ``FORMAT.md``: ``fitq_q2k2`` / ``fitq_q2k3`` / ``
 function and ``K - 2`` fine bits; their engine contract is t4's (``2q - 2*centre`` fragments, row
 factor ``fp32(srow) * unit / 2``). ``unit`` is runtime data there: ``Q_UNIT_BITS`` are the
 ``codes.json`` defaults.
+
+``fitq_q4k6`` (marker 1046) is the second 6-bit code: the ``fitq_t6`` stream with the coarse value
+``c = nib(A) + nib(B)`` and ``q = 3c + 4f``. Its centre is the integer 120, so its engine contract is
+``q - 120`` fragments and the row factor ``fp32(srow) * unit``.
 """
 import json
 import os
@@ -27,7 +31,7 @@ import numpy as np
 import torch
 
 BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
-        "fitq_q2k2": 2, "fitq_q2k3": 3, "fitq_q3k2": 2, "fitq_q3k3": 3}
+        "fitq_q2k2": 2, "fitq_q2k3": 3, "fitq_q3k2": 2, "fitq_q3k3": 3, "fitq_q4k6": 6}
 # Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
 Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
            "fitq_q3k2": (1032, True, 0), "fitq_q3k3": (1033, True, 8)}
@@ -50,10 +54,11 @@ SYAV_M = 0x87878787
 SYAV_CENTRE = 32347 / 256
 CENTRE = {"fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
           "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0,
-          "fitq_q2k2": 15.0, "fitq_q2k3": 18.0, "fitq_q3k2": 22.5, "fitq_q3k3": 26.5}
+          "fitq_q2k2": 15.0, "fitq_q2k3": 18.0, "fitq_q3k2": 22.5, "fitq_q3k3": 26.5,
+          "fitq_q4k6": 120.0}
 # FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
 UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
-             "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, **Q_UNIT_BITS}
+             "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, "fitq_q4k6": 0x3D116618, **Q_UNIT_BITS}
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 
@@ -132,7 +137,10 @@ def decode_codes(data, codebook):
             r = c + 4 * f
         else:
             f = (words[:, 3 * j + 1 + (i >> 1)] >> (4 * (i & 1))) & 0x0F0F0F0F
-            r = 4 * c + 3 * f
+            if codebook == "fitq_q4k6":
+                r = 3 * (c + ((b >> 4) & 0x0F0F0F0F)) + 4 * f
+            else:
+                r = 4 * c + 3 * f
         for v in range(4):
             q[:, 4 * t + v] = (r >> (8 * v)) & 255
     return q
@@ -174,12 +182,28 @@ def tile_matrix(values):
     return out
 
 
+def q4k6_golden() -> dict:
+    """The quantizer's 64 golden fitq_q4k6 tiles (``data/mc_fitq_q4k6_golden_decode.json``): the header fields
+    and the raw ``trellis_i16``, ``q_u8``, ``srow_f16`` and ``rotated_f32`` bytes. Tile 1 is all zeros (every
+    code 0) and tile 3 holds the largest code, 240."""
+    import base64
+    import json
+    from pathlib import Path
+
+    golden = json.loads((Path(__file__).parent / "data" / "mc_fitq_q4k6_golden_decode.json").read_text())
+    raw = {key[:-4]: base64.b64decode(value) for key, value in golden["decode"].items() if key.endswith("_b64")}
+    return {key: golden[key] for key in ("code", "marker", "centre", "unit_f32_hex")} | raw
+
+
 def engine_fragments(data, codebook):
-    """The exact integers the kernels feed the MMA: ``2q - 2*centre`` (plain8 and SyAv: ``q - 128``).
+    """The exact integers the kernels feed the MMA: ``2q - 2*centre`` (plain8 and SyAv: ``q - 128``;
+    fitq_q4k6: ``q - 120``).
 
     The SyAv centre 32347/256 is not a half-integer, so SyAv fragments are ``q - 128`` and the kernels add
     :func:`engine_zero_point` times each activation row's sum (see the routed-expert kernel contract)."""
     q = decode_codes(data, codebook)
+    if codebook == "fitq_q4k6":
+        return q - 120
     return q - 128 if codebook == "fitq_plain8" or codebook in SYAV_KS else 2 * q - int(2 * CENTRE[codebook])
 
 
@@ -191,11 +215,11 @@ def engine_zero_point(codebook):
 
 def engine_scale(srow, codebook):
     """FP32 factor the kernels apply per output feature: ``fp32(srow) * unit / 2`` (plain8: ``fp32(srow)``,
-    SyAv: ``fp32(srow) * unit``)."""
+    SyAv and fitq_q4k6: ``fp32(srow) * unit``)."""
     s = srow.to(torch.float32)
     if codebook == "fitq_plain8":
         return s
-    if codebook in SYAV_KS:
+    if codebook in SYAV_KS or codebook == "fitq_q4k6":
         return s * _f32(UNIT_BITS[codebook])
     return s * (_f32(UNIT_BITS[codebook]) * torch.tensor(0.5, dtype=torch.float32))
 

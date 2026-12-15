@@ -6,7 +6,7 @@ import torch
 
 from tests._reference import fitq_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_plain8")
+CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8")
 
 
 def _sm12x_available() -> bool:
@@ -90,6 +90,8 @@ def test_a8_s8_decoders_exact_reference(codebook: str):
         expected = (codes - 128).to(torch.int8)
     elif codebook == "fitq_t4":
         expected = (2 * codes - 57).to(torch.int8)
+    elif codebook == "fitq_q4k6":
+        expected = (codes - 120).to(torch.int8)
     else:
         expected = (codes - 112).to(torch.int8)
     assert torch.equal(got, expected)
