@@ -21,6 +21,9 @@ Each case checks:
 
 from __future__ import annotations
 
+import re
+import types
+
 import numpy as np
 import pytest
 import torch
@@ -232,8 +235,10 @@ def test_mul1_k5_sm120_decode_support_and_routes_cpu(monkeypatch) -> None:
         (5120, 1152, 1),
         (5120, 512, 1),
         (4096, 1024, 1),
+        (2304, 5120, 1),
         (2304, 5120, 2),
         (1152, 5120, 2),
+        (8192, 5120, 1),
         (8192, 5120, 2),
         (1280, 32768, 1),
         (1536, 24576, 1),
@@ -296,6 +301,494 @@ def test_mul1_k5_sm120_decode_support_and_routes_cpu(monkeypatch) -> None:
     )
 
 
+class _CpuScalar:
+    """Scalar shim so ``Sm120Decode._lane_w_bases`` and ``_lane_consts`` run verbatim on CPU."""
+
+    def __init__(self, value: int) -> None:
+        self.value = int(value)
+
+    def to(self, _dtype) -> "_CpuScalar":
+        return self
+
+    def __int__(self) -> int:
+        return self.value
+
+    def __bool__(self) -> bool:
+        return self.value != 0
+
+    def __add__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value + int(other))
+
+    def __radd__(self, other) -> "_CpuScalar":
+        return _CpuScalar(int(other) + self.value)
+
+    def __sub__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value - int(other))
+
+    def __rsub__(self, other) -> "_CpuScalar":
+        return _CpuScalar(int(other) - self.value)
+
+    def __mul__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value * int(other))
+
+    def __rmul__(self, other) -> "_CpuScalar":
+        return _CpuScalar(int(other) * self.value)
+
+    def __and__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value & int(other))
+
+    def __or__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value | int(other))
+
+    def __xor__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value ^ int(other))
+
+    def __lshift__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value << int(other))
+
+    def __rshift__(self, other) -> "_CpuScalar":
+        return _CpuScalar(self.value >> int(other))
+
+    def __lt__(self, other) -> "_CpuScalar":
+        return _CpuScalar(1 if self.value < int(other) else 0)
+
+    def __le__(self, other) -> "_CpuScalar":
+        return _CpuScalar(1 if self.value <= int(other) else 0)
+
+    def __gt__(self, other) -> "_CpuScalar":
+        return _CpuScalar(1 if self.value > int(other) else 0)
+
+    def __ge__(self, other) -> "_CpuScalar":
+        return _CpuScalar(1 if self.value >= int(other) else 0)
+
+    def __eq__(self, other) -> "_CpuScalar":  # type: ignore[override]
+        return _CpuScalar(1 if self.value == int(other) else 0)
+
+    def __ne__(self, other) -> "_CpuScalar":  # type: ignore[override]
+        return _CpuScalar(1 if self.value != int(other) else 0)
+
+
+def _eval_sm120_k5_lane_geom_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, *, use_v2: bool
+) -> tuple[list[tuple[int, int]], dict[str, np.ndarray]]:
+    """Execute real ``Sm120Decode._lane_w_bases`` and ``_lane_consts`` for K5 on CPU."""
+    from b12x.gemm.trellis_linear import _sm120_decode
+    from b12x.integration.cuteafd.trellis_linear import geometry
+
+    d_k5 = _sm120_decode.Sm120Decode(
+        geometry(5120, 4096, bits=5, codebook="mul1", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(_sm120_decode, "Int32", _CpuScalar)
+        mp.setattr(_sm120_decode, "Int64", _CpuScalar)
+        mp.setattr(_sm120_decode, "Uint32", _CpuScalar)
+        mp.setattr(_sm120_decode.cutlass, "select_", lambda cond, a, b: a if bool(cond) else b)
+        bases_fn = _sm120_decode.Sm120Decode._lane_w_bases.__wrapped__
+        consts_fn = _sm120_decode.Sm120Decode._lane_consts.__wrapped__
+        w_bases: list[tuple[int, int]] = []
+        consts: dict[str, list[int]] = {
+            "prev_lane": [],
+            "shift": [],
+            "lane_lt24": [],
+            "idx_a": [],
+            "idx_b": [],
+            "sel_flag": [],
+        }
+        for lane in range(32):
+            b0, b1 = bases_fn(d_k5, _CpuScalar(0), _CpuScalar(lane), use_v2)
+            w_bases.append((int(b0), int(b1)))
+            (
+                prev_lane, shift, _k0_0, _k1_0, _k0_1, _k1_1, _sh0, _sh1, _fsh,
+                lane_lt24, _p_mod3_eq0, idx_a, idx_b, _idx_c, sel_flag,
+            ) = consts_fn(d_k5, _CpuScalar(lane), use_v2)
+            consts["prev_lane"].append(int(prev_lane))
+            consts["shift"].append(int(shift))
+            consts["lane_lt24"].append(int(lane_lt24))
+            consts["idx_a"].append(int(idx_a))
+            consts["idx_b"].append(int(idx_b))
+            consts["sel_flag"].append(int(sel_flag))
+    return w_bases, {k: np.asarray(v, dtype=np.uint64)[None, :] for k, v in consts.items()}
+
+
+def _capture_k5_emitted_ptx(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """Invoke both real K5 MUL1 decoder intrinsics on CPU and capture exact PTX passed to LLVM."""
+    import b12x._lib.intrinsics as intr
+
+    captured: list[tuple[str, str]] = []
+
+    class _DummyScalar:
+        def __init__(self, val):
+            self.val = val
+
+        def ir_value(self, *, loc=None, ip=None):
+            return self.val
+
+    class _DummyStructType:
+        @staticmethod
+        def get_literal(items):
+            return ("struct", len(items))
+
+    class _DummyAsmDialect:
+        AD_ATT = "AD_ATT"
+
+    def _inline_asm(_ret_ty, _args, asm_str, constraints, **_kwargs):
+        captured.append((str(asm_str), str(constraints)))
+        return ("asm_result", len(captured) - 1)
+
+    def _extractvalue(_ty, val, idx, **_kwargs):
+        return (val, tuple(idx))
+
+    fake_llvm = types.SimpleNamespace(
+        StructType=_DummyStructType,
+        AsmDialect=_DummyAsmDialect,
+        inline_asm=_inline_asm,
+        extractvalue=_extractvalue,
+    )
+    fake_t = types.SimpleNamespace(i32=lambda: "i32")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(intr, "llvm", fake_llvm)
+        mp.setattr(intr, "T", fake_t)
+        mp.setattr(intr, "Uint32", _DummyScalar)
+        mp.setattr(intr, "Int32", _DummyScalar)
+        intr.packed_dequant_trellis_mul1_k5_v2_to_half2x4.__wrapped__(0, 0, 0, 0, 0, 0, 0)
+        intr.packed_dequant_trellis_mul1_k5_v1_to_half2x4.__wrapped__(0, 0, 0, 0, 0)
+
+    assert len(captured) == 2
+    assert captured[0][1] == "=r,=r,=&r,=&r,r,r,r,r,r,r,r"
+    assert captured[1][1] == "=r,=r,=&r,=&r,r,r,r,r,r"
+    return captured[0][0], captured[1][0]
+
+
+def _ptx_prmt(a: np.ndarray, b: np.ndarray, sel: int) -> np.ndarray:
+    by = [(a >> np.uint64(8 * i)) & np.uint64(0xFF) for i in range(4)] + [
+        (b >> np.uint64(8 * i)) & np.uint64(0xFF) for i in range(4)
+    ]
+    out = np.zeros_like(a, dtype=np.uint64)
+    for i in range(4):
+        idx = (sel >> (4 * i)) & 0xF
+        assert idx < 8, f"Unsupported prmt nibble {idx}"
+        out |= by[idx] << np.uint64(8 * i)
+    return out
+
+
+def _emulate_k5_warp_ptx(
+    asm: str, env: dict[str, np.ndarray], num_tiles: int
+) -> dict[str, np.ndarray]:
+    """Emulate 32-lane warp PTX (including shfl.sync.idx, setp, selp) across ``[T, 32]``."""
+    mask32 = np.uint64(0xFFFFFFFF)
+    shape = (num_tiles, 32)
+    regs: dict[str, np.ndarray] = {
+        k: np.broadcast_to(np.asarray(v, dtype=np.uint64), shape).copy()
+        for k, v in env.items()
+    }
+    preds: dict[str, np.ndarray] = {}
+    clean = re.sub(r"//.*", "", asm).replace("{", "").replace("}", "")
+    for stmt in clean.split(";"):
+        stmt = stmt.strip()
+        if not stmt or stmt.startswith(".reg"):
+            continue
+        op, rest = stmt.split(None, 1)
+        args = [tok.strip() for tok in rest.split(",")]
+
+        def _u32(tok: str) -> np.ndarray:
+            if tok in regs:
+                return regs[tok]
+            return np.full(shape, np.uint64(int(tok, 0)) & mask32, dtype=np.uint64)
+
+        if op == "mov.b32":
+            regs[args[0]] = _u32(args[1]) & mask32
+        elif op == "and.b32":
+            regs[args[0]] = (_u32(args[1]) & _u32(args[2])) & mask32
+        elif op == "shr.u32":
+            regs[args[0]] = (_u32(args[1]) >> np.minimum(_u32(args[2]), np.uint64(63))) & mask32
+        elif op == "shf.r.wrap.b32":
+            lo = _u32(args[1]) & mask32
+            hi = _u32(args[2]) & mask32
+            sh = _u32(args[3]) & np.uint64(31)
+            regs[args[0]] = (((hi << np.uint64(32)) | lo) >> sh) & mask32
+        elif op == "setp.ne.u32":
+            preds[args[0]] = (_u32(args[1]) & mask32) != (_u32(args[2]) & mask32)
+        elif op == "setp.gt.u32":
+            preds[args[0]] = (_u32(args[1]) & mask32) > (_u32(args[2]) & mask32)
+        elif op == "selp.b32":
+            regs[args[0]] = np.where(preds[args[3]], _u32(args[1]), _u32(args[2])) & mask32
+        elif op == "shfl.sync.idx.b32":
+            assert int(args[3], 0) == 0x1F and int(args[4], 0) == 0xFFFFFFFF
+            src = _u32(args[1])
+            lane_idx = (_u32(args[2]) & np.uint64(31)).astype(np.intp)
+            regs[args[0]] = np.take_along_axis(src, lane_idx, axis=1) & mask32
+        elif op == "mul.lo.u32":
+            regs[args[0]] = (_u32(args[1]) * _u32(args[2])) & mask32
+        elif op == "dp4a.u32.u32":
+            a_v, b_v, c_v = _u32(args[1]), _u32(args[2]), _u32(args[3])
+            acc = c_v.copy()
+            for byte_i in range(4):
+                sh = np.uint64(8 * byte_i)
+                acc = acc + ((a_v >> sh) & np.uint64(0xFF)) * ((b_v >> sh) & np.uint64(0xFF))
+            regs[args[0]] = acc & mask32
+        elif op == "prmt.b32":
+            regs[args[0]] = _ptx_prmt(_u32(args[1]), _u32(args[2]), int(args[3], 0)) & mask32
+        elif op == "fma.rn.f16x2":
+            a_v, b_v, c_v = _u32(args[1]), _u32(args[2]), _u32(args[3])
+            parts = []
+            for sh in (0, 16):
+                a_h = ((a_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b_h = ((b_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                c_h = ((c_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                out_h = (a_h * b_h + c_h).astype(np.float16).view(np.uint16).astype(np.uint64)
+                parts.append(out_h << np.uint64(sh))
+            regs[args[0]] = (parts[0] | parts[1]) & mask32
+        else:
+            raise AssertionError(f"Unsupported PTX instruction in K5 emulator: {op}")
+    return regs
+
+
+def _encode_k5_from_definition(
+    rng: np.random.Generator, num_tiles: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode ``num_tiles`` directly from the tail-biting K=5 trellis definition (5 bits/weight)."""
+    sym = rng.integers(0, 32, (num_tiles, 256), dtype=np.uint64)
+    st = np.zeros(num_tiles, dtype=np.uint64)
+    for i in range(252, 256):
+        st = ((st << np.uint64(5)) | sym[:, i]) & np.uint64(0xFFFF)
+    states = np.zeros((num_tiles, 256), dtype=np.uint64)
+    for i in range(256):
+        st = ((st << np.uint64(5)) | sym[:, i]) & np.uint64(0xFFFF)
+        states[:, i] = st
+    bits = ((sym[:, :, None] >> np.arange(4, -1, -1, dtype=np.uint64)) & np.uint64(1)).reshape(
+        num_tiles, 1280
+    )
+    words = (
+        bits.reshape(num_tiles, 40, 32) << np.arange(31, -1, -1, dtype=np.uint64)
+    ).sum(axis=2).astype(np.uint32)
+    return words, states
+
+
+def _mul1_lut_u16() -> np.ndarray:
+    """Independent FP16 bit-pattern lookup table for all 65,536 MUL1 16-bit trellis states."""
+    states = np.arange(65536, dtype=np.uint32)
+    raw = states * np.uint32(0x83DCD12D)
+    summed = sum((raw >> shift) & np.uint32(0xFF) for shift in (0, 8, 16, 24))
+    accum = (summed + np.uint32(0x6400)).astype("<u2").view("<f2").astype(np.float64)
+    inv, bias = np.array([0x1EEE, 0xC931], dtype="<u2").view("<f2").astype(np.float64)
+    return (accum * inv + bias).astype(np.float16).view(np.uint16)
+
+
+def _emulate_k5_tiles_with_kernel_ptx(
+    monkeypatch: pytest.MonkeyPatch,
+    words_u32: np.ndarray,
+    w_bases: list[tuple[int, int]],
+    consts: dict[str, np.ndarray],
+    ptx: str,
+    *,
+    use_v2: bool,
+    inactive_fill: int = 0,
+) -> np.ndarray:
+    """Drive real ``_load_tile_words`` + ``_decode_words_bf16`` + emitted warp PTX on CPU."""
+    from b12x.gemm.trellis_linear import _sm120_decode
+    from b12x.integration.cuteafd.trellis_linear import geometry
+
+    num_tiles = words_u32.shape[0]
+    w64 = words_u32.astype(np.uint64)
+    d_k5 = _sm120_decode.Sm120Decode(
+        geometry(5120, 4096, bits=5, codebook="mul1", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")
+    )
+
+    def _sim_ld_v2_pred(addr, off, _policy, pred):
+        if int(pred) != 0:
+            byte_addr = int(addr) + int(off)
+            assert byte_addr % 8 == 0 and 0 <= byte_addr and byte_addr + 8 <= 160, byte_addr
+            idx = byte_addr // 4
+            return w64[:, idx], w64[:, idx + 1]
+        fill = np.full(num_tiles, np.uint64(inactive_fill), dtype=np.uint64)
+        return fill, fill
+
+    def _sim_ld_l1_u32(addr, off, _policy):
+        byte_addr = int(addr) + int(off)
+        assert byte_addr % 4 == 0 and 0 <= byte_addr and byte_addr + 4 <= 160, byte_addr
+        return w64[:, byte_addr // 4]
+
+    def _sim_k5_v2(u0, u1, idx_a, idx_b, prev_lane, shift, flags):
+        res = _emulate_k5_warp_ptx(
+            ptx,
+            {
+                "$4": u0,
+                "$5": u1,
+                "$6": idx_a,
+                "$7": idx_b,
+                "$8": prev_lane,
+                "$9": shift,
+                "$10": flags,
+            },
+            num_tiles,
+        )
+        return res["$0"], res["$1"], res["$2"], res["$3"]
+
+    def _sim_k5_v1(u0, u1, prev_lane, shift, is_r0):
+        res = _emulate_k5_warp_ptx(
+            ptx,
+            {
+                "$4": u0,
+                "$5": u1,
+                "$6": prev_lane,
+                "$7": shift,
+                "$8": is_r0,
+            },
+            num_tiles,
+        )
+        return res["$0"], res["$1"], res["$2"], res["$3"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_sm120_decode, "_ld_l2_v2_off_pf_pred", _sim_ld_v2_pred)
+        mp.setattr(_sm120_decode, "_ld_l1_u32_off_pf", _sim_ld_l1_u32)
+        mp.setattr(_sm120_decode, "packed_dequant_trellis_mul1_k5_v2_to_half2x4", _sim_k5_v2)
+        mp.setattr(_sm120_decode, "packed_dequant_trellis_mul1_k5_v1_to_half2x4", _sim_k5_v1)
+        mp.setattr(_sm120_decode, "_f16x2_to_bf16x2", lambda h: h)
+
+        load_fn = _sm120_decode.Sm120Decode._load_tile_words.__wrapped__
+        dec_fn = _sm120_decode.Sm120Decode._decode_words_bf16.__wrapped__
+        u0_lanes = []
+        u1_lanes = []
+        pred = consts["lane_lt24"][0]
+        for lane in range(32):
+            b0, b1 = w_bases[lane]
+            lu0, lu1 = load_fn(d_k5, b0, b1, 0, 0, int(pred[lane]), use_v2)
+            u0_lanes.append(lu0)
+            u1_lanes.append(lu1)
+        u0 = np.stack(u0_lanes, axis=1)
+        u1 = np.stack(u1_lanes, axis=1)
+        h0, h1, h2, h3 = dec_fn(
+            d_k5, u0, u1, consts["prev_lane"], consts["shift"],
+            0, 0, 0, 0, 0, 0, 0,
+            0, consts["idx_a"], consts["idx_b"], 0, consts["sel_flag"],
+            use_v2,
+        )
+
+    out = np.zeros((num_tiles, 32, 8), dtype=np.uint16)
+    for pair, packed_h2 in enumerate((h0, h1, h2, h3)):
+        out[:, :, 2 * pair] = (packed_h2 & np.uint64(0xFFFF)).astype(np.uint16)
+        out[:, :, 2 * pair + 1] = (packed_h2 >> np.uint64(16)).astype(np.uint16)
+    return out.reshape(num_tiles, 256)
+
+
+def test_mul1_k5_sm120_decode_ptx_emulation_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Emulate BOTH emitted K5 MUL1 decoder PTX variants on CPU across all 65,536 states."""
+    v2_bases, v2_consts = _eval_sm120_k5_lane_geom_on_cpu(monkeypatch, use_v2=True)
+    v1_bases, v1_consts = _eval_sm120_k5_lane_geom_on_cpu(monkeypatch, use_v2=False)
+    v2_ptx, v1_ptx = _capture_k5_emitted_ptx(monkeypatch)
+
+    # Active lane predicate must cover exactly 20 lanes (20 * 8B = 160B exact K5 tile).
+    assert np.array_equal(v2_consts["lane_lt24"][0], np.array([1] * 20 + [0] * 12, dtype=np.uint64))
+    assert v1_bases[0] == (0, 4) and v1_bases[31] == (152, 156)
+
+    lut_u16 = _mul1_lut_u16()
+
+    # 1. Fixed deterministic packed tiles (independent of RNG version).
+    fixed_words = np.array(
+        [
+            [(0x13579BDF * (w + 1) + 0x2468ACE0) & 0xFFFFFFFF for w in range(40)],
+            [(0xCAFEBABE ^ ((w * 0x9E3779B1) & 0xFFFFFFFF)) for w in range(40)],
+            [0x00000000 if w % 2 == 0 else 0xFFFFFFFF for w in range(40)],
+            [0xAAAA5555 for _ in range(40)],
+        ],
+        dtype=np.uint32,
+    )
+    fixed_states = Reference.codewords(fixed_words.tobytes(), 5)
+    expected_fixed = lut_u16[fixed_states.astype(np.int64)]
+    fixed_v2 = _emulate_k5_tiles_with_kernel_ptx(
+        monkeypatch, fixed_words, v2_bases, v2_consts, v2_ptx, use_v2=True
+    )
+    fixed_v2_poison = _emulate_k5_tiles_with_kernel_ptx(
+        monkeypatch, fixed_words, v2_bases, v2_consts, v2_ptx, use_v2=True, inactive_fill=0xDEADBEEF
+    )
+    fixed_v1 = _emulate_k5_tiles_with_kernel_ptx(
+        monkeypatch, fixed_words, v1_bases, v1_consts, v1_ptx, use_v2=False
+    )
+    assert np.array_equal(fixed_v2, expected_fixed)
+    assert np.array_equal(fixed_v2_poison, expected_fixed)
+    assert np.array_equal(fixed_v1, expected_fixed)
+
+    # Cross-check 16x16 coordinate mapping against Reference("mul1").decode_tiles.
+    ref_tiles = Reference("mul1").decode_tiles(fixed_words.tobytes(), 5).astype(np.float16)
+    got_tiles = np.empty_like(ref_tiles)
+    fixed_f16 = fixed_v2.view(np.float16).reshape(4, 32, 8)
+    for lane in range(32):
+        r, c = 2 * (lane % 4), lane // 4
+        coords = (
+            (r, c), (r + 1, c), (r + 8, c), (r + 9, c),
+            (r, c + 8), (r + 1, c + 8), (r + 8, c + 8), (r + 9, c + 8),
+        )
+        for j, (rr, cc) in enumerate(coords):
+            got_tiles[:, rr, cc] = fixed_f16[:, lane, j]
+    assert np.array_equal(got_tiles.view(np.uint16), ref_tiles.view(np.uint16))
+
+    # 2. First-principles tail-biting K=5 encoder across 4,096 tiles covering ALL 65,536 states.
+    words_def, states_def = _encode_k5_from_definition(np.random.default_rng(890_5), 4096)
+    assert int(np.unique(states_def).size) == 65536
+    assert np.array_equal(Reference.codewords(words_def.tobytes(), 5), states_def.astype(np.uint32))
+    expected_def = lut_u16[states_def.astype(np.int64)]
+    assert np.array_equal(
+        _emulate_k5_tiles_with_kernel_ptx(monkeypatch, words_def, v2_bases, v2_consts, v2_ptx, use_v2=True),
+        expected_def,
+    )
+    assert np.array_equal(
+        _emulate_k5_tiles_with_kernel_ptx(monkeypatch, words_def, v1_bases, v1_consts, v1_ptx, use_v2=False),
+        expected_def,
+    )
+
+    # 3. Negative mutation checks: wrong shift, wrong word base, swapped select flags,
+    #    16-instead-of-20 active lanes, and wrong w4..w7 / w0..w3 window MUST all fail.
+    for use_v2, bases, consts, ptx in (
+        (True, v2_bases, v2_consts, v2_ptx),
+        (False, v1_bases, v1_consts, v1_ptx),
+    ):
+        # (a) Wrong shift
+        bad_shift = dict(consts, shift=(consts["shift"] + np.uint64(8)) & np.uint64(31))
+        assert not np.array_equal(
+            _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, bases, bad_shift, ptx, use_v2=use_v2),
+            expected_fixed,
+        )
+        # (b) Wrong word base
+        bad_bases = (
+            [((b0 + 8) % 160, (b1 + 8) % 160) for b0, b1 in bases]
+            if use_v2
+            else [((b0 + 4) % 156, ((b0 + 4) % 156) + 4) for b0, _ in bases]
+        )
+        assert not np.array_equal(
+            _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, bad_bases, consts, ptx, use_v2=use_v2),
+            expected_fixed,
+        )
+        # (c) Swapped select flags
+        bad_sel = dict(consts, sel_flag=consts["sel_flag"] ^ np.uint64(1))
+        assert not np.array_equal(
+            _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, bases, bad_sel, ptx, use_v2=use_v2),
+            expected_fixed,
+        )
+        # (d) Wrong window shift (w0..w3 vs w4..w7)
+        bad_win_ptx = ptx.replace("shf.r.wrap.b32 wb, lo, hi, 20;", "shf.r.wrap.b32 wb, lo, hi, 21;", 1)
+        assert bad_win_ptx != ptx
+        assert not np.array_equal(
+            _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, bases, consts, bad_win_ptx, use_v2=use_v2),
+            expected_fixed,
+        )
+        bad_lo_ptx = ptx.replace("shr.u32 t2, lo, 5;", "shr.u32 t2, lo, 6;", 1)
+        assert bad_lo_ptx != ptx
+        assert not np.array_equal(
+            _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, bases, consts, bad_lo_ptx, use_v2=use_v2),
+            expected_fixed,
+        )
+
+    # (e) 16 instead of 20 active load lanes on v2
+    bad_lanes = dict(v2_consts, lane_lt24=np.array([[1] * 16 + [0] * 16], dtype=np.uint64))
+    assert not np.array_equal(
+        _emulate_k5_tiles_with_kernel_ptx(monkeypatch, fixed_words, v2_bases, bad_lanes, v2_ptx, use_v2=True),
+        expected_fixed,
+    )
+
+
 SM120_K5_BITWISE_CASES = (
     ("k5_5120_4096_s1", 5120, 4096, 1),
     ("k5_5120_2304_s1", 5120, 2304, 1),
@@ -303,8 +796,10 @@ SM120_K5_BITWISE_CASES = (
     ("k5_5120_1152_s1", 5120, 1152, 1),
     ("k5_5120_512_s1", 5120, 512, 1),
     ("k5_4096_1024_s1", 4096, 1024, 1),
+    ("k5_2304_5120_s1", 2304, 5120, 1),
     ("k5_2304_5120_s2", 2304, 5120, 2),
     ("k5_1152_5120_s2", 1152, 5120, 2),
+    ("k5_8192_5120_s1", 8192, 5120, 1),
     ("k5_8192_5120_s2", 8192, 5120, 2),
     ("k5_1280_32768_s1", 1280, 32768, 1),
     ("k5_1536_24576_s1", 1536, 24576, 1),

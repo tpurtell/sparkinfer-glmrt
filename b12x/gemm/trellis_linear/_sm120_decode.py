@@ -329,7 +329,8 @@ class Sm120Decode:
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
         # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%) and
-        # MUL1 K5 on N16/N64 (20-lane LDG.E.64); False for FITQ K6 and N128.
+        # MUL1 K5 in decode_n16_par (20-lane LDG.E.64, except active==0 & warps>=12);
+        # False for FITQ K6, K5 SMEM-A / unfused kernels (N64/N128/N16-unfused), and N128.
         self.k6_v2_override = k6_v2
         self.k5_v2_override = k5_v2
         self.routes = (
