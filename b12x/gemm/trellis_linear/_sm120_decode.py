@@ -239,14 +239,17 @@ def _sm120_route_for_shape(k: int, n: int, splits: int, bits: int, is_fitq_cb: b
         )
 
     if splits <= 4:
+        fitq_k6 = is_fitq_cb and bits == 6
         if n <= 1536:
-            r = ("n16_par", 2, True)
+            # FITQ K6: 16 warps/CTA take 10-25% less time than 8 at M1..M16, and at most 2.5% more at M64.
+            r = ("n16_par", 4 if fitq_k6 else 2, True)
             return (r, r, r, r, r)
         # qwen4_o (4096x2048, splits=4): 16 warps/CTA fused N16 (b_sub=4, 1 barrier) at M8/M16
         # (12-16 us, beating Base & Astra), SMEM N64 at M32..M64 (18-25 us, zero spill).
+        # FITQ K6 from N=4096: SMEM N64 already at M16, as at splits=2 (15-33% less time at M9..M16).
         return (
             ("n16_par", 4, False),
-            ("n16_par", 4, True),
+            ("smem", 4, 1, False) if fitq_k6 and n >= 4096 else ("n16_par", 4, True),
             ("smem", 4, 1, False),
             ("smem", 4, 1, False),
             ("smem", 4, 1, False),

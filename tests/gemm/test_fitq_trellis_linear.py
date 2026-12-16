@@ -356,6 +356,25 @@ def test_core_shapes_against_reference(codebook, k, n, side):
         assert torch.isnan(c.output[rows:]).all()
 
 
+@pytest.mark.parametrize("k,n,side", [
+    (4096, 512, 1), (4096, 1536, 1), (3072, 1024, 2), (4096, 2048, 1), (4096, 4096, 1), (4096, 4096, 2), (3072, 6144, 1)])
+def test_k6_decode_buckets_of_three_and_four_splits(k, n, side):
+    """Every decode bucket of the GLM-5.3-Flash input width, static and live, returns the same bits: the buckets take
+    different kernels by output width."""
+    c = Case("fitq_q4k6", k=k, n=n, side=side, rows=64)
+    c.launch(64)
+    expected, exact = c.output.clone(), c.reference(c.x)
+    error = torch.linalg.vector_norm(expected.cpu().double() - exact) / torch.linalg.vector_norm(exact)
+    assert error <= 1e-5, error.item()
+    live = Case("fitq_q4k6", k=k, n=n, side=side, rows=64, live_rows=True)
+    for rows in (1, 7, 8, 9, 12, 15, 16, 17, 32, 33, 48, 49, 64):
+        for case, count in ((c, rows), (live, rows), (live, rows // 2)):
+            case.output.fill_(float("nan"))
+            case.launch(rows, live=count)
+            assert torch.equal(case.output[:count].view(torch.int32), expected[:count].view(torch.int32)), (rows, count)
+            assert torch.isnan(case.output[count:]).all(), (rows, count)
+
+
 def _route_rows(geometry, max_rows):
     """Both sides of every arithmetic edge of a program, plus the prefill edge."""
     from b12x.gemm.trellis_linear._native import decode_route_thresholds
