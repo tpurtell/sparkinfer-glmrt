@@ -64,7 +64,6 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import f32x4_to_s8x4, prmt_b32
 from ._fitq_a8 import _bf16x2_to_f32x2, _fmax_abs_f32, _fmax_f32, fitq_a8_scratch_bytes
 from ._wide_input import (
     BLOCK,
-    _block_pairwise_tree,
     _butterfly_list,
     _had128_quad_scaled,
     _ld_shared_v4_f32,
@@ -391,25 +390,7 @@ class WideDualInput:
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            use_b1 = (self.rotation == 2048 and not self.a8 and live_rows_ptr is None)
-            if cutlass.const_expr(use_b1):
-                if rows <= Int32(4):
-                    n_blocks = self.k // BLOCK
-                    self.dual_block1w_kernel(x, suh, out, block_scales, routed_mixed, rows).launch(
-                        grid=(min(rows * Int32(n_blocks), cta_limit), 1, 1),
-                        block=(32, 1, 1), stream=stream,
-                    )
-                elif rows > Int32(64):
-                    self.dual_stripe4_kernel(x, suh, out, block_scales, routed_mixed, rows).launch(
-                        grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream,
-                    )
-                else:
-                    self.dual_cta8_sec_kernel(
-                        x, suh, out, block_scales, routed_mixed, rows, None
-                    ).launch(
-                        grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream,
-                    )
-            elif cutlass.const_expr(live_rows_ptr is None):
+            if cutlass.const_expr(live_rows_ptr is None):
                 if rows > Int32(64):
                     self.dual_stripe4_kernel(x, suh, out, block_scales, routed_mixed, rows).launch(
                         grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream,
@@ -426,41 +407,6 @@ class WideDualInput:
                 ).launch(
                     grid=(min(rows, cta_limit), 1, 1), block=(256, 1, 1), stream=stream,
                 )
-
-    @cute.kernel
-    def dual_block1w_kernel(
-        self, x: cute.Pointer, suh: cute.Pointer, out: cute.Pointer,
-        block_scales: cute.Pointer, routed_mixed: cute.Pointer, rows: Int32,
-    ):
-        """Zero-SMEM, zero-barrier 1-warp/block FFMA pairwise dual kernel for R=2048 m<=4."""
-        from ._fused_k8 import _pack_f32x2_to_bf16x2_rn
-
-        lane = Int32(cute.arch.thread_idx()[0])
-        task = Int32(cute.arch.block_idx()[0])
-        step = Int32(cute.arch.grid_dim()[0])
-        xb, sb, ob, rb = x.toint(), suh.toint(), out.toint(), routed_mixed.toint()
-        blocks = self.k // BLOCK
-        if cutlass.const_expr(self.block_scales):
-            if task == Int32(0) and lane < Int32(self.k // 256) and rows > Int32(0):
-                st_global_u32(block_scales.toint() + lane.to(Int64) * Int64(4), Uint32(0x3C003C00))
-        sc_m = Float32(self.inv_sqrt_m)
-        col0 = (lane * Int32(4)).to(Int64) * Int64(2)
-        total = rows * Int32(blocks)
-        while task < total:
-            row = task // Int32(blocks)
-            kb = task - row * Int32(blocks)
-            row_b = row.to(Int64) * Int64(self.k * 2)
-            v0, v1, v2, v3 = _block_pairwise_tree(xb, sb, row_b, col0, self.mix, kb, self.mix_stages)
-            v0, v1, v2, v3 = _mul(v0, sc_m), _mul(v1, sc_m), _mul(v2, sc_m), _mul(v3, sc_m)
-            rmix_col = (kb * Int32(BLOCK) + lane * Int32(4)).to(Int64) * Int64(2)
-            st_global_v2_u32(
-                rb + row_b + rmix_col,
-                _pack_f32x2_to_bf16x2_rn(v0, v1),
-                _pack_f32x2_to_bf16x2_rn(v2, v3),
-            )
-            h0, h1, h2, h3 = _had128_quad_scaled(v0, v1, v2, v3, lane, _INV_SQRT_128)
-            _store_bf16_quad(ob, block_scales, self.k, False, row, kb, lane, h0, h1, h2, h3)
-            task += step
 
     @cute.kernel
     def dual_cta8_sec_kernel(
@@ -696,7 +642,7 @@ def compile_wide_input_dual_aot(
     return compile_program(
         launcher, name="wide_input_dual_bf16", operands=operands,
         scalars=(Scalar("rows"), Scalar("cta_limit")),
-        key=(features, rotation, max_rows, bool(block_scales), bool(live_rows), "wide_dual_bf16"), version=2,
+        key=(features, rotation, max_rows, bool(block_scales), bool(live_rows), "wide_dual_bf16"), version=3,
         geometry=dict(
             features=features, rotation=rotation, epilogue="bf16", max_rows=max_rows,
             block_scales=bool(block_scales), **({"live_rows": True} if live_rows else {}),

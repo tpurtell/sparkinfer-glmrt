@@ -604,7 +604,8 @@ class WideInput:
 
     @cute.jit
     def _store_rotated(self, base: Int64, scales: cute.Pointer, row: Int32, kb: Int32, lane: Int32,
-                       h0: Float32, h1: Float32, h2: Float32, h3: Float32):
+                       h0: Float32, h1: Float32, h2: Float32, h3: Float32,
+                       write_scales: cutlass.Constexpr = True):
         from ._fused_k8 import _pack_f32x2_to_bf16x2_rn
 
         pack = pack_f32x2_to_f16x2 if self.f16 else _pack_f32x2_to_bf16x2_rn
@@ -612,7 +613,7 @@ class WideInput:
             base + (row.to(Int64) * Int64(self.k) + (kb * Int32(BLOCK) + lane * Int32(4)).to(Int64)) * Int64(2),
             pack(h0, h1), pack(h2, h3),
         )
-        if cutlass.const_expr(self.block_scales):
+        if cutlass.const_expr(self.block_scales and write_scales):
             ones = cute.make_tensor(scales, cute.make_layout(self.k // BLOCK))
             if row == Int32(0) and lane == Int32(0):
                 ones[kb] = Float16(1.0)
@@ -836,6 +837,13 @@ class WideInput:
         lane = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
         step = Int32(cute.arch.grid_dim()[0])
+        if cutlass.const_expr(self.block_scales):
+            if task == Int32(0) and rows > Int32(0):
+                n_pairs = self.k // 256
+                idx = lane
+                while idx < Int32(n_pairs):
+                    st_global_u32(block_scales.toint() + idx.to(Int64) * Int64(4), Uint32(0x3C003C00))
+                    idx += Int32(32)
         xb, sb, ob = x.toint(), suh.toint(), out.toint() + out_offset
         blocks = self.k // BLOCK
         total = rows * Int32(blocks)
@@ -847,7 +855,7 @@ class WideInput:
             col0 = ((kb - own) * Int32(BLOCK) + lane * Int32(4)).to(Int64) * Int64(2)
             v0, v1, v2, v3 = _block_pairwise_tree(xb, sb, row_b, col0, self.mix, own, self.mix_stages)
             h0, h1, h2, h3 = _had128_quad_scaled(v0, v1, v2, v3, lane, self.inv_sqrt_r)
-            self._store_rotated(ob, block_scales, row, kb, lane, h0, h1, h2, h3)
+            self._store_rotated(ob, block_scales, row, kb, lane, h0, h1, h2, h3, False)
             task += step
 
     @cute.kernel
@@ -864,6 +872,14 @@ class WideInput:
         bid = Int32(cute.arch.block_idx()[0])
         gdim = Int32(cute.arch.grid_dim()[0])
         live_rows = load_live_rows(rows, live_rows_ptr)
+
+        if cutlass.const_expr(self.block_scales and not self.a8):
+            if bid == Int32(0) and warp == Int32(0) and live_rows > Int32(0):
+                n_pairs = self.k // 256
+                idx = lane
+                while idx < Int32(n_pairs):
+                    st_global_u32(block_scales.toint() + idx.to(Int64) * Int64(4), Uint32(0x3C003C00))
+                    idx += Int32(32)
 
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._cta_smem_storage())
@@ -955,7 +971,7 @@ class WideInput:
                         if cutlass.const_expr(self.t6):
                             bias = bias - share
                     else:
-                        self._store_rotated(out_base, block_scales, row, kb, lane, h0, h1, h2, h3)
+                        self._store_rotated(out_base, block_scales, row, kb, lane, h0, h1, h2, h3, False)
 
                 if cutlass.const_expr(self.groups > 1):
                     cute.arch.sync_threads()
@@ -984,6 +1000,14 @@ class WideInput:
         lane, warp = tid & Int32(31), tid >> Int32(5)
         bid, gdim = Int32(cute.arch.block_idx()[0]), Int32(cute.arch.grid_dim()[0])
 
+        if cutlass.const_expr(self.block_scales and not self.a8):
+            if bid == Int32(0) and warp == Int32(0) and rows > Int32(0):
+                n_pairs = self.k // 256
+                idx = lane
+                while idx < Int32(n_pairs):
+                    st_global_u32(block_scales.toint() + idx.to(Int64) * Int64(4), Uint32(0x3C003C00))
+                    idx += Int32(32)
+
         storage = cutlass_utils.SmemAllocator().allocate(self._cta_smem_storage())
         s_buf = shared_ptr_to_u32(storage.buf.data_ptr())
 
@@ -1009,7 +1033,7 @@ class WideInput:
                 if cutlass.const_expr(self.a8):
                     _ = self._store_a8(ob, rows, row, bk, lane, h0, h1, h2, h3)
                 else:
-                    self._store_rotated(ob, block_scales, row, bk, lane, h0, h1, h2, h3)
+                    self._store_rotated(ob, block_scales, row, bk, lane, h0, h1, h2, h3, False)
             row += gdim
             if row < rows:
                 cute.arch.sync_threads()
@@ -1097,6 +1121,14 @@ class WideInput:
         bid = Int32(cute.arch.block_idx()[0])
         gdim = Int32(cute.arch.grid_dim()[0])
         live_rows = load_live_rows(rows, live_rows_ptr)
+
+        if cutlass.const_expr(self.block_scales and not self.a8):
+            if bid == Int32(0) and warp == Int32(0) and live_rows > Int32(0):
+                n_pairs = self.k // 256
+                idx = lane
+                while idx < Int32(n_pairs):
+                    st_global_u32(block_scales.toint() + idx.to(Int64) * Int64(4), Uint32(0x3C003C00))
+                    idx += Int32(32)
 
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._bias_smem_storage())

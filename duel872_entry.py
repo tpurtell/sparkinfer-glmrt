@@ -116,31 +116,31 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             # Pre-rotated shared-ingress K8 decode + fused egress (non-live & live, bf16 & f32)
             ("fused_prerot_k8_qwen_2048x512", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=2048, output_features=512, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="bf16")),
+                sharded_side=1, max_rows=64, output_dtype="bf16")),
             ("fused_prerot_k8_qwen_2048x512_live", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=2048, output_features=512, bits=8, codebook="fitq_plain8",
                 sharded_side=1, max_rows=64, output_dtype="bf16", live_rows=True)),
             ("fused_prerot_k8_qwen_2048x248320_f32", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=2048, output_features=248320, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="f32")),
+                sharded_side=1, max_rows=64, output_dtype="f32")),
             ("fused_prerot_k8_glmf_4096x2048", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=4096, output_features=2048, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="bf16")),
+                sharded_side=1, max_rows=64, output_dtype="bf16")),
             ("fused_prerot_k8_glmf_4096x2048_live", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=4096, output_features=2048, bits=8, codebook="fitq_plain8",
                 sharded_side=1, max_rows=64, output_dtype="bf16", live_rows=True)),
             ("fused_prerot_k8_glmf_4096x8192", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=4096, output_features=8192, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="bf16")),
+                sharded_side=1, max_rows=64, output_dtype="bf16")),
             ("fused_prerot_k8_glmf_1536x8192", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=1536, output_features=8192, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="bf16")),
+                sharded_side=1, max_rows=64, output_dtype="bf16")),
             ("fused_prerot_k8_glmf_1536x8192_live", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=1536, output_features=8192, bits=8, codebook="fitq_plain8",
                 sharded_side=1, max_rows=64, output_dtype="bf16", live_rows=True)),
             ("fused_prerot_k8_glmf_4096x154880_f32", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=4096, output_features=154880, bits=8, codebook="fitq_plain8",
-                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="f32")),
+                sharded_side=1, max_rows=64, output_dtype="f32")),
         ]
 
     def build_group_plan(
@@ -341,7 +341,7 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
         # ------------------------------------------------------------------ #
         if mode == "decode" and bits == 8:
             ing_cap = 64 if use_live else 4096
-            fused_cap = 64 if use_live else FUSED_K8_MAX_ROWS
+            fused_cap = 64 if (use_live or max_rows <= 64) else FUSED_K8_MAX_ROWS
             rot_bufs: dict[int, tuple[Any, Any]] = {}
             actions_k8: list[tuple[str, Any]] = []
             emitted_cls_k8: set[int] = set()
