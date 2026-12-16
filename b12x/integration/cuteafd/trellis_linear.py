@@ -277,8 +277,10 @@ def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
         raise ValueError("fused trellis decode requires K8, mcg/mul1/fitq_plain8, and sharded_side 1/2")
     if input_dtype != "bf16" or output_dtype not in ("bf16", "f32", "raw_f32"):
         raise ValueError("fused trellis decode requires input_dtype='bf16' and output_dtype in ('bf16', 'f32', 'raw_f32')")
+    if prerotated and (rotation != 128 or output_dtype == "raw_f32"):
+        raise ValueError("a fused decode of rotated rows takes no rotation width and stores bf16/f32")
     splits = (input_features + 1023) // 1024
-    scratch = fused_scratch_bytes(max_rows, input_features, output_features)
+    scratch = fused_scratch_bytes(max_rows, input_features, output_features, prerotated=prerotated)
     if scratch > 2**63 - 1:
         raise ValueError("fused trellis scratch exceeds signed int64 addressing")
     return dict(
@@ -449,19 +451,17 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
     ``rotation`` is the input rotation block width (:mod:`b12x.gemm.trellis_linear._wide_input`).
     ``prerotated=True`` takes the BF16 rows ``trellis_input`` stored, of any width, in place of ``x`` and ``suh``
     and launches no ingress: matrices with one input and equal signs share one rotation. The decode and egress
-    are those of the fused program.
+    are those of the fused program, and ``scratch`` holds the partials alone.
     """
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 
-    if prerotated and (rotation != 128 or output_dtype == "raw_f32"):
-        raise ValueError("a fused decode of rotated rows takes no rotation width and stores bf16/f32")
     g = fused_geometry(
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, max_rows=max_rows,
         input_dtype=input_dtype, output_dtype=output_dtype, rotation=rotation, prerotated=prerotated,
     )
     k, n = g["input_features"], g["output_features"]
-    scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n)
+    scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n, prerotated=prerotated)
     payload_bytes = k*n*bits//8 + (2*n if codebook in FITQ_BITS else 0)
     if prerotated:
         out_dt = torch.bfloat16 if output_dtype == "bf16" else torch.float32
@@ -500,7 +500,7 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
         geometry={**g, "exact_row_cap": pointers.core.exact_row_cap,
                   "decode_route_thresholds": [],
                   **({"live_rows": True} if live_rows else {})},
-        scratch={"scratch": lambda rows: fused_scratch_bytes(rows, k, n)}, doc=__doc__,
+        scratch={"scratch": lambda rows: fused_scratch_bytes(rows, k, n, prerotated=prerotated)}, doc=__doc__,
     )
 
 

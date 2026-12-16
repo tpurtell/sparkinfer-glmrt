@@ -76,11 +76,12 @@ from ._fitq_linear import fitq_row_scale
 FUSED_DECODE_MAX_ROWS = 129
 
 
-def fused_scratch_bytes(rows: int, k: int, n: int) -> int:
-    """Single scratch extent: partial[rows, splits, N] F32 + rotated[rows, K] BF16."""
+def fused_scratch_bytes(rows: int, k: int, n: int, *, prerotated: bool = False) -> int:
+    """Single scratch extent: partial[rows, splits, N] F32 + rotated[rows, K] BF16, without the latter when another
+    program rotated the rows."""
     splits = (k + 1023) // 1024
     # N % 128 == 0 => partial_bytes is a multiple of 512 B (16-byte aligned).
-    return rows * splits * n * 4 + rows * k * 2
+    return rows * splits * n * 4 + (0 if prerotated else rows * k * 2)
 
 
 @dsl_user_op
@@ -255,7 +256,9 @@ class FusedK8TrellisDecode:
         storage = smem.allocate(self._smem_f32_storage(phase_a_slots * 256))
         smem_lane = shared_ptr_to_u32(storage.smem.data_ptr()) + lane * Int32(8)
 
-        rot_ptr = scratch.iterator.toint() + rows.to(Int64) * Int64(self.splits * self.n * 4)
+        rot_ptr = scratch.iterator.toint()
+        if cutlass.const_expr(not self.prerotated):
+            rot_ptr = rot_ptr + rows.to(Int64) * Int64(self.splits * self.n * 4)
         w_base = payload.iterator.toint() + lane.to(Int64) * Int64(8)
         prev_lane = (lane + Int32(31)) & Int32(31)
 
@@ -483,7 +486,9 @@ class FusedK8TrellisDecode:
         sx_store = sx + (c * Int32(M_PAD) + r_grp) * Int32(16)
         sx_read = sx + lane * Int32(4)
 
-        rot_ptr = scratch.iterator.toint() + rows.to(Int64) * Int64(self.splits * self.n * 4)
+        rot_ptr = scratch.iterator.toint()
+        if cutlass.const_expr(not self.prerotated):
+            rot_ptr = rot_ptr + rows.to(Int64) * Int64(self.splits * self.n * 4)
         w_base = payload.iterator.toint() + lane.to(Int64) * Int64(8)
         prev_lane = (lane + Int32(31)) & Int32(31)
         lane_r = lane >> Int32(2)
@@ -1053,19 +1058,13 @@ class FusedK8TrellisDecode:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        """The K8 decode and egress launches. The decode kernels find the rotated rows behind the partials of the
-        tensor they take as ``scratch``; for rows another program rotated that tensor is ``rotated`` moved back by
-        the partials' extent, and only the address is used."""
-        if cutlass.const_expr(self.prerotated):
-            scratch_rot = cute.make_tensor(
-                rotated.iterator - rows.to(Int64) * Int64(self.splits * self.n * 2), cute.make_layout(1, stride=1))
-        else:
-            scratch_rot = scratch
+        """The K8 decode and egress launches. ``rotated`` holds the rows the decode kernels read: ``scratch``, behind
+        its partials, or with ``prerotated`` the rows of another program from their first byte."""
         dst = output if cutlass.const_expr(self.direct_raw_f32 or self.fitq_direct_raw_f32) else scratch
         n16_mid = 2 if self.use_smem128_mid else 1
         if cutlass.const_expr(self.use_n16_all):
             tiles = ((rows + Int32(15)) // Int32(16)) * Int32((self.n // 16) * self.splits)
-            self.multiply_rot_n16_m16(payload, scratch_rot, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
+            self.multiply_rot_n16_m16(payload, rotated, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(32 * self.n16_b_sub, 1, 1),
                 min_blocks_per_mp=2,
@@ -1074,25 +1073,25 @@ class FusedK8TrellisDecode:
         elif rows <= Int32(16):
             if cutlass.const_expr(self.use_n16_low):
                 tiles = Int32((self.n // 16) * self.splits)
-                self.multiply_rot_n16_m16(payload, scratch_rot, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
+                self.multiply_rot_n16_m16(payload, rotated, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(32 * self.n16_b_sub, 1, 1),
                     min_blocks_per_mp=2,
                     stream=stream,
                 )
             else:
-                self._launch_rot_smem(payload, scratch_rot, dst, rows, cta_limit, stream, 1, n16_mid, live_rows_ptr)
+                self._launch_rot_smem(payload, rotated, dst, rows, cta_limit, stream, 1, n16_mid, live_rows_ptr)
         elif rows <= Int32(32):
-            self._launch_rot_smem(payload, scratch_rot, dst, rows, cta_limit, stream, 2, n16_mid, live_rows_ptr)
+            self._launch_rot_smem(payload, rotated, dst, rows, cta_limit, stream, 2, n16_mid, live_rows_ptr)
         elif rows <= Int32(48):
             n16_hi = 2 if self.is_vocab_head else 1
             if cutlass.const_expr(self.use_m48):
-                self._launch_rot_smem(payload, scratch_rot, dst, rows, cta_limit, stream, 3, n16_hi, live_rows_ptr)
+                self._launch_rot_smem(payload, rotated, dst, rows, cta_limit, stream, 3, n16_hi, live_rows_ptr)
             else:
-                self._launch_rot_smem(payload, scratch_rot, dst, rows, cta_limit, stream, 4, 1, live_rows_ptr)
+                self._launch_rot_smem(payload, rotated, dst, rows, cta_limit, stream, 4, 1, live_rows_ptr)
         else:
             n16_hi = 2 if self.is_vocab_head else 1
-            self._launch_rot_smem(payload, scratch_rot, dst, rows, cta_limit, stream, 4, n16_hi, live_rows_ptr)
+            self._launch_rot_smem(payload, rotated, dst, rows, cta_limit, stream, 4, n16_hi, live_rows_ptr)
         if cutlass.const_expr(self.fitq is not None):
             if cutlass.const_expr(not self.fitq_direct_raw_f32):
                 self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr, payload)
