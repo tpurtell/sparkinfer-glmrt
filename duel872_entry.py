@@ -1,32 +1,26 @@
-"""Neon XHigh (agy) Round 1 Entrant Adapter for Duel #872 (Wide Input Rotation).
+"""Neon XHigh (agy) Round 2 Entrant Adapter for Duel #872 (Wide Input Rotation).
 
-Engine wiring & kernel architecture:
+Engine wiring & Round 2 kernel architecture:
 1. Upgraded ``WideInput`` (``b12x/gemm/trellis_linear/_wide_input.py``):
-   - Zero-SMEM, zero-barrier warp-shuffle ``trellis_input_mix`` with 128-bit IO,
-     FFMA butterflies, small-row column fanout (8-16 CTAs/row), and large-row
-     full-width contiguous strips with hoisted ``suh`` and 2-row software pipelining.
-   - Bank-conflict-free XOR-swizzled SMEM-transpose 8-warp CTA for full ``H_2048``
-     and ``H_4096`` (~36-44 regs, 0 spills, 100% occupancy) and parallel-group
-     zero-SMEM warps for ``R=512``.
-2. Shared-ingress K8 decode with full live-graph support (``_wide_fused_k8.py``):
-   - Computes wide input rotation ONCE per equal-sign sharing group (with
-     ``live_rows_ptr`` support for bucket-64 CUDA graphs) and feeds pre-rotated
-     ``FusedK8PrerotDecode`` per matrix, eliminating 100 (Qwen4) / 124 (GLM Flash)
-     redundant wide ingress launches per step with zero extra rounding.
-3. Shared-ingress A8 INT8 prefill:
-   - Computes wide input rotation + IMMA-ordered INT8 quantization ONCE per
-     equal-sign sharing group and feeds unchanged ``compile_trellis_linear_a8_prequant_aot``
-     per matrix.
-4. Co-produced ``routed_mixed_out`` on ``shared_mlp`` (``provides_routed_mix=True``):
-   - Emits ``routed_mixed_out`` directly from Step 1 FP32 ``H_m`` registers while
-     keeping FP32 SMEM for Step 2 ``H_128`` (zero extra rounding, zero extra reads,
-     eliminates 40 Qwen4 / 42 GLM Flash separate routed-mix launches; falls back cleanly
-     via fast ``trellis_input_mix`` if ``routed_suh`` bytes differ).
-5. Fused exact ``RMSNorm + wide rotation`` (``predecessor_fusion="rms_norm"``):
-   - Consumes ``bindings.x_pre`` and ``bindings.norm_weight`` directly in a single
-     pass using TwoSum double-float sum-of-squares, 1 FP64 ``rsqrt`` per CTA, and
-     zero-double-rounding 48-bit-to-BF16 narrowing matching ``oracle_rms_norm_f64``
-     bit-for-bit, while also writing ``bindings.norm_out`` when required.
+   - Arch-tuned zero-SMEM, zero-barrier warp-shuffle ``trellis_input_mix``:
+     8-stripe 128-bit ``v4_u32`` (32B aligned sectors) for tiny rows, 4-stripe 64-bit
+     ``v2_u32`` (2 FFMA shuffles) for medium rows, SM121 128B coalesced half-row for
+     ``R=4096 m=64``, and 256B-coalesced streaming with ``st.global.cs`` for ``m > 64``.
+   - Ultra-low-latency zero-SMEM zero-barrier ``wide_block1w_kernel`` for ``R=2048``
+     eager decode (``m <= 4``), 100% 32B sector-coalesced 0-bank-conflict ``wide_cta8_sec_kernel``
+     for decode/live, and 0-conflict 4-stripe ``wide_stripe4_kernel`` for prefill (``m > 64``).
+2. Upgraded ``WideDualInput`` & ``WideNormInput`` (``b12x/gemm/trellis_linear/_wide_norm_input.py``):
+   - Strict predecessor contract: claims ``predecessor_fusion="rms_norm"`` ONLY when
+     ``group.predecessor_kind == "rms_norm"`` (never on ``qwen4_add_post_norm``).
+   - Single-pass ``WideDualInput`` (``dual_block1w`` / ``dual_cta8_sec`` / ``dual_stripe4``)
+     co-producing ``routed_mixed_out`` with zero extra reads and zero extra rounding.
+   - Single-pass ``WideNormInput`` (``norm_cta8_sec`` / ``norm_stripe4`` with ``st.global.cs``
+     on ``norm_out``/``routed_mixed`` for prefill, and 1-row/2-row fast F32-Newton ``1536/512``)
+     using exact 48-bit double-word RMSNorm whenever co-producing ``routed_mixed_out``.
+3. Shared-ingress K6 / K8 (live-graph ready) / A8 with shared contiguous scratch reuse:
+   - Reuses a single contiguous ``out32_flat`` / ``partial_flat`` / ``k8_scratch_flat`` across
+     sequential matrices within a group to slash L2 working-set pressure (up to 3x smaller
+     scratch footprint on ``kda_qkv`` and 2x smaller on ``dense_mlp`` / ``shared_mlp`` / ``gdn_qkv_z``).
 """
 from __future__ import annotations
 
@@ -50,7 +44,7 @@ signs_byte_equal = _jh.signs_byte_equal
 
 
 class NeonWideAdapter(DefaultV9SharedAdapter):
-    """Round 1 Neon XHigh adapter combining fast wide kernels + shared K6/K8/A8 + routed_mix + RMSNorm fusion."""
+    """Round 2 Neon XHigh adapter combining sector-coalesced wide kernels, strict norm fusion, and shared scratch."""
 
     def replaced_wide_programs(self) -> set[str]:
         return {
@@ -99,11 +93,6 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             ("wide_norm_bf16_k2048_r2048_live", lambda: compile_wide_norm_input_aot(
                 features=2048, rotation=2048, epilogue="bf16", max_rows=64, block_scales=False,
                 emit_routed_mix=False, live_rows=True)),
-            ("wide_norm_dual_bf16_k2048_r2048", lambda: compile_wide_norm_input_aot(
-                features=2048, rotation=2048, epilogue="bf16", max_rows=4096, block_scales=True, emit_routed_mix=True)),
-            ("wide_norm_dual_bf16_k2048_r2048_live", lambda: compile_wide_norm_input_aot(
-                features=2048, rotation=2048, epilogue="bf16", max_rows=64, block_scales=False,
-                emit_routed_mix=True, live_rows=True)),
             ("wide_norm_bf16_k4096_r4096", lambda: compile_wide_norm_input_aot(
                 features=4096, rotation=4096, epilogue="bf16", max_rows=4096, block_scales=True, emit_routed_mix=False)),
             ("wide_norm_dual_bf16_k4096_r4096", lambda: compile_wide_norm_input_aot(
@@ -118,10 +107,6 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
                 features=1536, rotation=512, epilogue="bf16", max_rows=4096, block_scales=True)),
             ("wide_norm_bf16_k1536_r512_live", lambda: compile_wide_norm_input_aot(
                 features=1536, rotation=512, epilogue="bf16", max_rows=64, block_scales=False, live_rows=True)),
-            ("wide_norm_a8_k2048_r2048", lambda: compile_wide_norm_input_aot(
-                features=2048, rotation=2048, epilogue="a8", max_rows=4096, emit_routed_mix=False)),
-            ("wide_norm_dual_a8_k2048_r2048", lambda: compile_wide_norm_input_aot(
-                features=2048, rotation=2048, epilogue="a8", max_rows=4096, emit_routed_mix=True)),
             ("wide_norm_a8_k4096_r4096", lambda: compile_wide_norm_input_aot(
                 features=4096, rotation=4096, epilogue="a8", max_rows=4096, emit_routed_mix=False)),
             ("wide_norm_dual_a8_k4096_r4096", lambda: compile_wide_norm_input_aot(
@@ -135,6 +120,9 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             ("fused_prerot_k8_qwen_2048x512_live", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=2048, output_features=512, bits=8, codebook="fitq_plain8",
                 sharded_side=1, max_rows=64, output_dtype="bf16", live_rows=True)),
+            ("fused_prerot_k8_qwen_2048x248320_f32", lambda: compile_trellis_linear_fused_prerot_aot(
+                input_features=2048, output_features=248320, bits=8, codebook="fitq_plain8",
+                sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="f32")),
             ("fused_prerot_k8_glmf_4096x2048", lambda: compile_trellis_linear_fused_prerot_aot(
                 input_features=4096, output_features=2048, bits=8, codebook="fitq_plain8",
                 sharded_side=1, max_rows=FUSED_K8_MAX_ROWS, output_dtype="bf16")),
@@ -194,8 +182,10 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
                 rep_indices.append(j)
             sign_groups.append(found)
 
+        # Strict predecessor-fusion contract: ONLY fuse RMSNorm when group.predecessor_kind == "rms_norm".
         use_norm = (
-            bindings.x_pre is not None
+            group.predecessor_kind == "rms_norm"
+            and bindings.x_pre is not None
             and bindings.norm_weight is not None
             and bindings.norm_weight.dtype == torch.bfloat16
             and (k, rot) in ((2048, 2048), (4096, 4096), (1536, 512))
@@ -238,13 +228,16 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             )
 
         # ------------------------------------------------------------------ #
-        # Mode 1: Prefill INT8 (shared wide A8 ingress + prequant A8 GEMM)
+        # Mode 1: Prefill INT8 (shared wide A8 ingress + single shared out32)
         # ------------------------------------------------------------------ #
         if mode == "prefill_int8":
             a8_cap = max(4096, max_rows)
             a8_bufs: dict[int, Any] = {}
             actions: list[tuple[str, Any]] = []
             emitted_cls: set[int] = set()
+            max_n = max(m.n for m in group.matrices)
+            out32_flat = torch.empty(max_rows * max_n, dtype=torch.float32, device=dev)
+            scratches.append(out32_flat)
 
             for j, m in enumerate(group.matrices):
                 cls_id = sign_groups[j]
@@ -288,8 +281,7 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
                 egress = tt.compile_trellis_output_aot(
                     features=m.n, output_dtype=m.output_dtype, max_rows=a8_cap,
                 )
-                out32 = torch.empty((max_rows, m.n), dtype=torch.float32, device=dev)
-                scratches.append(out32)
+                out32 = out32_flat[:max_rows * m.n].view(max_rows, m.n)
                 actions.append(("core_a8", (j, core, egress, a8_buf, out32)))
                 launch_names.extend([f"trellis_linear_a8_prequant({m.name})", f"trellis_output({m.name})"])
 
@@ -345,7 +337,7 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             )
 
         # ------------------------------------------------------------------ #
-        # Mode 2: Decode K8 (shared wide ingress + FusedK8PrerotDecode, live-ready!)
+        # Mode 2: Decode K8 (shared wide ingress + single shared K8 scratch)
         # ------------------------------------------------------------------ #
         if mode == "decode" and bits == 8:
             ing_cap = 64 if use_live else 4096
@@ -353,6 +345,18 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             rot_bufs: dict[int, tuple[Any, Any]] = {}
             actions_k8: list[tuple[str, Any]] = []
             emitted_cls_k8: set[int] = set()
+
+            k8_progs = [
+                compile_trellis_linear_fused_prerot_aot(
+                    input_features=m.k, output_features=m.n, bits=8, codebook=codebook,
+                    sharded_side=1, max_rows=fused_cap, input_dtype="bf16",
+                    output_dtype=m.output_dtype, live_rows=use_live,
+                )
+                for m in group.matrices
+            ]
+            max_k8_scratch = max(p.scratch["scratch"](fused_cap) for p in k8_progs)
+            k8_scratch_flat = torch.empty(max_k8_scratch, dtype=torch.uint8, device=dev)
+            scratches.append(k8_scratch_flat)
 
             for j, m in enumerate(group.matrices):
                 cls_id = sign_groups[j]
@@ -393,13 +397,8 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
                 else:
                     removed_launches.append(f"shared_k8_ingress({m.name})")
 
-                p = compile_trellis_linear_fused_prerot_aot(
-                    input_features=m.k, output_features=m.n, bits=8, codebook=codebook,
-                    sharded_side=1, max_rows=fused_cap, input_dtype="bf16",
-                    output_dtype=m.output_dtype, live_rows=use_live,
-                )
-                s = torch.empty(p.scratch["scratch"](fused_cap), dtype=torch.uint8, device=dev)
-                scratches.append(s)
+                p = k8_progs[j]
+                s = k8_scratch_flat[:p.scratch["scratch"](fused_cap)]
                 actions_k8.append(("prerot_k8", (j, p, rot_t, s)))
                 launch_names.append(f"trellis_linear_fused_prerot{'_live' if use_live else ''}({m.name})")
 
@@ -489,12 +488,17 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             )
 
         # ------------------------------------------------------------------ #
-        # Mode 3: Decode K6 or Prefill Exact (K6/K8)
+        # Mode 3: Decode K6 or Prefill Exact (shared partial_flat & out32_flat)
         # ------------------------------------------------------------------ #
         cap = max(4096, max_rows)
         rotated_bufs: dict[int, tuple[Any, Any, Any]] = {}
         actions_exact: list[tuple[str, Any]] = []
         emitted_cls_ex: set[int] = set()
+        max_part = max(max_rows * ((m.k + 1023) // 1024) * m.n for m in group.matrices)
+        max_out = max(max_rows * m.n for m in group.matrices)
+        partial_flat = torch.empty(max_part, dtype=torch.float32, device=dev)
+        out32_flat = torch.empty(max_out, dtype=torch.float32, device=dev)
+        scratches.extend([partial_flat, out32_flat])
 
         for j, m in enumerate(group.matrices):
             cls_id = sign_groups[j]
@@ -540,9 +544,8 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
             egress = tt.compile_trellis_output_aot(
                 features=m.n, output_dtype=m.output_dtype, max_rows=cap,
             )
-            partial = torch.empty((max_rows, (m.k + 1023) // 1024, m.n), dtype=torch.float32, device=dev)
-            out32 = torch.empty((max_rows, m.n), dtype=torch.float32, device=dev)
-            scratches.extend([partial, out32])
+            partial = partial_flat[:max_rows * ((m.k + 1023) // 1024) * m.n]
+            out32 = out32_flat[:max_rows * m.n].view(max_rows, m.n)
             actions_exact.append(("core_egress", (j, core, egress, tbl_t, blk_t, partial, out32)))
             launch_names.extend([f"trellis_linear({m.name})", f"trellis_output({m.name})"])
 
@@ -578,7 +581,7 @@ class NeonWideAdapter(DefaultV9SharedAdapter):
                     prog_in.launch(src_x, bindings.suhs[j], rot_t, blk_t, scalars=(rows, limit))
                 elif kind == "core_egress":
                     j, core, egress, tbl_t, blk_t, partial, out32 = payload
-                    core.launch(tbl_t, bank[j], blk_t, partial.flatten(), out32.flatten(), scalars=(rows, 0, limit))
+                    core.launch(tbl_t, bank[j], blk_t, partial, out32.flatten(), scalars=(rows, 0, limit))
                     egress.launch(out32, bindings.svhs[j], bindings.outputs[j], scalars=(rows, limit))
                 else:
                     prog_rmix, rmix_src = payload

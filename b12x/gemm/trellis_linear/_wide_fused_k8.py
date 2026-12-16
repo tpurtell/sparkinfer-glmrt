@@ -700,7 +700,8 @@ class FusedK8PrerotDecode(FusedK8TrellisDecode):
             dst = output if cutlass.const_expr(self.direct_raw_f32 or self.fitq_direct_raw_f32) else scratch
             n16_mid = 2 if self.use_smem128_mid else 1
             if cutlass.const_expr(self.use_n16_all):
-                tiles = ((rows + Int32(15)) // Int32(16)) * Int32((self.n // 16) * self.splits)
+                n_split_tiles = (self.n // 16) * self.splits
+                tiles = ((rows + Int32(15)) // Int32(16)) * Int32(n_split_tiles)
                 self.multiply_prerot_n16_m16(rotated, payload, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(32 * self.n16_b_sub, 1, 1),
