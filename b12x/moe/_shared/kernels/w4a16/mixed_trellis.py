@@ -59,6 +59,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_T2P5_BITS,
     MCG,
     MUL1,
+    MUL1_K2P5_BITS,
     normalize_codebook,
     normalize_mixed_codebook,
     trellis_tile_u32,
@@ -3042,6 +3043,17 @@ def compile_mixed_trellis(
             raise ValueError(
                 "fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel "
                 "only (warp_specialized=False)")
+    # MUL1 half-rate K=2.5 (key 25, KA=2, MASK=0xAAAA) runs the cooperative A16
+    # kernel only, matching fitq t2p5 (no WS or A8 path).
+    if trellis_codebook == MUL1 and MUL1_K2P5_BITS in bits:
+        if activations == "a8":
+            raise ValueError(
+                "mul1 k2p5 (key 25) has no INT8 (A8) kernel; its prefill is A16 "
+                "on the cooperative kernel")
+        if warp_specialized:
+            raise ValueError(
+                "mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel "
+                "only (warp_specialized=False)")
     if fitq_syav and activations == "a8" and a8_schedule == "retrofit":
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) INT8 prefill runs on the fused FITQ WS A8 "
@@ -4912,7 +4924,9 @@ def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descr
         raise ValueError("compact descriptor requires four equally sized source rows")
     if hidden_size <= 0 or hidden_size % 128 or intermediate_size <= 0 or intermediate_size % 128:
         raise ValueError("compact descriptor geometry must use whole H128 blocks")
-    if len(bits) != 2 or any(bit not in (2, 3, 4, 5, 6, 8) for bit in bits):
+    if len(bits) != 2 or any(
+        bit not in (2, 3, 4, 5, 6, 8, MUL1_K2P5_BITS) for bit in bits
+    ):
         raise ValueError("compact descriptor requires two supported trellis tiers")
     offsets = [[-1] * len(rows[0]) for _ in range(3)]
     sizes = [[0, 0, 0] for _ in bits]
@@ -4930,7 +4944,9 @@ def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descr
             if tier >= len(bits) or local != counts[tier][projection]:
                 raise ValueError("compact descriptors require canonical dense projection-local IDs")
             offsets[projection][expert] = sizes[tier][projection]
-            sizes[tier][projection] += hidden_size * width * bits[tier] // 32
+            sizes[tier][projection] += (
+                (hidden_size // 16) * (width // 16) * trellis_tile_u32(bits[tier])
+            )
             counts[tier][projection] += 1
     for expert, descriptor in enumerate(rows[1]):
         if descriptor >= 0:

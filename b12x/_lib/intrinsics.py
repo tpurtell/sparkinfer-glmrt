@@ -7010,6 +7010,105 @@ def packed_dequant_trellis_mul1_to_half2x4(
 
 
 @dsl_user_op
+def trellis_k2p5_windows_u32x2(aw, bw, s2, *, loc=None, ip=None):
+    """Extract aligned ``(win_a, win_b)`` 24-bit windows for half-rate K=2.5.
+
+    ``aw`` (older/high) and ``bw`` (newer/low) are the two adjacent 32-bit ring
+    words covering a lane's 34-bit K=2.5 span, and ``s2`` is the even shift in
+    ``{0, 2, ..., 30}`` aligning weight 7 to bit 0.
+
+    Returns ``(win_a, win_b)`` where:
+      - ``win_a`` bits ``[23:0]`` hold weights ``w4..w7`` at shifts ``8, 5, 3, 0``;
+      - ``win_b`` bits ``[23:0]`` hold weights ``w0..w3`` at shifts ``8, 5, 3, 0``.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(aw).ir_value(loc=loc, ip=ip),
+            Uint32(bw).ir_value(loc=loc, ip=ip),
+            Uint32(s2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 lo, hi;
+            // PTX shf.r forms (b:a); aw is high ($2), bw is low ($3), s2 in 0..30 ($4).
+            shf.r.wrap.b32 lo, $3, $2, $4;
+            shr.u32 hi, $2, $4;
+            mov.b32 $0, lo;
+            shf.r.wrap.b32 $1, lo, hi, 10;
+        }
+        """,
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    win_a = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    win_b = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(win_a), Uint32(win_b)
+
+
+@dsl_user_op
+def packed_dequant_trellis_mul1_k2p5_to_half2x4(
+    win_a, win_b, *, loc=None, ip=None
+):
+    """Bit-exact half-rate EXL3 MUL1 K=2.5 (``KA=2, MASK=0xAAAA``) decode.
+
+    ``win_a`` holds the 24-bit window for weights ``w4..w7`` and ``win_b`` holds
+    the 24-bit window for weights ``w0..w3``, each with alternating 2/3-bit
+    strides placing the four 16-bit states at bit offsets ``8, 5, 3, 0``.
+    Reconstructs via the exact MUL1 byte-sum + FP16 FMA law (``0x83DCD12D``).
+    """
+    lines = [
+        "and.b32 w7, $4, 0xffff;",
+        "shr.u32 w6, $4, 3;  and.b32 w6, w6, 0xffff;",
+        "shr.u32 w5, $4, 5;  and.b32 w5, w5, 0xffff;",
+        "prmt.b32 w4, $4, 0, 0x4421;",
+        "and.b32 w3, $5, 0xffff;",
+        "shr.u32 w2, $5, 3;  and.b32 w2, w2, 0xffff;",
+        "shr.u32 w1, $5, 5;  and.b32 w1, w1, 0xffff;",
+        "prmt.b32 w0, $5, 0, 0x4421;",
+    ]
+    for index in range(8):
+        lines.extend((
+            f"mul.lo.u32 w{index}, w{index}, {_TRELLIS_MUL1:#x};",
+            f"dp4a.u32.u32 w{index}, w{index}, ones, acc;",
+        ))
+    for pair in range(4):
+        lines.extend((
+            f"prmt.b32 h, w{2 * pair}, w{2 * pair + 1}, 0x5410;",
+            f"fma.rn.f16x2 ${pair}, h, kinv, kbias;",
+        ))
+    asm = """{
+        .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7,h,ones,acc,kinv,kbias;
+        mov.b32 ones, 0x01010101;
+        mov.b32 acc, 0x00006400;
+        mov.b32 kinv, 0x1eee1eee;
+        mov.b32 kbias, 0xc931c931;
+    """ + "\n".join(lines) + "\n}"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(win_a).ir_value(loc=loc, ip=ip),
+            Uint32(win_b).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
 def packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
     bw, aw, *, loc=None, ip=None
 ):

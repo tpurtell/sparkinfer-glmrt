@@ -71,6 +71,7 @@ from b12x._lib.intrinsics import (
     packed_dequant_e4m3x4_to_half2x2,
     packed_dequant_e8m0x4_to_bfloat2x2,
     packed_dequant_e8m0x4_to_half2x2,
+    packed_dequant_trellis_mul1_k2p5_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_to_bfloat2x4,
     packed_dequant_trellis_to_half2x4,
@@ -107,6 +108,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     threadfence,
     trellis_align_stream_u32x2,
+    trellis_k2p5_windows_u32x2,
     warp_reduce,
 )
 from b12x._lib.quant.sqg_e4m3 import sqg_xor_cheb_t12_lut
@@ -119,6 +121,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_STREAM_BITS,
     MCG,
     MUL1,
+    MUL1_K2P5_BITS,
     SQG_E4M3,
     SQG_FP16,
     trellis_tile_u32,
@@ -1165,9 +1168,16 @@ class W4A16GemmKernel:
             source_n_rotation = 0
         if weight_layout == "trellis_t256":
             _check_trellis256_codebook(trellis_codebook, mixed_fitq_row_scales)
-            # FITQ width keys (code ids, e.g. t2p5 = 25) are checked against
-            # the FITQ codes by validate_codebook_bits.
-            if trellis_bits not in _TRELLIS256_BITS and trellis_codebook != FITQ:
+            # FITQ width keys (code ids, e.g. t2p5 = 25) and MUL1 half-rate K=2.5
+            # (key 25) are checked against their respective codebooks by
+            # validate_codebook_bits.
+            if (
+                trellis_bits not in _TRELLIS256_BITS
+                and trellis_codebook != FITQ
+                and not (
+                    trellis_codebook == MUL1 and trellis_bits == MUL1_K2P5_BITS
+                )
+            ):
                 raise ValueError(
                     "trellis_t256 bits must be one of "
                     f"{_TRELLIS256_BITS}, got {trellis_bits}"
@@ -4695,6 +4705,26 @@ class W4A16GemmKernel:
         )
 
     @cute.jit
+    def _trellis256_lane_geom_k2p5(self, lane: Int32):
+        """640-bit ring geometry for half-rate EXL3 MUL1 K=2.5 (KA=2, MASK=0xAAAA).
+
+        Each 16x16 tile packs 256 codes in 20 uint32 words (80 B), 5 bits per
+        weight pair (2 bits even, 3 bits odd). Lane ``l`` owns 8 weights (20 bits)
+        whose 16-bit windows span 34 bits ``[20*l - 14, 20*l + 20)`` mod 640.
+        Because ``(626 + 20*l) & 31`` is always even (<= 30), the 34-bit span
+        always fits in two adjacent words ``ia, ib = (ia + 1) % 20`` with even
+        right-alignment shift ``s2`` in ``{0, 2, ..., 30}``.
+        """
+        b0 = Int32(626) + Int32(20) * lane
+        b2 = Int32(660) + Int32(20) * lane
+        i0 = b0 >> Int32(5)
+        i2 = (b2 - Int32(1)) >> Int32(5)
+        ia = i0 - Int32(20) * (i0 >= Int32(20)).to(Int32)
+        ib = i2 - Int32(20) * (i2 >= Int32(20)).to(Int32)
+        s2 = (i2 + Int32(1)) * Int32(32) - b2
+        return ia, ib, s2
+
+    @cute.jit
     def _fitq_lane_words(self, b_region: Int32, tile_base_u32: Int32, lane: Int32):
         """One FITQ tile's staged ``(coarse, fine)`` words for ``lane``.
 
@@ -4782,9 +4812,14 @@ class W4A16GemmKernel:
                     win_a, win_b, int(bits)
                 )
         elif cutlass.const_expr(self.trellis_codebook == MUL1):
-            o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
-                win_a, win_b, int(bits)
-            )
+            if cutlass.const_expr(int(bits) == MUL1_K2P5_BITS):
+                o0, o1, o2, o3 = packed_dequant_trellis_mul1_k2p5_to_half2x4(
+                    win_a, win_b
+                )
+            else:
+                o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
+                    win_a, win_b, int(bits)
+                )
             if cutlass.const_expr(not self.is_fp16):
                 o0, o1 = _f16x2_to_bf16x2(o0), _f16x2_to_bf16x2(o1)
                 o2, o3 = _f16x2_to_bf16x2(o2), _f16x2_to_bf16x2(o3)
@@ -5138,6 +5173,15 @@ class W4A16GemmKernel:
             for jj in cutlass.range_constexpr(4):
                 tbase = base_u32 + Int32(jj * tile_u32)
                 wa[jj], wb[jj] = self._fitq_lane_words(b_region, tbase, lane)
+        elif cutlass.const_expr(
+            self.trellis_codebook == MUL1 and self.trellis_bits == MUL1_K2P5_BITS
+        ):
+            ia, ib, s2 = self._trellis256_lane_geom_k2p5(lane)
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                a = ld_shared_u32(b_region + (tbase + ia) * Int32(4))
+                b = ld_shared_u32(b_region + (tbase + ib) * Int32(4))
+                wa[jj], wb[jj] = trellis_k2p5_windows_u32x2(a, b, s2)
         elif cutlass.const_expr(self.trellis_bits == 4):
             # K4's eight codes occupy exactly one ring word per lane.  The
             # preceding word is already held by the preceding warp lane.
@@ -12692,7 +12736,10 @@ def compile_w4a16_gemm(
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     if weight_layout == "trellis_t256":
         b_fake_elements = (
-            num_experts * (size_k // 16) * (size_n // 16) * (8 * int(trellis_bits))
+            num_experts
+            * (size_k // 16)
+            * (size_n // 16)
+            * trellis_tile_u32(trellis_bits)
         )
     else:
         b_fake_elements = num_experts * (size_k // 16) * (size_n // 16 * 32)
@@ -12868,8 +12915,11 @@ def compile_w4a16_fused_moe(
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
     trellis_bits = int(trellis_bits)
+    normalized_trellis_codebook = str(trellis_codebook).lower()
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        if trellis_bits not in _TRELLIS256_BITS and not (
+            normalized_trellis_codebook == MUL1 and trellis_bits == MUL1_K2P5_BITS
+        ):
             raise ValueError(
                 f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits}"
             )
@@ -12877,7 +12927,11 @@ def compile_w4a16_fused_moe(
         raise ValueError("trellis_bits is only valid for trellis_t256 weights")
     # Existing 3-bpw scheduling was conservatively planned as 4 bpw. Keep that
     # grid contract stable for D6; widen only the 5/6-bpw specializations.
-    weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
+    weight_bits = (
+        max(4, -(-trellis_tile_u32(trellis_bits) // 8))
+        if weight_layout == "trellis_t256"
+        else 4
+    )
     # GATE 5: the PRODUCTION 256-weight-tile fused-megakernel B-staging is now
     # wired (per-warp native [K/16,N/16,8*bits u32] tile staging + the per-lane
     # bitrate-specialized read) and ADMITTED at 3 bpw against a full-GEMM
@@ -15117,7 +15171,9 @@ def _compile_w4a16_gemm_launch(
     if str(trellis_codebook).lower() == FITQ:
         raise ValueError(_FITQ_DIRECT_REFUSAL)
     planner_weight_bits = (
-        max(4, int(trellis_bits)) if weight_layout == "trellis_t256" else 4
+        max(4, -(-trellis_tile_u32(trellis_bits) // 8))
+        if weight_layout == "trellis_t256"
+        else 4
     )
     if force_tile_config is None:
         tile_k, tile_n, _, _ = _select_tile_config(
@@ -15705,7 +15761,9 @@ def run_w4a16_moe(
     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        if trellis_bits not in _TRELLIS256_BITS and not (
+            trellis_codebook == MUL1 and trellis_bits == MUL1_K2P5_BITS
+        ):
             raise ValueError(
                 f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
                 f"got {trellis_bits}"

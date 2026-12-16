@@ -958,7 +958,8 @@ def test_fitq_t2p5_tables_and_tile_geometry():
     assert _fitq.FITQ_T2P5 == "fitq_t2p5" == tc.FITQ_CODES[tc.FITQ_T2P5_BITS] and tc.FITQ_T2P5_BITS == 25
     assert tc.FITQ_SYAV_WIDTHS == {2, 25, 3}
     tc.validate_codebook_bits(tc.FITQ, 25)
-    for codebook in ("mcg", "mul1", "sqg_e4m3"):
+    tc.validate_codebook_bits(tc.MUL1, 25)
+    for codebook in ("mcg", "sqg_e4m3"):
         with pytest.raises(ValueError):
             tc.validate_codebook_bits(codebook, 25)
     for key, code in tc.FITQ_CODES.items():
@@ -990,7 +991,7 @@ def test_fitq_t2p5_tables_and_tile_geometry():
         assert gemm.blocks_per_sm == ref_gemm.blocks_per_sm and gemm.shared_words <= ref_gemm.shared_words
     assert fused.trellis_tile_u32 == 20
     with pytest.raises(ValueError, match="got 25"):
-        w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="mul1")
+        w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="mcg")
 
 
 def test_fitq_q4k6_is_the_k6_tile_with_its_own_decode(monkeypatch):

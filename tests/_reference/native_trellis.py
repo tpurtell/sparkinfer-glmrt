@@ -15,6 +15,19 @@ class Reference:
 
     @staticmethod
     def codewords(data, bits):
+        if bits == 25:
+            # Half-rate EXL3 K=2.5 (KA=2, MASK=0xAAAA): 20 u32 = 80 bytes/tile,
+            # 640-bit ring, 5 bits per weight pair (2 bits even, 3 bits odd).
+            if len(data) % 80:
+                raise ValueError("expected complete half-rate K2.5 (80 B) tiles")
+            words = np.frombuffer(data, dtype="<u4").reshape(-1, 20)
+            stream = ((words[:, :, None] >> np.arange(31, -1, -1)) & 1).reshape(-1, 640)
+            idx = np.arange(256)
+            ends = (idx >> 1) * 5 + np.where((idx & 1) == 0, 2, 5) - 1
+            states = np.zeros((len(words), 256), dtype=np.uint32)
+            for shift in range(16):
+                states |= stream[:, (ends - shift) % 640].astype(np.uint32) << shift
+            return states
         if bits not in range(1, 9) or len(data) % (32 * bits):
             raise ValueError("expected complete K1--K8 tiles")
         # Each little-endian uint32 is an MSB-first segment of the circular code.

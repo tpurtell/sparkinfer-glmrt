@@ -63,8 +63,10 @@ class Exl3TrellisSource:
         if resolved is TrellisCodebook.MCG:
             if type(self.bits) is not int or self.bits not in (3, 4, 5, 6):
                 raise ValueError("uniform EXL3 MCG rate must be K3, K4, K5, or K6")
-        elif type(self.bits) is not int or self.bits not in (2, 3, 4, 5, 6):
-            raise ValueError("uniform EXL3 MUL1 rate must be K2, K3, K4, K5, or K6")
+        elif type(self.bits) is not int or self.bits not in (2, 3, 4, 5, 6, 25):
+            raise ValueError(
+                "uniform EXL3 MUL1 rate must be K2, K3, K4, K5, or K6 (or K2.5 key 25)"
+            )
         if (
             len(self.tile_config) != 4
             or any(type(value) is not int or value <= 0 for value in self.tile_config)

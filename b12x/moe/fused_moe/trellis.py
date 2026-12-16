@@ -83,16 +83,27 @@ class PreparedProjectionTrellisWeights:
 
 def _projection_tier_bits(
     native_tiers: tuple[ProjectionTrellisTierWeights, ...],
+    *,
+    codebook: str = "mcg",
 ) -> tuple[int, ...]:
-    """Validate and return one ordered consecutive MCG rate family."""
+    """Validate and return one ordered consecutive MCG/MUL1 rate family."""
 
     tier_bits = tuple(int(tier.bits) for tier in native_tiers)
+    allowed = (2, 3, 4, 5, 6, 25) if codebook == "mul1" else (2, 3, 4, 5, 6)
     if len(set(tier_bits)) != len(native_tiers) or any(
-        bit not in (2, 3, 4, 5, 6) for bit in tier_bits
+        bit not in allowed for bit in tier_bits
     ):
         raise ValueError(
             "projection-mixed MCG tiers must be distinct K2..K6 values"
         )
+    if 25 in tier_bits:
+        # Half-rate MUL1 K=2.5 (key 25) pairs cleanly with adjacent K2/K3 tiers.
+        if tier_bits not in ((2, 25), (25, 3), (2, 25, 3)):
+            raise ValueError(
+                "projection-mixed MUL1 K2.5 tiers must be ordered adjacent tiers "
+                "(2, 25), (25, 3), or (2, 25, 3)"
+            )
+        return tier_bits
     if tuple(sorted(tier_bits)) != tier_bits or any(
         right != left + 1 for left, right in zip(tier_bits, tier_bits[1:])
     ):
@@ -696,7 +707,7 @@ def prepare_projection_native_trellis_weights(
         )
     if len(native_tiers) not in (2, 3):
         raise ValueError("projection-mixed Trellis requires two or three tiers")
-    tier_bits = _projection_tier_bits(native_tiers)
+    tier_bits = _projection_tier_bits(native_tiers, codebook=normalized_codebook)
     device = native_tiers[0].w13.device
     if any(tier.w13.device != device or tier.w2.device != device for tier in native_tiers):
         raise ValueError("projection-mixed tier payloads must share one device")

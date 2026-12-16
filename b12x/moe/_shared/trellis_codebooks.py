@@ -35,8 +35,12 @@ SQG_FP16 = "sqg_fp16"
 
 CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
 FITQ = "fitq"
-# The width key (FITQ code id) of the 2.5 bpw SyAv code: 10 * rate.
+# The width key (10 * rate) of 2.5 bpw trellis codes: FITQ ``fitq_t2p5`` (SyAv)
+# and EXL3 half-rate ``mul1`` (KA=2, MASK=0xAAAA). Both store 40 int16 = 20 u32
+# (80 bytes) per 16x16 tile; dispatch always keys on ``(codebook, bits)`` so
+# ``(FITQ, 25)`` and ``(MUL1, 25)`` remain completely distinct.
 FITQ_T2P5_BITS = 25
+MUL1_K2P5_BITS = 25
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
 FITQ_CODES: dict[int, str] = {
     2: "fitq_t2", FITQ_T2P5_BITS: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
@@ -125,8 +129,10 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
 
     if codebook == MCG and bits not in (2, 3, 4, 5, 6):
         raise ValueError("mcg is defined only for K2/K3/K4/K5/K6")
-    if codebook == MUL1 and bits not in (2, 3, 4, 5, 6):
-        raise ValueError("mul1 is defined only for K2/K3/K4/K5/K6")
+    if codebook == MUL1 and bits not in (2, 3, 4, 5, 6, MUL1_K2P5_BITS):
+        raise ValueError(
+            "mul1 is defined only for K2/K3/K4/K5/K6 or half-rate K2.5 (key 25)"
+        )
     if codebook == SQG_E4M3 and bits not in (2, 3, 4):
         raise ValueError("sqg_e4m3 is defined only for K2/K3/K4")
     if codebook == SQG_FP16 and bits not in (5, 6):

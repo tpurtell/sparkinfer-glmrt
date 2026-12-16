@@ -665,6 +665,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
         if self.ws_fitq and FITQ_T2P5_BITS in (int(tier0.trellis_bits), int(tier1.trellis_bits)):
             raise ValueError("fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel only")
+        if not self.ws_fitq and FITQ_T2P5_BITS in (int(tier0.trellis_bits), int(tier1.trellis_bits)):
+            raise ValueError("mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only")
         # FITQ SyAv (t2/t3) tiers at block >= 64: producer warps compute exact per-chain
         # zero-point MMAs into a 2-stage SMEM ring (eliminating consumer ZP MMAs and
         # S128 register spills on both SM120 and SM121). At block <= 32, active <= 2 fits
