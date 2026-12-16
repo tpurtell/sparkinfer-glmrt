@@ -19,10 +19,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import tempfile
+import types
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -214,12 +216,11 @@ def _reference_moe_f64(
     *,
     swiglu_limit: float | None = 10.0,
 ) -> torch.Tensor:
-    """Independent FP64 MoE reference over reconstructed EXL3 MUL1 projections."""
+    """Independent FP64 MoE reference (vectorized by expert) over reconstructed EXL3 MUL1 projections."""
     m, hidden = x_bf16.shape
-    top_k = topk_ids.shape[1]
     inter = gate_w_f16[0].shape[1]
     x_f64 = x_bf16.detach().cpu().to(torch.float64)
-    ids_cpu = topk_ids.detach().cpu().tolist()
+    ids_cpu = topk_ids.detach().cpu()
     wts_cpu = topk_weights.detach().cpu().to(torch.float64)
     g_suh = gate_suh.detach().cpu().to(torch.float64)
     u_suh = up_suh.detach().cpu().to(torch.float64)
@@ -227,25 +228,27 @@ def _reference_moe_f64(
     d_svh = down_svh.detach().cpu().to(torch.float64)
 
     out = torch.zeros((m, hidden), dtype=torch.float64)
-    for row in range(m):
-        for slot in range(top_k):
-            e = int(ids_cpu[row][slot])
-            w_route = float(wts_cpu[row, slot].item())
-            xg = _had128_apply_f64(x_f64[row] * g_suh[e])
-            xu = _had128_apply_f64(x_f64[row] * u_suh[e])
-            g_pre = xg @ gate_w_f16[e].to(torch.float64)
-            u_pre = xu @ up_w_f16[e].to(torch.float64)
-            g_rot = _had128_apply_f64(g_pre) * irot[e, :inter]
-            u_rot = _had128_apply_f64(u_pre) * irot[e, inter : 2 * inter]
-            if swiglu_limit is not None:
-                lim = float(swiglu_limit)
-                g_rot = torch.clamp(g_rot, max=lim)
-                u_rot = torch.clamp(u_rot, min=-lim, max=lim)
-            act = g_rot * torch.sigmoid(g_rot) * u_rot
-            act_in = _had128_apply_f64(act * irot[e, 2 * inter : 3 * inter])
-            d_pre = act_in @ down_w_f16[e].to(torch.float64)
-            d_out = _had128_apply_f64(d_pre) * d_svh[e]
-            out[row] += w_route * d_out
+    for e in range(len(gate_w_f16)):
+        mask = ids_cpu == e
+        if not bool(mask.any()):
+            continue
+        rows_idx, slots_idx = mask.nonzero(as_tuple=True)
+        xr = x_f64[rows_idx]
+        xg = _had128_apply_f64(xr * g_suh[e])
+        xu = _had128_apply_f64(xr * u_suh[e])
+        g_pre = xg @ gate_w_f16[e].to(torch.float64)
+        u_pre = xu @ up_w_f16[e].to(torch.float64)
+        g_rot = _had128_apply_f64(g_pre) * irot[e, :inter]
+        u_rot = _had128_apply_f64(u_pre) * irot[e, inter : 2 * inter]
+        if swiglu_limit is not None:
+            lim = float(swiglu_limit)
+            g_rot = torch.clamp(g_rot, max=lim)
+            u_rot = torch.clamp(u_rot, min=-lim, max=lim)
+        act = g_rot * torch.sigmoid(g_rot) * u_rot
+        act_in = _had128_apply_f64(act * irot[e, 2 * inter : 3 * inter])
+        d_pre = act_in @ down_w_f16[e].to(torch.float64)
+        d_out = _had128_apply_f64(d_pre) * d_svh[e]
+        out.index_add_(0, rows_idx, d_out * wts_cpu[rows_idx, slots_idx].unsqueeze(1))
     return out.to(torch.float32)
 
 
@@ -565,44 +568,299 @@ def test_mul1_k2p5_registry_and_cooperative_only_contract_on_cpu() -> None:
         )
 
 
-def test_mul1_k2p5_ring_geometry_and_compact_layout_on_cpu() -> None:
-    """Verify exact 640-bit ring lane geometry across all 32 lanes and compact tile sizing."""
-    rng = np.random.default_rng(887)
-    packed_np = rng.integers(-32768, 32768, size=(4, 4, 40), dtype=np.int16)
-    packed = torch.from_numpy(packed_np)
-    ref_codes = _unpack_trellis_frac_torch(packed, ka=2, mask=0xAAAA).to(torch.int64) & 0xFFFF
-    ref_dense = reconstruct_frac_torch(packed, ka=2, mask=0xAAAA)
-    ref_tiles = Reference("mul1").decode_tiles(packed_np.tobytes(), 25)
+class _CpuInt32(int):
+    """Scalar int32 shim so ``W4A16GemmKernel._trellis256_lane_geom_k2p5`` executes verbatim on CPU."""
+
+    def __new__(cls, value: int) -> "_CpuInt32":
+        return super().__new__(cls, int(value))
+
+    def to(self, _dtype) -> "_CpuInt32":
+        return self
+
+    def __add__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(self) + int(other))
+
+    def __radd__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(other) + int(self))
+
+    def __sub__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(self) - int(other))
+
+    def __rsub__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(other) - int(self))
+
+    def __mul__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(self) * int(other))
+
+    def __rmul__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(other) * int(self))
+
+    def __rshift__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(int(self) >> int(other))
+
+    def __ge__(self, other: int) -> "_CpuInt32":
+        return _CpuInt32(1 if int(self) >= int(other) else 0)
+
+
+def _eval_kernel_lane_geom_k2p5_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[int, int, int]]:
+    """Execute the actual ``W4A16GemmKernel._trellis256_lane_geom_k2p5`` body on CPU for lanes 0..31."""
+    from b12x.moe._shared.kernels.w4a16 import kernel as kernel_mod
+
+    monkeypatch.setattr(kernel_mod, "Int32", _CpuInt32)
+    fn = W4A16GemmKernel._trellis256_lane_geom_k2p5.__wrapped__
+    return [tuple(int(v) for v in fn(None, _CpuInt32(lane))) for lane in range(32)]
+
+
+def _capture_k2p5_emitted_ptx(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """Invoke the real K=2.5 intrinsics on CPU and capture the exact PTX strings passed to LLVM."""
+    import b12x._lib.intrinsics as intr
+
+    captured: list[tuple[str, str]] = []
+
+    class _DummyScalar:
+        def __init__(self, val):
+            self.val = val
+
+        def ir_value(self, *, loc=None, ip=None):
+            return self.val
+
+    class _DummyStructType:
+        @staticmethod
+        def get_literal(items):
+            return ("struct", len(items))
+
+    class _DummyAsmDialect:
+        AD_ATT = "AD_ATT"
+
+    def _inline_asm(_ret_ty, _args, asm_str, constraints, **_kwargs):
+        captured.append((str(asm_str), str(constraints)))
+        return ("asm_result", len(captured) - 1)
+
+    def _extractvalue(_ty, val, idx, **_kwargs):
+        return (val, tuple(idx))
+
+    fake_llvm = types.SimpleNamespace(
+        StructType=_DummyStructType,
+        AsmDialect=_DummyAsmDialect,
+        inline_asm=_inline_asm,
+        extractvalue=_extractvalue,
+    )
+    fake_t = types.SimpleNamespace(i32=lambda: "i32")
+
+    monkeypatch.setattr(intr, "llvm", fake_llvm)
+    monkeypatch.setattr(intr, "T", fake_t)
+    monkeypatch.setattr(intr, "Uint32", _DummyScalar)
+
+    intr.trellis_k2p5_windows_u32x2.__wrapped__(0, 0, 0)
+    intr.packed_dequant_trellis_mul1_k2p5_to_half2x4.__wrapped__(0, 0)
+    assert len(captured) == 2
+    assert captured[0][1] == "=r,=r,r,r,r"
+    assert captured[1][1] == "=r,=r,=r,=r,r,r"
+    return captured[0][0], captured[1][0]
+
+
+def _ptx_prmt(a: np.ndarray, b: np.ndarray, sel: int) -> np.ndarray:
+    by = [(a >> np.uint64(8 * i)) & np.uint64(0xFF) for i in range(4)] + [
+        (b >> np.uint64(8 * i)) & np.uint64(0xFF) for i in range(4)
+    ]
+    out = np.zeros_like(a, dtype=np.uint64)
+    for i in range(4):
+        idx = (sel >> (4 * i)) & 0xF
+        assert idx < 8, f"Unsupported prmt nibble {idx}"
+        out |= by[idx] << np.uint64(8 * i)
+    return out
+
+
+def _emulate_ptx_u32(asm: str, env: dict[str, np.ndarray | np.uint64]) -> dict[str, np.ndarray]:
+    """Emulate the emitted PTX text for K=2.5 window extraction and MUL1 decode."""
+    mask32 = np.uint64(0xFFFFFFFF)
+    state: dict[str, np.ndarray] = {k: np.asarray(v, dtype=np.uint64) for k, v in env.items()}
+    clean = re.sub(r"//.*", "", asm).replace("{", "").replace("}", "")
+    for stmt in clean.split(";"):
+        stmt = stmt.strip()
+        if not stmt or stmt.startswith(".reg"):
+            continue
+        op, rest = stmt.split(None, 1)
+        args = [tok.strip() for tok in rest.split(",")]
+
+        def _val(tok: str) -> np.ndarray:
+            if tok in state:
+                return state[tok]
+            return np.asarray(np.uint64(int(tok, 0)), dtype=np.uint64)
+
+        if op == "mov.b32":
+            res = _val(args[1]) & mask32
+        elif op == "and.b32":
+            res = (_val(args[1]) & _val(args[2])) & mask32
+        elif op == "shr.u32":
+            res = (_val(args[1]) >> np.minimum(_val(args[2]), np.uint64(63))) & mask32
+        elif op == "shf.r.wrap.b32":
+            # PTX shf.r.wrap.b32 d, a, b, c forms concat(b:a) >> (c & 31)
+            lo = _val(args[1]) & mask32
+            hi = _val(args[2]) & mask32
+            sh = _val(args[3]) & np.uint64(31)
+            res = (((hi << np.uint64(32)) | lo) >> sh) & mask32
+        elif op == "mul.lo.u32":
+            res = (_val(args[1]) * _val(args[2])) & mask32
+        elif op == "dp4a.u32.u32":
+            a_v, b_v, c_v = _val(args[1]), _val(args[2]), _val(args[3])
+            acc = c_v.copy()
+            for byte_i in range(4):
+                sh = np.uint64(8 * byte_i)
+                acc = acc + ((a_v >> sh) & np.uint64(0xFF)) * ((b_v >> sh) & np.uint64(0xFF))
+            res = acc & mask32
+        elif op == "prmt.b32":
+            a_v = _val(args[1])
+            b_v = np.broadcast_to(_val(args[2]), a_v.shape)
+            res = _ptx_prmt(a_v, b_v, int(args[3], 0)) & mask32
+        elif op == "fma.rn.f16x2":
+            a_v = _val(args[1])
+            b_v = np.broadcast_to(_val(args[2]), a_v.shape)
+            c_v = np.broadcast_to(_val(args[3]), a_v.shape)
+            parts = []
+            for sh in (0, 16):
+                a_h = ((a_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b_h = ((b_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                c_h = ((c_v >> np.uint64(sh)) & np.uint64(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                out_h = (a_h * b_h + c_h).astype(np.float16).view(np.uint16).astype(np.uint64)
+                parts.append(out_h << np.uint64(sh))
+            res = (parts[0] | parts[1]) & mask32
+        else:
+            raise AssertionError(f"Unsupported PTX instruction in emulator: {op}")
+        state[args[0]] = res
+    return state
+
+
+def _encode_k2p5_from_definition(
+    rng: np.random.Generator, num_tiles: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode ``num_tiles`` directly from the tail-biting K=2.5 trellis definition (2b even, 3b odd)."""
+    sym = np.where(
+        np.arange(256) % 2 == 0,
+        rng.integers(0, 4, (num_tiles, 256)),
+        rng.integers(0, 8, (num_tiles, 256)),
+    ).astype(np.uint64)
+    widths = np.where(np.arange(256) % 2 == 0, 2, 3)
+    st = np.zeros(num_tiles, dtype=np.uint64)
+    for i in range(240, 256):
+        st = ((st << np.uint64(widths[i])) | sym[:, i]) & np.uint64(0xFFFF)
+    states = np.zeros((num_tiles, 256), dtype=np.uint64)
+    for i in range(256):
+        st = ((st << np.uint64(widths[i])) | sym[:, i]) & np.uint64(0xFFFF)
+        states[:, i] = st
+    bits = np.concatenate(
+        [
+            (sym[:, i, None] >> np.arange(widths[i] - 1, -1, -1, dtype=np.uint64))
+            & np.uint64(1)
+            for i in range(256)
+        ],
+        axis=1,
+    )
+    assert bits.shape == (num_tiles, 640)
+    words = (
+        bits.reshape(num_tiles, 20, 32)
+        << np.arange(31, -1, -1, dtype=np.uint64)
+    ).sum(axis=2).astype(np.uint32)
+    return words, states
+
+
+def _emulate_tiles_with_kernel_ptx(
+    words_u32: np.ndarray,
+    lane_geom: list[tuple[int, int, int]],
+    win_ptx: str,
+    dec_ptx: str,
+) -> np.ndarray:
+    """Decode ``[T, 20] uint32`` tiles into ``[T, 256] uint16`` FP16 bits via real kernel geometry + PTX."""
+    w64 = words_u32.astype(np.uint64)
+    out = np.zeros((w64.shape[0], 256), dtype=np.uint16)
+    for lane, (ia, ib, s2) in enumerate(lane_geom):
+        w_env = _emulate_ptx_u32(
+            win_ptx,
+            {"$2": w64[:, ia], "$3": w64[:, ib], "$4": np.uint64(s2)},
+        )
+        d_env = _emulate_ptx_u32(dec_ptx, {"$4": w_env["$0"], "$5": w_env["$1"]})
+        for pair in range(4):
+            packed_h2 = d_env[f"${pair}"]
+            out[:, 8 * lane + 2 * pair] = (packed_h2 & np.uint64(0xFFFF)).astype(np.uint16)
+            out[:, 8 * lane + 2 * pair + 1] = (packed_h2 >> np.uint64(16)).astype(np.uint16)
+    return out
+
+
+def test_mul1_k2p5_ring_geometry_and_compact_layout_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real ``_trellis256_lane_geom_k2p5`` + real emitted PTX on CPU across all 65,536 states."""
+    lane_geom = _eval_kernel_lane_geom_k2p5_on_cpu(monkeypatch)
+    win_ptx, dec_ptx = _capture_k2p5_emitted_ptx(monkeypatch)
+
+    assert lane_geom[0] == (19, 0, 12)  # wrap-around word 19 -> word 0
+    assert lane_geom[31] == (18, 19, 0)  # s2 == 0 boundary
+    for ia, ib, s2 in lane_geom:
+        assert 0 <= ia < 20 and ib == (ia + 1) % 20
+        assert 0 <= s2 <= 30 and s2 % 2 == 0
+
+    # 1. Fixed deterministic packed tiles (independent of RNG version)
+    fixed_words = np.array(
+        [
+            [(0x13579BDF * (w + 1) + 0x2468ACE0) & 0xFFFFFFFF for w in range(20)],
+            [(0xCAFEBABE ^ ((w * 0x9E3779B1) & 0xFFFFFFFF)) for w in range(20)],
+            [0x00000000 if w % 2 == 0 else 0xFFFFFFFF for w in range(20)],
+            [0xAAAA5555 for _ in range(20)],
+        ],
+        dtype=np.uint32,
+    )
+    fixed_packed = torch.from_numpy(fixed_words.view(np.int16).reshape(2, 2, 40).copy())
+    fixed_codes = _unpack_trellis_frac_torch(fixed_packed, ka=2, mask=0xAAAA).to(torch.int64).reshape(4, 256) & 0xFFFF
+    lut_u16 = _decode_mul1_lut_torch(torch.device("cpu")).view(torch.uint16).numpy()
+    fixed_emulated = _emulate_tiles_with_kernel_ptx(fixed_words, lane_geom, win_ptx, dec_ptx)
+    assert np.array_equal(fixed_emulated, lut_u16[fixed_codes.numpy()])
+
+    # 2. First-principles tail-biting trellis definition across 4,096 tiles (all 65,536 states)
+    words_def, states_def = _encode_k2p5_from_definition(np.random.default_rng(31582), 4096)
+    assert int(np.unique(states_def).size) == 65536
+    packed_def = torch.from_numpy(words_def.view(np.int16).reshape(64, 64, 40).copy())
+    gptq_codes = _unpack_trellis_frac_torch(packed_def, ka=2, mask=0xAAAA).to(torch.int64).numpy().reshape(4096, 256) & 0xFFFF
+    assert np.array_equal(gptq_codes, states_def.astype(np.int64))
+    assert np.array_equal(Reference.codewords(words_def.tobytes(), 25), states_def.astype(np.uint32))
+    emulated_def = _emulate_tiles_with_kernel_ptx(words_def, lane_geom, win_ptx, dec_ptx)
+    assert np.array_equal(emulated_def, lut_u16[states_def.astype(np.int64)])
+
+    # Verify tile-to-dense 16x16 coordinate mapping agrees with reconstruct_frac_torch and Reference
+    ref_dense = reconstruct_frac_torch(fixed_packed, ka=2, mask=0xAAAA)
+    ref_tiles = Reference("mul1").decode_tiles(fixed_words.tobytes(), 25)
     ref_dense2 = torch.from_numpy(
-        ref_tiles.astype(np.float16).reshape(4, 4, 16, 16).transpose(0, 2, 1, 3).reshape(64, 64).copy()
+        ref_tiles.astype(np.float16).reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32).copy()
     )
     assert torch.equal(ref_dense.view(torch.uint16), ref_dense2.view(torch.uint16))
 
-    u32 = packed.view(torch.uint32).to(torch.int64) & 0xFFFFFFFF
-    for lane in range(32):
-        b0 = 626 + 20 * lane
-        b2 = 660 + 20 * lane
-        i0 = b0 >> 5
-        i2 = (b2 - 1) >> 5
-        assert i2 - i0 == 1
-        ia = i0 - 20 * (1 if i0 >= 20 else 0)
-        ib = i2 - 20 * (1 if i2 >= 20 else 0)
-        s2 = (i2 + 1) * 32 - b2
-        assert 0 <= s2 <= 30 and s2 % 2 == 0
-        if lane == 0:
-            assert (ia, ib, s2) == (19, 0, 12)  # wrap-around word 19 -> word 0
-        if lane == 31:
-            assert (ia, ib, s2) == (18, 19, 0)  # s2 == 0 boundary
-        aw = u32[..., ia]
-        bw = u32[..., ib]
-        lo = (((aw << 32) | bw) >> s2) & 0xFFFFFFFF
-        hi = aw >> s2
-        win_a = lo
-        win_b = (((hi << 32) | lo) >> 10) & 0xFFFFFFFF
-        for j, shift in enumerate((8, 5, 3, 0)):
-            assert torch.equal((win_b >> shift) & 0xFFFF, ref_codes[..., 8 * lane + j])
-            assert torch.equal((win_a >> shift) & 0xFFFF, ref_codes[..., 8 * lane + 4 + j])
+    # 3. Negative mutation checks: breaking any of window shift, weight shift, lane word, or wrap MUST fail
+    expected_fixed = lut_u16[fixed_codes.numpy()]
+    broken_win_shift = win_ptx.replace("shf.r.wrap.b32 $1, lo, hi, 10;", "shf.r.wrap.b32 $1, lo, hi, 11;", 1)
+    assert broken_win_shift != win_ptx
+    assert not np.array_equal(
+        _emulate_tiles_with_kernel_ptx(fixed_words, lane_geom, broken_win_shift, dec_ptx),
+        expected_fixed,
+    )
+    broken_weight_shift = dec_ptx.replace("shr.u32 w5, $4, 5;", "shr.u32 w5, $4, 6;", 1)
+    assert broken_weight_shift != dec_ptx
+    assert not np.array_equal(
+        _emulate_tiles_with_kernel_ptx(fixed_words, lane_geom, win_ptx, broken_weight_shift),
+        expected_fixed,
+    )
+    broken_word_off = [((ia + 1) % 20, (ib + 1) % 20, s2) for ia, ib, s2 in lane_geom]
+    assert not np.array_equal(
+        _emulate_tiles_with_kernel_ptx(fixed_words, broken_word_off, win_ptx, dec_ptx),
+        expected_fixed,
+    )
+    broken_no_wrap = [(0, ib, s2) if lane == 0 else (ia, ib, s2) for lane, (ia, ib, s2) in enumerate(lane_geom)]
+    assert not np.array_equal(
+        _emulate_tiles_with_kernel_ptx(fixed_words, broken_no_wrap, win_ptx, dec_ptx),
+        expected_fixed,
+    )
 
+    # 4. Compact layout sizing uses trellis_tile_u32(25) == 20
     rows = [
         [0, (1 << 9) | 0],
         [0, (1 << 9) | 0],
@@ -643,21 +901,35 @@ def test_exl3_source_and_projection_tier_bits_mul1_k2p5_on_cpu() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_mul1_k2p5_lane_decode_exact_vs_gptqmodel_oracle() -> None:
-    """GPU PTX decode matches GPTQModel reconstruct_frac_torch bit-for-bit across all 65,536 states."""
-    device = _require_sm12x()
+def _run_gpu_k2p5_lane_decode(packed_i16: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Decode ``[rows16, cols16, 40] int16`` on GPU using real ``W4A16GemmKernel._trellis256_lane_geom_k2p5``."""
+    rows16, cols16, words = packed_i16.shape
+    assert words == 40
+    num_tiles = rows16 * cols16
+    geom_kernel = W4A16GemmKernel(
+        size_m=8,
+        size_n=128,
+        size_k=128,
+        num_experts=1,
+        top_k=1,
+        mul_topk_weights=False,
+        tile_n=128,
+        tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=1,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="packed",
+        trellis_bits=25,
+        trellis_codebook="mul1",
+    )
 
     @cute.kernel
     def _decode_k2p5(payload: cute.Tensor, output: cute.Tensor):
         lane, _, _ = cute.arch.thread_idx()
         tile, _, _ = cute.arch.block_idx()
-        b0 = Int32(626) + Int32(20) * lane
-        b2 = Int32(660) + Int32(20) * lane
-        i0 = b0 >> Int32(5)
-        i2 = (b2 - Int32(1)) >> Int32(5)
-        ia = i0 - Int32(20) * (i0 >= Int32(20)).to(Int32)
-        ib = i2 - Int32(20) * (i2 >= Int32(20)).to(Int32)
-        s2 = (i2 + Int32(1)) * Int32(32) - b2
+        ia, ib, s2 = geom_kernel._trellis256_lane_geom_k2p5(lane)
         base = tile * Int32(20)
         aw = Uint32(payload[base + ia])
         bw = Uint32(payload[base + ib])
@@ -670,21 +942,12 @@ def test_mul1_k2p5_lane_decode_exact_vs_gptqmodel_oracle() -> None:
         output[out_base + Int32(3)] = h3
 
     @cute.jit
-    def _launch(payload: cute.Tensor, output: cute.Tensor, num_tiles: Int32, stream):
+    def _launch(payload: cute.Tensor, output: cute.Tensor, n_tiles: Int32, stream):
         _decode_k2p5(payload, output).launch(
-            grid=(num_tiles, 1, 1), block=(32, 1, 1), stream=stream
+            grid=(n_tiles, 1, 1), block=(32, 1, 1), stream=stream
         )
 
-    num_tiles = 4096
-    rng = np.random.default_rng(887_25)
-    packed_i16 = torch.from_numpy(
-        rng.integers(-32768, 32768, size=(64, 64, 40), dtype=np.int16)
-    )
-    codes = _unpack_trellis_frac_torch(packed_i16, ka=2, mask=0xAAAA).to(torch.int64) & 0xFFFF
-    assert int(torch.unique(codes).numel()) == 65536
-
-    ref_dense = reconstruct_frac_torch(packed_i16, ka=2, mask=0xAAAA)
-    p_u32 = packed_i16.view(torch.uint32).reshape(-1).to(device=device)
+    p_u32 = packed_i16.contiguous().view(torch.uint32).reshape(-1).to(device=device)
     out_u32 = torch.empty((num_tiles * 128,), dtype=torch.uint32, device=device)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     compiled = cute.compile(
@@ -693,8 +956,8 @@ def test_mul1_k2p5_lane_decode_exact_vs_gptqmodel_oracle() -> None:
     compiled(from_dlpack(p_u32), from_dlpack(out_u32), Int32(num_tiles), stream)
     torch.cuda.synchronize()
 
-    got = out_u32.view(torch.float16).cpu().reshape(64, 64, 32, 8)
-    got_tiles = torch.empty((64, 64, 16, 16), dtype=torch.float16)
+    got = out_u32.view(torch.float16).cpu().reshape(rows16, cols16, 32, 8)
+    got_tiles = torch.empty((rows16, cols16, 16, 16), dtype=torch.float16)
     for lane in range(32):
         r, c = 2 * (lane % 4), lane // 4
         coords = (
@@ -703,32 +966,36 @@ def test_mul1_k2p5_lane_decode_exact_vs_gptqmodel_oracle() -> None:
         )
         for j, (rr, cc) in enumerate(coords):
             got_tiles[:, :, rr, cc] = got[:, :, lane, j]
-    got_dense = got_tiles.permute(0, 2, 1, 3).reshape(1024, 1024).contiguous()
+    return got_tiles.permute(0, 2, 1, 3).reshape(rows16 * 16, cols16 * 16).contiguous()
+
+
+def test_mul1_k2p5_lane_decode_exact_vs_gptqmodel_oracle() -> None:
+    """GPU PTX decode + real ``_trellis256_lane_geom_k2p5`` matches oracle across all 65,536 states."""
+    device = _require_sm12x()
+    rng = np.random.default_rng(887_25)
+    packed_i16 = torch.from_numpy(
+        rng.integers(-32768, 32768, size=(64, 64, 40), dtype=np.int16)
+    )
+    codes = _unpack_trellis_frac_torch(packed_i16, ka=2, mask=0xAAAA).to(torch.int64) & 0xFFFF
+    assert int(torch.unique(codes).numel()) == 65536
+
+    ref_dense = reconstruct_frac_torch(packed_i16, ka=2, mask=0xAAAA)
+    got_dense = _run_gpu_k2p5_lane_decode(packed_i16, device)
     assert torch.equal(got_dense.view(torch.uint16), ref_dense.view(torch.uint16))
 
-    # Also verify real Mia DS4.1 checkpoint bytes when shard 00001 is present on disk.
-    if _MIA_SHARD01.is_file():
-        from safetensors import safe_open
 
-        with safe_open(str(_MIA_SHARD01), framework="pt", device="cpu") as f:
-            real_t = f.get_tensor("layers.0.ffn.experts.10.w1.trellis")[:32, :32, :].contiguous()
-        real_ref = reconstruct_frac_torch(real_t, ka=2, mask=0xAAAA)
-        rp = real_t.view(torch.uint32).reshape(-1).to(device=device)
-        ro = torch.empty((1024 * 128,), dtype=torch.uint32, device=device)
-        compiled(from_dlpack(rp), from_dlpack(ro), Int32(1024), stream)
-        torch.cuda.synchronize()
-        rg = ro.view(torch.float16).cpu().reshape(32, 32, 32, 8)
-        rt = torch.empty((32, 32, 16, 16), dtype=torch.float16)
-        for lane in range(32):
-            r, c = 2 * (lane % 4), lane // 4
-            coords = (
-                (r, c), (r + 1, c), (r + 8, c), (r + 9, c),
-                (r, c + 8), (r + 1, c + 8), (r + 8, c + 8), (r + 9, c + 8),
-            )
-            for j, (rr, cc) in enumerate(coords):
-                rt[:, :, rr, cc] = rg[:, :, lane, j]
-        real_got = rt.permute(0, 2, 1, 3).reshape(512, 512).contiguous()
-        assert torch.equal(real_got.view(torch.uint16), real_ref.view(torch.uint16))
+def test_mul1_k2p5_real_mia_shard_exact_vs_gptqmodel_oracle() -> None:
+    """Bit-exact GPU decode of real Mia DS4.1 shard 00001 K=2.5 routed weights (skips if absent)."""
+    device = _require_sm12x()
+    if not _MIA_SHARD01.is_file():
+        pytest.skip(f"Mia DS4.1 checkpoint shard not present: {_MIA_SHARD01}")
+    from safetensors import safe_open
+
+    with safe_open(str(_MIA_SHARD01), framework="pt", device="cpu") as f:
+        real_t = f.get_tensor("layers.0.ffn.experts.10.w1.trellis")[:32, :32, :].contiguous()
+    real_ref = reconstruct_frac_torch(real_t, ka=2, mask=0xAAAA)
+    real_got = _run_gpu_k2p5_lane_decode(real_t, device)
+    assert torch.equal(real_got.view(torch.uint16), real_ref.view(torch.uint16))
 
 
 # ---------------------------------------------------------------------------
@@ -1068,17 +1335,47 @@ def test_mul1_k2p5_v41_prefill_cooperative_capacities(cap: int) -> None:
         device=device,
     )
     wts = torch.full((cap, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
-    out = run_bound_mixed_trellis(x, wts, ids, binding, buffers)
+    out = run_bound_mixed_trellis(x, wts, ids, binding, buffers).clone()
     torch.cuda.synchronize()
     assert torch.isfinite(out).all() and float(out.abs().max().item()) > 0.0
-    ref8 = _reference_moe_f64(
-        x[:8], ids[:8], wts[:8], g_dense, u_dense, d_dense,
+
+    # Check EVERY row 0..cap-1 against the independent FP64 oracle (global + worst per-row)
+    ref_all = _reference_moe_f64(
+        x, ids, wts, g_dense, u_dense, d_dense,
         rotations.gate_suh, rotations.up_suh, rotations.intermediate, rotations.down_svh,
         swiglu_limit=10.0,
     )
-    rel = float(torch.linalg.vector_norm(out[:8].cpu() - ref8) / torch.linalg.vector_norm(ref8))
-    cos = float(torch.nn.functional.cosine_similarity(out[:8].cpu().flatten(), ref8.flatten(), dim=0))
+    out_cpu = out.cpu()
+    rel = float(torch.linalg.vector_norm(out_cpu - ref_all) / torch.linalg.vector_norm(ref_all))
+    cos = float(torch.nn.functional.cosine_similarity(out_cpu.flatten(), ref_all.flatten(), dim=0))
+    row_rel = (
+        torch.linalg.vector_norm(out_cpu - ref_all, dim=1)
+        / torch.linalg.vector_norm(ref_all, dim=1)
+    )
+    row_cos = torch.nn.functional.cosine_similarity(out_cpu, ref_all, dim=1)
+    max_row_rel = float(row_rel.max().item())
+    min_row_cos = float(row_cos.min().item())
     assert cos > 0.9999 and rel < 3e-3, f"cap={cap}: cos={cos:.6f} rel={rel:.6e}"
+    assert min_row_cos > 0.9998 and max_row_rel < 5e-3, (
+        f"cap={cap} worst row: min_cos={min_row_cos:.6f} max_rel={max_row_rel:.6e}"
+    )
+
+    # Also cross-check prefill rows (all 256 rows at cap=256, plus full boundary set at 1024/4096)
+    # against single-row m=1 launches of the same compiled program (note: cooperative block_m=64
+    # uses the same MMA K-order per row, so verify exact bitwise match on single-row runs!).
+    check_rows = (
+        list(range(cap))
+        if cap == 256
+        else sorted({0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 255, cap // 2, cap - 2, cap - 1})
+    )
+    for r in check_rows:
+        single_r = run_bound_mixed_trellis(
+            x[r : r + 1], wts[r : r + 1], ids[r : r + 1], binding, buffers
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out[r].view(torch.int32), single_r[0].view(torch.int32)), (
+            f"Prefill cap={cap} row={r} diverged from single-row launch"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1154,52 +1451,63 @@ def test_mul1_k2p5_cuda_graph_frozen_and_bitwise_decode_invariance() -> None:
     )
     wts_all = torch.full((cap, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
 
-    ref_out = run_bound_mixed_trellis(
-        x_all[:1], wts_all[:1], ids_all[:1], binding, buffers
-    ).clone()
+    # Compute single-row (m=1) reference for EVERY row 0..cap-1 before checking batched & graph runs.
+    single_refs = torch.empty((cap, hidden), dtype=torch.float32, device=device)
+    for r in range(cap):
+        single_refs[r].copy_(
+            run_bound_mixed_trellis(
+                x_all[r : r + 1], wts_all[r : r + 1], ids_all[r : r + 1], binding, buffers
+            )[0]
+        )
     torch.cuda.synchronize()
 
+    edge_batch_sizes = (1, 4, 7, 8, 9, 15, 16, 17, 63, 64)
     with kernel_resolution_guard("mul1_k2p5_graph_replay"):
-        for m in (1, 4, 16, 64):
+        for m in edge_batch_sizes:
             out_m = run_bound_mixed_trellis(
                 x_all[:m], wts_all[:m], ids_all[:m], binding, buffers
             ).clone()
             torch.cuda.synchronize()
-            assert torch.equal(out_m[0].view(torch.int32), ref_out[0].view(torch.int32)), (
-                f"Decode batch invariance failed at m={m}"
-            )
+            assert torch.equal(
+                out_m.view(torch.int32), single_refs[:m].view(torch.int32)
+            ), f"Decode batch invariance failed across all rows at m={m}"
 
-        static_x = x_all[:16].clone()
-        static_wts = wts_all[:16].clone()
-        static_ids = ids_all[:16].clone()
-        graph = torch.cuda.CUDAGraph()
-        torch.cuda.synchronize()
-        with torch.cuda.graph(graph):
-            g_out = run_bound_mixed_trellis(
+        for graph_m in (16, 17, 63):
+            static_x = x_all[:graph_m].clone()
+            static_wts = wts_all[:graph_m].clone()
+            static_ids = ids_all[:graph_m].clone()
+            graph = torch.cuda.CUDAGraph()
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph):
+                g_out = run_bound_mixed_trellis(
+                    static_x, static_wts, static_ids, binding, buffers
+                )
+            torch.cuda.synchronize()
+            assert g_out.data_ptr() == buffers.output.data_ptr()
+            mem_before_replay = torch.cuda.memory_allocated(device)
+
+            g_out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated(device) == mem_before_replay
+            assert torch.equal(
+                g_out.view(torch.int32), single_refs[:graph_m].view(torch.int32)
+            ), f"Graph replay mismatch across all rows at graph_m={graph_m}"
+
+            # Mutate input in place (reversed slice) and verify all graph_m rows match eager bit-for-bit.
+            static_x.copy_(x_all[cap - graph_m : cap])
+            g_out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated(device) == mem_before_replay
+            replayed_mut = g_out.clone()
+            eager_mut = run_bound_mixed_trellis(
                 static_x, static_wts, static_ids, binding, buffers
-            )
-        torch.cuda.synchronize()
-        assert g_out.data_ptr() == buffers.output.data_ptr()
-        mem_before_replay = torch.cuda.memory_allocated(device)
-
-        g_out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_allocated(device) == mem_before_replay
-        assert torch.equal(g_out[0].view(torch.int32), ref_out[0].view(torch.int32))
-
-        # Mutate input in place and verify graph replay matches eager bit-for-bit.
-        static_x.copy_(x_all[16:32])
-        g_out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_allocated(device) == mem_before_replay
-        replayed_mut = g_out.clone()
-        eager_mut = run_bound_mixed_trellis(
-            static_x, static_wts, static_ids, binding, buffers
-        ).clone()
-        torch.cuda.synchronize()
-        assert torch.equal(replayed_mut.view(torch.int32), eager_mut.view(torch.int32))
+            ).clone()
+            torch.cuda.synchronize()
+            assert torch.equal(
+                replayed_mut.view(torch.int32), eager_mut.view(torch.int32)
+            ), f"Mutated graph replay mismatch at graph_m={graph_m}"
 
 
 # ---------------------------------------------------------------------------
