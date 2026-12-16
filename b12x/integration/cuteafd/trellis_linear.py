@@ -262,7 +262,8 @@ def _wide_rotation(features, rotation):
 
 
 def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
-                   sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16", rotation=128):
+                   sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16", rotation=128,
+                   prerotated=False):
     from b12x.gemm.trellis_linear._fused_k8 import FUSED_DECODE_MAX_ROWS, fused_scratch_bytes
 
     values = (input_features, output_features, max_rows)
@@ -295,6 +296,7 @@ def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
         output_dtype=output_dtype,
         ctas_per_sm=CTAS_PER_SM,
         **_wide_rotation(input_features, rotation),
+        **({"prerotated_input": True} if prerotated else {}),
     )
 
 
@@ -338,6 +340,52 @@ class _FusedPointersLive:
             cute.make_tensor(x, layout),
             cute.make_tensor(payload, layout),
             cute.make_tensor(suh, layout),
+            cute.make_tensor(svh, layout),
+            cute.make_tensor(scratch, layout),
+            cute.make_tensor(output, layout),
+            rows, cta_limit, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _FusedRotatedPointers:
+    """Fused K8 decode of rows another program rotated: no ingress launch, no ``suh``."""
+
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fused_k8 import FusedK8TrellisDecode
+        self.core = FusedK8TrellisDecode(g)
+
+    @cute.jit
+    def __call__(self, rotated: cute.Pointer, payload: cute.Pointer, svh: cute.Pointer,
+                 scratch: cute.Pointer, output: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(rotated, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(svh, layout),  # the ingress operand, constexpr-unused for rotated rows
+            cute.make_tensor(svh, layout),
+            cute.make_tensor(scratch, layout),
+            cute.make_tensor(output, layout),
+            rows, cta_limit, stream,
+        )
+
+
+class _FusedRotatedPointersLive:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fused_k8 import FusedK8TrellisDecode
+        self.core = FusedK8TrellisDecode(g)
+
+    @cute.jit
+    def __call__(self, rotated: cute.Pointer, payload: cute.Pointer, svh: cute.Pointer,
+                 scratch: cute.Pointer, output: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(rotated, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(svh, layout),  # the ingress operand, constexpr-unused for rotated rows
             cute.make_tensor(svh, layout),
             cute.make_tensor(scratch, layout),
             cute.make_tensor(output, layout),
@@ -393,24 +441,39 @@ class _FusedRawPointersLive:
 def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                                      codebook="mul1", sharded_side=1, max_rows=64,
                                      input_dtype="bf16", output_dtype="bf16",
-                                     live_rows: bool = False, rotation=128):
+                                     live_rows: bool = False, rotation=128, prerotated: bool = False):
     """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program.
 
     ``fitq_plain8`` payloads append the FP16 per-output row scales after the
     tiles (``K*N + 2*N`` bytes); the egress applies them before the output H128.
     ``rotation`` is the input rotation block width (:mod:`b12x.gemm.trellis_linear._wide_input`).
+    ``prerotated=True`` takes the BF16 rows ``trellis_input`` stored, of any width, in place of ``x`` and ``suh``
+    and launches no ingress: matrices with one input and equal signs share one rotation. The decode and egress
+    are those of the fused program.
     """
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 
+    if prerotated and (rotation != 128 or output_dtype == "raw_f32"):
+        raise ValueError("a fused decode of rotated rows takes no rotation width and stores bf16/f32")
     g = fused_geometry(
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, max_rows=max_rows,
-        input_dtype=input_dtype, output_dtype=output_dtype, rotation=rotation,
+        input_dtype=input_dtype, output_dtype=output_dtype, rotation=rotation, prerotated=prerotated,
     )
     k, n = g["input_features"], g["output_features"]
     scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n)
     payload_bytes = k*n*bits//8 + (2*n if codebook in FITQ_BITS else 0)
-    if output_dtype == "raw_f32":
+    if prerotated:
+        out_dt = torch.bfloat16 if output_dtype == "bf16" else torch.float32
+        operands = with_live_rows((
+            Operand("rotated", torch.bfloat16, f"[rows,{k}]"),
+            Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+            Operand("svh", torch.float16, f"[{n}]"),
+            Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),
+            Operand("output", out_dt, f"[rows,{n}]", "out"),
+        ), live_rows)
+        pointers = _FusedRotatedPointersLive(g) if live_rows else _FusedRotatedPointers(g)
+    elif output_dtype == "raw_f32":
         operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{k}]"),
             Operand("payload", torch.uint8, f"[{payload_bytes}]"),
