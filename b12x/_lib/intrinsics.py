@@ -7166,6 +7166,157 @@ def packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
 
 
 @dsl_user_op
+def packed_dequant_trellis_mul1_k5_v2_to_half2x4(
+    u0, u1, idx_a, idx_b, prev_lane, shift, flags, *, loc=None, ip=None
+):
+    """Bit-exact K5 MUL1 decode from 20-lane coalesced ``LDG.E.64`` words ``(u0, u1)``.
+
+    Distributes ring words across lanes with 3 warp shuffles, hides the 3rd
+    shuffle behind ``w4..w7`` dequant, and avoids ``bfe.u32`` / ``SGXT.U32``.
+    ``flags`` packs ``(q_odd << 1) | sel_bit`` where ``q = lane >> 2`` and
+    ``sel_bit = (5*q + (lane & 3)) & 1``.
+    """
+    asm = f"""{{
+        .reg .pred p_sel, p_q;
+        .reg .b32 ev, od, w0, w1, src, wp, lo, hi, wb, t0, t1, t2, t3, h;
+        .reg .b32 ones, acc, kinv, kbias;
+        shfl.sync.idx.b32 ev, $4, $6, 0x1f, 0xffffffff;
+        shfl.sync.idx.b32 od, $5, $7, 0x1f, 0xffffffff;
+        and.b32 t0, $10, 1;
+        setp.ne.u32 p_sel, t0, 0;
+        setp.gt.u32 p_q, $10, 1;
+        selp.b32 w0, od, ev, p_sel;
+        selp.b32 w1, ev, od, p_sel;
+        selp.b32 src, od, ev, p_q;
+        shfl.sync.idx.b32 wp, src, $8, 0x1f, 0xffffffff;
+        shf.r.wrap.b32 lo, w1, w0, $9;
+        mov.b32 ones, 0x01010101;
+        mov.b32 acc, 0x00006400;
+        mov.b32 kinv, 0x1eee1eee;
+        mov.b32 kbias, 0xc931c931;
+        and.b32 t3, lo, 0xffff;
+        shr.u32 t2, lo, 5;  and.b32 t2, t2, 0xffff;
+        shr.u32 t1, lo, 10; and.b32 t1, t1, 0xffff;
+        shr.u32 t0, lo, 15; and.b32 t0, t0, 0xffff;
+        mul.lo.u32 t3, t3, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t3, t3, ones, acc;
+        mul.lo.u32 t2, t2, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t2, t2, ones, acc;
+        mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t1, t1, ones, acc;
+        mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t0, t0, ones, acc;
+        prmt.b32 h, t2, t3, 0x5410;
+        fma.rn.f16x2 $3, h, kinv, kbias;
+        prmt.b32 h, t0, t1, 0x5410;
+        fma.rn.f16x2 $2, h, kinv, kbias;
+        shf.r.wrap.b32 hi, w0, wp, $9;
+        shf.r.wrap.b32 wb, lo, hi, 20;
+        and.b32 t3, wb, 0xffff;
+        shr.u32 t2, wb, 5;  and.b32 t2, t2, 0xffff;
+        shr.u32 t1, wb, 10; and.b32 t1, t1, 0xffff;
+        shr.u32 t0, wb, 15; and.b32 t0, t0, 0xffff;
+        mul.lo.u32 t3, t3, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t3, t3, ones, acc;
+        mul.lo.u32 t2, t2, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t2, t2, ones, acc;
+        mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t1, t1, ones, acc;
+        mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t0, t0, ones, acc;
+        prmt.b32 h, t2, t3, 0x5410;
+        fma.rn.f16x2 $1, h, kinv, kbias;
+        prmt.b32 h, t0, t1, 0x5410;
+        fma.rn.f16x2 $0, h, kinv, kbias;
+    }}"""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(u0).ir_value(loc=loc, ip=ip),
+            Uint32(u1).ir_value(loc=loc, ip=ip),
+            Int32(idx_a).ir_value(loc=loc, ip=ip),
+            Int32(idx_b).ir_value(loc=loc, ip=ip),
+            Int32(prev_lane).ir_value(loc=loc, ip=ip),
+            Int32(shift).ir_value(loc=loc, ip=ip),
+            Int32(flags).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=&r,=&r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def packed_dequant_trellis_mul1_k5_v1_to_half2x4(
+    u0, u1, prev_lane, shift, is_r0, *, loc=None, ip=None
+):
+    """Bit-exact K5 MUL1 decode from 32-lane paired ring words ``(u0, u1)``.
+
+    Uses 1 warp shuffle hidden behind ``w4..w7`` dequant and avoids ``SGXT.U32``.
+    """
+    asm = f"""{{
+        .reg .pred p_r0;
+        .reg .b32 src, wp, lo, hi, wb, t0, t1, t2, t3, h;
+        .reg .b32 ones, acc, kinv, kbias;
+        setp.ne.u32 p_r0, $8, 0;
+        selp.b32 src, $4, $5, p_r0;
+        shfl.sync.idx.b32 wp, src, $6, 0x1f, 0xffffffff;
+        shf.r.wrap.b32 lo, $5, $4, $7;
+        mov.b32 ones, 0x01010101;
+        mov.b32 acc, 0x00006400;
+        mov.b32 kinv, 0x1eee1eee;
+        mov.b32 kbias, 0xc931c931;
+        and.b32 t3, lo, 0xffff;
+        shr.u32 t2, lo, 5;  and.b32 t2, t2, 0xffff;
+        shr.u32 t1, lo, 10; and.b32 t1, t1, 0xffff;
+        shr.u32 t0, lo, 15; and.b32 t0, t0, 0xffff;
+        mul.lo.u32 t3, t3, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t3, t3, ones, acc;
+        mul.lo.u32 t2, t2, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t2, t2, ones, acc;
+        mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t1, t1, ones, acc;
+        mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t0, t0, ones, acc;
+        prmt.b32 h, t2, t3, 0x5410;
+        fma.rn.f16x2 $3, h, kinv, kbias;
+        prmt.b32 h, t0, t1, 0x5410;
+        fma.rn.f16x2 $2, h, kinv, kbias;
+        shf.r.wrap.b32 hi, $4, wp, $7;
+        shf.r.wrap.b32 wb, lo, hi, 20;
+        and.b32 t3, wb, 0xffff;
+        shr.u32 t2, wb, 5;  and.b32 t2, t2, 0xffff;
+        shr.u32 t1, wb, 10; and.b32 t1, t1, 0xffff;
+        shr.u32 t0, wb, 15; and.b32 t0, t0, 0xffff;
+        mul.lo.u32 t3, t3, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t3, t3, ones, acc;
+        mul.lo.u32 t2, t2, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t2, t2, ones, acc;
+        mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t1, t1, ones, acc;
+        mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x}; dp4a.u32.u32 t0, t0, ones, acc;
+        prmt.b32 h, t2, t3, 0x5410;
+        fma.rn.f16x2 $1, h, kinv, kbias;
+        prmt.b32 h, t0, t1, 0x5410;
+        fma.rn.f16x2 $0, h, kinv, kbias;
+    }}"""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(u0).ir_value(loc=loc, ip=ip),
+            Uint32(u1).ir_value(loc=loc, ip=ip),
+            Int32(prev_lane).ir_value(loc=loc, ip=ip),
+            Int32(shift).ir_value(loc=loc, ip=ip),
+            Int32(is_r0).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=&r,=&r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
 def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
     win_a, win_b, bits: int = 3, *, loc=None, ip=None
 ):

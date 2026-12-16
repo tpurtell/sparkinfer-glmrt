@@ -43,6 +43,8 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v4_u32,
     ld_shared_u32,
     packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
+    packed_dequant_trellis_mul1_k5_v1_to_half2x4,
+    packed_dequant_trellis_mul1_k5_v2_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_stream_to_half2x4,
     packed_dequant_trellis_to_half2x4,
@@ -119,7 +121,7 @@ def supports_sm120_decode(g: dict) -> bool:
         and int(g["sharded_side"]) == 1
     ):
         return False
-    if bits not in (4, 6, 8):
+    if bits not in (4, 6, 8) and not (bits == 5 and cb == "mul1"):
         return False
     if cb not in ("mcg", "mul1", FITQ_T4, *FITQ_SPLIT_K6, FITQ_PLAIN8):
         return False
@@ -128,6 +130,32 @@ def supports_sm120_decode(g: dict) -> bool:
     if n < 512 or n % 128 != 0 or k < 128 or k % 128 != 0:
         return False
     return True
+
+
+@dsl_user_op
+def _ld_l1_u32_off_pf(
+    addr: Int64, offset: cutlass.Constexpr, policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """32-bit L1-cached global load with L2 cache hint and 256B prefetch.
+
+    Used by K5 ``v1`` in SMEM-A / unfused decode kernels where L1 is free to
+    coalesce adjacent lanes' overlapping 4-byte ring words without extra L2 traffic.
+    """
+    off = int(offset)
+    addr_op = f"[$1 + {off}]" if off else "[$1]"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip), Uint64(policy).ir_value(loc=loc, ip=ip)],
+            f"ld.global.nc.L2::cache_hint.L2::256B.u32 $0, {addr_op}, $2;",
+            "=r,l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -224,6 +252,37 @@ def _sm120_route_for_shape(k: int, n: int, splits: int, bits: int, is_fitq_cb: b
             ("smem", 4, 1, False),
         )
 
+    if bits == 5 and not is_fitq_cb and splits == 5 and n <= 4096:
+        # V4.1 K=5120 (splits=5) MUL1 dense projections: fused 10-warp N16 (b_sub=2, zero reduce)
+        # wins across M1..M8 for N > 512 (and M16..M32/M64 on narrower N), while N=512 uses
+        # unfused N16 at M1..M8 for 5x SM occupancy (160 vs 32 CTAs).
+        if n <= 512:
+            r_hi = ("n16_par", 2, True)
+            return (("n16_unfused", 2), r_hi, r_hi, r_hi, r_hi)
+        if n <= 1536:
+            return (
+                ("n16_par", 2, False),
+                ("n16_par", 2, True),
+                ("n16_par", 2, True),
+                ("smem", 4, 1, False),
+                ("smem", 4, 1, False),
+            )
+        if n <= 2560:
+            return (
+                ("n16_par", 2, False),
+                ("n16_par", 2, True),
+                ("smem", 4, 1, False),
+                ("smem", 4, 1, False),
+                ("smem", 4, 1, False),
+            )
+        return (
+            ("n16_par", 2, False),
+            ("smem", 4, 1, False),
+            ("smem", 4, 1, False),
+            ("smem", 4, 1, False),
+            ("smem", 4, 1, False),
+        )
+
     # Wide MC shapes (splits >= 5: step5_tp2_o, ergo_width, wide_6k, kimi_7k6k, wide_6k12k, wide_8k, step_12k):
     # - M8:
     #   * step5_tp2_o (256 N16, splits=6) & ergo_width (256 N16, splits=8): single-wave fused N16
@@ -232,10 +291,11 @@ def _sm120_route_for_shape(k: int, n: int, splits: int, bits: int, is_fitq_cb: b
     #     SMEM-A N128 (n16_pw=2, 384/512/576 <= 752 CTAs/wave at 4 CTAs/SM -> single wave!).
     #   * wide_6k (576 <= 752), kimi_7k6k (672 <= 752): double-buffered SMEM-A N64 (1 wave).
     # - M16/M32: N128/CTA (4 warps x N32) only when n128_tiles in [280, 544] (wide_6k=288,
-    #   step_12k=384, wide_8k=512); excludes ergo_width=256 (1.36-wave cliff).
+    #   step_12k=384, wide_8k=512); excludes ergo_width=256 (1.36-wave cliff) and MUL1 K5
+    #   (N64 L1-coalesced v1 wins 3-10% over N128 on 8192->5120).
     n64_tiles = (n // 64) * splits
     n128_tiles = (n // 128) * splits
-    mid_n16_pw = 2 if (280 <= n128_tiles <= 544) else 1
+    mid_n16_pw = 2 if (280 <= n128_tiles <= 544 and not (bits == 5 and not is_fitq_cb)) else 1
     if n64_tiles > 752 and not (bits == 6 and not is_fitq_cb):
         m8_route = ("smem_m8", 4, 2, False)
     elif n64_tiles >= 384:
@@ -252,9 +312,9 @@ def _sm120_route_for_shape(k: int, n: int, splits: int, bits: int, is_fitq_cb: b
 
 
 class Sm120Decode:
-    """Unified SM120 high-roofline decode kernels for MCG, MUL1, and MC-FITQ (K4/K6/K8)."""
+    """Unified SM120 high-roofline decode kernels for MCG, MUL1 (K4/K5/K6/K8), and MC-FITQ."""
 
-    def __init__(self, g: dict, routes=None, *, k6_v2: bool | None = None):
+    def __init__(self, g: dict, routes=None, *, k6_v2: bool | None = None, k5_v2: bool | None = None):
         self.k = int(g["input_features"])
         self.n = int(g["output_features"])
         self.bits = int(g["bits"])
@@ -268,9 +328,10 @@ class Sm120Decode:
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
-        # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%);
-        # False for the FITQ K6 codes (extra 4 shuffles + 6 regs hurt M16..M64) and N128.
+        # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%) and
+        # MUL1 K5 on N16/N64 (20-lane LDG.E.64); False for FITQ K6 and N128.
         self.k6_v2_override = k6_v2
+        self.k5_v2_override = k5_v2
         self.routes = (
             tuple(routes)
             if routes is not None
@@ -285,6 +346,22 @@ class Sm120Decode:
         if self.fitq in FITQ_SPLIT_K6:
             return False
         return n16_pw == 1
+
+    def _use_k5_v2(self, *, is_n16_par: bool, active: int = 1, warps: int = 4) -> bool:
+        """Select 20-lane ``LDG.E.64`` (v2) vs L1-coalesced 32-lane ``2x LDG.E.32`` (v1) for MUL1 K5.
+
+        ``decode_n16_par`` reads activations directly from L1, so ``v2`` (``L1::no_allocate``)
+        avoids L1 thrash and wins 11-29% except when ``active == 0 and warps >= 12`` (where
+        ``v1`` drops REG 96->80 and doubles occupancy to 2 CTAs/SM). SMEM-A and unfused kernels
+        stage activations in SMEM, leaving L1 free to coalesce ``v1`` with 3x fewer shuffles.
+        """
+        if self.bits != 5:
+            return False
+        if self.k5_v2_override is not None:
+            return bool(self.k5_v2_override)
+        if is_n16_par:
+            return not (active == 0 and warps >= 12)
+        return False
 
     def _smem_f32_storage(self, num_f32: int):
         class Storage:
@@ -326,6 +403,9 @@ class Sm120Decode:
         if cutlass.const_expr(self.bits == 4):
             b = payload_ptr + lane.to(Int64) * Int64(4)
             return b, b
+        if cutlass.const_expr(self.bits == 5):
+            b = payload_ptr + ((lane + (lane >> Int32(2))) * Int32(4)).to(Int64)
+            return b, b + Int64(4)
         if cutlass.const_expr(self.bits == 6):
             b = payload_ptr + (((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))) * Int32(4)).to(Int64)
             return b, b + Int64(4)
@@ -343,6 +423,11 @@ class Sm120Decode:
             return _ld_l2_u32_off_pf(w_kb, byte_off, policy), Uint32(0)
         if cutlass.const_expr(self.bits == 8 or self.fitq == FITQ_T4):
             return _ld_l2_v2_off_pf(w_kb, byte_off, policy)
+        if cutlass.const_expr(self.bits == 5):
+            return (
+                _ld_l1_u32_off_pf(w_kb, byte_off, policy),
+                _ld_l1_u32_off_pf(w_kb_f, byte_off, policy),
+            )
         return (
             _ld_l2_u32_off_pf(w_kb, byte_off, policy),
             _ld_l2_u32_off_pf(w_kb_f, byte_off, policy),
@@ -350,6 +435,30 @@ class Sm120Decode:
 
     @cute.jit
     def _lane_consts(self, lane: Int32, use_k6_v2: cutlass.Constexpr):
+        if cutlass.const_expr(self.bits == 5):
+            prev_lane = (lane + Int32(31)) & Int32(31)
+            lane_r = lane & Int32(3)
+            shift = (Int32(3) - lane_r) << Int32(3)
+            k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
+            sh0 = sh1 = fsh = Int32(0)
+            lane_lt24 = (lane < Int32(20)).to(Int32)
+            p_mod3_eq0 = idx_c = Int32(0)
+            if cutlass.const_expr(use_k6_v2):
+                q = lane >> Int32(2)
+                idx_mid = q * Int32(5) + lane_r
+                idx_lo = idx_mid + Int32(1)
+                sel_bit = idx_mid & Int32(1)
+                q_odd = q & Int32(1)
+                idx_a = cutlass.select_(sel_bit != Int32(0), idx_lo, idx_mid) >> Int32(1)
+                idx_b = cutlass.select_(sel_bit != Int32(0), idx_mid, idx_lo) >> Int32(1)
+                sel_flag = (q_odd << Int32(1)) | sel_bit
+            else:
+                idx_a = idx_b = Int32(0)
+                sel_flag = (lane_r == Int32(0)).to(Int32)
+            return (
+                prev_lane, shift, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
+                lane_lt24, p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag,
+            )
         prev_lane = (lane + Int32(31)) & Int32(31)
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
         if cutlass.const_expr(self.fitq in (FITQ_T4, *FITQ_SPLIT_K6)):
@@ -418,6 +527,15 @@ class Sm120Decode:
             else:
                 wb = _k4_shfl_wb(u0, prev_lane)
                 h0, h1, h2, h3 = packed_dequant_trellis_to_half2x4(u0, wb, 4)
+        elif cutlass.const_expr(self.bits == 5):
+            if cutlass.const_expr(use_k6_v2):
+                h0, h1, h2, h3 = packed_dequant_trellis_mul1_k5_v2_to_half2x4(
+                    u0, u1, idx_a, idx_b, prev_lane, shift, sel_flag
+                )
+            else:
+                h0, h1, h2, h3 = packed_dequant_trellis_mul1_k5_v1_to_half2x4(
+                    u0, u1, prev_lane, shift, sel_flag
+                )
         elif cutlass.const_expr(self.bits == 6):
             if cutlass.const_expr(use_k6_v2):
                 ev = _k8_shfl_prev_pure(u0, idx_a)
@@ -788,7 +906,11 @@ class Sm120Decode:
         storage = smem.allocate(self._smem_f32_storage(self.splits * stride * slot_f32))
         smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
 
-        use_k6_v2 = self._use_k6_v2(1) and not (self.splits >= 8)
+        use_k6_v2 = (
+            self._use_k5_v2(is_n16_par=True, active=active, warps=warps)
+            if self.bits == 5
+            else (self._use_k6_v2(1) and not (self.splits >= 8))
+        )
         x = inputs[rotation_id]
         payload_ptr = payload.iterator.toint()
         scales_ptr = scales.iterator.toint()
@@ -841,7 +963,7 @@ class Sm120Decode:
         storage = smem.allocate(self._smem_f32_storage(phase_a_slots * 128))
         smem_lane = shared_ptr_to_u32(storage.smem.data_ptr()) + lane * Int32(8)
 
-        use_k6_v2 = self._use_k6_v2(1)
+        use_k6_v2 = self._use_k5_v2(is_n16_par=False) if self.bits == 5 else self._use_k6_v2(1)
         x = inputs[rotation_id]
         payload_ptr = payload.iterator.toint()
         w_base, w_base_f = self._lane_w_bases(payload_ptr, lane, use_k6_v2)
@@ -1157,7 +1279,7 @@ class Sm120Decode:
         sx_store = sx + (c * Int32(M_PAD) + r_grp) * Int32(16)
         sx_read = sx + lane * Int32(4)
 
-        use_k6_v2 = self._use_k6_v2(n16_pw)
+        use_k6_v2 = self._use_k5_v2(is_n16_par=False) if self.bits == 5 else self._use_k6_v2(n16_pw)
         x = inputs[rotation_id]
         payload_ptr = payload.iterator.toint()
         w_base, w_base_f = self._lane_w_bases(payload_ptr, lane, use_k6_v2)
@@ -1513,7 +1635,7 @@ class Sm120Decode:
         else:
             grand_smem_warp = Int32(0)
 
-        use_k6_v2 = self._use_k6_v2(n16_pw)
+        use_k6_v2 = self._use_k5_v2(is_n16_par=False) if self.bits == 5 else self._use_k6_v2(n16_pw)
         x = inputs[rotation_id]
         payload_ptr = payload.iterator.toint()
         w_base, w_base_f = self._lane_w_bases(payload_ptr, lane, use_k6_v2)
