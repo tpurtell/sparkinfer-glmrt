@@ -446,10 +446,10 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     assert len(calls) == 1
 
     # The fixed arguments bind to the plain 10-argument top-k sum ABI shared by
-    # W4A16TopKSumKernel (live_rows=False) and W4A16SyAvTopKSumKernel. The one
-    # starred tail carries at most one mutually exclusive trailing runtime
-    # argument: live_rows_ptr for W4A16TopKSumKernel (live_rows=True) or
-    # accum_shift for FitqTopKSumA8Kernel.
+    # W4A16TopKSumKernel and W4A16SyAvTopKSumKernel when live_rows=False. The
+    # one starred tail carries at most one mutually exclusive trailing runtime
+    # argument: live_rows_ptr for W4A16TopKSumKernel / W4A16SyAvTopKSumKernel
+    # (live_rows=True) or accum_shift for FitqTopKSumA8Kernel.
     *fixed, extra = calls[0].args
     assert not calls[0].keywords
     assert not any(isinstance(arg, ast.Starred) for arg in fixed)
@@ -466,9 +466,11 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     sum_signature.bind(None, *fixed)
     sum_signature.bind(None, *fixed, "live_rows_ptr")
     assert len(fixed) == len(required_sum_parameters) - 1
-    assert list(inspect.signature(W4A16SyAvTopKSumKernel.__call__).parameters) == (
-        required_sum_parameters
-    )
+    syav_signature = inspect.signature(W4A16SyAvTopKSumKernel.__call__)
+    assert list(syav_signature.parameters) == [*required_sum_parameters, "live_rows_ptr"]
+    assert syav_signature.parameters["live_rows_ptr"].default is None
+    syav_signature.bind(None, *fixed)
+    syav_signature.bind(None, *fixed, "live_rows_ptr")
     fitq_signature = inspect.signature(FitqTopKSumA8Kernel.__call__)
     assert list(fitq_signature.parameters) == [
         *required_sum_parameters,
