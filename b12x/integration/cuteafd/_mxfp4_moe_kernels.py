@@ -31,6 +31,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import bf16_mma_m16n8k16_f32
 from b12x.gemm.bf16_gemv._skinny import _ld_cached, _ld_stream
 
+from ._decode_recipe import Stated
 from ._fp8_moe_kernels import META_HEAD, _ceil, _i32_at, _ld_u8
 from ._mxfp4_down_a8_plan import mxfp4_scale_row_bytes
 
@@ -115,6 +116,16 @@ class GroupedMxfp4Gemv:
     def key(self) -> tuple:
         return ("mxfp4", 2, self.n, self.k, self.experts, self.split, self.warps, self.groups, self.m_tiles,
                 self.gather)
+
+    def decode_recipe(self, stages) -> dict:
+        # Each warp sums its own K range; the warp totals fold in warp order.
+        a = Stated(self)
+        (stage,) = stages
+        return a.recipe(stages, {stage: {
+            "operands": "bf16 x mxfp4 widened to bf16", "k": a.k, "accumulators": a.warps,
+            "accumulator_k": a.k_per_warp, "partial_k": 16, "order": "ascending", "fold": "accumulators ascending",
+            "round": "bf16"}}, schedule=("n", "experts", "split", "groups", "cols", "m_tiles", "gather", "blocks",
+                                         "row_bytes", "scale_bytes", "frags"))
 
     def _storage(self):
         class Storage:

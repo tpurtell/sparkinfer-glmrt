@@ -40,6 +40,7 @@ atomic placement is deterministic in value.
 
 from __future__ import annotations
 
+from ._decode_recipe import PLACEMENT, SLOT_SUM, Stated
 from ._fp8_activation_contract import post_silu_contract_key
 
 import cuda.bindings.driver as cuda
@@ -166,6 +167,10 @@ class MoePrep:
             raise ValueError("MoePrep handles at most 1024 experts")
         if self.tile_rows % self.pad:
             raise ValueError("tile_rows must be a multiple of pad")
+
+    def decode_recipe(self, stages) -> dict:
+        return Stated(self).recipe(stages, {"placement": PLACEMENT}, schedule=(
+            "experts", "top_k", "pad", "max_tiles", "tile_rows", "chunked", "pair_indices", "threads"))
 
     def _storage(self):
         class Storage:
@@ -322,6 +327,11 @@ class GatherRows:
     def key(self) -> tuple:
         return (self.k, self.wire, self.gather)
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"input": {"k": a.k, "from": "fp8 k32 wire" if a.wire else "bf16", "to": "bf16"}},
+                        schedule=("gather", "threads"))
+
     @cute.jit
     def __call__(self, src: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, dst: cute.Pointer,
                  dst_rows: Int32, stream: cuda.CUstream):
@@ -376,6 +386,12 @@ class MoeSwiGLU:
     def key(self) -> tuple:
         return (self.inter, self.limit) + self.post_silu_key
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"activation": {
+            "function": "silu_post_clamp_fp32_product" if a.post_silu else "silu_bf16_product",
+            "limit": a.limit, "round": "bf16"}}, schedule=("inter", "post_silu_key", "threads"))
+
     @cute.jit
     def __call__(self, gu: cute.Pointer, meta: cute.Pointer, act: cute.Pointer, max_rows: Int32,
                  stream: cuda.CUstream):
@@ -421,6 +437,12 @@ class MoeCombine:
     def key(self) -> tuple:
         return (self.hidden, self.top_k) + (("row_addresses",) if self.row_addresses else ()) \
             + (("unit_weights",) if self.unit_weights else ())
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"combine": {"slots": a.top_k, **SLOT_SUM,
+                                             "factor": "none" if a.unit_weights else "route weight"}},
+                        schedule=("hidden", "row_addresses", "threads"))
 
     @cute.jit
     def _launch(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer,
@@ -525,6 +547,18 @@ class GroupedFp8Gemv:
     def key(self) -> tuple:
         return (self.n, self.k, self.experts, self.split, self.warps, self.groups, self.m_tiles, self.gather) + (
             ("bf16",) if self.native_bf16 else ())
+
+    def decode_recipe(self, stages) -> dict:
+        # Each warp sums its own K range; the warp totals fold in warp order.
+        a = Stated(self)
+        (stage,) = stages
+        blocks = ({"partial_k": 16, "factor": "none"} if a.native_bf16
+                  else {"partial_k": 64, "factor": "fp32 scale of the 128-K block, on each partial"})
+        return a.recipe(stages, {stage: {
+            "operands": "bf16 x bf16" if a.native_bf16 else "bf16 x fp8", "k": a.k, "accumulators": a.warps,
+            "accumulator_k": a.k_per_warp, **blocks, "order": "ascending", "fold": "accumulators ascending",
+            "round": "bf16"}}, schedule=("n", "experts", "split", "groups", "cols", "m_tiles", "gather", "blocks",
+                                         "k_blocks", "frags"))
 
     def _storage(self):
         class Storage:

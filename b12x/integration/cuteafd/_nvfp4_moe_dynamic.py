@@ -78,11 +78,16 @@ from b12x._lib.intrinsics import (
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
+from ._decode_recipe import FOUROVERSIX, PLACEMENT, SLOT_SUM, Stated, nvfp4_dynamic_sum, situ_gamma
 from ._fp8_moe_kernels import META_HEAD, _atomic_add_shared_i32, _ceil, _i32_at, _ld_v2_u32, _round_bf16, _set_i32
 from ._fp8_moe_stream import STREAM_TILE_M, _chunk, _u8_weight
 from ._fp8_weights import _ld_f32
-from ._nvfp4_moe_a4 import StreamNvfp4GateUpA4, StreamNvfp4LinearA4, _copy_nvfp4_group
+from ._nvfp4_moe_a4 import (
+    _GATE_UP_SCHEDULE, _LINEAR_SCHEDULE, StreamNvfp4GateUpA4, StreamNvfp4LinearA4, _copy_nvfp4_group)
 from ._nvfp4_moe_kernels import nvfp4_alpha_offset
+
+# Options of the calibrated parent kernels that the dynamic-amax kernels do not read.
+_CALIBRATION = ("divisor", "modelopt")
 
 __all__ = ["ChunkRowsDyn", "StreamNvfp4GateUpDyn", "StreamNvfp4LinearDyn", "nvfp4_amax_offset",
            "nvfp4_denominator_offset", "FP32_MAX"]
@@ -231,6 +236,11 @@ class ChunkRowsDyn:
     def key(self) -> tuple:
         return ("chunk_rows_dyn", 2, self.k, self.experts) + (("nvfp4_input",) if self.input_kind == "nvfp4" else ())
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"input": {"k": a.k, "from": a.input_kind, **FOUROVERSIX}},
+                        schedule=("experts", "row_bytes", "threads"))
+
     @cute.jit
     def __call__(self, src: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
                  a_s: cute.Pointer, amax: cute.Pointer, pairs: Int32, stream: cuda.CUstream):
@@ -305,6 +315,13 @@ class StreamNvfp4LinearDyn(StreamNvfp4LinearA4):
     def key(self) -> tuple:
         base = ("stream_linear_nvfp4_dyn", 4, *super().key()[2:])
         return base + ("mini_prefill", 3) if self.mini_prefill else base
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        if a.mini_prefill:
+            raise ValueError("the dynamic NVFP4 mini prefill kernel is not a decode kernel")
+        return a.recipe(stages, {"down": nvfp4_dynamic_sum(a.k)}, schedule=(
+            *_LINEAR_SCHEDULE, *_CALIBRATION, "amax_offset", "denominator_offset"))
 
     @cute.jit
     def __call__(self, aq: cute.Pointer, a_s: cute.Pointer, meta: cute.Pointer, w: cute.Pointer, s: cute.Pointer,
@@ -447,6 +464,14 @@ class StreamNvfp4GateUpDyn(StreamNvfp4GateUpA4):
         base = ("stream_gate_up_nvfp4_dyn", 5, self.inter, self.k, self.experts, self.k_block, self.stages,
                 self.gate_cap, self.up_cap, self.tile_m, self.tile_n, self.live_min, self.live_max)
         return base + ("mini_prefill", 3) if self.mini_prefill else base
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        if a.mini_prefill:
+            raise ValueError("the dynamic NVFP4 mini prefill kernel is not a decode kernel")
+        return a.recipe(stages, {"gate_up": nvfp4_dynamic_sum(a.k), "activation": situ_gamma(a.gate_cap, a.up_cap)},
+                        schedule=(*_GATE_UP_SCHEDULE, *_CALIBRATION, "limit", "post_silu", "oai", "alpha", "beta",
+                                  "amax_offset", "denominator_offset", "parts"))
 
     @cute.jit
     def __call__(self, aq: cute.Pointer, a_s: cute.Pointer, meta: cute.Pointer, w1: cute.Pointer, s1: cute.Pointer,
@@ -674,6 +699,10 @@ class ChunkActDyn:
 
     def key(self) -> tuple:
         return ("chunk_act_dyn", 3, self.inter, self.experts, self.parts)
+
+    def decode_recipe(self, stages) -> dict:
+        return Stated(self).recipe(stages, {"down_input": FOUROVERSIX}, schedule=(
+            "inter", "experts", "parts", "partials", "threads"))
 
     @cute.jit
     def __call__(self, act_bf16: cute.Pointer, act_amax_part: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
@@ -930,6 +959,12 @@ class PrepQuantSmallDyn:
         return ("prep_quant_small_dyn", 2, self.k, self.experts, self.top_k, self.max_tiles) + (
             ("nvfp4_input",) if self.input_kind == "nvfp4" else ())
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"placement": PLACEMENT, "route_weight": PLACEMENT,
+                                 "input": {"k": a.k, "from": a.input_kind, **FOUROVERSIX}}, schedule=(
+            "experts", "top_k", "max_tiles", "row_bytes", "groups", "threads", "warps", "quant_warps"))
+
     def _storage(self):
         class Storage:
             pass
@@ -1141,6 +1176,12 @@ class GateUpSmallDyn:
     def key(self) -> tuple:
         return ("gate_up_small_dyn", 5, self.inter, self.hidden, self.experts, self.w_ring,
                 self.gate_cap, self.up_cap, self.max_live)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"gate_up": nvfp4_dynamic_sum(a.hidden), "activation": situ_gamma(a.gate_cap, a.up_cap)},
+                        schedule=("inter", "experts", "max_live", "threads", "half_n", "x_stride", "row_bytes",
+                                  "scale_bytes", "k_bytes", "w_ring", "k_steps", "half_bytes", "amax_offset", "denominator_offset"))
 
     def _w_layout(self):
         atom = warpgroup.make_smem_layout_atom(
@@ -1387,6 +1428,9 @@ class ChunkActSmallDyn:
     def key(self) -> tuple:
         return ("chunk_act_small_dyn", 1, self.inter)
 
+    def decode_recipe(self, stages) -> dict:
+        return Stated(self).recipe(stages, {"down_input": FOUROVERSIX}, schedule=("inter", "groups", "threads"))
+
     def _storage(self):
         class Storage:
             pass
@@ -1469,6 +1513,12 @@ class DownSmallDyn:
 
     def key(self) -> tuple:
         return ("down_small_dyn", 5, self.n, self.k, self.experts, self.tile_n, self.max_live)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"down": nvfp4_dynamic_sum(a.k)}, schedule=(
+            "n", "experts", "max_live", "threads", "tile_n", "row_bytes", "scale_bytes", "tile_bytes", "amax_offset",
+            "denominator_offset"))
 
     def _storage(self):
         class Storage:
@@ -1655,6 +1705,11 @@ class CombineSmallDyn:
     def key(self) -> tuple:
         return ("combine_small_dyn", 1, self.hidden, self.top_k)
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"combine": {"slots": a.top_k, **SLOT_SUM, "factor": "none"}},
+                        schedule=("hidden", "threads", "col_blocks"))
+
     @cute.jit
     def __call__(self, y: cute.Pointer, pair_pos: cute.Pointer, out: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
@@ -1716,6 +1771,12 @@ class GateUpSmallDynReg:
     def key(self) -> tuple:
         return ("gate_up_small_dyn_reg", 3, self.inter, self.hidden, self.experts,
                 self.gate_cap, self.up_cap, self.max_live)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"gate_up": nvfp4_dynamic_sum(a.hidden), "activation": situ_gamma(a.gate_cap, a.up_cap)},
+                        schedule=("inter", "experts", "max_live", "threads", "half_n", "x_stride", "row_bytes",
+                                  "scale_bytes", "blocks512", "amax_offset", "denominator_offset"))
 
     def _storage(self):
         class Storage:
@@ -1946,6 +2007,12 @@ class DownSmallDynReg:
 
     def key(self) -> tuple:
         return ("down_small_dyn_reg", 3, self.n, self.k, self.experts, self.tile_n, self.max_live)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"down": nvfp4_dynamic_sum(a.k)}, schedule=(
+            "n", "experts", "max_live", "threads", "tile_n", "row_bytes", "scale_bytes", "amax_offset",
+            "denominator_offset"))
 
     @cute.jit
     def __call__(self, aq: cute.Pointer, a_s: cute.Pointer, meta: cute.Pointer, w: cute.Pointer,

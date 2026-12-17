@@ -68,6 +68,7 @@ from b12x._lib.intrinsics import (
 
 from b12x._lib.activation import gated_activation_value
 
+from ._decode_recipe import Stated, nvfp4_sum
 from ._fp8_moe_kernels import _post_silu_product, _ceil, _i32_at, _ld_u8, _ld_v2_u32, _round_bf16, _u32_as_f32
 from ._fp8_moe_stream import STREAM_TILE_M, _chunk
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
@@ -75,6 +76,36 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._nvfp4_moe_kernels import nvfp4_alpha_offset
 
 __all__ = ["ChunkRowsA4", "ChunkSwiGLUA4", "StreamNvfp4GateUpA4", "StreamNvfp4LinearA4", "nvfp4_input_scale_offset"]
+
+# Decode recipe (``_decode_recipe``). What an NVFP4 linear's statement does not cover: shapes and
+# offsets every capacity shares, the tile and the K blocks of its load ring. ``_mma_stage`` sums
+# ``NVFP4_MMA_K`` steps in ascending K whatever the tile or the block.
+_LINEAR_SCHEDULE = (
+    "chunk_rows", "scale_key", "n", "experts", "tile_m", "tile_n", "live_min", "live_max", "threads", "warp_rows",
+    "m_tiles", "warp_cols", "n_tiles", "frags", "k_block", "blocks", "row_bytes", "stride", "s_bytes", "s_stride",
+    "tile_bytes", "weight_bytes", "sc_bytes", "weight_sc_bytes", "stage_bytes", "alpha_offset", "in_offset")
+_GATE_UP_SCHEDULE = (*_LINEAR_SCHEDULE, "half_n", "x_stride", "inter", "stages", "down_in_offset")
+
+
+def _convention(a) -> str:
+    divisor, modelopt = a.divisor, a.modelopt
+    return "divisor" if divisor else "modelopt" if modelopt else "multiplier"
+
+
+def _calibrated_nvfp4(a) -> dict:
+    return {"format": "nvfp4", "block": 16, "global_scale": "calibrated", "convention": _convention(a)}
+
+
+def _calibrated_sum(a) -> dict:
+    convention = _convention(a)
+    return {**nvfp4_sum(a.k), "factor": ("1 / weight_global, then 1 / input_global" if convention == "divisor"
+                                         else "alpha * input_scale"), "round": "bf16"}
+
+
+def _gated_statement(a) -> dict:
+    oai, post_silu, alpha, beta = a.oai, a.post_silu, a.alpha, a.beta
+    function = "swigluoai" if oai else "silu_post_clamp_fp32_product" if post_silu else "silu_bf16_product"
+    return {"function": function, "limit": a.limit, **({"alpha": alpha, "beta": beta} if oai else {}), "round": "bf16"}
 
 
 def _chunk_rows(rows: int) -> int:
@@ -170,6 +201,11 @@ class ChunkRowsA4:
                 + (("nvfp4_input",) if self.input_kind == "nvfp4" else ())
                 + _chunk_key(self.chunk_rows))
 
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"input": {"k": a.k, "from": a.input_kind, **_calibrated_nvfp4(a)}}, schedule=(
+            "chunk_rows", "scale_key", "row_addresses", "wire", "experts", "row_bytes", "in_offset", "threads"))
+
     @cute.jit
     def row_base(self, src: cute.Pointer, row: Int32) -> Int64:
         """Byte address of an input row, orthogonal to its wire representation."""
@@ -261,6 +297,11 @@ class ChunkSwiGLUA4:
         return ("chunk_swiglu_a4", self.inter, self.experts, self.limit, self.in_offset) + (
             ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
                 ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key + _chunk_key(self.chunk_rows)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"activation": _gated_statement(a), "down_input": _calibrated_nvfp4(a)}, schedule=(
+            "chunk_rows", "scale_key", "inter", "experts", "in_offset", "threads"))
 
     @cute.jit
     def __call__(self, g: cute.Pointer, u: cute.Pointer, meta: cute.Pointer, scales: cute.Pointer,
@@ -369,6 +410,11 @@ class StreamNvfp4LinearA4:
     def key(self) -> tuple:
         return ("stream_linear_nvfp4_a4", 6, self.n, self.k, self.experts, self.k_block,
                 self.tile_m, self.tile_n, self.live_min, self.live_max) + self.scale_key + _chunk_key(self.chunk_rows)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        (stage,) = stages
+        return a.recipe(stages, {stage: _calibrated_sum(a)}, schedule=_LINEAR_SCHEDULE)
 
     def _storage(self):
         class Storage:
@@ -649,6 +695,11 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
                 self.limit, self.down_in_offset, self.tile_m, self.tile_n, self.live_min, self.live_max) + (
                     ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
                 ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key + _chunk_key(self.chunk_rows)
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        return a.recipe(stages, {"gate_up": _calibrated_sum(a), "activation": _gated_statement(a),
+                                 "down_input": _calibrated_nvfp4(a)}, schedule=_GATE_UP_SCHEDULE)
 
     def _storage(self):
         class Storage:

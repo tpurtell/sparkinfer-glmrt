@@ -81,6 +81,7 @@ from b12x._lib.quant.mxfp8_rows import _WARP_SUBGROUP_WIDTH, _MXFP8RowsQuantLaun
 from b12x._lib.utils import runtime_num_sm
 
 from ._common import AotProgram, Operand, Scalar, compile_program
+from ._decode_recipe import route_recipes
 from ._live_rows import with_live_rows
 from ._fp8_moe_kernels import (
     GatherRows, GroupedFp8Gemm, GroupedFp8Gemv, MoeCombine, MoePrep, MoeSwiGLU, meta_words,
@@ -106,6 +107,8 @@ __all__ = ["Fp8MoeGeometry", "GEOMETRIES", "PREFILL_FORMS", "compile_fp8_moe_aot
 _ALIGN = 1024
 TILE_M = 64
 DECODE_MAX_ROWS = 64
+# Programs up to this capacity carry their kernels' decode recipes (``_decode_recipe``).
+DECODE_RECIPE_ROWS = 128
 # Sparse gate/up cp.async ring depth. The sparse tile's SMEM (16 x 128 B of
 # activations + tile_n x 128 B of weights per K256 stage) is far below the
 # 101,376-byte CTA ceiling, so the sparse class stages deeper than the wide one;
@@ -746,6 +749,11 @@ class _Route:
         return (self.route, self.max_tiles, self.rows_in.key(), self.gate_up.key(), self.down.key(),
                 self.swiglu.key(), self.combine.key())
 
+    def decode_recipes(self) -> list:
+        return route_recipes(self, (
+            (self.prep, ("placement",)), (self.rows_in, ("input",)), (self.gate_up, ("gate_up",)),
+            (self.swiglu, ("activation",)), (self.down, ("down",)), (self.combine, ("combine",))))
+
     @cute.jit
     def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
                  s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
@@ -860,6 +868,13 @@ class _StreamRoute:
 
     def key(self) -> tuple:
         return ("stream", self.max_tiles, self.wire, self.gate_up.key(), self.down.key(), self.combine.key())
+
+    def decode_recipes(self) -> list:
+        fused = ("gate_up", "activation", "down_input") if self.mxfp8 else ("gate_up", "activation")
+        return route_recipes(self, (
+            (self.prep, ("placement",)), *(((self.quant, ("input",)),) if self.quant is not None else ()),
+            *(((self.gamma, ("route_weight",)),) if self.gamma is not None else ()),
+            (self.gate_up, fused), (self.down, ("down",)), (self.combine, ("combine",))))
 
     @cute.jit
     def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
@@ -1004,6 +1019,15 @@ class _StreamNvfp4A4Route:
                 part(self.swiglu), part(self.down), self.combine.key(),
                 tuple(p.key() for p in self.small_gate), tuple(p.key() for p in self.small_down)) + (
                     (("tile_rows", self.tile_rows),) if self.live_rows else ())
+
+    def decode_recipes(self) -> list:
+        gates = [gate for gate in (self.gate_up, *self.small_gate) if gate is not None]
+        fused = ("gate_up", "activation", "down_input") if self.fused else ("gate_up",)
+        return route_recipes(self, (
+            (self.prep, ("placement",)), (self.rows_in, ("input",)), *((gate, fused) for gate in gates),
+            *(((self.swiglu, ("activation", "down_input")),) if self.swiglu is not None else ()),
+            *((down, ("down",)) for down in (self.down, *self.small_down) if down is not None),
+            (self.combine, ("combine",))))
 
     @cute.jit
     def _launch(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
@@ -1168,6 +1192,21 @@ class _StreamNvfp4DynRoute:
             return base + ("small_m_fast", 3) + tail
         return base
 
+    def decode_recipes(self) -> list:
+        # The small-row kernels replace the ordinary ones, which this route then holds without
+        # launching: the exporter reads from the object which of them the program contains.
+        fused = ("gate_up", "activation")
+        runs = [(self.prep, ("placement",)), (self.rows_in, ("input",)), (self.gamma, ("route_weight",)),
+                *((gate, fused) for gate in (self.gate_up, *self.small_gate)), (self.act, ("down_input",)),
+                *((down, ("down",)) for down in (self.down, *self.small_down)), (self.combine, ("combine",))]
+        if self.fast_small_m:
+            runs += [(self.prep_quant_small, ("placement", "input", "route_weight")), (self.gate_small_reg, fused),
+                     (self.act_small, ("down_input",)), (self.down_small_reg, ("down",)),
+                     (self.combine_small, ("combine",))]
+            if self.small_m_hybrid:
+                runs += [(self.gate_small, fused), (self.down_small, ("down",))]
+        return route_recipes(self, tuple(runs))
+
     @cute.jit
     def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
                  s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
@@ -1297,6 +1336,11 @@ class _Fp8Moe:
     def key(self) -> tuple:
         return (self.threshold,) + tuple(part.key() if part is not None else None
                                          for part in (self.decode, self.prefill))
+
+    def decode_recipes(self) -> list:
+        """What every kernel of this program computes (``_decode_recipe``), for the exporter."""
+        return [kernel for part in (self.decode, self.prefill) if part is not None
+                for kernel in part.decode_recipes()]
 
     def arithmetic_routes(self, weights: str, max_rows: int) -> list[dict]:
         """Row-only arithmetic intervals, independent of traffic grouping.
@@ -1527,6 +1571,8 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
                                            if row_addresses else launch.weight_read_grouping(g.weights, max_rows)),
                   "arithmetic_routes": ([{"end_rows": int(max_rows), "route_id": 0 if g.weights == "nvfp4" else 3}]
                                         if row_addresses else launch.arithmetic_routes(g.weights, max_rows)),
+                  **({"decode_recipes": launch.decode_recipes()}
+                     if not row_addresses and int(max_rows) <= DECODE_RECIPE_ROWS else {}),
                   "row_addresses": bool(row_addresses),
                   **({"core_only": True, "reply_layout_version": 1} if core_only else {}),
                   **({"live_rows": True} if live_rows else {})},

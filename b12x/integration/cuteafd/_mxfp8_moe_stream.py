@@ -66,6 +66,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
+from ._decode_recipe import PLACEMENT, Stated, mxfp8_sum
 from ._fp8_moe_kernels import _i32_at, _round_bf16
 from ._fp8_moe_stream import STREAM_TILE_M, StreamFp8GateUp, _chunk, _u8_weight
 from ._mxfp4_down_a8_plan import mxfp4_scale_row_bytes, mxfp8_down_row_bytes
@@ -115,6 +116,21 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
                     ("row_addresses",) if self.row_addresses else ()) + (
                     ("wire_align8",) if self.row_bytes % 16 else ())
         return base + ("mini_prefill", 3) if self.mini_prefill else base
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        if a.mini_prefill:
+            raise ValueError("the MXFP8 mini prefill kernel is not a decode kernel")
+        return a.recipe(stages, {
+            "gate_up": mxfp8_sum(a.hidden),
+            "activation": {"function": "situ", "gate_cap": a.gate_cap, "up_cap": a.up_cap, "factor": "route weight",
+                           "round": "bf16"},
+            "down_input": {"format": "mxfp8", "block": 32}}, schedule=(
+                "inter", "experts", "row_addresses", "row_bytes", "k_steps", "a_bytes", "half_bytes", "s_bytes",
+                "act_row_bytes", "act_stride", "scale_cols", "sc_stride", "threads", "cols", "inter_alignment",
+                "k_step", "a_ring", "w_ring",
+                # Options of the FP8 parent this kernel does not read.
+                "limit", "qmma", "post_silu", "post_silu_key"))
 
     def _storage(self, w_layout):
         class Storage:
@@ -431,6 +447,16 @@ class StreamMxfp8Down:
         base = ("stream_down_mxfp8", 2, self.hidden, self.inter, self.experts,
                 self.tma_w, self.w_ring, self.a_ring, self.sa_group)
         return base + ("mini_prefill", 3) if self.mini_prefill else base
+
+    def decode_recipe(self, stages) -> dict:
+        a = Stated(self)
+        if a.mini_prefill:
+            raise ValueError("the MXFP8 mini prefill kernel is not a decode kernel")
+        return a.recipe(stages, {"down": mxfp8_sum(a.inter)}, schedule=(
+            "hidden", "experts", "threads", "tile_n", "k_block", "w_ring", "a_ring", "sa_group", "blocks",
+            "row_bytes", "scale_row_bytes", "out_stride", "sa_stride", "sb_words", "sb_stride", "tma_w_bytes",
+            "tma_a_bytes", "tma_sa_bytes", "tma_sb_bytes", "tma_w", "a_stride", "w_stride", "s_stride", "a_bytes",
+            "w_bytes", "s_bytes", "stage_bytes"))
 
     def _w_layout(self):
         w_atom = warpgroup.make_smem_layout_atom(
@@ -861,6 +887,9 @@ class GroupedGamma:
 
     def key(self) -> tuple:
         return ("grouped_gamma", self.top_k)
+
+    def decode_recipe(self, stages) -> dict:
+        return Stated(self).recipe(stages, {"route_weight": PLACEMENT}, schedule=("top_k", "threads"))
 
     @cute.jit
     def __call__(self, pair_pos: cute.Pointer, weights: cute.Pointer, gamma: cute.Pointer, rows: Int32,
