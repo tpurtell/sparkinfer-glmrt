@@ -32,6 +32,8 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32,
@@ -50,7 +52,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from ._native import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
-    _mbar_arrive,
     _mbar_init,
     _mbar_wait_ticks,
     _swizzle_tile,
@@ -80,6 +81,22 @@ from ._v41_mul1_decode import (
     st_global_wb_v2_u32,
     st_shared_u32,
 )
+
+@dsl_user_op
+def _mbar_arrive_release_tma(addr: Int32, *, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_empty``."""
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "fence.proxy.async.shared::cta;\n\tmbarrier.arrive.shared::cta.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Shared Memory Layouts (verified disjoint from mbarriers)
@@ -595,7 +612,7 @@ class V41PrefillA16:
                         a0, a1, a2, a3 = na0, na1, na2, na3
                     else:
                         # Final ldmatrix (mb==14) has already been consumed by mb==15 MMAs (0 DEPBAR stall!)
-                        _mbar_arrive(bar_empty + slot * Int32(8))
+                        _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
 
                 b0, b1, b2, b3 = nb0, nb1, nb2, nb3
 
@@ -1124,7 +1141,7 @@ class V41PrefillA16:
                     if cutlass.const_expr(mb < 7 or k16 < 3):
                         a0, a1, a2, a3 = na0, na1, na2, na3
                     else:
-                        _mbar_arrive(bar_empty + slot * Int32(8))
+                        _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
 
                 b0, b1, b2, b3 = nb0, nb1, nb2, nb3
 
@@ -1664,7 +1681,7 @@ class V41PrefillA16:
                                 if cutlass.const_expr(mb < 3 or k16 < 3):
                                     a0, a1, a2, a3 = na0, na1, na2, na3
                                 else:
-                                    _mbar_arrive(bar_empty + slot * Int32(8))
+                                    _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
                             if cutlass.const_expr(k16 < 3):
                                 b0, b1, b2, b3 = nb0, nb1, nb2, nb3
                                 c0, c1, c2, c3 = nc0, nc1, nc2, nc3

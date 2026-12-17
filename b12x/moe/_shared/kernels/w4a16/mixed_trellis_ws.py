@@ -272,6 +272,22 @@ def _mbar_arrive(addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _fence_proxy_async_shared_cta(*, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_bc_empty``."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.async.shared::cta;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _mbar_arrive_expect_tx(addr: Int32, nbytes: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -4334,6 +4350,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
                         cw, lut_addr,
                     )
+            if cutlass.const_expr(self.ws_policy.profile_id in ("v41_mul1_sm120", "v41_mul1_sm121")):
+                _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
@@ -4593,6 +4611,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 iacc[o + 1][0] = d1
                                 iacc[o + 2][0] = d2
                                 iacc[o + 3][0] = d3
+                if cutlass.const_expr(self.ws_policy.profile_id in ("v41_mul1_sm120", "v41_mul1_sm121")):
+                    _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                 if cutlass.const_expr("nomma" not in self.ws_exp):

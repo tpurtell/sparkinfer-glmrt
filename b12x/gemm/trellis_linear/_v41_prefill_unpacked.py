@@ -48,7 +48,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
 from ._native import (
     _fence_mbar_init,
-    _mbar_arrive,
     _mbar_init,
     ldmatrix_m8n8x4_b16_offset,
     st_shared_v2_f32_offset,
@@ -118,6 +117,22 @@ def staged_weight_bytes(blocks: int, k: int) -> int:
 # instead of waiting forever, so a broken pipeline ends as a CUDA error. The exit edge costs
 # register moves in the K loop, so it is off unless asked for.
 _WAIT_TRAP_ROUNDS = int(os.environ.get("B12X_V41_WAIT_TRAP_ROUNDS", "0"))
+
+
+@dsl_user_op
+def _mbar_arrive_release_tma(addr: Int32, *, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_empty``."""
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "fence.proxy.async.shared::cta;\n\tmbarrier.arrive.shared::cta.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -434,7 +449,7 @@ class V41PrefillUnpacked:
                     ldmatrix_m8n8x4_b16_offset(stage + b_k0, k16 * 32 + i * 16 * ROW_BYTES)
                 )
             if cutlass.const_expr(release and k16 == 1):
-                _mbar_arrive(bar_empty)
+                _mbar_arrive_release_tma(bar_empty)
             for i in cutlass.range_constexpr(4):
                 for j in cutlass.range_constexpr(8):
                     total[0, j, i], total[1, j, i], total[2, j, i], total[3, j, i] = bf16_mma_m16n8k16_f32(
@@ -592,7 +607,7 @@ class V41PrefillUnpacked:
                                 else:
                                     st_global_cs_v2_u32(dst, f32x2_to_bf16x2_rn(y0, y1), f32x2_to_bf16x2_rn(y2, y3))
                         bar_sync_named(1, _CONS_THREADS)
-                _mbar_arrive(bar_empty + c_slot * Int32(8))
+                _mbar_arrive_release_tma(bar_empty + c_slot * Int32(8))
                 c_slot += Int32(1)
                 if c_slot == Int32(_STAGES):
                     c_slot = Int32(0)

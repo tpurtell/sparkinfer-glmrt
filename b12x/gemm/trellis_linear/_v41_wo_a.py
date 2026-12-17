@@ -56,7 +56,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from ._native import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
-    _mbar_arrive,
     _mbar_init,
     _mbar_wait_ticks,
     add_rn_f32,
@@ -130,6 +129,22 @@ for _b in (3, 4, 5):
         [("bars", _bo64, _bo64 + 24 * _M64_STAGES)],
         [("ring", 0, _M64_STAGES * _sb64), ("flag", _fo64, _fo64 + 16)],
         total=_sm64,
+    )
+
+
+@dsl_user_op
+def _mbar_arrive_release_tma(addr: Int32, *, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_empty``."""
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "fence.proxy.async.shared::cta;\n\tmbarrier.arrive.shared::cta.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -636,7 +651,7 @@ class V41WoADecode:
                                 )
                                 cur[mb, 3, 0], cur[mb, 3, 1], cur[mb, 3, 2], cur[mb, 3, 3] = g0, g1, g2, g3
                                 if cutlass.const_expr(k16 == 3 and mb == 3):
-                                    _mbar_arrive(bar_empty + slot * Int32(8))
+                                    _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
 
                                 if cutlass.const_expr(k16 < 3 and mb == 1):
                                     nw0_lo, nw0_mid, nw0_hi = mul1_smem_load_words(
