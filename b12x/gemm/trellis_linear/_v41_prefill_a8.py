@@ -61,7 +61,6 @@ from ._fitq_a8 import _fmax_abs_f32, _fmax_f32
 from ._native import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
-    _mbar_arrive,
     _mbar_init,
     _mbar_wait_ticks,
     _swizzle_tile,
@@ -90,6 +89,23 @@ from ._v41_mul1_decode import (
     st_global_wb_u32,
     st_shared_u32,
 )
+
+
+@dsl_user_op
+def _mbar_arrive_release_tma(addr: Int32, *, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_empty``."""
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "fence.proxy.async.shared::cta;\n\tmbarrier.arrive.shared::cta.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
 
 _INV_127_X_32 = 1.0 / (127.0 * 32.0)
 
@@ -764,7 +780,7 @@ class V41PrefillA8:
                 total[mb, 1, 2] = a8_rescale(total[mb, 1, 2], e2, s1)
                 total[mb, 1, 3] = a8_rescale(total[mb, 1, 3], e3, s1)
                 if cutlass.const_expr(mb == 11):
-                    _mbar_arrive(ring + Int32(self.bar192_off + 16 * _A8_P192_STAGES) + slot * Int32(8))
+                    _mbar_arrive_release_tma(ring + Int32(self.bar192_off + 16 * _A8_P192_STAGES) + slot * Int32(8))
 
             if cutlass.const_expr(self.bits != 8):
                 for k16 in cutlass.range_constexpr(8):
@@ -1346,7 +1362,7 @@ class V41PrefillA8:
                 if cutlass.const_expr(mb < 7):
                     s0, s1 = ns0, ns1
                 else:
-                    _mbar_arrive(bar_empty + slot * Int32(8))
+                    _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
 
             for k16 in cutlass.range_constexpr(8):
                 b_cur[k16, 0] = b_nxt[k16, 0]
@@ -1977,7 +1993,7 @@ class V41PrefillA8:
                                 if cutlass.const_expr(sub == 1):
                                     s0, s1 = ns0, ns1
                             else:
-                                _mbar_arrive(bar_empty + slot * Int32(8))
+                                _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
 
                         c_step += Int32(1)
                     kb += Int32(1)
