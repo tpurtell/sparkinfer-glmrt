@@ -2350,3 +2350,53 @@ def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
     )
+
+
+def test_paired_a16_m1_order():
+    """Every live decode length uses m1's K64 fold, also across the prefill boundary."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, experts, top_k = 512, 256, 4, 2
+    bits = (1033, 4)
+    tile = (64, 256, 64, 256)
+    tiers, mapping, descriptor, rotations, gate, up, down, counts = _tiered_fixture(
+        hidden, intermediate, tile, "silu", device, seed=923_034, bits=bits, magnitude=True,
+    )
+    rng = torch.Generator(device="cpu").manual_seed(923)
+    x = (torch.randn((128, hidden), generator=rng) * 0.0125).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(128)]).to(
+        device=device, dtype=torch.int32)
+    weights = torch.softmax(torch.randn((128, top_k), generator=rng), dim=-1).to(device)
+    expected = reference_fitq_routed_moe(
+        x, ids, weights, gate, up, down, rotations,
+        activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+    )
+    assert expected.isfinite().all() and expected.any()
+    for cap in (1, 16, 80, 128, 256):
+        block = 8 if cap <= 128 else 64
+        slots = max_packed_route_slots(cap * top_k, block, experts)
+        launch = compile_mixed_trellis(
+            size_m=cap, hidden_size=hidden, intermediate_size=intermediate,
+            tier0_num_experts=counts[0][0], tier1_num_experts=counts[1][0],
+            route_num_experts=experts, top_k=top_k, max_m_blocks=(slots + block - 1) // block,
+            sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=tile, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
+            moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+            warp_specialized=cap > 128, ws_dynamic_tiles=cap > 128,
+        )
+        binding = bind_mixed_trellis(
+            *tiers, mapping, descriptor, rotations, launch,
+            fitq_units=(float(ref._f32(ref.UNIT_BITS[CODES[1033]])), None),
+        )
+        buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
+        if cap == 1:
+            singles = torch.cat([
+                run_bound_mixed_trellis(a, w, i, binding, buffers).clone()
+                for a, w, i in zip(x.split(1), weights.split(1), ids.split(1), strict=True)
+            ])
+            assert_bitwise_equal(singles, expected, "paired A16 m1")
+        else:
+            for live in range(1, min(cap, 128) + 1):
+                buffers.output.fill_(float("nan"))
+                actual = run_bound_mixed_trellis(x[:live], weights[:live], ids[:live], binding, buffers)
+                assert_bitwise_equal(actual, singles[:live], f"paired A16 m{cap} live={live}")
