@@ -1968,6 +1968,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # even when only the second width needs a row sum (K5).
         self.ws_flat_rotation = (cc == (12, 0) and self.ws_launch_geometry
                                  and self.ws_bits[0] == self.ws_bits[1] and not shared_fc1_rotation)
+        # FC2 can use K5 independently of gate/up. Both eligible lower
+        # widths must publish the K128 sum even when FC1 itself needs none.
+        self.ws_store_fc2_row_sum = self.ws_needs_row_sum or (
+            self.ws_flat_rotation and self.ws_bits[0] in (4, 10345)
+        )
         if self.ws_q != bool(tier1.fc1.fitq_q):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
@@ -2846,7 +2851,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             for st in cutlass.range_constexpr(5):
                 s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << st)
             t6_b = -Float32(s_sum) * a_sc
-        if cutlass.const_expr(self.ws_needs_row_sum):
+        if cutlass.const_expr(self.ws_store_fc2_row_sum):
             s_sum = dp4a_s8_ones(nat, Int32(0))
             for st in cutlass.range_constexpr(5):
                 s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << st)

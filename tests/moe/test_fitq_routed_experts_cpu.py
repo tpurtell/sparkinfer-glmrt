@@ -1719,6 +1719,8 @@ def test_flat_a8_side_claim_and_shared_stages(monkeypatch, capacity, hidden, wid
         assert launch.ws_side_claim + 8 <= kernel.WS_ACCUM_BASE_OFF
         assert topk["launch_geometry"] and kernel.ws_prerotate_a8 and kernel.ws_flat_rotation
         assert kernel.ws_needs_row_sum == (key == 1035)
+        # A K5 down projection may follow K4 or K4.5 gate/up.
+        assert kernel.ws_store_fc2_row_sum == (key in (4, 10345, 1035))
         assert not kernel.ws_fc2_in_kernel_finalize
         stages.add((kernel.ws_tok_exp_off, kernel.ws_tiles, kernel.ws_accum_bits, kernel.ws_fp16_gate))
         if key not in (1032, 1033):
