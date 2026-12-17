@@ -2860,6 +2860,17 @@ def compile_mixed_trellis(
     fc2_dtype = str(fc2_dtype).strip().lower()
     if fc2_dtype not in ("fp16", "bf16"):
         raise ValueError(f"unsupported mixed Trellis fc2_dtype {fc2_dtype!r}")
+    from .v41_mul1_n128_k64 import (
+        SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS,
+        SM120_MUL1_DECODE_SUPPORTED_BITS,
+        _SM120_MUL1_ROUTED_DECODE_OVERRIDE,
+    )
+
+    _mul1_routed_ovr = (
+        bool(_mul1_routed_decode_override)
+        if _mul1_routed_decode_override is not None
+        else _SM120_MUL1_ROUTED_DECODE_OVERRIDE.get()
+    )
     if not is_gated:
         if activation != "relu2":
             raise ValueError(
@@ -2887,7 +2898,7 @@ def compile_mixed_trellis(
             raise ValueError("ungated mixed Trellis does not support _kimi_tp6_override")
         if _k4_decode_override:
             raise ValueError("ungated mixed Trellis does not support _k4_decode_override")
-        if _mul1_routed_decode_override:
+        if _mul1_routed_ovr:
             raise ValueError(
                 "ungated mixed Trellis does not support _mul1_routed_decode_override"
             )
@@ -2897,7 +2908,7 @@ def compile_mixed_trellis(
         activations != "a16" and (normalize_mixed_codebook(trellis_codebook) != FITQ or a8_schedule == "retrofit")
     )):
         raise ValueError("row addresses require WS A16 or fused FITQ WS A8")
-    if _mul1_routed_decode_override is True and warp_specialized:
+    if _mul1_routed_ovr is True and warp_specialized:
         raise ValueError(
             "_mul1_routed_decode_override=True is not supported with warp_specialized=True"
         )
@@ -3118,7 +3129,7 @@ def compile_mixed_trellis(
                 or full_rotation_output_dtype not in ("fp32", "bf16")
                 or direct_topk_routes or broadcast_suh or paired_boundary is not None
                 or token_major_rotation or fused_input_rotation or _k4_decode_override is not None
-                or _kimi_tp6_override is not None):
+                or _kimi_tp6_override is not None or _mul1_routed_ovr is True):
             raise ValueError("Ling fixed64 requires the canonical noncompact m1/m80 K64 decode program")
         ling_policy = ling3_fixed64_decode_policy(
             hidden_size=hidden_size, intermediate_size=intermediate_size, route_num_experts=route_num_experts,
@@ -3256,6 +3267,85 @@ def compile_mixed_trellis(
 
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
+        if _mul1_routed_ovr is True:
+            from .fitq_ws_a8 import _resolve_target_cc as _mul1_routed_target_cc
+
+            _mul1_cc = _mul1_routed_target_cc()
+            _mul1_reasons: list[str] = []
+            if _mul1_cc != (12, 0):
+                _mul1_reasons.append(f"target_cc={_mul1_cc} != (12, 0)")
+            if warp_specialized:
+                _mul1_reasons.append("warp_specialized=True")
+            if _k4_decode_override is True:
+                _mul1_reasons.append("_k4_decode_override=True conflicts")
+            if _kimi_tp6_override is True:
+                _mul1_reasons.append("_kimi_tp6_override=True conflicts")
+            if trellis_codebook != MUL1:
+                _mul1_reasons.append(f"codebook={trellis_codebook!r} != 'mul1'")
+            if int(tier0_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
+                _mul1_reasons.append(f"tier0_bits={tier0_bits} unsupported")
+            if int(tier1_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
+                _mul1_reasons.append(f"tier1_bits={tier1_bits} unsupported")
+            if not is_gated or str(activation).strip().lower() not in SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS:
+                _mul1_reasons.append(f"activation={activation!r} unsupported")
+            if compact_weights:
+                _mul1_reasons.append("compact_weights=True")
+            if grouped_m8_fc2:
+                _mul1_reasons.append("grouped_m8_fc2=True")
+            if not (1 <= int(size_m) <= 128):
+                _mul1_reasons.append(f"size_m={size_m} not in 1..128")
+            if int(hidden_size) < 128 or int(hidden_size) % 128 != 0:
+                _mul1_reasons.append(f"hidden_size={hidden_size} not 128-aligned")
+            if int(intermediate_size) < 128 or int(intermediate_size) % 128 != 0:
+                _mul1_reasons.append(f"intermediate_size={intermediate_size} not 128-aligned")
+            if not (1 <= int(top_k) <= 32):
+                _mul1_reasons.append(f"top_k={top_k} not in 1..32")
+            if int(moe_block_size) != 8:
+                _mul1_reasons.append(f"moe_block_size={moe_block_size} != 8")
+            if rotation_input_dtype != "bf16":
+                _mul1_reasons.append(f"rotation_input_dtype={rotation_input_dtype!r} != 'bf16'")
+            if full_rotation_output_dtype not in ("fp32", "bf16"):
+                _mul1_reasons.append(
+                    f"full_rotation_output_dtype={full_rotation_output_dtype!r}"
+                )
+            if fc2_dtype != "fp16":
+                _mul1_reasons.append(f"fc2_dtype={fc2_dtype!r} != 'fp16'")
+            if direct_topk_routes or broadcast_suh or paired_boundary is not None:
+                _mul1_reasons.append("direct_topk_routes/broadcast_suh/paired_boundary unsupported")
+            if token_major_rotation or fused_input_rotation or row_addresses:
+                _mul1_reasons.append("token_major/fused_input_rotation/row_addresses unsupported")
+            if activations != "a16" or input_format != "bf16":
+                _mul1_reasons.append(
+                    f"activations={activations!r}/input_format={input_format!r} unsupported"
+                )
+            if int(fc1_tile_k) not in (64, 128) or int(fc2_tile_k) not in (64, 128):
+                _mul1_reasons.append(
+                    f"tile_k=({fc1_tile_k}, {fc2_tile_k}) not in (64, 128)"
+                )
+            if int(fc1_tile_n) not in (128, 256) or int(fc2_tile_n) not in (128, 256):
+                _mul1_reasons.append(
+                    f"tile_n=({fc1_tile_n}, {fc2_tile_n}) not in (128, 256)"
+                )
+            if schedule not in (
+                None,
+                MixedTrellisDecodeSchedule(),
+                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+            ) or _w4a16_small_m_splitk_enabled():
+                _mul1_reasons.append("unsupported decode schedule or small_m_splitk")
+            if _mul1_reasons:
+                raise ValueError(
+                    "SM120 MUL1 routed decode override rejected: "
+                    + "; ".join(_mul1_reasons)
+                )
+            from .v41_mul1_n128_k64 import W4A16MixedTrellisV41Mul1SM120Decode
+
+            return W4A16MixedTrellisV41Mul1SM120Decode(
+                driver=make_kernel(total_experts, tier0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                descriptor_bits=descriptor_bits,
+                live_rows=live_rows,
+            )
         if warp_specialized:
             if paired_boundary is not None or token_major_rotation:
                 raise ValueError(
@@ -3504,92 +3594,6 @@ def compile_mixed_trellis(
                     and _k4_decode_override is None
                 ),
                 ling_policy=ling_policy,
-            )
-        from .v41_mul1_n128_k64 import (
-            SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS,
-            SM120_MUL1_DECODE_SUPPORTED_BITS,
-            _SM120_MUL1_ROUTED_DECODE_OVERRIDE,
-        )
-
-        _mul1_routed_ovr = (
-            _mul1_routed_decode_override
-            if _mul1_routed_decode_override is not None
-            else _SM120_MUL1_ROUTED_DECODE_OVERRIDE.get()
-        )
-        if _mul1_routed_ovr is True:
-            from .fitq_ws_a8 import _resolve_target_cc as _mul1_routed_target_cc
-
-            _mul1_cc = _mul1_routed_target_cc()
-            _mul1_reasons: list[str] = []
-            if _mul1_cc != (12, 0):
-                _mul1_reasons.append(f"target_cc={_mul1_cc} != (12, 0)")
-            if warp_specialized:
-                _mul1_reasons.append("warp_specialized=True")
-            if trellis_codebook != MUL1:
-                _mul1_reasons.append(f"codebook={trellis_codebook!r} != 'mul1'")
-            if int(tier0_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
-                _mul1_reasons.append(f"tier0_bits={tier0_bits} unsupported")
-            if int(tier1_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
-                _mul1_reasons.append(f"tier1_bits={tier1_bits} unsupported")
-            if not is_gated or str(activation).strip().lower() not in SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS:
-                _mul1_reasons.append(f"activation={activation!r} unsupported")
-            if compact_weights:
-                _mul1_reasons.append("compact_weights=True")
-            if grouped_m8_fc2:
-                _mul1_reasons.append("grouped_m8_fc2=True")
-            if not (1 <= int(size_m) <= 128):
-                _mul1_reasons.append(f"size_m={size_m} not in 1..128")
-            if int(hidden_size) < 128 or int(hidden_size) % 128 != 0:
-                _mul1_reasons.append(f"hidden_size={hidden_size} not 128-aligned")
-            if int(intermediate_size) < 128 or int(intermediate_size) % 128 != 0:
-                _mul1_reasons.append(f"intermediate_size={intermediate_size} not 128-aligned")
-            if not (1 <= int(top_k) <= 32):
-                _mul1_reasons.append(f"top_k={top_k} not in 1..32")
-            if int(moe_block_size) != 8:
-                _mul1_reasons.append(f"moe_block_size={moe_block_size} != 8")
-            if rotation_input_dtype != "bf16":
-                _mul1_reasons.append(f"rotation_input_dtype={rotation_input_dtype!r} != 'bf16'")
-            if full_rotation_output_dtype not in ("fp32", "bf16"):
-                _mul1_reasons.append(
-                    f"full_rotation_output_dtype={full_rotation_output_dtype!r}"
-                )
-            if fc2_dtype != "fp16":
-                _mul1_reasons.append(f"fc2_dtype={fc2_dtype!r} != 'fp16'")
-            if direct_topk_routes or broadcast_suh or paired_boundary is not None:
-                _mul1_reasons.append("direct_topk_routes/broadcast_suh/paired_boundary unsupported")
-            if token_major_rotation or fused_input_rotation or row_addresses:
-                _mul1_reasons.append("token_major/fused_input_rotation/row_addresses unsupported")
-            if activations != "a16" or input_format != "bf16":
-                _mul1_reasons.append(
-                    f"activations={activations!r}/input_format={input_format!r} unsupported"
-                )
-            if int(fc1_tile_k) not in (64, 128) or int(fc2_tile_k) not in (64, 128):
-                _mul1_reasons.append(
-                    f"tile_k=({fc1_tile_k}, {fc2_tile_k}) not in (64, 128)"
-                )
-            if int(fc1_tile_n) not in (128, 256) or int(fc2_tile_n) not in (128, 256):
-                _mul1_reasons.append(
-                    f"tile_n=({fc1_tile_n}, {fc2_tile_n}) not in (128, 256)"
-                )
-            if schedule not in (
-                None,
-                MixedTrellisDecodeSchedule(),
-                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
-            ) or _w4a16_small_m_splitk_enabled():
-                _mul1_reasons.append("unsupported decode schedule or small_m_splitk")
-            if _mul1_reasons:
-                raise ValueError(
-                    "SM120 MUL1 routed decode override rejected: "
-                    + "; ".join(_mul1_reasons)
-                )
-            from .v41_mul1_n128_k64 import W4A16MixedTrellisV41Mul1SM120Decode
-
-            return W4A16MixedTrellisV41Mul1SM120Decode(
-                driver=make_kernel(total_experts, tier0_bits, **common),
-                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
-                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
-                descriptor_bits=descriptor_bits,
-                live_rows=live_rows,
             )
 
         use_sm120_k4_decode = (

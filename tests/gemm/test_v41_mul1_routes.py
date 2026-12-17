@@ -213,6 +213,121 @@ def test_prefill_a16_only_selects_tile_modes_0_and_1_and_rejects_removed_mode_2(
                 validate((79, 5120, 512, 0, 188, 752, bad_mode, -4))
 
 
+def test_v41_prefill_a16_and_unpacked_raw_constructors_and_scalar_validation(monkeypatch):
+    """Direct construction of V41PrefillA16Raw and V41PrefillUnpackedRaw forces raw FP32
+    mode, and A16/unpacked AOT factories validate rows/k/n alignment before launch."""
+    from b12x.gemm.trellis_linear import (
+        _v41_prefill_a16 as a16,
+        _v41_prefill_unpacked as unpacked,
+    )
+
+    for bits in (3, 4, 5, 6, 8):
+        for side in (1, 2):
+            raw_a16 = a16.V41PrefillA16Raw(bits, side)
+            assert raw_a16.bits == bits
+            assert raw_a16.side == side
+            assert raw_a16.input_units is (side == 2)
+            assert raw_a16.out_f32 is True
+            assert raw_a16.out_raw_f32 is True
+            assert raw_a16.wo_a_mode is False
+    for bad_kw in ({"out_f32": False}, {"out_raw_f32": False}, {"wo_a_mode": True}):
+        with pytest.raises(TypeError):
+            a16.V41PrefillA16Raw(5, 1, **bad_kw)
+
+    raw_unpacked = unpacked.V41PrefillUnpackedRaw()
+    assert raw_unpacked.out_f32 is True
+    assert raw_unpacked.out_raw_f32 is True
+    for bad_kw in ({"out_f32": False}, {"out_raw_f32": False}):
+        with pytest.raises(TypeError):
+            unpacked.V41PrefillUnpackedRaw(**bad_kw)
+
+    validators = {}
+
+    def record(launch, *, name, validate_scalars=None, **_):
+        validators[name] = validate_scalars
+        return name
+
+    monkeypatch.setattr(a16, "compile_program", record)
+    monkeypatch.setattr(unpacked, "compile_program", record)
+
+    a16.compile_v41_h128_ingress_bf16_aot()
+    a16.compile_v41_prefill_a16_aot(5, 1, False, wo_a_mode=False)
+    a16.compile_v41_prefill_a16_aot(5, 1, False, wo_a_mode=True)
+    a16.compile_v41_prefill_a16_aot(8, 2, False, out_raw_f32=True)
+    unpacked.compile_v41_staged_ingress_aot()
+    unpacked.compile_v41_mul1_unpack_aot(6, 2)
+    unpacked.compile_v41_prefill_unpacked_aot(False)
+    unpacked.compile_v41_prefill_unpacked_aot(True)
+    unpacked.compile_v41_prefill_unpacked_aot(out_raw_f32=True)
+
+    for ing_name in ("v41_h128_ingress_bf16", "v41_staged_ingress"):
+        val = validators[ing_name]
+        assert val is not None, ing_name
+        val((0, 128, 752))
+        for k, _, _, _ in DENSE:
+            val((64, k, 752))
+        with pytest.raises(ValueError, match="rows"):
+            val((-1, 128, 752))
+        for bad_k in (-128, 0, 1, 64, 127, 129, 192):
+            with pytest.raises(ValueError, match="k"):
+                val((16, bad_k, 752))
+
+    for gemm_name in (
+        "v41_prefill_a16_k5_s1_bf16",
+        "v41_prefill_a16_k5_wo_a",
+        "v41_prefill_a16_k8_s2_raw_f32",
+    ):
+        val = validators[gemm_name]
+        assert val is not None, gemm_name
+        val((0, 128, 128, 0, 188, 752, 1, -4))
+        for k, n, _, _ in DENSE:
+            val((79, k, n, 0, 188, 752, 1, -4))
+        for k, n, _, _, _, _ in CROSS_FAMILY_DENSE:
+            val((256, k, n, 0, 188, 752, 0, -4))
+        with pytest.raises(ValueError, match="rows"):
+            val((-1, 512, 512, 0, 188, 752, 1, -4))
+        for bad_k in (-128, 0, 1, 64, 127, 129, 192):
+            with pytest.raises(ValueError, match="k"):
+                val((79, bad_k, 512, 0, 188, 752, 1, -4))
+        for bad_n in (-128, 0, 1, 64, 127, 129, 192):
+            with pytest.raises(ValueError, match="n"):
+                val((79, 512, bad_n, 0, 188, 752, 1, -4))
+
+    unpack_val = validators["v41_mul1_unpack_k6_s2"]
+    assert unpack_val is not None
+    unpack_val((4096, 8192, 0, 64, 0, 752))
+    for bad_k in (-128, 0, 64, 127, 129):
+        with pytest.raises(ValueError, match="k"):
+            unpack_val((bad_k, 512, 0, 4, 0, 752))
+    for bad_n in (-128, 0, 64, 127, 129):
+        with pytest.raises(ValueError, match="n"):
+            unpack_val((512, bad_n, 0, 4, 0, 752))
+
+    for up_name in (
+        "v41_prefill_unpacked_bf16",
+        "v41_prefill_unpacked_f32",
+        "v41_prefill_unpacked_raw_f32",
+    ):
+        val = validators[up_name]
+        assert val is not None, up_name
+        val((0, 128, 0, 0, 0, 1, 1, 128, 752))
+        val((1024, 4096, 0, 64, 0, 64, 1, 8192, 752))
+        with pytest.raises(ValueError, match="rows"):
+            val((-1, 4096, 0, 64, 0, 64, 1, 8192, 752))
+        for bad_k in (-128, 0, 64, 127, 129):
+            with pytest.raises(ValueError, match="k"):
+                val((1024, bad_k, 0, 64, 0, 64, 1, 8192, 752))
+        with pytest.raises(ValueError, match="n_tiles"):
+            val((1024, 4096, 0, -1, 0, 64, 1, 8192, 752))
+        with pytest.raises(ValueError, match="group_tiles"):
+            val((1024, 4096, 0, 64, 0, 0, 1, 8192, 752))
+        with pytest.raises(ValueError, match="slabs"):
+            val((1024, 4096, 0, 64, 0, 64, 0, 8192, 752))
+        for bad_stride in (-128, 0, 64, 129):
+            with pytest.raises(ValueError, match="out_stride"):
+                val((1024, 4096, 0, 64, 0, 64, 1, bad_stride, 752))
+
+
 def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):
     """The AOT export writes a C wrapper from the parameter names of ``__call__`` and checks it against the operand and
     scalar tables, so a program where they differ runs from Python but cannot be exported. Compiles nothing."""

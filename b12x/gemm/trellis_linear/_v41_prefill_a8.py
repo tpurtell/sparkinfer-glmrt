@@ -2181,6 +2181,15 @@ class V41PrefillA8:
 class V41PrefillA8Raw(V41PrefillA8):
     """Raw FP32 pre-egress A8 GEMM (skips output H128 and ``svh``; omits ``svh`` operand)."""
 
+    def __init__(self, bits: int, side: int):
+        super().__init__(
+            bits=bits,
+            side=side,
+            out_f32=True,
+            wo_a_mode=False,
+            out_raw_f32=True,
+        )
+
     @cute.jit
     def __call__(
         self,
@@ -2233,6 +2242,39 @@ class V41WoAPrefillA8(V41PrefillA8):
         )
 
 
+def _validate_v41_h128_quant_a8_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    if rows < 0:
+        raise ValueError(f"v41_h128_quant_a8: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_h128_quant_a8: k must be a positive multiple of 128, got {k}"
+        )
+
+
+def _validate_v41_prefill_a8_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    n = int(scalars[2])
+    tile_mode = int(scalars[6])
+    if rows < 0:
+        raise ValueError(f"v41_prefill_a8: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_a8: k must be a positive multiple of 128, got {k}"
+        )
+    if n <= 0 or n % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_a8: n must be a positive multiple of 128, got {n}"
+        )
+    if tile_mode not in (0, 1, 2):
+        raise ValueError(
+            f"v41_prefill_a8: unsupported tile_mode={tile_mode}; "
+            "expected 0 (192x128), 1 (128x128), or 2 (64x128)"
+        )
+
+
 def compile_v41_h128_quant_a8_aot():
     return compile_program(
         V41H128QuantA8(),
@@ -2246,6 +2288,7 @@ def compile_v41_h128_quant_a8_aot():
         scalars=(Scalar("rows"), Scalar("k"), Scalar("cta_limit")),
         key=("v41_h128_quant_a8_v3",),
         version=3,
+        validate_scalars=_validate_v41_h128_quant_a8_scalars,
     )
 
 
@@ -2277,7 +2320,7 @@ def compile_v41_prefill_a8_aot(
         if wo_a_mode:
             raise ValueError("wo_a_mode does not support out_raw_f32")
         return compile_program(
-            V41PrefillA8Raw(bits=bits, side=side, out_f32=True, wo_a_mode=False, out_raw_f32=True),
+            V41PrefillA8Raw(bits=bits, side=side),
             name=f"v41_prefill_a8_k{bits}_s{side}_raw_f32",
             operands=(
                 Operand("aq", torch.int8, "[rows,K]"),
@@ -2307,6 +2350,7 @@ def compile_v41_prefill_a8_aot(
                 "wo_a_mode": False,
             },
             version=5,
+            validate_scalars=_validate_v41_prefill_a8_scalars,
         )
     out_dt = torch.float32 if out_f32 else torch.bfloat16
     mode_tag = "wo_a" if wo_a_mode else f"s{side}_{'f32' if out_f32 else 'bf16'}"
@@ -2345,4 +2389,5 @@ def compile_v41_prefill_a8_aot(
         key=("v41_prefill_a8_v5", int(bits), int(side), bool(out_f32), bool(wo_a_mode)),
         geometry={"bits": int(bits), "side": int(side), "out_f32": bool(out_f32), "wo_a_mode": bool(wo_a_mode)},
         version=5,
+        validate_scalars=_validate_v41_prefill_a8_scalars,
     )

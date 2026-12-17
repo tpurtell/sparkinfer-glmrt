@@ -177,6 +177,74 @@ def test_a8_entry_points_match_abi_table(monkeypatch):
         assert not set(names[len(pointers) :]) & (tensors | set(launch.scratch)), launch
 
 
+def test_v41_prefill_a8_raw_constructor_unconditional_and_scalar_validation(monkeypatch):
+    """Direct construction of V41PrefillA8Raw forces raw FP32 / non-wo_a mode, and A8 AOT
+    factories reject invalid rows/k/n/tile_mode at the AOT scalar boundary."""
+    from b12x.gemm.trellis_linear import _v41_prefill_a8 as a8
+
+    for bits in (3, 4, 5, 6, 8):
+        for side in (1, 2):
+            raw = a8.V41PrefillA8Raw(bits, side)
+            assert raw.bits == bits
+            assert raw.side == side
+            assert raw.input_units is (side == 2)
+            assert raw.out_f32 is True
+            assert raw.out_raw_f32 is True
+            assert raw.wo_a_mode is False
+    for bad_kw in ({"out_f32": False}, {"out_raw_f32": False}, {"wo_a_mode": True}):
+        with pytest.raises(TypeError):
+            a8.V41PrefillA8Raw(5, 1, **bad_kw)
+
+    validators = {}
+
+    def record(launch, *, name, validate_scalars=None, **_):
+        validators[name] = validate_scalars
+        return name
+
+    monkeypatch.setattr(a8, "compile_program", record)
+    a8.compile_v41_h128_quant_a8_aot()
+    a8.compile_v41_prefill_a8_aot(5, 1, False)
+    a8.compile_v41_prefill_a8_aot(5, 1, True)
+    a8.compile_v41_prefill_a8_aot(5, 1, False, wo_a_mode=True)
+    a8.compile_v41_prefill_a8_aot(8, 2, False, out_raw_f32=True)
+
+    q_val = validators["v41_h128_quant_a8"]
+    assert q_val is not None
+    q_val((0, 128, 752))
+    for _, k, _, _, _, _, _ in CROSS_FAMILY_A8_DENSE:
+        q_val((64, k, 752))
+    with pytest.raises(ValueError, match="rows"):
+        q_val((-1, 128, 752))
+    for bad_k in (-128, 0, 1, 64, 127, 129, 192, 255):
+        with pytest.raises(ValueError, match="k"):
+            q_val((16, bad_k, 752))
+
+    for gemm_name in (
+        "v41_prefill_a8_k5_s1_bf16",
+        "v41_prefill_a8_k5_s1_f32",
+        "v41_prefill_a8_k5_wo_a",
+        "v41_prefill_a8_k8_s2_raw_f32",
+    ):
+        g_val = validators[gemm_name]
+        assert g_val is not None, gemm_name
+        g_val((0, 128, 128, 0, 188, 752, 1, -4))
+        for mode in (0, 1, 2):
+            g_val((128, 4096, 8192, 0, 188, 752, mode, -4))
+        for _, k, n, _, _, _, _ in CROSS_FAMILY_A8_DENSE:
+            g_val((64, k, n, 0, 188, 752, 2, 4))
+        with pytest.raises(ValueError, match="rows"):
+            g_val((-1, 512, 512, 0, 188, 752, 1, -4))
+        for bad_k in (-128, 0, 1, 64, 127, 129, 192):
+            with pytest.raises(ValueError, match="k"):
+                g_val((64, bad_k, 512, 0, 188, 752, 1, -4))
+        for bad_n in (-128, 0, 1, 64, 127, 129, 192):
+            with pytest.raises(ValueError, match="n"):
+                g_val((64, 512, bad_n, 0, 188, 752, 1, -4))
+        for bad_mode in (-1, 3):
+            with pytest.raises(ValueError, match="tile_mode"):
+                g_val((64, 512, 512, 0, 188, 752, bad_mode, -4))
+
+
 def test_prefill_a8_offline_sm120_zero_spills(tmp_path: Path):
     """Offline SM120 AOT export verifies header ABI and 0 spills (STACK=0, LOCAL=0, LDL/STL=0)
     across ALL 35 A8 programs: (K in {3,4,5,6,8} x side in {1,2} x {bf16,f32,raw_f32}),

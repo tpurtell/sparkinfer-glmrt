@@ -1577,6 +1577,15 @@ class V41PrefillA16:
 class V41PrefillA16Raw(V41PrefillA16):
     """Raw FP32 pre-egress A16 GEMM (skips output H128 and ``svh``; omits ``svh`` operand)."""
 
+    def __init__(self, bits: int, side: int):
+        super().__init__(
+            bits=bits,
+            side=side,
+            out_f32=True,
+            wo_a_mode=False,
+            out_raw_f32=True,
+        )
+
     @cute.jit
     def __call__(
         self,
@@ -1627,6 +1636,17 @@ class V41WoAPrefillA16(V41PrefillA16):
         )
 
 
+def _validate_v41_h128_ingress_bf16_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    if rows < 0:
+        raise ValueError(f"v41_h128_ingress_bf16: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_h128_ingress_bf16: k must be a positive multiple of 128, got {k}"
+        )
+
+
 def compile_v41_h128_ingress_bf16_aot():
     return compile_program(
         V41H128IngressBF16(),
@@ -1639,6 +1659,7 @@ def compile_v41_h128_ingress_bf16_aot():
         scalars=(Scalar("rows"), Scalar("k"), Scalar("cta_limit")),
         key=("v41_h128_ingress_bf16_v3",),
         version=3,
+        validate_scalars=_validate_v41_h128_ingress_bf16_scalars,
     )
 
 
@@ -1659,7 +1680,20 @@ def compile_v41_wo_a_ingress_bf16_aot():
 
 
 def _validate_v41_prefill_a16_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    n = int(scalars[2])
     tile_mode = int(scalars[6])
+    if rows < 0:
+        raise ValueError(f"v41_prefill_a16: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_a16: k must be a positive multiple of 128, got {k}"
+        )
+    if n <= 0 or n % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_a16: n must be a positive multiple of 128, got {n}"
+        )
     if tile_mode not in (0, 1):
         raise ValueError(
             f"v41_prefill_a16: unsupported tile_mode={tile_mode}; expected 0 (256x128) or 1 (128x128)"
@@ -1677,7 +1711,7 @@ def compile_v41_prefill_a16_aot(
         if wo_a_mode:
             raise ValueError("wo_a_mode does not support out_raw_f32")
         return compile_program(
-            V41PrefillA16Raw(bits=bits, side=side, out_f32=True, wo_a_mode=False, out_raw_f32=True),
+            V41PrefillA16Raw(bits=bits, side=side),
             name=f"v41_prefill_a16_k{bits}_s{side}_raw_f32",
             operands=(
                 Operand("rot", torch.bfloat16, "[rows,K]"),

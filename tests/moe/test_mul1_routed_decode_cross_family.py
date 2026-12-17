@@ -561,6 +561,190 @@ def test_mul1_routed_decode_default_policy_preserved_and_optin_dispatch_cpu(monk
         )
 
 
+def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
+    monkeypatch,
+) -> None:
+    """Verify effective override resolution (explicit vs ContextVar) runs before validation
+    and competing branches (WS, ungated, SM121 K4, SM121 Kimi TP6) without regressing defaults."""
+    from b12x._lib.aot_target import TARGETS
+    from b12x.moe._shared.kernels.w4a16 import fitq_syav_topk_sum as _syav_sum_mod
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as _ws_mod
+
+    selected: list[str] = []
+    target_cc = [(12, 0)]
+
+    def fake_compile(kernel, *args, **kwargs):
+        del args, kwargs
+        selected.append(type(kernel).__name__)
+        return SimpleNamespace(kernel_cls=type(kernel).__name__)
+
+    monkeypatch.setattr(_mt_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_mt_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        _mt_mod.torch.cuda, "get_device_capability", lambda dev=0: target_cc[0]
+    )
+    monkeypatch.setattr(
+        _mt_mod.torch.cuda,
+        "get_device_properties",
+        lambda dev=0: TARGETS["sm121" if target_cc[0] == (12, 1) else "sm120"],
+    )
+    monkeypatch.setattr(_ws_mod, "_resolve_target_cc", lambda: target_cc[0])
+    monkeypatch.setattr(_mt_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(_mt_mod, "b12x_compile", fake_compile)
+    monkeypatch.setattr(
+        _mt_mod,
+        "_trellis256_execution_lut",
+        lambda device, cb: torch.zeros((16,), dtype=torch.uint8),
+    )
+    monkeypatch.setattr(
+        _mt_mod,
+        "compile_w4a16_topk_sum",
+        lambda **kw: SimpleNamespace(
+            full_rotation_output_dtype=kw.get("full_rotation_output_dtype", "bf16"),
+            live_rows=bool(kw.get("live_rows", False)),
+            compiled=object(),
+        ),
+    )
+    monkeypatch.setattr(
+        _syav_sum_mod,
+        "compile_fitq_syav_topk_sum",
+        lambda **kw: SimpleNamespace(
+            full_rotation_output_dtype=kw.get("full_rotation_output_dtype", "bf16"),
+            live_rows=bool(kw.get("live_rows", False)),
+            compiled=object(),
+        ),
+    )
+    monkeypatch.setattr(_mt_mod, "_CACHE", {})
+
+    base_sm120 = dict(
+        size_m=64,
+        hidden_size=2048,
+        intermediate_size=512,
+        tier0_num_experts=8,
+        tier1_num_experts=8,
+        route_num_experts=256,
+        top_k=8,
+        max_m_blocks=max_packed_route_slots(64 * 8, 8, 256) // 8,
+        sms=188,
+        max_shared_mem=101376,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="silu",
+        swiglu_limit=None,
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        warp_specialized=False,
+    )
+
+    # 1. WS dispatch: context override True must fail closed identically to explicit True,
+    #    while default None and explicit False overriding context True still select WS.
+    ws_kw = {
+        **base_sm120,
+        "warp_specialized": True,
+        "moe_block_size": 32,
+        "max_m_blocks": max_packed_route_slots(64 * 8, 32, 256) // 32,
+    }
+    with pytest.raises(ValueError, match="warp_specialized"):
+        compile_mixed_trellis(**ws_kw, _mul1_routed_decode_override=True)
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match="warp_specialized"):
+            compile_mixed_trellis(**ws_kw)
+        compile_mixed_trellis(**ws_kw, _mul1_routed_decode_override=False)
+        assert selected[-1] == "W4A16MixedTrellisWSKernel"
+    compile_mixed_trellis(**ws_kw)
+    assert selected[-1] == "W4A16MixedTrellisWSKernel"
+
+    # 2. Ungated relu2: context override True must fail closed identically to explicit True.
+    ungated_kw = {**base_sm120, "activation": "relu2"}
+    with pytest.raises(ValueError, match="ungated"):
+        compile_mixed_trellis(**ungated_kw, _mul1_routed_decode_override=True)
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match="ungated"):
+            compile_mixed_trellis(**ungated_kw)
+
+    # 3. SM120 unsupported coop configs: context True fails closed identically to explicit True,
+    #    and explicit False overrides context True to preserve default SM120 K4 dispatch.
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match="compact_weights"):
+            compile_mixed_trellis(**base_sm120, compact_weights=True)
+        with pytest.raises(ValueError, match="tier1_bits=6"):
+            compile_mixed_trellis(**{**base_sm120, "tier1_bits": 6})
+        compile_mixed_trellis(**base_sm120, _mul1_routed_decode_override=False)
+        assert selected[-1] == "W4A16MixedTrellisSM120K4Decode"
+
+    # 4. SM121 K4 decode geometry (Hy4-flash TP2): default and explicit/context False keep
+    #    W4A16MixedTrellisK4Decode, while BOTH explicit True and context True fail closed on target_cc.
+    target_cc[0] = (12, 1)
+    monkeypatch.setattr(_mt_mod, "_CACHE", {})
+    sm121_k4_kw = dict(
+        size_m=64,
+        hidden_size=1536,
+        intermediate_size=768,
+        tier0_num_experts=8,
+        tier1_num_experts=8,
+        route_num_experts=512,
+        top_k=16,
+        max_m_blocks=max_packed_route_slots(64 * 16, 8, 512) // 8,
+        sms=48,
+        max_shared_mem=101376,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="silu",
+        swiglu_limit=None,
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        warp_specialized=False,
+    )
+    compile_mixed_trellis(**sm121_k4_kw)
+    assert selected[-1] == "W4A16MixedTrellisK4Decode"
+    with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+        compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=True)
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+            compile_mixed_trellis(**sm121_k4_kw)
+        compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=False)
+        assert selected[-1] == "W4A16MixedTrellisK4Decode"
+
+    # 5. SM121 Kimi TP6 geometry: default keeps W4A16MixedTrellisKimiTP6, while BOTH explicit True
+    #    and context True fail closed on target_cc instead of bypassing into Kimi TP6.
+    sm121_kimi_kw = dict(
+        size_m=80,
+        hidden_size=3584,
+        intermediate_size=512,
+        tier0_num_experts=8,
+        tier1_num_experts=8,
+        route_num_experts=896,
+        top_k=16,
+        max_m_blocks=max_packed_route_slots(80 * 16, 8, 896) // 8,
+        sms=48,
+        max_shared_mem=101376,
+        force_tile_config=(64, 256, 64, 256),
+        tier0_bits=2,
+        tier1_bits=3,
+        trellis_codebook="mul1",
+        activation="situ",
+        swiglu_limit=None,
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        decode_schedule="l2=2",
+        warp_specialized=False,
+    )
+    compile_mixed_trellis(**sm121_kimi_kw)
+    assert selected[-1] == "W4A16MixedTrellisKimiTP6"
+    with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+        compile_mixed_trellis(**sm121_kimi_kw, _mul1_routed_decode_override=True)
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+            compile_mixed_trellis(**sm121_kimi_kw)
+
+
 # ---------------------------------------------------------------------------
 # 2. Pure-CPU offline SM120 cuobjdump zero-spill audit (STACK=0, LOCAL=0, LDL/STL=0)
 # ---------------------------------------------------------------------------

@@ -656,6 +656,9 @@ class V41PrefillUnpacked:
 class V41PrefillUnpackedRaw(V41PrefillUnpacked):
     """Raw FP32 pre-egress unpacked prefill GEMM (skips output H128 and ``svh``; omits ``svh`` operand)."""
 
+    def __init__(self):
+        super().__init__(out_f32=True, out_raw_f32=True)
+
     @cute.jit
     def __call__(
         self,
@@ -684,6 +687,57 @@ class V41PrefillUnpackedRaw(V41PrefillUnpacked):
             ).launch(grid=(grid_x, 1, 1), block=(_THREADS, 1, 1), min_blocks_per_mp=1, stream=stream)
 
 
+def _validate_v41_staged_ingress_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    if rows < 0:
+        raise ValueError(f"v41_staged_ingress: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_staged_ingress: k must be a positive multiple of 128, got {k}"
+        )
+
+
+def _validate_v41_mul1_unpack_scalars(scalars) -> None:
+    k = int(scalars[0])
+    n = int(scalars[1])
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_mul1_unpack: k must be a positive multiple of 128, got {k}"
+        )
+    if n <= 0 or n % 128 != 0:
+        raise ValueError(
+            f"v41_mul1_unpack: n must be a positive multiple of 128, got {n}"
+        )
+
+
+def _validate_v41_prefill_unpacked_scalars(scalars) -> None:
+    rows = int(scalars[0])
+    k = int(scalars[1])
+    n_tiles = int(scalars[3])
+    group_tiles = int(scalars[5])
+    slabs = int(scalars[6])
+    out_stride = int(scalars[7])
+    if rows < 0:
+        raise ValueError(f"v41_prefill_unpacked: rows must be >= 0, got {rows}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_unpacked: k must be a positive multiple of 128, got {k}"
+        )
+    if n_tiles < 0:
+        raise ValueError(f"v41_prefill_unpacked: n_tiles must be >= 0, got {n_tiles}")
+    if group_tiles <= 0:
+        raise ValueError(
+            f"v41_prefill_unpacked: group_tiles must be > 0, got {group_tiles}"
+        )
+    if slabs <= 0:
+        raise ValueError(f"v41_prefill_unpacked: slabs must be > 0, got {slabs}")
+    if out_stride <= 0 or out_stride % 128 != 0:
+        raise ValueError(
+            f"v41_prefill_unpacked: out_stride must be a positive multiple of 128, got {out_stride}"
+        )
+
+
 def compile_v41_staged_ingress_aot():
     return compile_program(
         V41StagedIngress(),
@@ -696,6 +750,7 @@ def compile_v41_staged_ingress_aot():
         scalars=(Scalar("rows"), Scalar("k"), Scalar("cta_limit")),
         key=("v41_staged_ingress_v1",),
         version=1,
+        validate_scalars=_validate_v41_staged_ingress_scalars,
     )
 
 
@@ -732,13 +787,14 @@ def compile_v41_mul1_unpack_aot(bits: int, side: int = 1):
         key=("v41_mul1_unpack_v2", int(bits), int(side)),
         geometry={"bits": int(bits), "side": int(side)},
         version=2,
+        validate_scalars=_validate_v41_mul1_unpack_scalars,
     )
 
 
 def compile_v41_prefill_unpacked_aot(out_f32: bool = False, out_raw_f32: bool = False):
     if out_raw_f32:
         return compile_program(
-            V41PrefillUnpackedRaw(out_f32=True, out_raw_f32=True),
+            V41PrefillUnpackedRaw(),
             name="v41_prefill_unpacked_raw_f32",
             operands=(
                 Operand("a", torch.bfloat16, "staged[slabs,rows,K]"),
@@ -752,6 +808,7 @@ def compile_v41_prefill_unpacked_aot(out_f32: bool = False, out_raw_f32: bool = 
             key=("v41_prefill_unpacked_v3", True, _WAIT_TRAP_ROUNDS, "raw_f32"),
             geometry={"out_f32": True, "out_raw_f32": True, "output_dtype": "raw_f32"},
             version=2,
+            validate_scalars=_validate_v41_prefill_unpacked_scalars,
         )
     return compile_program(
         V41PrefillUnpacked(out_f32=out_f32),
@@ -769,4 +826,5 @@ def compile_v41_prefill_unpacked_aot(out_f32: bool = False, out_raw_f32: bool = 
         key=("v41_prefill_unpacked_v3", bool(out_f32), _WAIT_TRAP_ROUNDS),
         geometry={"out_f32": bool(out_f32)},
         version=2,
+        validate_scalars=_validate_v41_prefill_unpacked_scalars,
     )
