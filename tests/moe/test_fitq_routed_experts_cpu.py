@@ -1667,3 +1667,36 @@ def test_extended_q_needs_its_marker_and_a16(monkeypatch):
 
     with pytest.raises(ValueError, match="A16"):
         _normalize_mixed_trellis_format("fitq", (1032, 10325, 1033))
+
+
+@pytest.mark.parametrize("target", ["sm120", "sm121"])
+def test_paired_a16_widths_and_units(monkeypatch, target):
+    from b12x._lib import aot_target
+    from b12x.moe._shared import trellis_codebooks as tc
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    widths = (1032, 10325, 1033, 10235, 4, 10345, 1035)
+    for i, low in enumerate(widths):
+        for high in widths[i + 1:]:
+            if tc.trellis_tile_u32(high) - tc.trellis_tile_u32(low) > 8:
+                with pytest.raises(ValueError, match="at most one bit"):
+                    dispatch(aot_target.TARGETS[target], tier0_bits=low, tier1_bits=high)
+                continue
+            for capacity in (1, 16, 256):
+                ws = capacity == 256
+                kernel, _ = dispatch(
+                    aot_target.TARGETS[target], tier0_bits=low, tier1_bits=high, size_m=capacity,
+                    warp_specialized=ws, ws_dynamic_tiles=ws, moe_block_size=64 if ws else 8,
+                )
+                launch, = mt._CACHE.values()
+                assert launch.tier_keys == (low, high)
+                assert launch.fitq_q_codes == (tc.FITQ_Q_WIDTHS.get(low), tc.FITQ_Q_WIDTHS.get(high))
+                assert not launch.ws_side_claim
+                if ws and (low, high) != (1032, 1033):
+                    assert kernel.ws_gather_scales and not kernel.ws_fused_fc1_act
+                    assert kernel.ws_native_stride == ((low, high) != (1033, 4))
+                    assert kernel.ws_max_tile_bytes == tc.trellis_tile_bytes(high)
+    tier = object()
+    assert mt._fitq_q_bind_tier(tier, None, None) == (tier, None)
+    with pytest.raises(ValueError, match="static unit"):
+        mt._fitq_q_bind_tier(tier, None, 0.125)

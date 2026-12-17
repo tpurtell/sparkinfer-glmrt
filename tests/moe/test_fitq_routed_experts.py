@@ -472,8 +472,39 @@ def test_fitq_syav_decode_kernel_selection(monkeypatch):
             assert not built, (cc, capacity, built)
 
 
+def _header_only_tier(binding, empty):
+    """Exercise the native launch ABI without the fixture's dummy projection payload.
+
+    The Python preparation API reserves a slot. Give the kernel only the aligned
+    scale header and no mapped FC1 or FC2 rows, as in an empty resident tier.
+    """
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _mixed_trellis_tier_pointers
+
+    assert binding.gate_counts[empty] == binding.up_counts[empty] == 0
+    tier = binding.tiers[empty]
+    q = binding.launch.fitq_q_codes[empty] is not None
+    if q:
+        # fitq_q_bound_row_scales allocated the header even for zero rows.
+        rows = tier.w13_global_scale
+        assert not rows.numel() and rows.storage_offset() == 8
+        header = rows.as_strided((8,), (1,), storage_offset=0)
+    else:
+        # No unit load on t4. Only a valid aligned base is required.
+        header = tier.w2_global_scale[:8].clone()
+        rows = header[:0]
+    header_tier = replace(tier, w13=header.view(torch.int32), w2=header.view(torch.int32),
+                          w13_global_scale=rows, w2_global_scale=rows)
+    pointers = list(binding.tier_pointers)
+    pointers[empty] = _mixed_trellis_tier_pointers(header_tier, q_headers=True)
+    tiers = list(binding.tiers)
+    tiers[empty] = header_tier
+    fc2_counts = list(binding.fc2_counts)
+    fc2_counts[empty] = 0
+    return replace(binding, tiers=tuple(tiers), tier_pointers=tuple(pointers), fc2_counts=tuple(fc2_counts))
+
+
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
-                                  assign=None, magnitude=False, units=None):
+                                  assign=None, magnitude=False, units=None, header_only=False):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
@@ -496,6 +527,9 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
                                  gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
                                  fitq_units=units)
+    if header_only:
+        assert assign is not None and len({t for projection in assign for t in projection}) == 1
+        binding = _header_only_tier(binding, 1 - assign[0][0])
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     rng = torch.Generator(device="cpu").manual_seed(463 + capacity)
     x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
@@ -2349,6 +2383,7 @@ def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
     units = tuple(None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
+        header_only=assign in (UNIFORM_TIERS, ((1,) * 4,) * 3),
     )
 
 
