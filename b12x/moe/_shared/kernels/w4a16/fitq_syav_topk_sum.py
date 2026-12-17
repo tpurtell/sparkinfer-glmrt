@@ -383,6 +383,8 @@ def compile_fitq_syav_topk_sum(
         raise TypeError("top-k route expert ids must be int32 or int64")
     if full_rotation_output_dtype not in ("bf16", "fp32"):
         raise ValueError("full_rotation_output_dtype must be 'fp32' or 'bf16'")
+    from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_target_cc
+
     cache_key = (
         "fitq_syav_topk_sum_sm121",
         W4A16SyAvTopKSumKernel.SYAV_TOPK_VERSION,
@@ -394,7 +396,8 @@ def compile_fitq_syav_topk_sum(
         bool(broadcast_svh),
         bool(in_kernel_finalize),
     )
-    cached = _SYAV_TOPK_SUM_CACHE.get(cache_key)
+    mem_key = (_syav_topk_target_cc(), cache_key)
+    cached = _SYAV_TOPK_SUM_CACHE.get(mem_key)
     if cached is not None:
         return attach_programs(
             replace(
@@ -448,5 +451,5 @@ def compile_fitq_syav_topk_sum(
         reply_format=0,
     )
     attach_programs(result, compiled)
-    _SYAV_TOPK_SUM_CACHE[cache_key] = result
+    _SYAV_TOPK_SUM_CACHE[mem_key] = result
     return result

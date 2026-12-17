@@ -933,3 +933,46 @@ def test_fitq_q_ws_policy_differs_from_syav_in_three_measured_choices():
     sm121 = dict(qwen4, capability=(12, 1))
     assert resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64, fitq_q=True) == \
         resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64)
+
+
+@pytest.mark.parametrize("inter", (384, 768, 1152, 2304))
+@pytest.mark.parametrize("activations", ("a16", "a8"))
+def test_v41_mul1_k2p5_ws_policy(inter: int, activations: str) -> None:
+    def resolve(capability, **overrides):
+        kwargs = dict(
+            hidden_size=5120, intermediate_size=inter, top_k=6, tier0_bits=25, tier1_bits=3,
+            codebook="mul1", activation="silu", has_swiglu_limit=True,
+            compact_weights=False, row_addresses=False, ws_wire=False, activations=activations,
+            capacity=4096, block=64, capability=capability,
+        )
+        kwargs.update(overrides)
+        return resolve_k4_mul1_ws_policy(**kwargs)
+
+    a8 = activations == "a8"
+    p120 = resolve((12, 0))
+    assert p120.profile_id == "v41_mul1_sm120"
+    assert p120.override_prerotate is True
+    assert p120.widen_fc1_from_128_to_256 == (inter % 256 == 0)
+    assert p120.widen_fc1_from_128_to_192 == (a8 and inter % 256 != 0)
+
+    p121 = resolve((12, 1))
+    assert p121.profile_id == "v41_mul1_sm121"
+    # A16 rotates in the FC1 producers on GB10; A8 hoists INT8 rows on both.
+    assert p121.override_prerotate is a8
+    assert p121.widen_fc1_from_128_to_192 == (not (a8 and inter == 1152))
+    assert not p121.widen_fc1_from_128_to_256
+
+    for pol in (p120, p121):
+        # Width 384's three-block A8 FC2 K loop reads its bound from the tile header.
+        assert pol.a8_header_k == (a8 and inter == 384)
+        assert pol.force_dynamic_tiles
+        assert not (pol.bidir_claim or pol.fused_fc1_act or pol.stream_store)
+
+    # Other tier pairs, row addresses, other targets and legacy mode keep the default recipe.
+    assert resolve((12, 0), tier0_bits=3, tier1_bits=4) == K4Mul1WSPolicy()
+    assert resolve((12, 0), row_addresses=True) == K4Mul1WSPolicy()
+    assert resolve((9, 0)) == K4Mul1WSPolicy()
+    with k4_mul1_policy_mode("legacy"):
+        assert resolve((12, 1)) == K4Mul1WSPolicy()
+    with k4_mul1_policy_override(ws={"override_prerotate": False}):
+        assert resolve((12, 0)).override_prerotate is False

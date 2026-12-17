@@ -1,0 +1,234 @@
+"""Routes of the V4.1 MUL1 core on SM120: launch lists, scratch layout, and all routes over one shared scratch."""
+from __future__ import annotations
+
+import pytest
+
+from tests.conftest import require_b12x
+
+SMS = (170, 188)
+# (K, N, bits, side) of every plain V4.1 projection.
+DENSE = (
+    (5120, 129280, 6, 1), (5120, 64640, 6, 1), (1280, 4096, 6, 1), (5120, 1280, 5, 1), (5120, 512, 5, 1),
+    (1280, 32768, 5, 1), (8192, 5120, 5, 1), (5120, 2304, 5, 1), (5120, 1152, 5, 1), (2304, 5120, 5, 1),
+    (1152, 5120, 5, 2), (15360, 5120, 4, 1), (15360, 5120, 3, 1),
+)
+# Both sides of every edge between two wo_a routes at 188 SMs, and a full chunk of the prefill GEMM.
+EDGE_ROWS = (1, 16, 17, 64, 65, 128, 129, 768, 1023, 1024, 2047, 2048, 2816, 2817, 5888, 5889)
+
+
+def _split_slots(num_kb, n128, rows, tile, sms):
+    """(slots written, counters used) by the prefill GEMM, from its launch and its CTAs' K ranges."""
+    total = -(-rows // tile) * n128
+    waves, tail = divmod(total, sms)
+    split = 0
+    if tail and num_kb >= 2:
+        if waves == 0:
+            split = total if tail * 4 < sms * 3 else 0
+        elif num_kb >= 24 and ((waves <= 4 and num_kb >= 32 and tail * 4 < sms * 3) or tail * 2 < sms):
+            split = tail
+    if not split:
+        return 0, 0
+    work = split * num_kb
+    grid = sms if split < total else min(sms, work, split * 6)
+    ctas = min(grid, work, split * 6)
+    slots, counters = [0], [0]
+    for cta in range(ctas):
+        at, end = cta * work // ctas, (cta + 1) * work // ctas
+        while at < end:
+            block, low = divmod(at, num_kb)
+            high = min(num_kb, low + end - at)
+            if (low, high) != (0, num_kb):
+                slots.append((ctas + cta if low == 0 else cta) + 1)
+                counters.append(block + 1)
+            at += high - low
+    return max(slots), max(counters)
+
+
+def _check_list(launches, sms):
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    for launch in launches:
+        spans = sorted(span for span in launch.scratch.values() if span[1])
+        assert all(at % routes.SCRATCH_ALIGN == 0 for at, _ in spans)
+        assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
+        if launch.program.startswith("v41_prefill_a16"):
+            rows, k, n, *_, mode, _ = launch.scalars
+            tile = routes.TILE_ROWS[mode]
+            slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
+            assert launch.scratch["partial"][1] >= slots * tile * 128 * 4, launch
+            assert counters <= routes.counter_words(sms)
+
+
+@pytest.mark.parametrize("sms", SMS)
+def test_wo_a_launches_cover_every_row_and_slice(sms):
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    for rows in range(1, 8193):
+        launches = routes.wo_a_launches(5, rows, sms)
+        _check_list(launches, sms)
+        programs = [launch.program for launch in launches]
+        if rows <= 128:
+            assert programs == ["v41_wo_a_decode_k5_s8"]
+        elif "v41_prefill_unpacked_bf16" in programs:
+            assert rows >= 2048
+            assert [launch.slice for launch in launches if launch.slice is not None] == list(range(8))
+            gemms = [launch.scalars for launch in launches if launch.program == "v41_prefill_unpacked_bf16"]
+            assert [tile for s in gemms for tile in range(s[2], s[2] + s[3])] == list(range(64))
+        else:
+            chunks = [launch.scalars for launch in launches if launch.counter]
+            assert [(s[3], s[0]) for s in chunks] == [(at, min(768, rows - at)) for at in range(0, rows, 768)]
+
+
+@pytest.mark.parametrize("sms", SMS)
+@pytest.mark.parametrize("k,n,bits,side", DENSE)
+def test_dense_launches_cover_every_column(k, n, bits, side, sms):
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    for rows in range(1, 4097):
+        launches = routes.dense_launches(k, n, bits, side, rows, sms)
+        _check_list(launches, sms)
+        bands = [launch.scalars for launch in launches if launch.program == "v41_prefill_unpacked_bf16"]
+        if bands:
+            assert [tile for s in bands for tile in range(s[2], s[2] + s[3])] == list(range(n // 128))
+
+
+def test_wo_a_scratch_at_the_engine_capacities():
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    assert routes.counter_words(188) == 188 and routes.counter_words(100) == 128
+    got = {rows: routes.wo_a_scratch_bytes(5, rows, 188) for rows in (16, 64, 128, 2048, 2752, 4096)}
+    assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 66519040, 2752: 78659584, 4096: 78659584}
+
+
+def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):
+    """The AOT export writes a C wrapper from the parameter names of ``__call__`` and checks it against the operand and
+    scalar tables, so a program where they differ runs from Python but cannot be exported. Compiles nothing."""
+    import inspect
+
+    from b12x.gemm.trellis_linear import _v41_prefill_a16, _v41_prefill_unpacked, _v41_routes as routes, _v41_wo_a
+
+    seen = {}
+
+    def record(launch, *, name, operands, scalars, **_):
+        names = list(inspect.signature(type(launch).__call__).parameters)
+        assert names[0] == "self" and names[-1] == "stream", name
+        seen[name] = names[1:-1]
+        assert seen[name] == [o.name for o in operands] + [s.name for s in scalars], name
+
+    for module in (_v41_wo_a, _v41_prefill_a16, _v41_prefill_unpacked):
+        monkeypatch.setattr(module, "compile_program", record)
+    for bits in (3, 4, 5):
+        _v41_wo_a.compile_v41_wo_a_decode_aot(bits, splits=8)
+        _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, 1, False, wo_a_mode=True)
+    _v41_prefill_a16.compile_v41_h128_ingress_bf16_aot()
+    _v41_prefill_a16.compile_v41_wo_a_ingress_bf16_aot()
+    _v41_prefill_unpacked.compile_v41_staged_ingress_aot()
+    _v41_prefill_unpacked.compile_v41_wo_a_staged_ingress_aot()
+    for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1)):
+        _v41_prefill_unpacked.compile_v41_mul1_unpack_aot(bits, side)
+        for out_f32 in (False, True):
+            _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, side, out_f32)
+    for out_f32 in (False, True):
+        _v41_prefill_unpacked.compile_v41_prefill_unpacked_aot(out_f32)
+    # The launch lists place their scratch by the same names, and pass as many scalars as the table has.
+    launches = [launch for rows in (*EDGE_ROWS, 4096) for launch in (
+        *(one for bits in (3, 4, 5) for one in routes.wo_a_launches(bits, rows, 188)),
+        *(one for k, n, bits, side in DENSE for f32 in (False, True) for one in routes.dense_launches(k, n, bits, side, rows, 188, f32)))]
+    assert {launch.program for launch in launches} <= set(seen)
+    tensors = {"x", "frequencies", "payload", "suh", "svh", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "counter"}
+    for launch in launches:
+        names = seen[launch.program]
+        pointers = names[:len(names) - len(launch.scalars)]
+        assert set(pointers) <= tensors | set(launch.scratch), launch
+        assert not set(names[len(pointers):]) & (tensors | set(launch.scratch)), launch
+
+
+def _mul1(rng, count, k, bits):
+    """`count` payloads of one 1024-column block set with one repeated 128-column unit, and the units in FP64."""
+    import numpy as np
+    import torch
+
+    from tests._reference.native_trellis import Reference
+
+    payloads, units = [], []
+    for _ in range(count):
+        chunk = rng.integers(0, 256, k * 128 * bits // 8, dtype=np.uint8)
+        unit = Reference("mul1").decode_unit(chunk.tobytes(), bits, "gate", k)
+        units.append(torch.tensor(unit, device="cuda").double())
+        payloads.append(torch.tensor(np.tile(chunk, 8), device="cuda"))
+    return payloads, units
+
+
+@pytest.mark.requires_sm120(reason="V4.1 runs no dense projections on SM121")
+@pytest.mark.parametrize("bits", (3, 4, 5))
+def test_wo_a_routes_share_one_scratch_and_one_set_of_counters(bits):
+    """One owner's buffers, sized exactly and poisoned before every call, serve every route in any order: results
+    match FP64, the counters are zero after each call, and nothing is written outside the planned bytes."""
+    require_b12x()
+    import numpy as np
+    import torch
+
+    from b12x.gemm.trellis_linear import _v41_prefill_a16 as a16, _v41_prefill_unpacked as unpacked
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+    from b12x.gemm.trellis_linear._v41_wo_a import compile_v41_wo_a_decode_aot
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    programs = {program.name: program for program in (
+        compile_v41_wo_a_decode_aot(bits, splits=8), a16.compile_v41_wo_a_ingress_bf16_aot(),
+        a16.compile_v41_prefill_a16_aot(bits, 1, False, wo_a_mode=True), unpacked.compile_v41_wo_a_staged_ingress_aot(),
+        unpacked.compile_v41_mul1_unpack_aot(bits, 1), unpacked.compile_v41_prefill_unpacked_aot(False))}
+    rng, gen = np.random.default_rng(898 + bits), torch.Generator("cuda").manual_seed(898 + bits)
+    capacity = max(EDGE_ROWS)
+    x = (torch.randn(capacity, 32768, device="cuda", generator=gen) * 0.1).bfloat16()
+    angle = torch.rand(capacity, 32, device="cuda", generator=gen) * 6.28
+    tensors = {"x": x, "frequencies": torch.stack((angle.cos(), angle.sin()), -1).reshape(capacity, 64)}
+    payloads, units = _mul1(rng, 8, 4096, bits)
+    suh, svh = (0.02 * (0.5 + torch.rand(8, width, device="cuda", generator=gen)).half() for width in (4096, 1024))
+    table = lambda rows: torch.tensor([row.data_ptr() for row in rows], device="cuda")
+    tensors.update(payload_ptrs=table(payloads), suh_ptrs=table(suh), svh_ptrs=table(svh))
+
+    rotated = x.reshape(capacity, 64, 512).clone()
+    a, b, c, s = rotated[..., 448::2].float(), rotated[..., 449::2].float(), angle.cos()[:, None], angle.sin()[:, None]
+    rotated[..., 448::2], rotated[..., 449::2] = (a * c + b * s).bfloat16(), (b * c - a * s).bfloat16()
+    index = torch.arange(128, device="cuda")
+    parity = sum((index[:, None] & index[None]) >> bit & 1 for bit in range(7)) & 1
+    hadamard = (1 - 2 * parity).double() / 128**0.5
+
+    def reference(rows):
+        out = []
+        for g in range(8):
+            y = rotated[:rows].reshape(rows, 8, 4096)[:, g].double() * suh[g].double()
+            y = (y.reshape(rows, 32, 128) @ hadamard).float().bfloat16().double()
+            y = (y.reshape(rows, 4096) @ units[g]) @ hadamard
+            out.append(y.repeat(1, 8) * svh[g].double())
+        return torch.cat(out, 1)
+
+    guard, nbytes = 4096, routes.wo_a_scratch_bytes(bits, capacity, sms)
+    backing = torch.empty(nbytes + 2 * guard, dtype=torch.uint8, device="cuda")
+    counter = torch.zeros(routes.counter_words(sms), dtype=torch.int32, device="cuda")
+    output = torch.empty(capacity, 8192, dtype=torch.bfloat16, device="cuda")
+
+    def run(rows):
+        backing.fill_(0xFF)
+        output.fill_(float("nan"))
+        for launch in routes.wo_a_launches(bits, rows, sms):
+            program, bound = programs[launch.program], {**tensors, "output": output, "counter": counter}
+            if launch.slice is not None:
+                bound["payload"] = payloads[launch.slice]
+            for name, (at, size) in launch.scratch.items():
+                bound[name] = backing[guard + at:guard + at + max(size, 1)]
+            program.launch(*(bound[o.name] for o in program.operands), scalars=launch.scalars)
+        torch.cuda.synchronize()
+        assert not counter.any(), f"counters left by {rows} rows"
+        assert (backing[:guard] == 0xFF).all() and (backing[guard + nbytes:] == 0xFF).all(), f"{rows} rows"
+        assert torch.isnan(output[rows:]).all(), f"{rows} rows"
+        return output[:rows].clone()
+
+    decoded = run(128)
+    for rows in (*EDGE_ROWS, *reversed(EDGE_ROWS)):
+        got = run(rows)
+        if rows <= 128:
+            assert torch.equal(got.view(torch.int16), decoded[:rows].view(torch.int16)), f"{rows} rows"
+        want = reference(rows)
+        error = torch.linalg.vector_norm(got.double() - want) / torch.linalg.vector_norm(want)
+        assert error <= 0.003, f"{rows} rows: {float(error)}"
