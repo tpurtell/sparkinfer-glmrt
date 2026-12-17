@@ -3521,7 +3521,15 @@ def compile_mixed_trellis(
             hidden_size, intermediate_size, route_num_experts,
             top_k, compact_weights, tier1_bits,
         )
-        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms
+        # ML4 TP5 uses the same compact pitch for nine and ten H128
+        # blocks. Only the planned capacity selects a specialization.
+        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms or (
+            _geom_key == (6144, 1280, 128, 4, True, 5)
+            and trellis_codebook == MCG
+            and activation == "silu"
+            and swiglu_limit is None
+            and int(size_m) in (1, 80)
+        )
         _decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(hidden_size),
             intermediate_size=int(intermediate_size),
