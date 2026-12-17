@@ -53,8 +53,9 @@ def _check_list(launches, sms):
         assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
         if launch.program.startswith("v41_prefill_a16"):
             rows, k, n, *_, mode, _ = launch.scalars
+            assert mode in (0, 1), launch
             tile = routes.TILE_ROWS[mode]
-            slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
+            slots, counters = _split_slots(k // 128, n // 128, rows, tile, sms)
             assert launch.scratch["partial"][1] >= slots * tile * 128 * 4, launch
             assert counters <= routes.counter_words(sms)
 
@@ -98,6 +99,55 @@ def test_wo_a_scratch_at_the_engine_capacities():
     assert routes.counter_words(188) == 188 and routes.counter_words(100) == 128
     got = {rows: routes.wo_a_scratch_bytes(5, rows, 188) for rows in (16, 64, 128, 2048, 2752, 4096)}
     assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 66519040, 2752: 78659584, 4096: 78659584}
+
+
+def test_prefill_a16_only_selects_tile_modes_0_and_1_and_rejects_removed_mode_2(monkeypatch):
+    """Tile mode 2 (prefill_64x128) is removed: routes emit only modes 0 and 1, the dead kernel/layout
+    are gone, and AotProgram scalar validation fails closed on tile_mode != 0|1."""
+    from b12x.gemm.trellis_linear import _v41_prefill_a16 as a16, _v41_routes as routes
+
+    assert routes.TILE_ROWS == (256, 128)
+    assert not hasattr(a16.V41PrefillA16, "prefill_64x128")
+    assert not hasattr(a16, "_a16_p64_layout")
+
+    seen_modes = set()
+    probe_rows = (1, 17, 64, 65, 79, 100, 112, 127, 128, 129, 256, 512, 768, 847, 1024, 1280, 2048, 3008, 4096)
+    for sms in SMS:
+        for rows in probe_rows:
+            for bits in (3, 4, 5):
+                for launch in routes.wo_a_launches(bits, rows, sms):
+                    if launch.program.startswith("v41_prefill_a16"):
+                        assert launch.scalars[6] in (0, 1), launch
+                        seen_modes.add(launch.scalars[6])
+            for k, n, bits, side in DENSE:
+                for launch in routes.dense_launches(k, n, bits, side, rows, sms):
+                    if launch.program.startswith("v41_prefill_a16"):
+                        assert launch.scalars[6] in (0, 1), launch
+                        seen_modes.add(launch.scalars[6])
+            for k in (1152, 1280, 2304, 5120, 8192, 15360):
+                for blocks in (1, 2, 4, 8, 9, 10, 18, 32, 40):
+                    for launch in routes.dense_launches(k, blocks * 128, 5, 1, rows, sms):
+                        if launch.program.startswith("v41_prefill_a16"):
+                            assert launch.scalars[6] in (0, 1), launch
+                            seen_modes.add(launch.scalars[6])
+    assert seen_modes == {0, 1}
+
+    validators = {}
+
+    def record(launch, *, name, validate_scalars=None, **_):
+        validators[name] = validate_scalars
+        return name
+
+    monkeypatch.setattr(a16, "compile_program", record)
+    a16.compile_v41_prefill_a16_aot(5, 1, False, wo_a_mode=False)
+    a16.compile_v41_prefill_a16_aot(5, 1, False, wo_a_mode=True)
+    for name, validate in validators.items():
+        assert validate is not None, name
+        for good_mode in (0, 1):
+            validate((79, 5120, 512, 0, 188, 752, good_mode, -4))
+        for bad_mode in (-1, 2, 3):
+            with pytest.raises(ValueError, match="tile_mode"):
+                validate((79, 5120, 512, 0, 188, 752, bad_mode, -4))
 
 
 def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):

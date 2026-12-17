@@ -21,8 +21,6 @@ Round 2 Architecture (v5):
     every shape (including narrow-N ``kv``, ``q_a``, ``shared_gate_up[_tp2]``!).
   - **``prefill_128x128_sk``** (`tile_mode=1`): ``BM=128, BN=128, BK=64`` (4 stages),
     same zero-bubble cross-stage interleaved decode + single-launch hybrid DP + Stream-K.
-  - **``prefill_64x128``** (`tile_mode=2`): ``BM=64, BN=128, BK=64`` (2 CTAs/SM, 3 stages)
-    for small ``rows < 128``.
 """
 from __future__ import annotations
 
@@ -124,15 +122,6 @@ _A16_P128_CONS_REGS = 224
 assert _A16_P256_PROD_THREADS * _A16_P256_PROD_REGS + _A16_P256_CONS_THREADS * _A16_P256_CONS_REGS <= 384 * 168
 assert _A16_P128_PROD_THREADS * _A16_P128_PROD_REGS + _A16_P128_CONS_THREADS * _A16_P128_CONS_REGS <= 384 * 168
 
-# 64x128 TMA-B A16 (2 CTAs/SM, 128 prod + 128 cons = 256 threads, 3 K64 stages)
-_A16_P64_STAGES = 3
-_A16_P64_A_BYTES = 64 * 64 * 2            # 8192 B
-_A16_P64_EPI_BYTES = 8 * _EPI_ROW_BYTES   # 4352 B
-_A16_P64_PROD_THREADS = 128
-_A16_P64_CONS_THREADS = 128
-_A16_P64_PROD_REGS = 40
-_A16_P64_CONS_REGS = 216
-
 
 def _a16_p256_layout(bits: int) -> tuple[int, int, int, int, int, int]:
     half_bytes = 32 * (32 * bits)  # 3072 / 4096 / 5120 / 6144 B
@@ -157,15 +146,6 @@ def _a16_p128_layout(bits: int) -> tuple[int, int, int, int, int, int, bool]:
     return half_bytes, stage_bytes, bar_off, flag_off, epi_off, smem_bytes, two_slot
 
 
-def _a16_p64_layout(bits: int) -> tuple[int, int, int, int, int]:
-    half_bytes = 32 * (32 * bits)
-    stage_bytes = _A16_P64_A_BYTES + half_bytes
-    bar_off = _A16_P64_STAGES * stage_bytes
-    epi_off = bar_off + 128
-    smem_bytes = epi_off + _A16_P64_EPI_BYTES
-    return half_bytes, stage_bytes, bar_off, epi_off, smem_bytes
-
-
 for _b in (3, 4, 5, 6):
     _, _sb256, _bo256, _fo256, _eo256, _sm256 = _a16_p256_layout(_b)
     assert _sm256 <= 101376, f"A16 256x128 K{_b} smem {_sm256} > 101376"
@@ -183,14 +163,6 @@ for _b in (3, 4, 5, 6):
         [("bars", _bo128, _bo128 + 24 * _A16_P128_STAGES)],
         [("ring", 0, _A16_P128_STAGES * _sb128), ("flag", _fo128, _fo128 + 16), ("epi", _eo128, _eo128 + _eb128)],
         total=_sm128,
-    )
-    _, _sb64, _bo64, _eo64, _sm64 = _a16_p64_layout(_b)
-    assert _sm64 <= 50688, f"A16 64x128 K{_b} smem {_sm64} > 50688 (2 CTAs/SM)"
-    check_mbarriers_clear_of_data(
-        f"V41 A16 TMA 64x128 K{_b}",
-        [("bars", _bo64, _bo64 + 24 * _A16_P64_STAGES)],
-        [("ring", 0, _A16_P64_STAGES * _sb64), ("epi", _eo64, _eo64 + _A16_P64_EPI_BYTES)],
-        total=_sm64,
     )
 
 
@@ -347,11 +319,11 @@ class V41WoAIngressBF16:
 
 
 # ---------------------------------------------------------------------------
-# 2. Launch 2 TMA-B A16 GEMM (256x128 Stream-K, 128x128 Stream-K, 64x128)
+# 2. Launch 2 TMA-B A16 GEMM (256x128 Stream-K, 128x128 Stream-K)
 # ---------------------------------------------------------------------------
 
 class V41PrefillA16:
-    """SM120 TMA-B A16 prefill (``256x128_sk``, ``128x128_sk``, ``64x128``) with fused H128+svh."""
+    """SM120 TMA-B A16 prefill (``256x128_sk``, ``128x128_sk``) with fused H128+svh."""
 
     def __init__(self, bits: int, side: int, out_f32: bool, wo_a_mode: bool = False):
         if bits not in (3, 4, 5, 6):
@@ -382,13 +354,6 @@ class V41PrefillA16:
             self.smem128_bytes,
             self.p128_two_slot_epi,
         ) = _a16_p128_layout(self.bits)
-        (
-            _,
-            self.p64_stage,
-            self.bar64_off,
-            self.epi64_off,
-            self.smem64_bytes,
-        ) = _a16_p64_layout(self.bits)
 
     def _storage_bytes(self, nbytes: int):
         class Storage:
@@ -1454,297 +1419,6 @@ class V41PrefillA16:
                                     )
                     bar_sync_named(1, _A16_P128_CONS_THREADS)
 
-    # ------------------------------------------------------------------ #
-    # Kernel 3: BM=64, BN=128 TMA-B A16 (2 CTAs/SM, small rows < 128)
-    # ------------------------------------------------------------------ #
-
-    @cute.kernel
-    def prefill_64x128(
-        self,
-        rot_p: cute.Pointer,
-        payload_or_ptrs_p: cute.Pointer,
-        svh_or_ptrs_p: cute.Pointer,
-        out_p: cute.Pointer,
-        rows: Int32,
-        k: Int32,
-        n: Int32,
-        out_m_off: Int32,
-        m_tiles: Int32,
-        swizzle_cfg: Int32,
-    ):
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._storage_bytes(self.smem64_bytes))
-        ring = shared_ptr_to_u32(storage.buf.data_ptr())
-        bar_a_full = ring + Int32(self.bar64_off)
-        bar_b_full = bar_a_full + Int32(8 * _A16_P64_STAGES)
-        bar_empty = bar_b_full + Int32(8 * _A16_P64_STAGES)
-        epi_base = ring + Int32(self.epi64_off)
-
-        tid = Int32(cute.arch.thread_idx()[0])
-        step = Int32(cute.arch.grid_dim()[0])
-        if tid == Int32(0):
-            for s in cutlass.range_constexpr(_A16_P64_STAGES):
-                _mbar_init(bar_a_full + Int32(8 * s), Int32(_A16_P64_PROD_THREADS))
-                _mbar_init(bar_b_full + Int32(8 * s), Int32(1))
-                _mbar_init(bar_empty + Int32(8 * s), Int32(_A16_P64_CONS_THREADS))
-            _fence_mbar_init()
-        cute.arch.sync_threads()
-
-        n128 = Int32(64) if cutlass.const_expr(self.wo_a_mode) else (n >> Int32(7))
-        num_kb = Int32(32) if cutlass.const_expr(self.wo_a_mode) else (k >> Int32(7))
-        task_limit = m_tiles * n128
-
-        if tid >= Int32(_A16_P64_CONS_THREADS):
-            cute.arch.warpgroup_reg_dealloc(_A16_P64_PROD_REGS)
-            rot_ptr = Int64(rot_p.toint())
-            w_root_ptr = Int64(payload_or_ptrs_p.toint())
-            ptid = tid - Int32(_A16_P64_CONS_THREADS)
-            r_p = ptid >> Int32(3)
-            c_p = ptid & Int32(7)
-            smem_a_local = ring + r_p * Int32(128) + (c_p ^ (r_p & Int32(7))) * Int32(16)
-
-            if cutlass.const_expr(self.wo_a_mode):
-                row_bytes = Int64(4096 * 2)
-                unit_byte_stride = Int64((4096 // 16 * 8) * self.tile_bytes)
-                kb_byte_stride = Int64(64 * self.tile_bytes)
-            else:
-                row_bytes = k.to(Int64) * Int64(2)
-                if cutlass.const_expr(self.input_units):
-                    unit_byte_stride = Int64(64 * self.tile_bytes)
-                    kb_byte_stride = (n >> Int32(4)).to(Int64) * Int64(8 * self.tile_bytes)
-                else:
-                    unit_byte_stride = (k >> Int32(4)).to(Int64) * Int64(8 * self.tile_bytes)
-                    kb_byte_stride = Int64(64 * self.tile_bytes)
-
-            r16_b = row_bytes * Int64(16)
-            r32_b = row_bytes * Int64(32)
-            r48_b = row_bytes * Int64(48)
-            rows_i64 = rows.to(Int64)
-
-            p_task = Int32(cute.arch.block_idx()[0])
-            p_step = Int32(0)
-            while p_task < task_limit:
-                m_block, nb_glob = _swizzle_tile(p_task, m_tiles, n128, swizzle_cfg)
-                m_row0 = m_block * Int32(64) + r_p
-                if cutlass.const_expr(self.wo_a_mode):
-                    slice_g = nb_glob >> Int32(3)
-                    nb_in = nb_glob & Int32(7)
-                    payload_ptr = ld_global_nc_i64(w_root_ptr + slice_g.to(Int64) * Int64(8))
-                    rot_slice = rot_ptr + slice_g.to(Int64) * rows_i64 * row_bytes
-                else:
-                    nb_in = nb_glob
-                    payload_ptr = w_root_ptr
-                    rot_slice = rot_ptr
-
-                x_base = rot_slice + m_row0.to(Int64) * row_bytes + (c_p * Int32(16)).to(Int64)
-                sz0 = (m_row0 < rows).to(Int32) * Int32(16)
-                sz1 = ((m_row0 + Int32(16)) < rows).to(Int32) * Int32(16)
-                sz2 = ((m_row0 + Int32(32)) < rows).to(Int32) * Int32(16)
-                sz3 = ((m_row0 + Int32(48)) < rows).to(Int32) * Int32(16)
-                w_base = payload_ptr + nb_in.to(Int64) * unit_byte_stride
-
-                kb = Int32(0)
-                while kb < num_kb:
-                    for sub in cutlass.range_constexpr(2):
-                        slot = p_step % Int32(_A16_P64_STAGES)
-                        par = ((p_step // Int32(_A16_P64_STAGES)) & Int32(1)) ^ Int32(1)
-                        _mbar_wait_ticks(bar_empty + slot * Int32(8), par)
-                        s_off = slot * Int32(self.p64_stage)
-
-                        if ptid == Int32(0):
-                            bar_b = bar_b_full + slot * Int32(8)
-                            _mbar_arrive_expect_tx(bar_b, Int32(self.half_bytes))
-                            cp_async_bulk_g2s_mbar(
-                                ring + s_off + Int32(_A16_P64_A_BYTES),
-                                w_base + Int64(sub * self.half_bytes),
-                                Int32(self.half_bytes),
-                                bar_b,
-                            )
-
-                        _cp_async4_x4_nocommit(
-                            smem_a_local + s_off, 0,
-                            x_base, x_base + r16_b, x_base + r32_b, x_base + r48_b,
-                            sub * 128, sz0, sz1, sz2, sz3,
-                        )
-                        _cp_async_mbar_arrive_noinc(bar_a_full + slot * Int32(8))
-                        p_step += Int32(1)
-
-                    x_base = x_base + Int64(256)
-                    w_base = w_base + kb_byte_stride
-                    kb += Int32(1)
-                p_task += step
-        else:
-            cute.arch.warpgroup_reg_alloc(_A16_P64_CONS_REGS)
-            svh_root_ptr = Int64(svh_or_ptrs_p.toint())
-            out_ptr = Int64(out_p.toint())
-            lane = tid & Int32(31)
-            cw = tid >> Int32(5)
-            lrow = lane & Int32(15)
-            lhalf = lane >> Int32(4)
-            row_lane = lane >> Int32(2)
-            col_pair = (lane & Int32(3)) * Int32(2)
-            cons_a_k0 = lrow * Int32(128) + (lhalf ^ (lrow & Int32(7))) * Int32(16)
-            cons_a_k1 = cons_a_k0 ^ Int32(32)
-            cons_a_k2 = cons_a_k0 ^ Int32(64)
-            cons_a_k3 = cons_a_k0 ^ Int32(96)
-            t_off0 = (cw * Int32(2)) * Int32(self.tile_bytes)
-            i_lo_b, i_mid_b, i_hi_b, s2 = mul1_smem_lane_geom(lane, self.bits)
-            epi_w_r0 = epi_base + row_lane * Int32(_EPI_ROW_BYTES) + (cw * Int32(32) + col_pair) * Int32(4)
-            n_out_i64 = Int64(8192) if cutlass.const_expr(self.wo_a_mode) else n.to(Int64)
-
-            total = cute.make_rmem_tensor((4, 4, 4), Float32)
-
-            c_task = Int32(cute.arch.block_idx()[0])
-            c_step = Int32(0)
-            while c_task < task_limit:
-                m_block, nb_glob = _swizzle_tile(c_task, m_tiles, n128, swizzle_cfg)
-                total.fill(Float32(0.0))
-
-                kb = Int32(0)
-                while kb < num_kb:
-                    for sub in cutlass.range_constexpr(2):
-                        slot = c_step % Int32(_A16_P64_STAGES)
-                        par = (c_step // Int32(_A16_P64_STAGES)) & Int32(1)
-                        _mbar_wait_ticks(bar_b_full + slot * Int32(8), par)
-                        _mbar_wait_ticks(bar_a_full + slot * Int32(8), par)
-
-                        a_base = ring + slot * Int32(self.p64_stage)
-                        bc = a_base + Int32(_A16_P64_A_BYTES) + t_off0
-                        ap0 = a_base + cons_a_k0
-                        ap1 = a_base + cons_a_k1
-                        ap2 = a_base + cons_a_k2
-                        ap3 = a_base + cons_a_k3
-
-                        w0_lo, w0_mid, w0_hi = mul1_smem_load_words(bc, i_lo_b, i_mid_b, i_hi_b, self.bits)
-                        b0, b1, b2, b3 = mul1_words_to_bf16x2x4(w0_lo, w0_mid, w0_hi, s2, self.bits)
-                        w1_lo, w1_mid, w1_hi = mul1_smem_load_words(
-                            bc + Int32(self.tile_bytes), i_lo_b, i_mid_b, i_hi_b, self.bits
-                        )
-                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16_offset(ap0, 0)
-                        c0, c1, c2, c3 = mul1_words_to_bf16x2x4(w1_lo, w1_mid, w1_hi, s2, self.bits)
-
-                        for k16 in cutlass.range_constexpr(4):
-                            cur_ap = ap0 if cutlass.const_expr(k16 == 0) else (
-                                ap1 if cutlass.const_expr(k16 == 1) else (
-                                    ap2 if cutlass.const_expr(k16 == 2) else ap3
-                                )
-                            )
-                            nxt_ap = ap1 if cutlass.const_expr(k16 == 0) else (
-                                ap2 if cutlass.const_expr(k16 == 1) else ap3
-                            )
-                            nb0 = nb1 = nb2 = nb3 = Uint32(0)
-                            nc0 = nc1 = nc2 = nc3 = Uint32(0)
-                            if cutlass.const_expr(k16 < 3):
-                                bc_nk = bc + Int32((k16 + 1) * self.k16_stride)
-                                nw0_lo, nw0_mid, nw0_hi = mul1_smem_load_words(
-                                    bc_nk, i_lo_b, i_mid_b, i_hi_b, self.bits
-                                )
-                                nw1_lo, nw1_mid, nw1_hi = mul1_smem_load_words(
-                                    bc_nk + Int32(self.tile_bytes), i_lo_b, i_mid_b, i_hi_b, self.bits
-                                )
-
-                            for mb in cutlass.range_constexpr(4):
-                                if cutlass.const_expr(mb < 3):
-                                    na0, na1, na2, na3 = ldmatrix_m8n8x4_b16_offset(cur_ap, (mb + 1) * 2048)
-                                elif cutlass.const_expr(k16 < 3):
-                                    na0, na1, na2, na3 = ldmatrix_m8n8x4_b16_offset(nxt_ap, 0)
-
-                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                    total[mb, 0, 0], total[mb, 0, 1], total[mb, 0, 2], total[mb, 0, 3],
-                                    a0, a1, a2, a3, b0, b1,
-                                )
-                                total[mb, 0, 0], total[mb, 0, 1], total[mb, 0, 2], total[mb, 0, 3] = d0, d1, d2, d3
-                                e0, e1, e2, e3 = bf16_mma_m16n8k16_f32(
-                                    total[mb, 1, 0], total[mb, 1, 1], total[mb, 1, 2], total[mb, 1, 3],
-                                    a0, a1, a2, a3, b2, b3,
-                                )
-                                total[mb, 1, 0], total[mb, 1, 1], total[mb, 1, 2], total[mb, 1, 3] = e0, e1, e2, e3
-                                f0, f1, f2, f3 = bf16_mma_m16n8k16_f32(
-                                    total[mb, 2, 0], total[mb, 2, 1], total[mb, 2, 2], total[mb, 2, 3],
-                                    a0, a1, a2, a3, c0, c1,
-                                )
-                                total[mb, 2, 0], total[mb, 2, 1], total[mb, 2, 2], total[mb, 2, 3] = f0, f1, f2, f3
-                                g0, g1, g2, g3 = bf16_mma_m16n8k16_f32(
-                                    total[mb, 3, 0], total[mb, 3, 1], total[mb, 3, 2], total[mb, 3, 3],
-                                    a0, a1, a2, a3, c2, c3,
-                                )
-                                total[mb, 3, 0], total[mb, 3, 1], total[mb, 3, 2], total[mb, 3, 3] = g0, g1, g2, g3
-
-                                if cutlass.const_expr(k16 < 3 and mb == 1):
-                                    nb0, nb1, nb2, nb3 = mul1_words_to_bf16x2x4(
-                                        nw0_lo, nw0_mid, nw0_hi, s2, self.bits
-                                    )
-                                elif cutlass.const_expr(k16 < 3 and mb == 2):
-                                    nc0, nc1, nc2, nc3 = mul1_words_to_bf16x2x4(
-                                        nw1_lo, nw1_mid, nw1_hi, s2, self.bits
-                                    )
-                                if cutlass.const_expr(mb < 3 or k16 < 3):
-                                    a0, a1, a2, a3 = na0, na1, na2, na3
-                                else:
-                                    _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
-                            if cutlass.const_expr(k16 < 3):
-                                b0, b1, b2, b3 = nb0, nb1, nb2, nb3
-                                c0, c1, c2, c3 = nc0, nc1, nc2, nc3
-
-                        c_step += Int32(1)
-                    kb += Int32(1)
-
-                if cutlass.const_expr(self.wo_a_mode):
-                    slice_g = nb_glob >> Int32(3)
-                    nb_in = nb_glob & Int32(7)
-                    svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
-                    sv_col = nb_in * Int32(128) + lane * Int32(4)
-                    out_col = slice_g * Int32(1024) + sv_col
-                else:
-                    svh_ptr = svh_root_ptr
-                    sv_col = nb_glob * Int32(128) + lane * Int32(4)
-                    out_col = sv_col
-
-                sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-                sv0, sv1 = f16x2_to_f32x2(sv01)
-                sv2, sv3 = f16x2_to_f32x2(sv23)
-
-                row_m0 = m_block * Int32(64)
-                for mb in cutlass.range_constexpr(4):
-                    for half_row in cutlass.range_constexpr(2):
-                        if cutlass.const_expr(half_row == 0):
-                            st_shared_v2_f32_offset(epi_w_r0, 0, total[mb, 0, 0], total[mb, 0, 1])
-                            st_shared_v2_f32_offset(epi_w_r0, 32, total[mb, 1, 0], total[mb, 1, 1])
-                            st_shared_v2_f32_offset(epi_w_r0, 64, total[mb, 2, 0], total[mb, 2, 1])
-                            st_shared_v2_f32_offset(epi_w_r0, 96, total[mb, 3, 0], total[mb, 3, 1])
-                        else:
-                            st_shared_v2_f32_offset(epi_w_r0, 0, total[mb, 0, 2], total[mb, 0, 3])
-                            st_shared_v2_f32_offset(epi_w_r0, 32, total[mb, 1, 2], total[mb, 1, 3])
-                            st_shared_v2_f32_offset(epi_w_r0, 64, total[mb, 2, 2], total[mb, 2, 3])
-                            st_shared_v2_f32_offset(epi_w_r0, 96, total[mb, 3, 2], total[mb, 3, 3])
-                        bar_sync_named(1, _A16_P64_CONS_THREADS)
-
-                        for rh in cutlass.range(2, unroll=1):
-                            r_loc = cw + rh * Int32(4)
-                            r_in = row_m0 + Int32(mb * 16 + half_row * 8) + r_loc
-                            if r_in < rows:
-                                v0, v1, v2, v3 = ld_shared_v4_f32(
-                                    epi_base + r_loc * Int32(_EPI_ROW_BYTES) + lane * Int32(16)
-                                )
-                                h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                                y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                                y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
-                                g_row = out_m_off + r_in
-                                if cutlass.const_expr(self.out_f32):
-                                    st_global_cs_v4_f32(
-                                        out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                                        y0, y1, y2, y3,
-                                    )
-                                else:
-                                    st_global_cs_v2_u32(
-                                        out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                                        f32x2_to_bf16x2_rn(y0, y1),
-                                        f32x2_to_bf16x2_rn(y2, y3),
-                                    )
-                        bar_sync_named(1, _A16_P64_CONS_THREADS)
-
-                c_task += step
-
     @cute.jit
     def run(
         self,
@@ -1764,67 +1438,57 @@ class V41PrefillA16:
         swizzle_cfg: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
+        if rows > Int32(0) and (tile_mode == Int32(0) or tile_mode == Int32(1)):
             n128 = Int32(64) if cutlass.const_expr(self.wo_a_mode) else (n >> Int32(7))
             num_kb = Int32(32) if cutlass.const_expr(self.wo_a_mode) else (k >> Int32(7))
             eff_sms = min(sms, cta_limit)
             if eff_sms < Int32(1):
                 eff_sms = Int32(1)
 
-            if tile_mode == Int32(2):
-                m64 = (rows + Int32(63)) >> Int32(6)
-                grid_x = min(m64 * n128, min(sms * Int32(2), cta_limit))
-                if grid_x < Int32(1):
-                    grid_x = Int32(1)
-                self.prefill_64x128(
-                    rot, payload, svh, output,
-                    rows, k, n, out_m_off, m64, swizzle_cfg,
-                ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+            m_tiles = (
+                (rows + Int32(255)) >> Int32(8)
+                if tile_mode == Int32(0)
+                else (rows + Int32(127)) >> Int32(7)
+            )
+            total_tiles = m_tiles * n128
+            full_waves = total_tiles // eff_sms
+            tail = total_tiles - full_waves * eff_sms
+            dp_tiles = total_tiles
+            sk_tiles = Int32(0)
+            if tail > Int32(0) and num_kb >= Int32(2):
+                if full_waves == Int32(0):
+                    if tail * Int32(4) < eff_sms * Int32(3):
+                        dp_tiles = Int32(0)
+                        sk_tiles = total_tiles
+                elif num_kb >= Int32(24):
+                    if (
+                        full_waves <= Int32(4)
+                        and num_kb >= Int32(32)
+                        and tail * Int32(4) < eff_sms * Int32(3)
+                    ) or (tail * Int32(2) < eff_sms):
+                        dp_tiles = full_waves * eff_sms
+                        sk_tiles = tail
+
+            grid_x = eff_sms
+            if sk_tiles == Int32(0):
+                grid_x = min(total_tiles, eff_sms)
             else:
-                m_tiles = (
-                    (rows + Int32(255)) >> Int32(8)
-                    if tile_mode == Int32(0)
-                    else (rows + Int32(127)) >> Int32(7)
-                )
-                total_tiles = m_tiles * n128
-                full_waves = total_tiles // eff_sms
-                tail = total_tiles - full_waves * eff_sms
-                dp_tiles = total_tiles
-                sk_tiles = Int32(0)
-                if tail > Int32(0) and num_kb >= Int32(2):
-                    if full_waves == Int32(0):
-                        if tail * Int32(4) < eff_sms * Int32(3):
-                            dp_tiles = Int32(0)
-                            sk_tiles = total_tiles
-                    elif num_kb >= Int32(24):
-                        if (
-                            full_waves <= Int32(4)
-                            and num_kb >= Int32(32)
-                            and tail * Int32(4) < eff_sms * Int32(3)
-                        ) or (tail * Int32(2) < eff_sms):
-                            dp_tiles = full_waves * eff_sms
-                            sk_tiles = tail
+                grid_x = min(eff_sms, min(sk_tiles * num_kb, sk_tiles * Int32(6)))
+                if dp_tiles > Int32(0):
+                    grid_x = eff_sms
+            if grid_x < Int32(1):
+                grid_x = Int32(1)
 
-                grid_x = eff_sms
-                if sk_tiles == Int32(0):
-                    grid_x = min(total_tiles, eff_sms)
-                else:
-                    grid_x = min(eff_sms, min(sk_tiles * num_kb, sk_tiles * Int32(6)))
-                    if dp_tiles > Int32(0):
-                        grid_x = eff_sms
-                if grid_x < Int32(1):
-                    grid_x = Int32(1)
-
-                if tile_mode == Int32(0):
-                    self.prefill_256x128_sk(
-                        rot, payload, svh, output, partial, counter,
-                        rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
-                    ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
-                else:
-                    self.prefill_128x128_sk(
-                        rot, payload, svh, output, partial, counter,
-                        rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
-                    ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
+            if tile_mode == Int32(0):
+                self.prefill_256x128_sk(
+                    rot, payload, svh, output, partial, counter,
+                    rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
+                ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
+            else:
+                self.prefill_128x128_sk(
+                    rot, payload, svh, output, partial, counter,
+                    rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
+                ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
 
     @cute.jit
     def __call__(
@@ -1908,6 +1572,14 @@ def compile_v41_wo_a_ingress_bf16_aot():
     )
 
 
+def _validate_v41_prefill_a16_scalars(scalars) -> None:
+    tile_mode = int(scalars[6])
+    if tile_mode not in (0, 1):
+        raise ValueError(
+            f"v41_prefill_a16: unsupported tile_mode={tile_mode}; expected 0 (256x128) or 1 (128x128)"
+        )
+
+
 def compile_v41_prefill_a16_aot(bits: int, side: int, out_f32: bool, wo_a_mode: bool = False):
     out_dt = torch.float32 if out_f32 else torch.bfloat16
     mode_tag = "wo_a" if wo_a_mode else f"s{side}_{'f32' if out_f32 else 'bf16'}"
@@ -1942,7 +1614,8 @@ def compile_v41_prefill_a16_aot(bits: int, side: int, out_f32: bool, wo_a_mode: 
             Scalar("tile_mode"),
             Scalar("swizzle_cfg"),
         ),
-        key=("v41_prefill_a16_v5", int(bits), int(side), bool(out_f32), bool(wo_a_mode)),
+        key=("v41_prefill_a16_v6", int(bits), int(side), bool(out_f32), bool(wo_a_mode)),
         geometry={"bits": int(bits), "side": int(side), "out_f32": bool(out_f32), "wo_a_mode": bool(wo_a_mode)},
-        version=5,
+        version=6,
+        validate_scalars=_validate_v41_prefill_a16_scalars,
     )

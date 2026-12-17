@@ -26,7 +26,7 @@ UNPACKED_MIN_FILL = 0.6  # of the SMs, per launch
 UNPACKED_BAND_BYTES = 64 << 20  # unpacked weights of one launch, to stay inside L2 with the input
 SCRATCH_ALIGN = 256
 SLICES, SLICE_K, SLICE_N = 8, 4096, 1024
-TILE_ROWS = (256, 128, 64)  # by tile mode
+TILE_ROWS = (256, 128)  # by tile mode (0: 256x128_sk, 1: 128x128_sk)
 
 
 class Launch(NamedTuple):
@@ -81,9 +81,7 @@ def _swizzle(n128: int, m_tiles: int, sms: int) -> int:
 
 
 def _prefill_tiles(k: int, n128: int, rows: int, sms: int, wo_a: bool) -> tuple[int, int, int]:
-    """(tile mode, swizzle, split-K bytes) of the 16-bit prefill GEMM."""
-    if rows < 128:
-        return 2, 4, 0
+    """(tile mode, swizzle, split-K bytes) of the 16-bit prefill GEMM (0: 256 rows, 1: 128)."""
     m256, m128 = _tiles(rows, 256), _tiles(rows, 128)
     partial = _partial_bytes(k, n128, rows, 256, sms)
     if (
@@ -95,8 +93,6 @@ def _prefill_tiles(k: int, n128: int, rows: int, sms: int, wo_a: bool) -> tuple[
         and partial <= 2 * sms * 128 * 128 * 4
     ):
         return 0, -8 if wo_a else _swizzle(n128, m256, sms), partial
-    if m128 * n128 < sms and n128 <= 8 and _tiles(rows, 64) * n128 <= sms:
-        return 2, -max(1, min(4, n128)), 0
     return 1, -8 if wo_a else _swizzle(n128, m128, sms), _partial_bytes(k, n128, rows, 128, sms)
 
 
