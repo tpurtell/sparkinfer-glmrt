@@ -1863,7 +1863,7 @@ def compile_v41_prefill_a16_aot(bits: int, side: int, out_f32: bool, wo_a_mode: 
             svh_op,
             Operand("output", out_dt, "[rows,N]", "out"),
             Operand("partial", torch.float32, "[2*sms,256,128]", "scratch"),
-            Operand("counter", torch.int32, "[2*sms]", "scratch", align=4),
+            Operand("counter", torch.int32, "[sms]", "scratch", align=4),
         ),
         scalars=(
             Scalar("rows"),
