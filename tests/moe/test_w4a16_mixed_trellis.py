@@ -12,6 +12,7 @@ import torch
 pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_module
+from b12x.moe._shared.kernels.w4a16.fitq_syav_topk_sum import W4A16SyAvTopKSumKernel
 from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqTopKSumA8Kernel
 from b12x.moe._shared.kernels.w4a16.host import (
     make_w4a16_packed_buffers,
@@ -444,21 +445,36 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
     assert len(calls) == 1
 
-    # The fixed arguments bind to the plain top-k sum. The one starred tail
-    # carries FITQ WS A8's runtime accum_shift, which only FitqTopKSumA8Kernel
-    # takes, as one trailing parameter after the plain ABI.
+    # The fixed arguments bind to the plain 10-argument top-k sum ABI shared by
+    # W4A16TopKSumKernel (live_rows=False) and W4A16SyAvTopKSumKernel. The one
+    # starred tail carries at most one mutually exclusive trailing runtime
+    # argument: live_rows_ptr for W4A16TopKSumKernel (live_rows=True) or
+    # accum_shift for FitqTopKSumA8Kernel.
     *fixed, extra = calls[0].args
     assert not calls[0].keywords
     assert not any(isinstance(arg, ast.Starred) for arg in fixed)
     assert ast.unparse(extra) == "*topk_sum_extra_args"
     sum_signature = inspect.signature(W4A16TopKSumKernel.__call__)
     sum_parameters = list(sum_signature.parameters)
+    required_sum_parameters = [
+        name
+        for name, param in sum_signature.parameters.items()
+        if param.default is inspect.Parameter.empty
+    ]
+    assert sum_parameters == [*required_sum_parameters, "live_rows_ptr"]
+    assert sum_signature.parameters["live_rows_ptr"].default is None
     sum_signature.bind(None, *fixed)
-    assert len(fixed) == len(sum_parameters) - 1
-    assert list(inspect.signature(FitqTopKSumA8Kernel.__call__).parameters) == [
-        *sum_parameters,
+    sum_signature.bind(None, *fixed, "live_rows_ptr")
+    assert len(fixed) == len(required_sum_parameters) - 1
+    assert list(inspect.signature(W4A16SyAvTopKSumKernel.__call__).parameters) == (
+        required_sum_parameters
+    )
+    fitq_signature = inspect.signature(FitqTopKSumA8Kernel.__call__)
+    assert list(fitq_signature.parameters) == [
+        *required_sum_parameters,
         "accum_shift",
     ]
+    fitq_signature.bind(None, *fixed, "accum_shift")
     assert [ast.unparse(arg) for arg in fixed[-4:]] == [
         "Int32(launch.topk_sum.num_experts)",
         "Int32(launch.topk_sum.route_num_experts)",
