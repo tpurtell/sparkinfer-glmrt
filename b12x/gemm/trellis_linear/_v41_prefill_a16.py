@@ -239,7 +239,7 @@ class V41H128IngressBF16:
 
     @cute.jit
     def __call__(
-        self, x_p: cute.Pointer, suh_p: cute.Pointer, rot_p: cute.Pointer,
+        self, x: cute.Pointer, suh: cute.Pointer, rot: cute.Pointer,
         rows: Int32, k: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         if rows > Int32(0):
@@ -249,7 +249,7 @@ class V41H128IngressBF16:
             grid_x = min(total_tasks, cta_limit)
             if grid_x < Int32(1):
                 grid_x = Int32(1)
-            self.kernel(x_p, suh_p, rot_p, rows, k, row_workers).launch(
+            self.kernel(x, suh, rot, rows, k, row_workers).launch(
                 grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream,
             )
 
@@ -316,15 +316,15 @@ class V41WoAIngressBF16:
 
     @cute.jit
     def __call__(
-        self, x_p: cute.Pointer, freq_p: cute.Pointer, suh_ptrs_p: cute.Pointer,
-        rot_p: cute.Pointer, m_off: Int32, cur_rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
+        self, x: cute.Pointer, frequencies: cute.Pointer, suh_ptrs: cute.Pointer,
+        rot: cute.Pointer, m_off: Int32, cur_rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         if cur_rows > Int32(0):
             row_workers = max(Int32(1), min(cur_rows, cta_limit // Int32(32)))
             grid_x = min(row_workers * Int32(32), cta_limit)
             if grid_x < Int32(1):
                 grid_x = Int32(1)
-            self.kernel(x_p, freq_p, suh_ptrs_p, rot_p, m_off, cur_rows, row_workers).launch(
+            self.kernel(x, frequencies, suh_ptrs, rot, m_off, cur_rows, row_workers).launch(
                 grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream,
             )
 
@@ -1729,14 +1729,14 @@ class V41PrefillA16:
                 c_task += step
 
     @cute.jit
-    def __call__(
+    def run(
         self,
-        rot_p: cute.Pointer,
-        payload_or_ptrs_p: cute.Pointer,
-        svh_or_ptrs_p: cute.Pointer,
-        out_p: cute.Pointer,
-        partial_p: cute.Pointer,
-        counter_p: cute.Pointer,
+        rot: cute.Pointer,
+        payload: cute.Pointer,
+        svh: cute.Pointer,
+        output: cute.Pointer,
+        partial: cute.Pointer,
+        counter: cute.Pointer,
         rows: Int32,
         k: Int32,
         n: Int32,
@@ -1760,7 +1760,7 @@ class V41PrefillA16:
                 if grid_x < Int32(1):
                     grid_x = Int32(1)
                 self.prefill_64x128(
-                    rot_p, payload_or_ptrs_p, svh_or_ptrs_p, out_p,
+                    rot, payload, svh, output,
                     rows, k, n, out_m_off, m64, swizzle_cfg,
                 ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
             else:
@@ -1800,14 +1800,64 @@ class V41PrefillA16:
 
                 if tile_mode == Int32(0):
                     self.prefill_256x128_sk(
-                        rot_p, payload_or_ptrs_p, svh_or_ptrs_p, out_p, partial_p, counter_p,
+                        rot, payload, svh, output, partial, counter,
                         rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
                     ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
                 else:
                     self.prefill_128x128_sk(
-                        rot_p, payload_or_ptrs_p, svh_or_ptrs_p, out_p, partial_p, counter_p,
+                        rot, payload, svh, output, partial, counter,
                         rows, k, n, out_m_off, m_tiles, swizzle_cfg, dp_tiles, sk_tiles,
                     ).launch(grid=(grid_x, 1, 1), block=(384, 1, 1), min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
+    def __call__(
+        self,
+        rot: cute.Pointer,
+        payload: cute.Pointer,
+        svh: cute.Pointer,
+        output: cute.Pointer,
+        partial: cute.Pointer,
+        counter: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_m_off: Int32,
+        sms: Int32,
+        cta_limit: Int32,
+        tile_mode: Int32,
+        swizzle_cfg: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.run(
+            rot, payload, svh, output, partial, counter, rows, k, n, out_m_off, sms, cta_limit, tile_mode, swizzle_cfg, stream,
+        )
+
+
+class V41WoAPrefillA16(V41PrefillA16):
+    """The same GEMM over the eight slices of ``wo_a``: payloads and output scales come as pointer tables."""
+
+    @cute.jit
+    def __call__(
+        self,
+        rot: cute.Pointer,
+        payload_ptrs: cute.Pointer,
+        svh_ptrs: cute.Pointer,
+        output: cute.Pointer,
+        partial: cute.Pointer,
+        counter: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_m_off: Int32,
+        sms: Int32,
+        cta_limit: Int32,
+        tile_mode: Int32,
+        swizzle_cfg: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.run(
+            rot, payload_ptrs, svh_ptrs, output, partial, counter, rows, k, n, out_m_off, sms, cta_limit, tile_mode, swizzle_cfg, stream,
+        )
 
 
 def compile_v41_h128_ingress_bf16_aot():
@@ -1833,7 +1883,7 @@ def compile_v41_wo_a_ingress_bf16_aot():
             Operand("x", torch.bfloat16, "[rows,32768]"),
             Operand("frequencies", torch.float32, "[rows,64]"),
             Operand("suh_ptrs", torch.int64, "[8]", align=8),
-            Operand("rot_chunk", torch.bfloat16, "[8,cur_rows,4096]", "out"),
+            Operand("rot", torch.bfloat16, "[8,cur_rows,4096]", "out"),
         ),
         scalars=(Scalar("m_off"), Scalar("cur_rows"), Scalar("cta_limit")),
         key=("v41_wo_a_ingress_bf16_v3",),
@@ -1855,7 +1905,7 @@ def compile_v41_prefill_a16_aot(bits: int, side: int, out_f32: bool, wo_a_mode: 
         else Operand("svh", torch.float16, "[N]")
     )
     return compile_program(
-        V41PrefillA16(bits=bits, side=side, out_f32=out_f32, wo_a_mode=wo_a_mode),
+        (V41WoAPrefillA16 if wo_a_mode else V41PrefillA16)(bits=bits, side=side, out_f32=out_f32, wo_a_mode=wo_a_mode),
         name=f"v41_prefill_a16_k{bits}_{mode_tag}",
         operands=(
             Operand("rot", torch.bfloat16, "[rows,K]"),

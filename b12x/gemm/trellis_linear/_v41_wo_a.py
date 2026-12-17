@@ -819,15 +819,15 @@ class V41WoADecode:
     @cute.jit
     def __call__(
         self,
-        x_p: cute.Pointer,
-        freq_p: cute.Pointer,
-        payload_ptrs_p: cute.Pointer,
-        suh_ptrs_p: cute.Pointer,
-        svh_ptrs_p: cute.Pointer,
-        out_p: cute.Pointer,
-        rot_p: cute.Pointer,
-        partial_p: cute.Pointer,
-        counter_p: cute.Pointer,
+        x: cute.Pointer,
+        frequencies: cute.Pointer,
+        payload_ptrs: cute.Pointer,
+        suh_ptrs: cute.Pointer,
+        svh_ptrs: cute.Pointer,
+        output: cute.Pointer,
+        rot: cute.Pointer,
+        partial: cute.Pointer,
+        counter: cute.Pointer,
         rows: Int32,
         cta_limit: Int32,
         stream: cuda.CUstream,
@@ -838,15 +838,15 @@ class V41WoADecode:
                 if grid_x < Int32(1):
                     grid_x = Int32(1)
                 self.decode_m16_fast(
-                    x_p, freq_p, payload_ptrs_p, suh_ptrs_p, svh_ptrs_p,
-                    out_p, partial_p, counter_p, rows,
+                    x, frequencies, payload_ptrs, suh_ptrs, svh_ptrs,
+                    output, partial, counter, rows,
                 ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), min_blocks_per_mp=3, stream=stream)
             else:
                 row_workers = max(Int32(1), min(rows, cta_limit // Int32(32)))
                 ing_grid = min(row_workers * Int32(32), cta_limit)
                 if ing_grid < Int32(1):
                     ing_grid = Int32(1)
-                self.wo_a_ingress_fast(x_p, freq_p, suh_ptrs_p, rot_p, rows, row_workers).launch(
+                self.wo_a_ingress_fast(x, frequencies, suh_ptrs, rot, rows, row_workers).launch(
                     grid=(ing_grid, 1, 1), block=(256, 1, 1), stream=stream,
                 )
                 m_tiles = (rows + Int32(63)) >> Int32(6)
@@ -854,7 +854,7 @@ class V41WoADecode:
                 if rot_grid < Int32(1):
                     rot_grid = Int32(1)
                 self.decode_rot_m64_tma_s4_ws(
-                    rot_p, payload_ptrs_p, svh_ptrs_p, out_p, partial_p, counter_p,
+                    rot, payload_ptrs, svh_ptrs, output, partial, counter,
                     rows, m_tiles,
                 ).launch(grid=(rot_grid, 1, 1), block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
 
