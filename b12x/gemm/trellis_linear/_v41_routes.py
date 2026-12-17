@@ -212,7 +212,7 @@ def wo_a_launches_a8(bits: int, rows: int, sms: int) -> list[Launch]:
         mode, swizzle, partial = _prefill_tiles_a8(SLICE_K, SLICES * SLICE_N // 128, chunk, bits, sms, True)
         scratch = _pack(aq=SLICES * chunk * SLICE_K, asc=SLICES * chunk * SLICE_K // 128 * 4, partial=partial)
         out.append(Launch("v41_wo_a_quant_a8", (offset, chunk, limit),
-                          {"aq_chunk": scratch["aq"], "asc_chunk": scratch["asc"]}))
+                          {name: scratch[name] for name in ("aq", "asc")}))
         out.append(Launch(f"v41_prefill_a8_k{bits}_wo_a",
                           (chunk, SLICE_K, SLICES * SLICE_N, offset, sms, limit, mode, swizzle), scratch, counter=True))
     return out
