@@ -270,6 +270,8 @@ def _assert_300_repeats_bit_identical(
             program.launch(*args, scalars=scalars, stream=cu_stream)
 
     # 1. Clean isolated reference pass (no concurrent load).
+    # Wait for default-stream tensor setup (inputs, output NaN guard fill, counter zeroing, oracle).
+    compute_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(compute_stream):
         _enqueue_once(POISON_BYTES[0], OUT_POISON_BYTES[0])
     compute_stream.synchronize()
@@ -295,6 +297,7 @@ def _assert_300_repeats_bit_identical(
     load_replays = 2 if rows >= 1024 else 1
 
     # 2. 300 back-to-back poisoned-scratch passes overlapped with concurrent SM + L2/DRAM load.
+    compute_stream.wait_stream(torch.cuda.current_stream())
     for batch_start in range(0, REPEATS, BATCH_SIZE):
         batch_end = min(REPEATS, batch_start + BATCH_SIZE)
         with torch.cuda.stream(compute_stream):
