@@ -3693,15 +3693,17 @@ def compile_mixed_trellis(
                     ling_policy=ling_policy,
                     live_rows=live_rows,
                 )
-        if fitq_syav and is_gated and _k4_decode_override is not False:
+        if (fitq_syav or flat_t4) and is_gated and _k4_decode_override is not False:
             from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
 
             _syav_dec_cc = _syav_dec_target_cc()
             if fitq_q and _syav_dec_cc != (12, 0):
                 _syav_dec_cc = None  # Q codes: SM120 decode kernel only; else cooperative
             _syav_dec_common = (
-                int(tier0_bits) in (2, 3)
-                and int(tier1_bits) in (2, 3)
+                (
+                    (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3))
+                    or (_syav_dec_cc == (12, 0) and bits in ((1033, 4), (4, 1033), (4, 4)))
+                )
                 and not compact_weights
                 and rotation_input_dtype == "bf16"
                 and full_rotation_output_dtype in ("fp32", "bf16")
