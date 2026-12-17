@@ -448,8 +448,8 @@ def test_non_target_and_legacy_sm120_stay_default() -> None:
                 compact_weights=False, full_rotation_output_dtype="fp32", capability=(12, 0),
             ) == K4Mul1DecodePolicy()
 
-    # MCG codebook, unclamped silu, compact weights, wire, a8, or full GLM (H=6144) stay default
-    # on both SM120 and SM121.
+    # MCG codebook, unclamped silu, compact weights, wire, row addresses, or full GLM (H=6144,
+    # unclamped silu) stay default on both SM120 and SM121; non-V4.1 A8 stays default on SM121.
     for cap_cc in ((12, 0), (12, 1)):
         for kw in (
             dict(codebook="mcg"),
@@ -457,8 +457,7 @@ def test_non_target_and_legacy_sm120_stay_default() -> None:
             dict(compact_weights=True),
             dict(ws_wire=True),
             dict(row_addresses=True),
-            dict(activations="a8"),
-            dict(hidden_size=6144, tier0_bits=4, tier1_bits=5),
+            dict(hidden_size=6144, tier0_bits=4, tier1_bits=5, has_swiglu_limit=False),
         ):
             base = dict(
                 hidden_size=4096, intermediate_size=1024, top_k=8, tier0_bits=3, tier1_bits=4,
@@ -468,6 +467,12 @@ def test_non_target_and_legacy_sm120_stay_default() -> None:
             )
             base.update(kw)
             assert resolve_k4_mul1_ws_policy(**base) == K4Mul1WSPolicy()
+    assert resolve_k4_mul1_ws_policy(
+        hidden_size=4096, intermediate_size=1024, top_k=8, tier0_bits=3, tier1_bits=4,
+        codebook="mul1", activation="silu", has_swiglu_limit=True,
+        compact_weights=False, row_addresses=False, ws_wire=False, activations="a8",
+        capacity=2752, block=64, capability=(12, 1),
+    ) == K4Mul1WSPolicy()
 
 
 def test_legacy_mode_context_manager_and_no_live_request_args() -> None:
@@ -976,3 +981,189 @@ def test_v41_mul1_k2p5_ws_policy(inter: int, activations: str) -> None:
         assert resolve((12, 1)) == K4Mul1WSPolicy()
     with k4_mul1_policy_override(ws={"override_prerotate": False}):
         assert resolve((12, 0)).override_prerotate is False
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "hidden", "inter", "top_k", "b0", "b1", "activation", "has_limit"),
+    [
+        ("glmf_mul1_a8_sm120", 4096, 2048, 8, 3, 4, "silu", True),
+        ("glmf_mul1_a8_sm120", 4096, 1024, 8, 3, 4, "silu", True),
+        ("glmf_mul1_a8_sm120", 4096, 384, 8, 3, 4, "silu", True),
+        ("hy4f_mul1_a8_sm120", 1536, 1536, 16, 4, 5, "silu", True),
+        ("hy4f_mul1_a8_sm120", 1536, 768, 16, 4, 5, "silu", True),
+        ("hy4f_mul1_a8_sm120", 1536, 384, 16, 4, 5, "silu", True),
+        ("hy4_mul1_a8_sm120", 6144, 2048, 8, 4, 5, "silu", True),
+        ("hy4_mul1_a8_sm120", 6144, 1024, 8, 4, 5, "silu", True),
+        ("ernie55f_mul1_a8_sm120", 2048, 2048, 10, 4, 5, "situ", False),
+        ("ernie55f_mul1_a8_sm120", 2048, 1024, 10, 4, 5, "situ", False),
+        ("qwen4moe_mul1_a8_sm120", 2048, 512, 8, 4, 5, "silu", False),
+        ("qwen4moe_mul1_a8_sm120", 2048, 256, 8, 4, 5, "silu", False),
+        ("qwen4moe_mul1_a8_sm120", 2048, 512, 8, 2, 3, "silu", False),
+        ("qwen4moe_mul1_a8_sm120", 2048, 256, 8, 2, 3, "silu", False),
+        ("ling3_mul1_a8_sm120", 4096, 1280, 8, 4, 5, "silu", True),
+        ("ling3_mul1_a8_sm120", 4096, 640, 8, 4, 5, "silu", True),
+        ("ling3_mul1_a8_sm120", 4096, 1280, 8, 4, 5, "silu_post_clamp", True),
+        ("ling3_mul1_a8_sm120", 4096, 640, 8, 4, 5, "silu_post_clamp", True),
+        ("ling3_mul1_a8_sm120", 4096, 1280, 8, 4, 5, "silu", False),
+    ],
+)
+def test_cross_family_mul1_ws_a8_sm120_policy(
+    profile_id: str,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    b0: int,
+    b1: int,
+    activation: str,
+    has_limit: bool,
+) -> None:
+    def resolve(capability, **overrides):
+        kwargs = dict(
+            hidden_size=hidden,
+            intermediate_size=inter,
+            top_k=top_k,
+            tier0_bits=b0,
+            tier1_bits=b1,
+            codebook="mul1",
+            activation=activation,
+            has_swiglu_limit=has_limit,
+            compact_weights=False,
+            row_addresses=False,
+            ws_wire=False,
+            activations="a8",
+            capacity=2048,
+            block=64,
+            capability=capability,
+        )
+        kwargs.update(overrides)
+        return resolve_k4_mul1_ws_policy(**kwargs)
+
+    p120 = resolve((12, 0))
+    assert p120.profile_id == profile_id
+    assert not p120.is_ernie_sm120 and not p120.is_ernie_sm121
+    assert p120.force_dynamic_tiles
+    assert p120.override_prerotate is True
+    assert p120.widen_fc1_from_128_to_256 == (inter % 256 == 0)
+    assert p120.widen_fc1_from_128_to_192 == (inter % 256 != 0 and inter % 192 == 0)
+    assert p120.widen_fc2_from_128_to_256
+    assert p120.a8_header_k == (inter // 128 <= 3)
+    assert not (p120.use_k4_pipe or p120.bidir_claim or p120.fused_fc1_act or p120.stream_store)
+
+    # SM121, non-SM12x, legacy mode, compact, merged-wave, wire, and MCG stay default.
+    assert resolve((12, 1)) == K4Mul1WSPolicy()
+    assert resolve((9, 0)) == K4Mul1WSPolicy()
+    for bad in (
+        dict(compact_weights=True),
+        dict(row_addresses=True),
+        dict(ws_wire=True),
+        dict(codebook="mcg"),
+    ):
+        assert resolve((12, 0), **bad) == K4Mul1WSPolicy()
+    with k4_mul1_policy_mode("legacy"):
+        assert resolve((12, 0)) == K4Mul1WSPolicy()
+    with k4_mul1_policy_override(ws={"override_prerotate": False}):
+        assert resolve((12, 0)).override_prerotate is False
+
+
+def test_cross_family_mul1_ws_a8_rejects_ungated_and_invalid_shapes() -> None:
+    common = dict(
+        codebook="mul1",
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a8",
+        capacity=2048,
+        block=64,
+        capability=(12, 0),
+    )
+    # Ergo ungated relu2, full GLM unclamped H=6144, ERNIE clamped, Ling post-clamp without limit.
+    for kw in (
+        dict(hidden_size=8192, intermediate_size=4096, top_k=8, tier0_bits=4, tier1_bits=5,
+             activation="relu2", has_swiglu_limit=False),
+        dict(hidden_size=6144, intermediate_size=2048, top_k=8, tier0_bits=4, tier1_bits=5,
+             activation="silu", has_swiglu_limit=False),
+        dict(hidden_size=2048, intermediate_size=2048, top_k=10, tier0_bits=4, tier1_bits=5,
+             activation="situ", has_swiglu_limit=True),
+        dict(hidden_size=4096, intermediate_size=1280, top_k=8, tier0_bits=4, tier1_bits=5,
+             activation="silu_post_clamp", has_swiglu_limit=False),
+    ):
+        assert resolve_k4_mul1_ws_policy(**(common | kw)) == K4Mul1WSPolicy()
+
+
+@pytest.mark.parametrize("inter", (384, 1024, 2048))
+def test_hy4_mul1_sm120_ws_a16_policy(inter: int) -> None:
+    is_384 = inter == 384
+    is_wide = inter >= 2048
+    base = dict(
+        hidden_size=6144,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capability=(12, 0),
+    )
+    p2048 = resolve_k4_mul1_ws_policy(**base, capacity=2048, block=64)
+    assert p2048.profile_id == "hy4_mul1_sm120"
+    assert p2048.use_k4_pipe and p2048.force_dynamic_tiles
+    assert p2048.bidir_claim == (not is_384)
+    assert p2048.stream_store == (not is_384)
+    assert p2048.fused_fc1_act == (not is_384 and is_wide)
+    assert p2048.widen_fc1_from_128_to_256 == (inter % 256 == 0)
+    assert p2048.widen_fc1_from_128_to_192 == is_384
+    assert p2048.widen_fc2_from_128_to_256
+    assert p2048.act_ctas_per_sm_small_block == 10
+
+    p4096 = resolve_k4_mul1_ws_policy(**base, capacity=4096, block=64)
+    assert p4096.fused_fc1_act == (not is_384)
+
+    p256 = resolve_k4_mul1_ws_policy(**base, capacity=256, block=32)
+    assert not p256.stream_store and not p256.fused_fc1_act
+
+    # Full GLM (unclamped), SM121, and legacy mode stay default.
+    assert resolve_k4_mul1_ws_policy(**(base | dict(has_swiglu_limit=False)), capacity=2048, block=64) == K4Mul1WSPolicy()
+    assert resolve_k4_mul1_ws_policy(**(base | dict(capability=(12, 1))), capacity=2048, block=64) == K4Mul1WSPolicy()
+    with k4_mul1_policy_mode("legacy"):
+        assert resolve_k4_mul1_ws_policy(**base, capacity=2048, block=64) == K4Mul1WSPolicy()
+
+
+@pytest.mark.parametrize("inter", (256, 512))
+@pytest.mark.parametrize("bits", ((4, 5), (2, 3)))
+def test_qwen4moe_mul1_sm120_ws_a16_policy(inter: int, bits: tuple[int, int]) -> None:
+    base = dict(
+        hidden_size=2048,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=bits[0],
+        tier1_bits=bits[1],
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=False,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capability=(12, 0),
+    )
+    p2048 = resolve_k4_mul1_ws_policy(**base, capacity=2048, block=64)
+    assert p2048.profile_id == "qwen4moe_mul1_sm120"
+    assert p2048.use_k4_pipe == (4 in bits)
+    assert p2048.force_dynamic_tiles and p2048.bidir_claim and p2048.stream_store
+    assert p2048.fused_fc1_act
+    assert p2048.widen_fc1_from_128_to_256 and p2048.widen_fc2_from_128_to_256
+    assert p2048.act_ctas_per_sm_small_block == 10
+
+    p256 = resolve_k4_mul1_ws_policy(**base, capacity=256, block=32)
+    assert not p256.stream_store and not p256.fused_fc1_act
+
+    # Clamped, SM121, and legacy mode stay default.
+    assert resolve_k4_mul1_ws_policy(**(base | dict(has_swiglu_limit=True)), capacity=2048, block=64) == K4Mul1WSPolicy()
+    assert resolve_k4_mul1_ws_policy(**(base | dict(capability=(12, 1))), capacity=2048, block=64) == K4Mul1WSPolicy()
+    with k4_mul1_policy_mode("legacy"):
+        assert resolve_k4_mul1_ws_policy(**base, capacity=2048, block=64) == K4Mul1WSPolicy()

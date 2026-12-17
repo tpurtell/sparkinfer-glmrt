@@ -270,6 +270,88 @@ def _is_hy4f_mul1_shape(
     )
 
 
+def _is_hy4_mul1_shape(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    tier0_bits: int,
+    tier1_bits: int,
+    codebook: str,
+    activation: str,
+    has_swiglu_limit: bool,
+    compact_weights: bool,
+) -> bool:
+    # Hy4 direct MoE MUL1 (hy4:exl3-k45-mul1): H=6144, I_full=2048 (TP1=2048,
+    # TP2=1024, plus H128-aligned shards), E=256, k=8, bits=(4, 5),
+    # silu with SwiGLU clamp (clamp=10.0). Full GLM (H=6144, k=8) is unclamped
+    # (has_swiglu_limit=False) and remains distinct.
+    return (
+        int(hidden_size) == 6144
+        and int(intermediate_size) in (256, 384, 512, 640, 768, 1024, 2048)
+        and int(top_k) == 8
+        and not compact_weights
+        and str(activation).strip().lower() == "silu"
+        and bool(has_swiglu_limit)
+        and str(codebook).strip().lower() == MUL1
+        and (int(tier0_bits), int(tier1_bits)) == (4, 5)
+    )
+
+
+def _is_qwen4moe_mul1_shape(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    tier0_bits: int,
+    tier1_bits: int,
+    codebook: str,
+    activation: str,
+    has_swiglu_limit: bool,
+    compact_weights: bool,
+) -> bool:
+    # Qwen4-35B-A3B MoE MUL1 (qwen4moe): H=2048, I_full=512 (TP1=512, TP2=256),
+    # E=256, k=8, bits=(4, 5) or (2, 3), unclamped silu.
+    return (
+        int(hidden_size) == 2048
+        and int(intermediate_size) in (256, 512)
+        and int(top_k) == 8
+        and not compact_weights
+        and str(activation).strip().lower() == "silu"
+        and not bool(has_swiglu_limit)
+        and str(codebook).strip().lower() == MUL1
+        and (int(tier0_bits), int(tier1_bits)) in ((4, 5), (2, 3))
+    )
+
+
+def _is_ling3_mul1_shape(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    tier0_bits: int,
+    tier1_bits: int,
+    codebook: str,
+    activation: str,
+    has_swiglu_limit: bool,
+    compact_weights: bool,
+) -> bool:
+    # Ling 3 MUL1 (exl3-ling3-k45-mul1): H=4096, I_full=1280 (TP1=1280, TP2=640,
+    # plus H128-aligned shards), E=512, k=8, bits=(4, 5), silu (clamped/unclamped)
+    # or silu_post_clamp (clamp=10.0).
+    act = str(activation).strip().lower()
+    act_ok = act == "silu" or (act == "silu_post_clamp" and bool(has_swiglu_limit))
+    return (
+        int(hidden_size) == 4096
+        and int(intermediate_size) in (128, 256, 384, 512, 640, 1280)
+        and int(top_k) == 8
+        and not compact_weights
+        and act_ok
+        and str(codebook).strip().lower() == MUL1
+        and (int(tier0_bits), int(tier1_bits)) == (4, 5)
+    )
+
+
 def _is_v41_mul1_shape(
     *,
     hidden_size: int,
@@ -366,11 +448,110 @@ def resolve_k4_mul1_ws_policy(
         v41_override = _WS_POLICY_OVERRIDE.get()
         return replace(pol, **v41_override) if v41_override else pol
 
-    if compact_weights or row_addresses or ws_wire or activations != "a16":
+    if compact_weights or row_addresses or ws_wire or activations not in ("a16", "a8"):
         return K4Mul1WSPolicy()
     cc = _resolve_capability(capability)
     if cc not in ((12, 0), (12, 1)):
         return K4Mul1WSPolicy()
+
+    # 0b. Cross-family SM120 MUL1 WS A8 prefill (glmf, hy4f, hy4, ernie55f,
+    #     qwen4moe, ling3). Hoists token-major INT8 input rotation ahead of FC1
+    #     with dynamic tile claims and N-tile widening; small FC2 K loops read K
+    #     from the tile header so ptxas does not unroll them into spills.
+    if activations == "a8":
+        if _POLICY_MODE.get() == "legacy" or cc != (12, 0):
+            return K4Mul1WSPolicy()
+        ws_override = _WS_POLICY_OVERRIDE.get()
+        inter = int(intermediate_size)
+        a8_header_k = inter // 128 <= 3
+        a8_profile: str | None = None
+        if _is_glmf_mul1_shape(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            codebook=codebook,
+            activation=activation,
+            has_swiglu_limit=has_swiglu_limit,
+            compact_weights=compact_weights,
+        ):
+            a8_profile = "glmf_mul1_a8_sm120"
+        elif _is_hy4f_mul1_shape(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            codebook=codebook,
+            activation=activation,
+            has_swiglu_limit=has_swiglu_limit,
+            compact_weights=compact_weights,
+        ):
+            a8_profile = "hy4f_mul1_a8_sm120"
+        elif _is_hy4_mul1_shape(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            codebook=codebook,
+            activation=activation,
+            has_swiglu_limit=has_swiglu_limit,
+            compact_weights=compact_weights,
+        ):
+            a8_profile = "hy4_mul1_a8_sm120"
+        elif (
+            int(intermediate_size) > 0
+            and not bool(has_swiglu_limit)
+            and _is_ernie55f_shape(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+                tier0_bits=tier0_bits,
+                tier1_bits=tier1_bits,
+                codebook=codebook,
+                activation=activation,
+                compact_weights=compact_weights,
+            )
+        ):
+            a8_profile = "ernie55f_mul1_a8_sm120"
+        elif _is_qwen4moe_mul1_shape(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            codebook=codebook,
+            activation=activation,
+            has_swiglu_limit=has_swiglu_limit,
+            compact_weights=compact_weights,
+        ):
+            a8_profile = "qwen4moe_mul1_a8_sm120"
+        elif _is_ling3_mul1_shape(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            codebook=codebook,
+            activation=activation,
+            has_swiglu_limit=has_swiglu_limit,
+            compact_weights=compact_weights,
+        ):
+            a8_profile = "ling3_mul1_a8_sm120"
+        if a8_profile is None:
+            return K4Mul1WSPolicy()
+        pol = K4Mul1WSPolicy(
+            profile_id=a8_profile,
+            force_dynamic_tiles=True,
+            widen_fc1_from_128_to_256=(inter % 256 == 0),
+            widen_fc1_from_128_to_192=(inter % 256 != 0 and inter % 192 == 0),
+            widen_fc2_from_128_to_256=True,
+            override_prerotate=True,
+            a8_header_k=a8_header_k,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
 
     # 1. ERNIE 5.5 Flash (preserve exact fc7e7a80 SASS on both SM120 & SM121).
     if _is_ernie55f_shape(
@@ -552,6 +733,71 @@ def resolve_k4_mul1_ws_policy(
             ),
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc1_from_128_to_192=is_384,
+            widen_fc2_from_128_to_256=True,
+            act_ctas_per_sm_small_block=10,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
+    # 5b. Hy4 direct MoE MUL1 on SM120 (H=6144, I in {256..2048}, k=8,
+    #     silu clamp=10, (4, 5)): mirror glmf/hy4f SM120 A16 WS tuning.
+    if cc == (12, 0) and _is_hy4_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        is_wide = int(intermediate_size) >= 2048
+        is_384 = int(intermediate_size) == 384
+        pol = K4Mul1WSPolicy(
+            profile_id="hy4_mul1_sm120",
+            use_k4_pipe=True,
+            force_dynamic_tiles=True,
+            bidir_claim=(not is_384),
+            stream_store=(not is_384 and int(capacity) >= 1024),
+            fused_fc1_act=(
+                not is_384
+                and (is_wide or int(capacity) >= 4096)
+                and int(block) == 64
+                and int(intermediate_size) % 256 == 0
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc1_from_128_to_192=is_384,
+            widen_fc2_from_128_to_256=True,
+            act_ctas_per_sm_small_block=10,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
+    # 5c. Qwen4 MoE MUL1 on SM120 (H=2048, I in {256, 512}, k=8, unclamped silu,
+    #     bits=(4, 5) or (2, 3)): pipelined K4 consumer for (4, 5), dynamic bidir
+    #     claims, fused FC1+SiLU+H128 at block=64, and 256-wide N tiles.
+    if cc == (12, 0) and _is_qwen4moe_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        has_k4 = int(tier0_bits) == 4 or int(tier1_bits) == 4
+        pol = K4Mul1WSPolicy(
+            profile_id="qwen4moe_mul1_sm120",
+            use_k4_pipe=has_k4,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            fused_fc1_act=(
+                int(block) == 64
+                and int(intermediate_size) % 256 == 0
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc2_from_128_to_256=True,
             act_ctas_per_sm_small_block=10,
         )
