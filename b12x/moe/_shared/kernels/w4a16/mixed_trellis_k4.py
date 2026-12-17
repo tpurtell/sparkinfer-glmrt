@@ -696,7 +696,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         descriptor_bits: int = 9,
         compact_weights: bool = False,
         preserve_parent_shared_words: bool = False,
-        ling_policy: K4Mul1DecodePolicy | None = None,
+        decode_policy: K4Mul1DecodePolicy | None = None,
     ):
         super().__init__(
             driver=driver,
@@ -732,7 +732,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.t1_fitq_unit = float(self.tier1.fc1.fitq_output_unit) if self.is_fitq else 1.0
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
-        decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
+        decode_policy = decode_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
             top_k=int(self.top_k),

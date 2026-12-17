@@ -61,6 +61,9 @@ def test_ml4_compact_singleton_and_packed_selection(plan):
         result = plan(capacity)
         assert type(control.compiled) is mt.W4A16MixedTrellisKernel
         assert isinstance(result.compiled, W4A16MixedTrellisK4Decode)
+        assert result.compiled.static_persistent_dispatch
+        assert result.compiled.decode_policy_profile == "ml4_compact_sm121"
+        assert "ml4_compact_sm121" in result.compiled.__cache_key__[-1]
         assert result.compiled.is_m1_bucket == (capacity == 1)
         assert result.compiled.has_medm_arm == (capacity == 80)
         assert result.compiled.preserve_parent_shared_words
@@ -90,6 +93,7 @@ def test_ml4_neighbors_and_overrides(plan):
     tp6 = plan(80, compact_weights=False, intermediate_size=1024)
     assert isinstance(tp6.compiled, W4A16MixedTrellisK4Decode)
     assert not tp6.compiled.preserve_parent_shared_words
+    assert not tp6.compiled.static_persistent_dispatch
     assert not isinstance(plan(80, arch="sm120").compiled, W4A16MixedTrellisK4Decode)
     with pytest.raises(ValueError, match="evict-first only"):
         plan(80, decode_schedule="l2=2,pf1=1,pf2=0,pdl=1")

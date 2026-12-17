@@ -3523,13 +3523,15 @@ def compile_mixed_trellis(
         )
         # ML4 TP5 uses the same compact pitch for nine and ten H128
         # blocks. Only the planned capacity selects a specialization.
-        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms or (
+        _ml4_compact_decode = (
             _geom_key == (6144, 1280, 128, 4, True, 5)
+            and int(tier0_bits) == 4
             and trellis_codebook == MCG
             and activation == "silu"
             and swiglu_limit is None
             and int(size_m) in (1, 80)
         )
+        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms or _ml4_compact_decode
         _decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(hidden_size),
             intermediate_size=int(intermediate_size),
@@ -3591,6 +3593,15 @@ def compile_mixed_trellis(
         if use_sm121_k4_decode:
             from .mixed_trellis_k4 import W4A16MixedTrellisK4Decode
 
+            # Fix both persistence and activation fusion at plan time. The
+            # default small-M selector also consults the live route count.
+            sm121_policy = ling_policy
+            if _ml4_compact_decode:
+                sm121_policy = replace(
+                    _decode_policy,
+                    profile_id="ml4_compact_sm121",
+                    static_persistent_dispatch=True,
+                )
             return W4A16MixedTrellisK4Decode(
                 driver=make_kernel(total_experts, tier0_bits, **common),
                 tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
@@ -3601,7 +3612,7 @@ def compile_mixed_trellis(
                     (_is_extended_sm121_k4 or _decode_policy.preserve_parent_shared_words)
                     and _k4_decode_override is None
                 ),
-                ling_policy=ling_policy,
+                decode_policy=sm121_policy,
             )
 
         use_sm120_k4_decode = (
