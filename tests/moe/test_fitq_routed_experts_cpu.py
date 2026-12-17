@@ -1748,3 +1748,28 @@ def test_flat_a8_common_bound_uses_both_units():
                 compute_fitq_w2_scale_bound(**opts)
             with pytest.raises(ValueError, match="finite"):
                 compute_fitq_w2_scale_bound(**opts, code_max_mag=(1., float("nan")))
+
+
+@pytest.mark.parametrize("marker", [4, 10345])
+def test_flat_a8_reference_detects_missing_k5_row_sum(monkeypatch, marker):
+    """CPU sensitivity check only. Device reciprocal/exp2 are needed for exact GPU comparisons."""
+    from tests._reference import fitq_a8
+    from tests.moe.test_fitq_routed_experts import FitqProjection
+
+    monkeypatch.setattr(fitq_a8, "_device_op", lambda op, x: torch.reciprocal(x) if op == "rcp" else torch.exp2(x))
+    device = torch.device("cpu")
+    gate = FitqProjection(512, 256, marker, 923, device)
+    up = FitqProjection(512, 256, marker, 924, device)
+    down = FitqProjection(256, 512, 1035, 925, device)
+    rotations = SimpleNamespace(
+        gate_suh=gate.suh[None], intermediate=torch.cat((gate.svh, up.svh, down.suh))[None],
+        down_svh=down.svh[None],
+    )
+    x = (torch.randn(1, 512, generator=torch.Generator().manual_seed(923)) * 0.0125).bfloat16()
+    args = x, torch.tensor([[1.]]), torch.tensor([[0]]), [gate], [up], [down], rotations
+    expected = fitq_a8.routed_a8(*args, shift=12)
+    # K5 uses 2q - 229. Omitting the final -sum(x) is equivalent to using 2q - 228.
+    down.fragments.add_(1)
+    faulty = fitq_a8.routed_a8(*args, shift=12)
+    assert torch.isfinite(expected).all() and torch.isfinite(faulty).all()
+    assert not torch.equal(expected, faulty)

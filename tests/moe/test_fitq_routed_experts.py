@@ -2549,3 +2549,105 @@ def test_flat_a8_prerotation_matches_pair_and_exact_sums():
     assert torch.equal(orig, actual)
     assert torch.equal(pair[..., 0], flat[..., 0])
     assert torch.equal(actual.reshape(rows, 2, -1, 128).sum(-1), flat[..., 1])
+
+
+class _SkipA8Launch:
+    """Drop a whole CTA launch while tracing the other half of a flat program."""
+
+    def __call__(self, *args):
+        return self
+
+    def launch(self, **kwargs):
+        pass
+
+
+def _flat_a8_stage(monkeypatch, marker, *, fc1, **options):
+    """Compile rotation + FC1 or FC2 alone, keeping production argument packing.
+
+    Flat programs have one width each. Give the two stages independent cache
+    keys and never expose a partial program to the production launch cache.
+    """
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+
+    compile_kernel = mt.b12x_compile
+
+    def compile_stage(kernel, *args, compile_spec, **kwargs):
+        assert kernel.ws_flat_rotation and kernel.ws_prerotate_a8
+        assert not kernel.ws_fc2_in_kernel_finalize
+        remove = (("ws_fc2_a8_kernel", "m128_fc2_a8_kernel", "coop_fc2_a8_kernel") if fc1 else
+                  ("ws_token_prerotate_a8_kernel", "ws_fc1_act_a8_kernel", "m128_fc1_act_a8_kernel"))
+        for name in remove:
+            setattr(kernel, name, _SkipA8Launch())
+        stage = "fc1" if fc1 else "fc2"
+        spec = mt.KernelCompileSpec.from_key(
+            f"test.fitq_a8.{stage}", compile_spec.version, (compile_spec.json_key, stage)
+        )
+        return compile_kernel(kernel, *args, compile_spec=spec, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mt, "_CACHE", {})
+        patch.setattr(mt, "b12x_compile", compile_stage)
+        launch = compile_mixed_trellis(tier0_bits=marker, tier1_bits=marker, **options)
+    if fc1:
+        launch = replace(launch, topk_sum=replace(launch.topk_sum, compiled=lambda *args: None))
+    return launch
+
+
+@pytest.mark.parametrize("gate_bits,down_bits", [(4, 1035), (10345, 1035), (1035, 4), (1035, 10345)])
+def test_flat_a8_mixed_projection_bitwise(monkeypatch, gate_bits, down_bits):
+    """K5 FC2 consumes a K128 sum even when the FC1 decoder needs none.
+
+    Keep A8 vs A16 quality tests separate. Dropping the sum can fit inside
+    their error budget while changing the very first FP32 output element.
+    """
+    from tests._reference.fitq_a8 import routed_a8
+
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("native flat A8 prefill is SM120 only")
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    capacity, hidden, intermediate, experts, top_k = 1024, 512, 256, 4, 2
+    tile = (64, 256, 64, 256)
+    slots = max_packed_route_slots(capacity * top_k, 64, experts)
+    options = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + 63) // 64, sms=props.multi_processor_count,
+        max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
+        trellis_codebook="fitq", moe_block_size=64, warp_specialized=True, ws_dynamic_tiles=True,
+        activations="a8", a8_schedule="fused", broadcast_suh=True, full_rotation_output_dtype="fp32",
+    )
+
+    def fixture(marker):
+        return _tiered_fixture(hidden, intermediate, tile, "silu", device, seed=923,
+                               bits=(marker, marker), assign=(GATE_TIERS,) * 3)
+
+    first, mapping, descriptor, rot1, gate, up, _, _ = fixture(gate_bits)
+    second, _, _, rot2, _, _, down, _ = fixture(down_bits)
+    shared = rot1.gate_suh[:1]
+    rotations = MixedTrellisRotations(
+        gate_suh=shared, up_suh=shared, down_svh=rot2.down_svh,
+        intermediate=torch.cat((rot1.intermediate[:, :2 * intermediate],
+                                rot2.intermediate[:, 2 * intermediate:]), dim=1),
+    )
+
+    def bind(tiers, marker, fc1):
+        launch = _flat_a8_stage(monkeypatch, marker, fc1=fc1, **options)
+        units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
+        return bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch, fitq_units=units)
+
+    producer = bind(first, gate_bits, True)
+    consumer = bind(second, down_bits, False)
+    buffers = make_mixed_trellis_buffers(consumer.launch, device=device, sms=props.multi_processor_count)
+    rng = torch.Generator().manual_seed(923)
+    x = (torch.randn(3, hidden, generator=rng) * 0.0125).to(device, torch.bfloat16)
+    weights = torch.randn(3, top_k, generator=rng).softmax(1).to(device)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(len(x))]).to(device, torch.int32)
+    expected = routed_a8(x, weights, ids, gate, up, down, rotations, consumer.fitq_ws_a8_accum_shift)
+    for rows in (1, 3):
+        buffers.output.fill_(float("nan"))
+        buffers.activated.zero_()  # a missing sum must not inherit a previous launch's metadata
+        args = x[:rows], weights[:rows], ids[:rows]
+        run_bound_mixed_trellis(*args, producer, buffers)
+        actual = run_bound_mixed_trellis(*args, consumer, buffers)
+        assert_bitwise_equal(actual, expected[:rows], f"FC1={gate_bits} FC2={down_bits} rows={rows}")
