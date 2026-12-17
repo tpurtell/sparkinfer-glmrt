@@ -161,6 +161,7 @@ from .mixed_trellis_ws import (
     _consumer_bar_sync_128,
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
+    _fence_proxy_async_shared_cta,
     _mbar_arrive,
     _mbar_arrive_expect_tx,
     _mbar_init,
@@ -4621,6 +4622,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
                 if cutlass.const_expr(ks == 1):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -4660,6 +4662,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
 
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             meta_base = a_base + Int32(self.ws_a_payload_bytes)
             for mb in cutlass.range_constexpr(active):
@@ -4807,6 +4810,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
                 if cutlass.const_expr(ks == 1):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -4844,6 +4848,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
 
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             meta_base = a_base + Int32(self.ws_a_payload_bytes)
             for mb in cutlass.range_constexpr(active):

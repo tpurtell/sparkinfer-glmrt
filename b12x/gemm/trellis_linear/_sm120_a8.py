@@ -96,6 +96,22 @@ from ._native import (
 
 
 @dsl_user_op
+def _mbar_arrive_release_tma(addr: Int32, *, loc=None, ip=None):
+    """Order prior generic-proxy SMEM reads before producer TMA refills on ``bar_empty``."""
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "fence.proxy.async.shared::cta;\n\tmbarrier.arrive.shared::cta.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _cp_async4_b4_nocommit(smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None):
     """Issue a single 4-byte async ``cp.async.ca`` copy tracked by mbarrier."""
     llvm.inline_asm(
@@ -819,7 +835,7 @@ class Sm120PrefillA8:
                                     ns1 = ld_shared_f32(asc_smem + (Int32((mb + 1) * 16 + 8) + row_lane) * Int32(4))
                                 if cutlass.const_expr(mb == 6):
                                     # Last SMEM read from this stage just issued -> release slot early!
-                                    _mbar_arrive(bar_empty + slot * Int32(8))
+                                    _mbar_arrive_release_tma(bar_empty + slot * Int32(8))
                             d0, d1, d2, d3 = imma_m16n8k32_s8(
                                 iacc[mb, 0, 0], iacc[mb, 0, 1], iacc[mb, 0, 2], iacc[mb, 0, 3],
                                 a0, a1, a2, a3, nb0_q0, nb0_q1,
@@ -1051,7 +1067,7 @@ class Sm120PrefillA8:
                         iacc[mb, 1, 0], iacc[mb, 1, 1], iacc[mb, 1, 2], iacc[mb, 1, 3] = d0, d1, d2, d3
 
                 if cutlass.const_expr(ks == 1):
-                    _mbar_arrive(bar_b_empty + b_slot0 * Int32(8))
+                    _mbar_arrive_release_tma(bar_b_empty + b_slot0 * Int32(8))
                     _mbar_wait_ticks(bar_b_full + b_slot1 * Int32(8), b_par1)
 
                 b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(
@@ -1086,7 +1102,7 @@ class Sm120PrefillA8:
                         iacc[mb, 3, 0], iacc[mb, 3, 1], iacc[mb, 3, 2], iacc[mb, 3, 3] = d0, d1, d2, d3
 
                 if cutlass.const_expr(ks == 3):
-                    _mbar_arrive(bar_b_empty + b_slot1 * Int32(8))
+                    _mbar_arrive_release_tma(bar_b_empty + b_slot1 * Int32(8))
                     _mbar_arrive(bar_a_empty + a_slot * Int32(8))
                     for mb in cutlass.range_constexpr(4):
                         s0, s1 = s_rows[mb, 0], s_rows[mb, 1]

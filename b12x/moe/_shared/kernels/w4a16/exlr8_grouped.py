@@ -42,7 +42,7 @@ from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from .mixed_trellis_ws import (
-    _mbar_init, _fence_mbar_init, _mbar_wait, _mbar_arrive,
+    _mbar_init, _fence_mbar_init, _fence_proxy_async_shared_cta, _mbar_wait, _mbar_arrive,
     _mbar_arrive_expect_tx, _cp_async_mbar_arrive_noinc,
 )
 
@@ -2531,6 +2531,7 @@ class Exlr8GroupedKernel(Exlr8A16Kernel):
                         self.fc1_ws_block(total, stage,
                                           stage + Int32(self.fc1_a_bytes) + proj * Int32(8192),
                                           lane, n16_0, width, scale_base + kb * Int32(4), active)
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(bar_empty + slot * Int32(8))
                         seq += Int32(1)
                 for idx in cutlass.range_constexpr(active):
@@ -2552,6 +2553,7 @@ class Exlr8GroupedKernel(Exlr8A16Kernel):
                         self.fc1_ws_block(total, stage,
                                           stage + Int32(self.fc1_a_bytes) + proj * Int32(8192),
                                           lane, n16_0, width, scale_base + kb * Int32(4), active)
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(bar_empty + slot * Int32(8))
                         seq += Int32(1)
                 for idx in cutlass.range_constexpr(2):
@@ -2574,6 +2576,7 @@ class Exlr8GroupedKernel(Exlr8A16Kernel):
                             self.fc1_ws_block(total, stage,
                                               stage + Int32(self.fc1_a_bytes) + proj * Int32(8192),
                                               lane, n16_0, width, scale_base + kb * Int32(4), active)
+                            _fence_proxy_async_shared_cta()
                         _mbar_arrive(bar_empty + slot * Int32(8))
                         seq += Int32(1)
                 if cutlass.const_expr(width != 0):
@@ -3263,6 +3266,7 @@ class Exlr8GroupedKernel(Exlr8A16Kernel):
                                                     self.accumulate_fc2_pair_fixed_m(total, cur_a, cur_b, lane, warp, 2, scale0, scale1, 3)
                                                 elif wk_s3 == Int32(3):
                                                     self.accumulate_fc2_pair_fixed_m(total, cur_a, cur_b, lane, warp, 3, scale0, scale1, 3)
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(bar_empty + slot * Int32(8))
                             sequence += Int32(1)
 

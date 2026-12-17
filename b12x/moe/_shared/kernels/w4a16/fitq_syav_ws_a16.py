@@ -87,6 +87,7 @@ from .mixed_trellis_ws import (
     _consumer_bar_sync,
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
+    _fence_proxy_async_shared_cta,
     _fitq_syav_win_to_half2x2,
     _mbar_arrive,
     _mbar_init,
@@ -1600,12 +1601,14 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
                                 t2_c = ld_shared_u32(ntile + sw2_b)
                     else:
                         if cutlass.const_expr(q == 3):
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                             _mbar_wait(
                                 base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
                                 ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
                             )
                         elif cutlass.const_expr(q == 7):
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                         if cutlass.const_expr(q < 7):
                             nq = q + 1

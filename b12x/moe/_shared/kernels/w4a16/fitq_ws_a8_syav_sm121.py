@@ -131,6 +131,7 @@ from .mixed_trellis_ws import (
     _atom_add_relaxed_gpu,
     _consumer_bar_sync,
     _consumer_bar_sync_128,
+    _fence_proxy_async_shared_cta,
     _mbar_arrive,
     _mbar_arrive_expect_tx,
     _mbar_wait,
@@ -1587,6 +1588,7 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
                         )
                     else:
                         if cutlass.const_expr(ks == 1):
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(
                                 base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES)
                             )
@@ -1607,6 +1609,7 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
                                 cross, nra0, nra1, t_off_base, w0_b, w1_b, w2_b
                             )
                         else:
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(
                                 base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES)
                             )

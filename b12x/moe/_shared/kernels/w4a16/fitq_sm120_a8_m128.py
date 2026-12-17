@@ -93,6 +93,7 @@ from .mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
     _cp_async_u32_pred,
     _fence_mbar_init,
+    _fence_proxy_async_shared_cta,
     _mbar_arrive,
     _mbar_arrive_expect_tx,
     _mbar_init,
@@ -1207,6 +1208,7 @@ class CoopSM120M128A8Mixin:
                 b_reg[ks, 3, 0], b_reg[ks, 3, 1] = c1_0, c1_1
 
                 if cutlass.const_expr(ks == 1):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -1219,6 +1221,7 @@ class CoopSM120M128A8Mixin:
                         cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
                     )
                 else:
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
 
                 for h in cutlass.range_constexpr(2):
@@ -1277,6 +1280,7 @@ class CoopSM120M128A8Mixin:
                 b_reg[ks, 3, 0], b_reg[ks, 3, 1] = c1_0, c1_1
 
                 if cutlass.const_expr(ks == 1):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -1289,6 +1293,7 @@ class CoopSM120M128A8Mixin:
                         bits, nra0, nra0 + Int32(b_row_bytes), t_off0, ci_b, pi_b, fi_b
                     )
                 else:
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
 
                 for h in cutlass.range_constexpr(2):

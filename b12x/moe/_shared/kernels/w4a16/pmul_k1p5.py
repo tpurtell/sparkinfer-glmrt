@@ -99,6 +99,7 @@ from b12x.moe._shared.kernels.w4a16.exlr8_grouped import (
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
+    _fence_proxy_async_shared_cta,
     _mbar_arrive,
     _mbar_arrive_expect_tx,
     _mbar_init,
@@ -1200,6 +1201,7 @@ class PmulK1p5Kernel:
                         b_base = cur_base + Int32(_A_TILE_BYTES) + proj * Int32(_K128_W_BYTES)
                         k_scale = cute.arch.shuffle_sync(my_k_scale, kb)
                         _mma_k128_block_from_smem(total, cur_base, b_base, lane, w_n, k_scale, 1)
+                        _fence_proxy_async_shared_cta()
                         cute.arch.sync_threads()
 
                     seq += Int32(K_BLOCKS)
@@ -1555,6 +1557,7 @@ class PmulK1p5Kernel:
             sc_f32, _ = half2_to_float2_scaled(sc_b16, Float32(1.0))
             k_scale = Float32(PMUL_SCALE) * sc_f32
             _mma_k128_block_from_smem(total, stage, b_base, lane, w_n, k_scale, active_m)
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(ring + Int32(bar_empty_off) + slot_c * Int32(8))
             slot_c += Int32(1)
             if slot_c == Int32(stages):
@@ -2003,6 +2006,7 @@ class PmulK1p5Kernel:
                                 )
                                 b_cur = w_cur_base + b_half * Int32(_K128_W_BYTES)
                                 _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, 1)
+                            _fence_proxy_async_shared_cta()
                             cute.arch.sync_threads()
                         seq += uc
 
@@ -2165,6 +2169,7 @@ class PmulK1p5Kernel:
                 )
                 b_cur = w_cur + b_half * Int32(_K128_W_BYTES)
                 _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, active_m)
+                _fence_proxy_async_shared_cta()
                 _mbar_arrive(buf + Int32(bar4_empty_off) + slot * Int32(8))
                 seq4 += Int32(1)
         elif cutlass.const_expr(active_m <= 6):
@@ -2174,6 +2179,7 @@ class PmulK1p5Kernel:
                 a_cur = buf + slot3 * Int32(self.ws_fc2_str6_stage_bytes)
                 b_cur = a_cur + Int32(6 * _A_TILE_BYTES) + b_half * Int32(_K128_W_BYTES)
                 _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, active_m)
+                _fence_proxy_async_shared_cta()
                 _mbar_arrive(buf + Int32(bar3_empty_off) + slot3 * Int32(8))
                 slot3 += Int32(1)
                 if slot3 == Int32(3):
@@ -2188,6 +2194,7 @@ class PmulK1p5Kernel:
                 a_cur = buf + slot * Int32(self.ws_fc2_str8_stage_bytes)
                 b_cur = a_cur + Int32(8 * _A_TILE_BYTES) + b_half * Int32(_K128_W_BYTES)
                 _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, active_m)
+                _fence_proxy_async_shared_cta()
                 _mbar_arrive(buf + Int32(bar2_empty_off) + slot * Int32(8))
                 seq2 += Int32(1)
 

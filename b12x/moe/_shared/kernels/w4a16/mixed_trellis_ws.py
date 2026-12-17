@@ -3826,6 +3826,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 t2_0 = ld_shared_u32(tile_n + sw2_b)
                         else:
                             if cutlass.const_expr(q == 3):
+                                _fence_proxy_async_shared_cta()
                                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                                 _mbar_wait(
                                     base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -3889,6 +3890,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
                     x0_1, x1_1 = fitq_syav_windows(t0_1, t1_1, t2_1, so0, so1, scross, kind)
                     if cutlass.const_expr(q == 3):
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                         _mbar_wait(
                             base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -3916,6 +3918,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     )
                     self._ws_mma_step(active, mb_count, chain, 1, acc, a_regs, b_frag1)
 
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
             step += Int32(8)
@@ -4019,6 +4022,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             f_c = ld_shared_u32(bc_q + off_f + disp)
                     else:
                         if cutlass.const_expr(q == 3):
+                            _fence_proxy_async_shared_cta()
                             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                             _mbar_wait(
                                 base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -4035,6 +4039,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     b_frag = fitq_q_codes_to_half2x4(r0, r1, kind)
                     self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
 
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
             step += Int32(8)
@@ -4157,12 +4162,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
                 x0_1, x1_1 = fitq_syav_windows(t0_c, t1_c, t2_c, so0, so1, scross, kind)
                 if cutlass.const_expr(q == 3):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
                         ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
                     )
                 elif cutlass.const_expr(q == 7):
+                    _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                 if cutlass.const_expr(q < 7):
                     nq = q + 1
@@ -4350,8 +4357,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
                         cw, lut_addr,
                     )
-            if cutlass.const_expr(self.ws_policy_profile in ("v41_mul1_sm120", "v41_mul1_sm121")):
-                _fence_proxy_async_shared_cta()
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
@@ -4428,6 +4434,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
                 for ks in cutlass.range_constexpr(4):
                     if cutlass.const_expr(ks == 2):
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(
                             base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES)
                         )
@@ -4497,6 +4504,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 iacc[o + 1][0] = d1
                                 iacc[o + 2][0] = d2
                                 iacc[o + 3][0] = d3
+                _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                 for mb in cutlass.range_constexpr(active):
                     r0 = Int32(16 * mb) + (lane >> Int32(2))
@@ -4611,8 +4619,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 iacc[o + 1][0] = d1
                                 iacc[o + 2][0] = d2
                                 iacc[o + 3][0] = d3
-                if cutlass.const_expr(self.ws_policy_profile in ("v41_mul1_sm120", "v41_mul1_sm121")):
-                    _fence_proxy_async_shared_cta()
+                _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                 if cutlass.const_expr("nomma" not in self.ws_exp):
@@ -4705,6 +4712,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     b_frag0 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(bw0, aw0)
                     aw1 = cute.arch.shuffle_sync(bw1, prev_lane)
                     if cutlass.const_expr(q == 3):
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                         _mbar_wait(
                             base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -4726,6 +4734,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             else:
                 for q in cutlass.range_constexpr(8):
                     if cutlass.const_expr(q == 4):
+                        _fence_proxy_async_shared_cta()
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                         _mbar_wait(
                             base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
@@ -4740,6 +4749,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
                         cw, lut_addr,
                     )
+            _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
             step += Int32(8)
