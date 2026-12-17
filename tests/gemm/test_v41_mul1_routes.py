@@ -118,7 +118,7 @@ def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):
     scalar tables, so a program where they differ runs from Python but cannot be exported. Compiles nothing."""
     import inspect
 
-    from b12x.gemm.trellis_linear import _v41_prefill_a16, _v41_prefill_unpacked, _v41_routes as routes, _v41_wo_a
+    from b12x.gemm.trellis_linear import _v41_prefill_a8, _v41_prefill_a16, _v41_prefill_unpacked, _v41_routes as routes, _v41_wo_a
 
     seen = {}
 
@@ -128,25 +128,30 @@ def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):
         seen[name] = names[1:-1]
         assert seen[name] == [o.name for o in operands] + [s.name for s in scalars], name
 
-    for module in (_v41_wo_a, _v41_prefill_a16, _v41_prefill_unpacked):
+    for module in (_v41_wo_a, _v41_prefill_a16, _v41_prefill_unpacked, _v41_prefill_a8):
         monkeypatch.setattr(module, "compile_program", record)
     for bits in (3, 4, 5):
         _v41_wo_a.compile_v41_wo_a_decode_aot(bits, splits=8)
         _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, 1, False, wo_a_mode=True)
+        _v41_prefill_a8.compile_v41_prefill_a8_aot(bits, 1, False, wo_a_mode=True)
     _v41_prefill_a16.compile_v41_h128_ingress_bf16_aot()
     _v41_prefill_a16.compile_v41_wo_a_ingress_bf16_aot()
+    _v41_prefill_a8.compile_v41_h128_quant_a8_aot()
+    _v41_prefill_a8.compile_v41_wo_a_quant_a8_aot()
     _v41_prefill_unpacked.compile_v41_staged_ingress_aot()
     _v41_prefill_unpacked.compile_v41_wo_a_staged_ingress_aot()
     for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1)):
         _v41_prefill_unpacked.compile_v41_mul1_unpack_aot(bits, side)
         for out_f32 in (False, True):
             _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, side, out_f32)
+            _v41_prefill_a8.compile_v41_prefill_a8_aot(bits, side, out_f32)
     for out_f32 in (False, True):
         _v41_prefill_unpacked.compile_v41_prefill_unpacked_aot(out_f32)
     # The launch lists place their scratch by the same names, and pass as many scalars as the table has.
     launches = [launch for rows in (*EDGE_ROWS, 4096) for launch in (
-        *(one for bits in (3, 4, 5) for one in routes.wo_a_launches(bits, rows, 188)),
-        *(one for k, n, bits, side in DENSE for f32 in (False, True) for one in routes.dense_launches(k, n, bits, side, rows, 188, f32)))]
+        *(one for bits in (3, 4, 5) for rule in (routes.wo_a_launches, routes.wo_a_launches_a8) for one in rule(bits, rows, 188)),
+        *(one for k, n, bits, side in DENSE for f32 in (False, True) for rule in (routes.dense_launches, routes.dense_launches_a8)
+          for one in rule(k, n, bits, side, rows, 188, f32)))]
     assert {launch.program for launch in launches} <= set(seen)
     tensors = {"x", "frequencies", "payload", "suh", "svh", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "counter"}
     for launch in launches:
