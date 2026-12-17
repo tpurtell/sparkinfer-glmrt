@@ -15,6 +15,8 @@ One program set per expert kernel family; the weights are synthetic.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
+
 import pytest
 import torch
 
@@ -30,9 +32,26 @@ CASES = {
     "mxfp8-stream": ("inkling2_mxfp8", 4, 32),
     "nvfp4-calibrated": ("glmf_nvfp4a4", 2, 16),
     "nvfp4-divisor": ("minimax_nvfp4a4", 3, 16),
-    "nvfp4-dynamic-small": ("inkling2_nvfp4", 4, 16),  # w576: own kernels up to 16 rows
+    "nvfp4-dynamic-padded": ("inkling2_nvfp4", 4, 16),
+    "nvfp4-dynamic-w576": ("inkling2_nvfp4", 4, 16),  # exact slice: own kernels up to 16 rows
     "nvfp4-dynamic": ("inkling2_nvfp4", 2, 16),
 }
+
+
+EXACT_SLICE = {"nvfp4-dynamic-w576": 576}
+
+
+def _with_slice(g, width):
+    """``g`` with the stored slice of an exact ``tp<n>-w<width>`` package instead of the padded one."""
+    @dataclass(frozen=True)
+    class ExactSlice(type(g)):
+        width: int = 0
+
+        @property
+        def slice(self):
+            return self.width
+
+    return ExactSlice(**{f.name: getattr(g, f.name) for f in fields(g)}, width=width)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -59,16 +78,27 @@ class Package:
     """The decode programs of one geometry with one synthetic weight set."""
 
     def __init__(self, name, cancel):
+        from b12x.integration.cuteafd import fp8_moe
         from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot, fp8_moe_scratch_bytes
 
         geometry, tp, self.block = CASES[name]
-        self.g = g = GEOMETRIES[geometry].with_tp(tp)
+        g = GEOMETRIES[geometry].with_tp(tp)
+        self.name, self.g = name, _with_slice(g, EXACT_SLICE[name]) if name in EXACT_SLICE else g
+        g = self.g
         self.cancel, self.dynamic = cancel, g.dynamic_nvfp4
         # FP8, MXFP4 and MXFP8 Sparks take FP8 K32 wire rows, NVFP4 takes BF16.
         self.wire = g.weights != "nvfp4"
         # The route weight enters before the down projection: a single route then needs its real weight.
         self.early_gamma = g.dynamic_nvfp4 or g.weights == "mxfp8"
-        self.programs = {c: compile_fp8_moe_aot(g, route="auto", max_rows=c, wire=self.wire) for c in CAPACITIES}
+        self.launches, compile_program = {}, fp8_moe.compile_program
+
+        def compile_and_keep(launch, **options):
+            self.launches[options["geometry"]["max_rows"]] = launch
+            return compile_program(launch, **options)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fp8_moe, "compile_program", compile_and_keep)
+            self.programs = {c: compile_fp8_moe_aot(g, route="auto", max_rows=c, wire=self.wire) for c in CAPACITIES}
         self.scratch = torch.empty(max(fp8_moe_scratch_bytes(g, "auto", c, self.wire, max_rows=c) for c in CAPACITIES),
                                    device="cuda", dtype=torch.uint8)
         self.weights = []
@@ -203,6 +233,12 @@ def _differ(got, reference):
 def package(request):
     yield Package(*request.param)
     torch.cuda.empty_cache()
+
+
+def test_only_the_exact_slice_runs_the_small_row_kernels(package):
+    """Without this, a case could pass on the ordinary kernels in every capacity."""
+    small = [c for c, launch in package.launches.items() if getattr(launch.prefill, "fast_small_m", False)]
+    assert small == ([1, 16] if package.name == "nvfp4-dynamic-w576" else [])
 
 
 @pytest.mark.parametrize("mode", ["spread", "same", "mixed"])
