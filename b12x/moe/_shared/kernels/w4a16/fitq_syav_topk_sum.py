@@ -32,6 +32,7 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     st_global_v2_u32_l2hint,
 )
+from b12x._lib.live_rows import load_live_rows
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 
@@ -67,6 +68,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         use_expert_map: bool = True,
         broadcast_svh: bool = False,
         in_kernel_finalize: bool = False,
+        live_rows: bool = False,
     ):
         super().__init__(
             topk=topk,
@@ -85,6 +87,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
             sm120_pdl=False,
             sm120_pdl_shfl=False,
             sm121_pdl_full_rot=False,
+            live_rows=live_rows,
         )
         self.syav_warps_per_cta = 4
         self.syav_cta_threads = self.syav_warps_per_cta * 32
@@ -104,6 +107,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         route_num_experts: cutlass.Int32,
         active_m: cutlass.Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if cutlass.const_expr(self.in_kernel_finalize):
             return
@@ -150,6 +154,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
                 weight_num_experts,
                 route_num_experts,
                 active_m,
+                live_rows_ptr,
             ).launch(
                 grid=(total, 1, 1),
                 block=[32, 1, 1],
@@ -168,6 +173,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
                 weight_num_experts,
                 route_num_experts,
                 active_m,
+                live_rows_ptr,
             ).launch(
                 grid=grid,
                 block=[self.syav_cta_threads, 1, 1],
@@ -336,13 +342,15 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         weight_num_experts: cutlass.Int32,
         route_num_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        eff_m = load_live_rows(active_m, live_rows_ptr)
         self._run_syav_topk_sum(
             fc2_flat, output_flat, topk_weights_flat, route_expert_ids_flat,
             expert_map_flat, svh_flat, weight_num_experts, route_num_experts,
-            active_m, Int32(tidx), Int32(bidx), 1,
+            eff_m, Int32(tidx), Int32(bidx), 1,
         )
 
     @cute.kernel
@@ -357,13 +365,15 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         weight_num_experts: cutlass.Int32,
         route_num_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        eff_m = load_live_rows(active_m, live_rows_ptr)
         self._run_syav_topk_sum(
             fc2_flat, output_flat, topk_weights_flat, route_expert_ids_flat,
             expert_map_flat, svh_flat, weight_num_experts, route_num_experts,
-            active_m, Int32(tidx), Int32(bidx), self.syav_warps_per_cta,
+            eff_m, Int32(tidx), Int32(bidx), self.syav_warps_per_cta,
         )
 
 
@@ -378,6 +388,7 @@ def compile_fitq_syav_topk_sum(
     full_rotation_output_dtype: str = "bf16",
     broadcast_svh: bool = False,
     in_kernel_finalize: bool = False,
+    live_rows: bool = False,
 ) -> W4A16TopKSumCompileResult:
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("top-k route expert ids must be int32 or int64")
@@ -385,7 +396,7 @@ def compile_fitq_syav_topk_sum(
         raise ValueError("full_rotation_output_dtype must be 'fp32' or 'bf16'")
     from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_target_cc
 
-    cache_key = (
+    cache_key: tuple[object, ...] = (
         "fitq_syav_topk_sum_sm121",
         W4A16SyAvTopKSumKernel.SYAV_TOPK_VERSION,
         int(topk),
@@ -396,6 +407,8 @@ def compile_fitq_syav_topk_sum(
         bool(broadcast_svh),
         bool(in_kernel_finalize),
     )
+    if live_rows:
+        cache_key = (*cache_key, "live_rows", True)
     mem_key = (_syav_topk_target_cc(), cache_key)
     cached = _SYAV_TOPK_SUM_CACHE.get(mem_key)
     if cached is not None:
@@ -416,13 +429,13 @@ def compile_fitq_syav_topk_sum(
         use_expert_map=use_expert_map,
         broadcast_svh=broadcast_svh,
         in_kernel_finalize=in_kernel_finalize,
+        live_rows=live_rows,
     )
     route_cutlass_dtype = cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     route_ids_align = 4 if route_ids_dtype == torch.int32 else 8
     out_dtype = cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
-    compiled = b12x_compile(
-        kernel,
+    compile_args = (
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
@@ -433,6 +446,15 @@ def compile_fitq_syav_topk_sum(
         Int32(route_num_experts),
         1,
         current_cuda_stream(),
+    )
+    if live_rows:
+        compile_args = (
+            *compile_args,
+            make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        )
+    compiled = b12x_compile(
+        kernel,
+        *compile_args,
         compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_syav_topk_sum", 1, cache_key),
     )
     result = W4A16TopKSumCompileResult(
@@ -449,6 +471,7 @@ def compile_fitq_syav_topk_sum(
         full_rotation_output_dtype=str(full_rotation_output_dtype),
         broadcast_svh=bool(broadcast_svh),
         reply_format=0,
+        live_rows=bool(live_rows),
     )
     attach_programs(result, compiled)
     _SYAV_TOPK_SUM_CACHE[mem_key] = result
