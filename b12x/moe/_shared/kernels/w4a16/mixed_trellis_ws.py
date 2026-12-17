@@ -4350,7 +4350,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
                         cw, lut_addr,
                     )
-            if cutlass.const_expr(self.ws_policy.profile_id in ("v41_mul1_sm120", "v41_mul1_sm121")):
+            if cutlass.const_expr(self.ws_policy_profile in ("v41_mul1_sm120", "v41_mul1_sm121")):
                 _fence_proxy_async_shared_cta()
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
@@ -4611,7 +4611,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 iacc[o + 1][0] = d1
                                 iacc[o + 2][0] = d2
                                 iacc[o + 3][0] = d3
-                if cutlass.const_expr(self.ws_policy.profile_id in ("v41_mul1_sm120", "v41_mul1_sm121")):
+                if cutlass.const_expr(self.ws_policy_profile in ("v41_mul1_sm120", "v41_mul1_sm121")):
                     _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                 _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
