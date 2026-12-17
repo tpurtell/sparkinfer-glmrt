@@ -467,7 +467,14 @@ def mul1_smem_lane_geom(lane: Int32, bits: cutlass.Constexpr):
 def mul1_smem_load_words(
     tile_smem: Int32, i_lo_b: Int32, i_mid_b: Int32, i_hi_b: Int32, bits: cutlass.Constexpr,
 ):
-    """Load lane's 2 (K3/K4) or 3 (K5/K6) compressed ring words from SMEM."""
+    """Load lane's 2 (K3/K4) or 3 (K5/K6/K8) compressed ring words from SMEM."""
+    if cutlass.const_expr(bits == 8):
+        # For K=8, i_lo_b == i_mid_b + 4 identically for all 32 lanes (saves 1 live base reg).
+        base_mid = tile_smem + i_mid_b
+        w_mid = ld_shared_u32(base_mid)
+        w_lo = ld_shared_u32_offset(base_mid, 4)
+        w_hi = ld_shared_u32(tile_smem + i_hi_b)
+        return w_lo, w_mid, w_hi
     w_lo = ld_shared_u32(tile_smem + i_lo_b)
     w_mid = ld_shared_u32(tile_smem + i_mid_b)
     if cutlass.const_expr(bits in (5, 6)):
@@ -757,6 +764,71 @@ def mul1_words_to_s8x4x2(
     ``m16n8k32`` IMMA K-order ``(2t, 2t+1, 2t+8, 2t+9)``.
     """
     b = int(bits)
+    if b == 8:
+        # Pair-at-a-time K=8 decode ($2=w_lo=u1, $3=w_mid=u0, $4=w_hi=z0; s2==0 identically).
+        # Minimizes peak live registers (5 vs 15) so 192x128_sk fits in 232 consumer regs with 0 spills.
+        asm = (
+            "{\n"
+            "  .reg .b32 t0,t1,h0,h1,ones,acc,k32,b32;\n"
+            "  mov.b32 ones, 0x01010101;\n"
+            "  mov.b32 acc, 0x00006400;\n"
+            "  mov.b32 k32, 0x32ed32ed;\n"
+            "  mov.b32 b32, 0x63686368;\n"
+            "  shf.r.wrap.b32 t0, $3, $4, 24; and.b32 t0, t0, 0xffff;\n"
+            "  shr.u32 t1, $3, 16;\n"
+            f"  mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x};\n"
+            f"  mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x};\n"
+            "  dp4a.u32.u32 t0, t0, ones, acc;\n"
+            "  dp4a.u32.u32 t1, t1, ones, acc;\n"
+            "  prmt.b32 h0, t0, t1, 0x5410;\n"
+            "  fma.rn.f16x2 h0, h0, k32, b32;\n"
+            "  prmt.b32 t0, $3, 0, 0x4421;\n"
+            "  and.b32 t1, $3, 0xffff;\n"
+            f"  mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x};\n"
+            f"  mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x};\n"
+            "  dp4a.u32.u32 t0, t0, ones, acc;\n"
+            "  dp4a.u32.u32 t1, t1, ones, acc;\n"
+            "  prmt.b32 h1, t0, t1, 0x5410;\n"
+            "  fma.rn.f16x2 h1, h1, k32, b32;\n"
+            "  prmt.b32 $0, h0, h1, 0x6420;\n"
+            "  shf.r.wrap.b32 t0, $2, $3, 24; and.b32 t0, t0, 0xffff;\n"
+            "  shr.u32 t1, $2, 16;\n"
+            f"  mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x};\n"
+            f"  mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x};\n"
+            "  dp4a.u32.u32 t0, t0, ones, acc;\n"
+            "  dp4a.u32.u32 t1, t1, ones, acc;\n"
+            "  prmt.b32 h0, t0, t1, 0x5410;\n"
+            "  fma.rn.f16x2 h0, h0, k32, b32;\n"
+            "  prmt.b32 t0, $2, 0, 0x4421;\n"
+            "  and.b32 t1, $2, 0xffff;\n"
+            f"  mul.lo.u32 t0, t0, {_TRELLIS_MUL1:#x};\n"
+            f"  mul.lo.u32 t1, t1, {_TRELLIS_MUL1:#x};\n"
+            "  dp4a.u32.u32 t0, t0, ones, acc;\n"
+            "  dp4a.u32.u32 t1, t1, ones, acc;\n"
+            "  prmt.b32 h1, t0, t1, 0x5410;\n"
+            "  fma.rn.f16x2 h1, h1, k32, b32;\n"
+            "  prmt.b32 $1, h0, h1, 0x6420;\n"
+            "}"
+        )
+        res = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32(), T.i32()]),
+            [
+                Uint32(w_lo).ir_value(loc=loc, ip=ip),
+                Uint32(w_mid).ir_value(loc=loc, ip=ip),
+                Uint32(w_hi).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "=&r,=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return (
+            Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        )
     lines = []
     if b == 4:
         lines += [
