@@ -8,14 +8,19 @@ With ordinary random data this proves little: the FP32 sums are then almost
 exact, and even a reversed K order rounds to the same BF16 output. The test
 therefore also uses ``cancel`` data, where the second half of every K sum nearly
 undoes the first: partial sums are large, the result is small, and the order of
-the additions shows. The control test reverses the K blocks, which must change bits;
-without it an unchanged output would not mean that the order is the same.
+the additions shows. The control tests reverse the K blocks of gate/up and of the
+down projection, which must change bits; without them an unchanged output would
+not mean that the order is the same.
+
+The scratch memory is filled with another pattern before every launch, because
+the programs may not read what they did not write.
 
 One program set per expert kernel family; the weights are synthetic.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+import itertools
 
 import pytest
 import torch
@@ -35,6 +40,8 @@ CASES = {
     "nvfp4-dynamic-padded": ("inkling2_nvfp4", 4, 16),
     "nvfp4-dynamic-w576": ("inkling2_nvfp4", 4, 16),  # exact slice: own kernels up to 16 rows
     "nvfp4-dynamic": ("inkling2_nvfp4", 2, 16),
+    "bf16-gemv": ("step5_bf16", 4, 16),
+    "nvfp4-modelopt-dense": ("lfm3_dense_nvfp4", 1, 16),  # one expert, so every row is in its chunks
 }
 
 
@@ -86,8 +93,8 @@ class Package:
         self.name, self.g = name, _with_slice(g, EXACT_SLICE[name]) if name in EXACT_SLICE else g
         g = self.g
         self.cancel, self.dynamic = cancel, g.dynamic_nvfp4
-        # FP8, MXFP4 and MXFP8 Sparks take FP8 K32 wire rows, NVFP4 takes BF16.
-        self.wire = g.weights != "nvfp4"
+        # FP8, MXFP4 and MXFP8 Sparks take FP8 K32 wire rows, NVFP4 and BF16 take BF16.
+        self.wire = g.weights not in ("nvfp4", "bf16")
         # The route weight enters before the down projection: a single route then needs its real weight.
         self.early_gamma = g.dynamic_nvfp4 or g.weights == "mxfp8"
         self.launches, compile_program = {}, fp8_moe.compile_program
@@ -99,8 +106,9 @@ class Package:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(fp8_moe, "compile_program", compile_and_keep)
             self.programs = {c: compile_fp8_moe_aot(g, route="auto", max_rows=c, wire=self.wire) for c in CAPACITIES}
-        self.scratch = torch.empty(max(fp8_moe_scratch_bytes(g, "auto", c, self.wire, max_rows=c) for c in CAPACITIES),
-                                   device="cuda", dtype=torch.uint8)
+        self.scratch_bytes = {c: fp8_moe_scratch_bytes(g, "auto", c, self.wire, max_rows=c) for c in CAPACITIES}
+        self.scratch = torch.empty(max(self.scratch_bytes.values()), device="cuda", dtype=torch.uint8)
+        self.poison = itertools.cycle((0xFF, 0x00, 0x5A))  # NaN in every float format, zero, ordinary values
         self.weights = []
         for slot, (rows, cols) in enumerate(((g.slice, g.hidden), (g.slice, g.hidden), (g.hidden, g.slice))):
             self.weights += self._matrix(slot, rows, cols)
@@ -119,7 +127,10 @@ class Package:
             values = (torch.randn((rows, cols // self.block, self.block), device="cuda", generator=generator) * 0.02
                       * _spread((rows, cols // self.block, 1), generator, sigma))
             top = values.abs().amax(-1, keepdim=True)
-            if kind in ("mxfp4", "mxfp8"):
+            if kind == "bf16":
+                codes.append(values.view(rows, cols).bfloat16())
+                scales.append(torch.empty((0, 0), device="cuda", dtype=torch.uint8))
+            elif kind in ("mxfp4", "mxfp8"):
                 power = torch.ceil(torch.log2(top / (6 if kind == "mxfp4" else 448))).clamp(-126, 127)
                 scaled = (values / torch.exp2(power)).view(rows, cols)
                 codes.append(_e2m1(scaled) if kind == "mxfp4" else scaled.to(torch.float8_e4m3fn).view(torch.uint8))
@@ -149,7 +160,10 @@ class Package:
         repeat too, so that the activations the down projection sums also come in equal pairs."""
         half, scale_half = codes.shape[2] // 2, scales.shape[2] // 2
         keep = torch.rand(codes[:, :, half:].shape, device="cuda", generator=_generator(900 + slot)) < 0.01
-        negative = codes[:, :, :half] ^ (0x80 if self.g.weights in ("fp8", "mxfp8") else 0x88)
+        if self.g.weights == "bf16":
+            negative = -codes[:, :, :half]
+        else:
+            negative = codes[:, :, :half] ^ (0x80 if self.g.weights in ("fp8", "mxfp8") else 0x88)
         codes[:, :, half:] = torch.where(keep, codes[:, :, half:], negative)
         scales[:, :, scale_half:] = scales[:, :, :scale_half]
         if slot < 2:
@@ -198,14 +212,35 @@ class Package:
         rows = x.shape[0]
         capacity = capacity or next(c for c in CAPACITIES if c >= rows)
         out = torch.full((rows + 2, self.g.hidden), 11, device="cuda", dtype=torch.bfloat16)
+        scratch = self.scratch[:self.scratch_bytes[capacity]].fill_(next(self.poison))
         self.programs[capacity].launch(x.contiguous(), ids.contiguous(), gamma.contiguous(), *(weights or self.weights),
-                                       out[1:], self.scratch, scalars=(rows,))
+                                       out[1:], scratch, scalars=(rows,))
         torch.cuda.synchronize()
         assert bool((out[[0, -1]] == 11).all()), "wrote outside the output"
         return out[1:-1]
 
     def alone(self, x, ids, gamma):
         return torch.cat([self.launch(x[i:i + 1], ids[i:i + 1], gamma[i:i + 1]) for i in range(ROWS)])
+
+    def _flip(self, weights, slot, dim, block):
+        """Reverse the order of the ``block``-wide rows (dim 1) or columns (dim 2) of one projection."""
+        g = self.g
+        rows, cols = (g.hidden, g.slice) if slot == 2 else (g.slice, g.hidden)
+        codes, scales = weights[2 * slot], weights[2 * slot + 1]
+        extent, count = (rows, cols)[dim - 1], (rows, cols)[dim - 1] // block
+
+        def flip(matrix):
+            parts = matrix.view(*matrix.shape[:dim], count, matrix.shape[dim] // count, *matrix.shape[dim + 1:])
+            return parts.flip(dim).reshape(matrix.shape).contiguous()
+
+        assert extent % block == 0
+        weights[2 * slot] = flip(codes)
+        if g.weights != "bf16":
+            scale_rows = rows // 128 if g.weights == "fp8" else rows
+            shape = (g.experts, scale_rows, cols // self.block)
+            size = g.experts * scale_rows * (cols // self.block)
+            flat = scales.flatten()  # NVFP4 factors follow the block scales
+            weights[2 * slot + 1] = torch.cat([flip(flat[:size].view(shape)).flatten(), flat[size:]])
 
     def reversed_gate_up(self, x):
         """The same products with the K blocks of 128 in reverse order: the exact sums are unchanged."""
@@ -215,12 +250,16 @@ class Package:
         else:
             x = x.view(ROWS, blocks, 128).flip(1).flatten(1)
         weights = list(self.weights)
-        for slot in (0, 2):
-            weights[slot] = weights[slot].view(g.experts * g.slice, blocks, -1).flip(1).view(weights[slot].shape).contiguous()
-            scale = weights[slot + 1].flatten()
-            rows = g.experts * (g.slice // 128 if g.weights == "fp8" else g.slice)
-            count = rows * g.hidden // self.block
-            weights[slot + 1] = torch.cat([scale[:count].view(rows, blocks, -1).flip(1).flatten(), scale[count:]])
+        for slot in (0, 1):
+            self._flip(weights, slot, 2, 128)
+        return x, weights
+
+    def reversed_down(self, x):
+        """The same for the down projection: the intermediate columns change places, in all three matrices."""
+        weights, block = list(self.weights), 64 if self.g.weights == "nvfp4" else 128
+        for slot in (0, 1):
+            self._flip(weights, slot, 1, block)
+        self._flip(weights, 2, 2, block)
         return x, weights
 
 
@@ -259,11 +298,16 @@ def test_a_row_keeps_its_bits_in_every_decode_capacity(package, mode):
             assert _differ(package.launch(x[order], ids[order], weight[order]), alone[order]) == 0, "reversed rows"
 
 
-def test_control_another_order_of_the_sum_changes_bits(package):
-    if not package.cancel:
-        pytest.skip("ordinary data hides the order of the sum")
+@pytest.mark.parametrize("projection", ["gate_up", "down"])
+def test_control_another_order_of_the_sum_changes_bits(package, projection):
     x = package.inputs(0)
     ids, gamma = package.routes(0, "spread")
     one = package.one_route(gamma)
-    x_reversed, weights = package.reversed_gate_up(x)
-    assert _differ(package.launch(x_reversed, ids, one, weights=weights), package.launch(x, ids, one)) > 0
+    x_reversed, weights = getattr(package, f"reversed_{projection}")(x)
+    got, reference = package.launch(x_reversed, ids, one, weights=weights), package.launch(x, ids, one)
+    if package.cancel:
+        assert _differ(got, reference) > 0
+    else:
+        # Ordinary data hides the order, but shows a wrong reordering: other products, not other rounding.
+        error, size = (got.float() - reference.float()).abs().max(), reference.float().abs().max()
+        assert float(error) <= 0.02 * float(size), f"the reordered weights compute something else: {error} of {size}"
