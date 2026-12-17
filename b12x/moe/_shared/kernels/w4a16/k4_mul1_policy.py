@@ -95,6 +95,16 @@ class K4Mul1WSPolicy:
     override_prerotate: bool | None = None
     # A8 consumers read the tile's K from its header instead of the constant.
     a8_header_k: bool = False
+    # A8 FC1 input quantization takes 127 / absmax branch-free and bit-equal to
+    # the IEEE division (ws_a8.a8_inv127): in the tile producers the checked
+    # division and its zero-row branch cost about a sixth of FC1's time on GB10.
+    a8_fast_inv: bool = False
+    # A8 consumers order their loads from a bulk-copied weight slot with
+    # fence.proxy.async.shared::cta directly before the arrive that releases it.
+    a8_release_fence: bool = False
+    # In-tile A8 FC1: the consumer warps rotate and quantize half of each K128
+    # block's rows (the odd 8-row groups), the producers the other half.
+    a8_coop_rotate: bool = False
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
@@ -354,12 +364,23 @@ def resolve_k4_mul1_ws_policy(
                 a8_header_k=a8_header_k,
             )
         elif v41_cc == (12, 1):
+            # A8 (duel #935, GB10): the rotation's cost is its instructions, on
+            # SMs the decode already keeps busy, so it is paid once per tile
+            # that rotates. Widths 768 and 384 rotate in the FC1 tiles (three
+            # 256-wide or two 192-wide tiles a projection) and save the hoisted
+            # rows' trip through memory; width 1152 would rotate six times and
+            # keeps the hoisted launch.
+            a8_intile = a8 and inter in (384, 768)
             pol = K4Mul1WSPolicy(
                 profile_id="v41_mul1_sm121",
                 force_dynamic_tiles=True,
-                widen_fc1_from_128_to_192=not (a8 and inter == 1152),
-                override_prerotate=a8,
+                widen_fc1_from_128_to_256=a8 and inter == 768,
+                widen_fc1_from_128_to_192=not (a8 and inter in (768, 1152)),
+                override_prerotate=a8 and not a8_intile,
                 a8_header_k=a8_header_k,
+                a8_fast_inv=a8,
+                a8_release_fence=a8,
+                a8_coop_rotate=a8_intile,
             )
         else:
             pol = K4Mul1WSPolicy()

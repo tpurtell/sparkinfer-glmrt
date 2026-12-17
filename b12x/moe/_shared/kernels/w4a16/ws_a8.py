@@ -150,3 +150,37 @@ def dp4a_s8_ones(u, acc, *, loc=None, ip=None) -> Int32:
             loc=loc, ip=ip,
         )
     )
+
+
+@dsl_user_op
+def a8_inv127(amax, *, loc=None, ip=None) -> Float32:
+    """``127 / amax if amax > 0 else 0`` with IEEE rounding and no branch or
+    checked division: an approximate reciprocal, times 127, one FMA correction,
+    with ``amax`` scaled by 2**64 or 2**-64 when it lies outside
+    [2**-100, 2**100]. Bit-equal to ``div.rn`` for every non-negative float,
+    zero, subnormals, infinity and NaN included (all 2**31 patterns compared
+    on GB10)."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(amax).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 s, a, r, q, e; .reg .b32 b; .reg .pred lo, hi, ok;\n"
+            "mov.b32 b, $1;\n"
+            "setp.lt.u32 lo, b, 226492416;\n"
+            "setp.gt.u32 hi, b, 1904214016;\n"
+            "selp.f32 s, 0f1F800000, 0f3F800000, hi;\n"
+            "selp.f32 s, 0f5F800000, s, lo;\n"
+            "mul.rn.f32 a, s, $1;\n"
+            "div.approx.f32 r, 0f3F800000, a;\n"
+            "mul.rn.f32 q, r, 0f42FE0000;\n"
+            "neg.f32 e, q;\n"
+            "fma.rn.f32 e, e, a, 0f42FE0000;\n"
+            "fma.rn.f32 q, e, r, q;\n"
+            "mul.rn.f32 q, s, q;\n"
+            "add.s32 b, b, -1;\n"
+            "setp.lt.u32 ok, b, 2139095039;\n"
+            "selp.f32 $0, q, 0f00000000, ok; }",
+            "=f,f",
+            loc=loc, ip=ip,
+        )
+    )
