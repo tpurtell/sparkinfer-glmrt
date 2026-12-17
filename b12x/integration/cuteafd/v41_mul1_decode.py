@@ -5,9 +5,9 @@ Official Duel #898-B R2 winner (``abi_version=16``):
 * Covers all V4.1 MUL1 bit-widths ``K in {3, 4, 5, 6}``, ``sharded_side in {1, 2}``
   (including ``FUSED_EGRESS`` BF16 partial output on ``side=2``), and ``output_dtype``
   in ``{"bf16", "f32"}``.
-* Strict IEEE-754 bitwise invariance across ``rows in 1..64`` (``exact_row_cap=64``),
-  both ``exact`` and ``live_rows=True`` bucketed CUDA graphs, and arbitrary
-  ``cta_limit``.
+* Strict IEEE-754 bitwise invariance across ``rows in 1..128`` (``exact_row_cap``
+  configurable in ``1..128``, default ``128``), both ``exact`` and ``live_rows=True``
+  bucketed CUDA graphs, and arbitrary ``cta_limit``.
 * Explicit separate scratch planes:
   - ``x_rot``: ``v41_fused_xrot_elems(max_rows, k, pre_rot_thresh) * 2`` B
     (``float16`` for ``mma_mode != "bf16_f32"``, ``bfloat16`` for ``"bf16_f32"``;
@@ -41,7 +41,7 @@ from ._live_rows import with_live_rows
 
 
 ABI_VERSION = 16
-V41_MUL1_DECODE_MAX_ROWS = 64
+V41_MUL1_DECODE_MAX_ROWS = 128
 V41_FUSED_SCALARS = ("rows", "cta_limit")
 
 
@@ -126,6 +126,7 @@ def v41_mul1_decode_scratch_bytes(
     max_rows: int = V41_MUL1_DECODE_MAX_ROWS,
     splits: int | None = None,
     pre_rot_thresh: int | None = None,
+    par_red_thresh: int | None = None,
     n_warps_lo: int = 8,
     n_warps_hi: int = 8,
     m_split_32: int = 1,
@@ -141,10 +142,15 @@ def v41_mul1_decode_scratch_bytes(
     )
     if not (1 <= cap <= V41_MUL1_DECODE_MAX_ROWS):
         raise ValueError(f"max_rows must be in 1..{V41_MUL1_DECODE_MAX_ROWS}, got {cap}")
+    in_table = (k, n, b, side, str(output_dtype)) in V41_MUL1_DECODE_POLICY
     policy = v41_mul1_decode_policy(k, n, b, side, output_dtype)
     s = policy.splits if splits is None else int(splits)
     prt = policy.pre_rot_thresh if pre_rot_thresh is None else int(pre_rot_thresh)
-    max_ms = max(1, int(m_split_32), int(m_split_64))
+    if par_red_thresh is None:
+        rth = policy.par_red_thresh if (in_table and s == policy.splits) else default_par_red_thresh(n, s)
+    else:
+        rth = int(par_red_thresh)
+    max_ms = max(1, int(m_split_32), int(m_split_64), 2 if (cap > 64 and rth >= 65) else 1)
     return {
         "x_rot": v41_fused_xrot_elems(cap, k, prt) * 2,
         "partial": v41_fused_partial_floats(cap, n, s, int(n_warps_lo), int(n_warps_hi)) * 4,
@@ -306,7 +312,7 @@ def compile_v41_mul1_fused_aot(
     mm = policy.mma_mode if mma_mode is None else str(mma_mode)
     ms32 = int(m_split_32)
     ms64 = int(m_split_64)
-    max_ms = max(1, ms32, ms64)
+    max_ms = max(1, ms32, ms64, 2 if (cap > 64 and rth >= 65) else 1)
 
     g = dict(
         abi_version=ABI_VERSION,
