@@ -890,6 +890,8 @@ class V41PrefillA8:
                 st_shared_u32(ring + Int32(self.flag192_off + 8), s_it0.to(Uint32))   # cur
                 st_shared_u32(ring + Int32(self.flag192_off + 12), e_it0.to(Uint32))  # e_it
                 st_shared_u32(ring + Int32(self.flag192_off + 16), Uint32(0))         # c_step
+                st_shared_u32(ring + Int32(self.flag192_off + 24), Uint32(0))         # kb_lo
+                st_shared_u32(ring + Int32(self.flag192_off + 28), Uint32(0))         # kb_hi
             bar_sync_named(1, _A8_P192_CONS_THREADS)
 
             total = cute.make_rmem_tensor((12, 2, 4), Float32)
@@ -898,7 +900,16 @@ class V41PrefillA8:
                 ld_shared_u32(ring + Int32(self.flag192_off + 4)).to(Int32) < dp_tiles
                 or ld_shared_u32(ring + Int32(self.flag192_off + 8)).to(Int32) < ld_shared_u32(ring + Int32(self.flag192_off + 12)).to(Int32)
             ):
+                # Thread 0 moves on only after every thread has read the loop condition: one that read it late, on the last
+                # tile, would leave the loop and the others would wait for it at the next barrier forever.
+                bar_sync_named(1, _A8_P192_CONS_THREADS)
                 if Int32(cute.arch.thread_idx()[0]) == Int32(0):
+                    # The steps of the segment before this one.
+                    c_step0 = (
+                        ld_shared_u32(ring + Int32(self.flag192_off + 16))
+                        + ld_shared_u32(ring + Int32(self.flag192_off + 28))
+                        - ld_shared_u32(ring + Int32(self.flag192_off + 24))
+                    )
                     c_task0 = ld_shared_u32(ring + Int32(self.flag192_off + 4)).to(Int32)
                     cur0 = ld_shared_u32(ring + Int32(self.flag192_off + 8)).to(Int32)
                     e_it0 = ld_shared_u32(ring + Int32(self.flag192_off + 12)).to(Int32)
@@ -922,21 +933,19 @@ class V41PrefillA8:
                         cur0 = seg_e0
                     st_shared_u32(ring + Int32(self.flag192_off + 4), c_task0.to(Uint32))
                     st_shared_u32(ring + Int32(self.flag192_off + 8), cur0.to(Uint32))
+                    st_shared_u32(ring + Int32(self.flag192_off + 16), c_step0)
                     st_shared_u32(ring + Int32(self.flag192_off + 20), tile_id0.to(Uint32))
                     st_shared_u32(ring + Int32(self.flag192_off + 24), kb_lo0.to(Uint32))
                     st_shared_u32(ring + Int32(self.flag192_off + 28), kb_hi0.to(Uint32))
                 bar_sync_named(1, _A8_P192_CONS_THREADS)
 
-                c_step_nxt = self._p192_consumer_seg(
+                self._p192_consumer_seg(
                     total, ring,
                     ld_shared_u32(ring + Int32(self.flag192_off + 24)).to(Int32),
                     ld_shared_u32(ring + Int32(self.flag192_off + 28)).to(Int32),
                     ld_shared_u32(ring + Int32(self.flag192_off + 16)).to(Int32),
                 )
                 tid_e = Int32(cute.arch.thread_idx()[0])
-                if tid_e == Int32(0):
-                    st_shared_u32(ring + Int32(self.flag192_off + 16), c_step_nxt.to(Uint32))
-
                 tile_id = ld_shared_u32(ring + Int32(self.flag192_off + 20)).to(Int32)
                 kb_lo = ld_shared_u32(ring + Int32(self.flag192_off + 24)).to(Int32)
                 kb_hi = ld_shared_u32(ring + Int32(self.flag192_off + 28)).to(Int32)
