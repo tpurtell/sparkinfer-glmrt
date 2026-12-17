@@ -99,12 +99,11 @@ class K4Mul1WSPolicy:
     # the IEEE division (ws_a8.a8_inv127): in the tile producers the checked
     # division and its zero-row branch cost about a sixth of FC1's time on GB10.
     a8_fast_inv: bool = False
-    # A8 consumers order their loads from a bulk-copied weight slot with
-    # fence.proxy.async.shared::cta directly before the arrive that releases it.
-    a8_release_fence: bool = False
     # In-tile A8 FC1: the consumer warps rotate and quantize half of each K128
     # block's rows (the odd 8-row groups), the producers the other half.
     a8_coop_rotate: bool = False
+    # A8 FC1 consumer warps own 16 columns instead of 32 (twice the warps).
+    a8_narrow_warps: bool = False
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
@@ -375,12 +374,16 @@ def resolve_k4_mul1_ws_policy(
                 profile_id="v41_mul1_sm121",
                 force_dynamic_tiles=True,
                 widen_fc1_from_128_to_256=a8 and inter == 768,
-                widen_fc1_from_128_to_192=not (a8 and inter in (768, 1152)),
+                widen_fc1_from_128_to_192=not (a8 and inter == 768),
                 override_prerotate=a8 and not a8_intile,
                 a8_header_k=a8_header_k,
                 a8_fast_inv=a8,
-                a8_release_fence=a8,
                 a8_coop_rotate=a8_intile,
+                # Twelve 16-column consumer warps on the 192-wide tiles of
+                # widths 384 and 1152. Width 768 keeps eight 32-column warps on
+                # 256-wide tiles: 192-wide tiles would rotate four times a
+                # projection, and sixteen narrow warps leave 104 registers.
+                a8_narrow_warps=a8 and inter in (384, 1152),
             )
         else:
             pol = K4Mul1WSPolicy()

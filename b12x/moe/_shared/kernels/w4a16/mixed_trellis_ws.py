@@ -806,11 +806,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             ws_policy.a8_header_k and self.ws_a8 and not self.ws_fitq and not compact_weights
         )
         self.ws_a8_fast_inv = bool(ws_policy.a8_fast_inv and self.ws_a8 and not self.ws_fitq)
-        # Bulk copies refill the weight ring through the async proxy: order
-        # this thread's loads from a slot before the arrive that releases it.
-        self.ws_a8_release_fence = bool(
-            ws_policy.a8_release_fence and self.ws_a8 and not self.ws_fitq
-        )
         fc2_dtype = str(fc2_dtype).lower()
         if fc2_dtype not in ("fp16", "bf16"):
             raise ValueError(f"unsupported warp-specialized fc2_dtype {fc2_dtype!r}")
@@ -841,6 +836,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         )
         if self.ws_a8_coop:
             self.ws_s_slot += 256
+        # Narrow A8 FC1 consumer warps: a warp owns one N16 record (16 columns)
+        # instead of two, so a 192-wide tile runs twelve consumer warps, three
+        # on each SM scheduler, where six left two schedulers with twice the
+        # decode of the others. Half the sums a thread, so they fit the
+        # register file.
+        self.ws_a8_narrow = bool(
+            ws_policy.a8_narrow_warps and self.ws_a8 and not self.ws_fitq
+            and not self.ws_wire and not compact_weights and block == 64
+        )
         # SM121 FITQ SyAv A16 (W4A16MixedTrellisSyAvWSKernel): 2-bank SMEM scratch
         # (1024 B at block=64) for 1-barrier warp-sharded ZP broadcast.
         self.ws_zsmem_bank = (2 * self.ws_mb * 16 * 4) if self.ws_syav_zsmem else 0
@@ -1177,10 +1181,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             key += (("a8_header_k",),)
         if self.ws_a8_fast_inv:
             key += (("a8_fast_inv",),)
-        if self.ws_a8_release_fence:
-            key += (("a8_release_fence",),)
         if self.ws_a8_coop:
             key += (("a8_coop_rotate",),)
+        if self.ws_a8_narrow:
+            key += (("a8_narrow_warps",),)
         if self.ernie_sm120:
             key += (("ernie_sm120",),)
         if self.ernie_sm121:
@@ -1253,6 +1257,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_n16 = 32
             self.ws_consumer_warps = 8
             self.ws_cur_coop = False
+            self.ws_cur_narrow = False
+            self.ws_consumer_regs = _CONSUMER_REGS
             self.ws_consumer_threads = 256
             self.ws_consumer_slots = 256
             self.ws_threads = 256 + _PRODUCER_THREADS
@@ -1276,6 +1282,19 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_threads = self.ws_consumer_slots + _PRODUCER_THREADS
             self.ws_setmaxnreg = self.ws_threads > 256
             self.ws_cur_coop = bool(self.ws_a8_coop and is_fc1)
+            self.ws_cur_narrow = bool(self.ws_a8_narrow and is_fc1)
+            self.ws_consumer_regs = _CONSUMER_REGS
+            if self.ws_cur_narrow:
+                self.ws_jj = 1
+                self.ws_consumer_warps = tile_n // 16
+                self.ws_consumer_threads = 2 * tile_n
+                self.ws_consumer_slots = -(-self.ws_consumer_threads // 128) * 128
+                self.ws_threads = self.ws_consumer_slots + _PRODUCER_THREADS
+                self.ws_setmaxnreg = True
+                self.ws_consumer_regs = min(
+                    _CONSUMER_REGS,
+                    (65536 - _PRODUCER_THREADS * _PRODUCER_REGS) // self.ws_consumer_slots // 8 * 8,
+                )
             self.ws_a_slot = self.ws_a_slot_default
             self.ws_bc_slot = self.ws_bc_slot_default
             self.ws_tile_slot = self.ws_tile_slot_default
@@ -1976,7 +1995,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             )
         else:
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_alloc(_CONSUMER_REGS)
+                cute.arch.warpgroup_reg_alloc(self.ws_consumer_regs)
             if cutlass.const_expr(self.ws_consumer_slots == self.ws_consumer_threads):
                 self._ws_consumer(
                     is_fc1, k_size, n_total, base, lut_addr, tid, c_out, intermediate_rotations
@@ -4684,6 +4703,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             facc[o + 2][0] = facc[o + 2][0] + rb1
                             facc[o + 3][0] = facc[o + 3][0] + rb1
         else:
+            njj = self.ws_jj
             b = Int32(0)
             while b < blocks:
                 a_slot = blk % Int32(na)
@@ -4709,7 +4729,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
                 bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
                 for ks in cutlass.range_constexpr(4):
-                    b8 = [[[None, None], [None, None]], [[None, None], [None, None]]]
+                    b8 = [[[None, None], [None, None]] for _ in range(njj)]
                     for qq in cutlass.range_constexpr(2):
                         q = 2 * ks + qq
                         row_addr = bc0 + Int32((q % 4) * row_bytes)
@@ -4718,9 +4738,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         gemm = (self.tier0, self.tier1)[tier_idx].fc2
                         if cutlass.const_expr(is_fc1):
                             gemm = (self.tier0, self.tier1)[tier_idx].fc1
-                        for jj in cutlass.range_constexpr(2):
+                        for jj in cutlass.range_constexpr(njj):
                             wa, wb = self._ws_windows(
-                                gemm, row_addr, cw * Int32(2) + Int32(jj), lane, bits
+                                gemm, row_addr, cw * Int32(njj) + Int32(jj), lane, bits
                             )
                             frag = cute.make_rmem_tensor((2, 2), Uint32)
                             if cutlass.const_expr("nodecode" in self.ws_exp):
@@ -4740,10 +4760,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         c = Int32(2 * ks) + lchunk
                         pos = (c ^ row) & Int32(7)
                         a_regs.append(ldmatrix_m8n8x4_b16(a_base + row * Int32(256) + pos * Int32(16)))
-                    for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else 2):
+                    for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else njj):
                         for mb in cutlass.range_constexpr(active):
                             for h in cutlass.range_constexpr(2):
-                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                o = ((mb * njj + jj) * 2 + h) * 4
                                 if cutlass.const_expr(ks == 0):
                                     c0 = magic
                                     c1 = magic
@@ -4771,9 +4791,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         r0 = Int32(16 * mb) + (lane >> Int32(2))
                         s0 = ld_shared_f32(s_base + r0 * Int32(4))
                         s1 = ld_shared_f32(s_base + (r0 + Int32(8)) * Int32(4))
-                        for jj in cutlass.range_constexpr(2):
+                        for jj in cutlass.range_constexpr(njj):
                             for h in cutlass.range_constexpr(2):
-                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                o = ((mb * njj + jj) * 2 + h) * 4
                                 facc[o][0] = a8_rescale(facc[o][0], iacc[o][0], s0)
                                 facc[o + 1][0] = a8_rescale(facc[o + 1][0], iacc[o + 1][0], s0)
                                 facc[o + 2][0] = a8_rescale(facc[o + 2][0], iacc[o + 2][0], s1)
@@ -5044,6 +5064,73 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         Uint32(w[2]),
                                         Uint32(w[3]),
                                     )
+
+    @cute.jit
+    def _ws_store_a8_narrow(
+        self,
+        active: cutlass.Constexpr,
+        n_total: cutlass.Constexpr,
+        acc,
+        zero,
+        tid: Int32,
+        hdr: Int32,
+        nt: Int32,
+        valid: Int32,
+        scale: cutlass.Float32,
+        c_out: cute.Tensor,
+    ):
+        """``_ws_store`` for a narrow A8 warp (16 columns): the same fold with
+        the zero second chain and the same rounding. A quad (one row) holds 32
+        bytes as eight f16x2 words, lane q owning columns 2q, 2q+1 of both N8
+        halves. Two xor-shuffle stages leave columns 0..7 with lanes 0,1 and
+        8..15 with lanes 2,3; lanes 0 and 2 write them as 16-byte stores."""
+        lane = tid & Int32(31)
+        cw = tid >> Int32(5)
+        q = lane & Int32(3)
+        b0 = q & Int32(1)
+        b1 = q >> Int32(1)
+        col = nt * Int32(self.ws_n) + cw * Int32(16) + Int32(8) * b1
+        for mb in cutlass.range_constexpr(active):
+            for rh in cutlass.range_constexpr(2):
+                if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
+                    row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
+                    w = []
+                    for h in cutlass.range_constexpr(2):
+                        o = (mb * 2 + h) * 4 + 2 * rh
+                        v0 = acc[o][0] + zero[o][0]
+                        v1 = acc[o + 1][0] + zero[o + 1][0]
+                        w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
+                    # Stage 1 (xor 1): each lane takes its neighbour's two words.
+                    p0 = cute.arch.shuffle_sync_bfly(w[0], offset=1)
+                    p1 = cute.arch.shuffle_sync_bfly(w[1], offset=1)
+                    lo0 = cutlass.select_(b0 != Int32(0), p0, w[0])
+                    hi0 = cutlass.select_(b0 != Int32(0), w[0], p0)
+                    lo1 = cutlass.select_(b0 != Int32(0), p1, w[1])
+                    hi1 = cutlass.select_(b0 != Int32(0), w[1], p1)
+                    # Stage 2 (xor 2): lanes 0,1 take columns 4..7, lanes 2,3 columns 8..11.
+                    r_lo = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), lo0, lo1), offset=2)
+                    r_hi = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), hi0, hi1), offset=2)
+                    o0 = cutlass.select_(b1 != Int32(0), r_lo, lo0)
+                    o1 = cutlass.select_(b1 != Int32(0), r_hi, hi0)
+                    o2 = cutlass.select_(b1 != Int32(0), lo1, r_lo)
+                    o3 = cutlass.select_(b1 != Int32(0), hi1, r_hi)
+                    if row < valid and b0 == Int32(0):
+                        route = ld_shared_i32_relaxed(
+                            hdr + Int32(4 * _TILE_HEADER_WORDS) + row * Int32(4)
+                        )
+                        if cutlass.const_expr("nostore" not in self.ws_exp):
+                            out_ptr = get_ptr_as_int64(
+                                c_out, Int64(route) * Int64(n_total) + Int64(col)
+                            )
+                            if cutlass.const_expr(self.ws_cur_stream_store):
+                                st_global_v4_u32_l2hint(
+                                    out_ptr, Uint32(o0), Uint32(o1), Uint32(o2), Uint32(o3),
+                                    create_l2_evict_first_policy(),
+                                )
+                            else:
+                                st_global_v4_u32(
+                                    out_ptr, Uint32(o0), Uint32(o1), Uint32(o2), Uint32(o3)
+                                )
 
     @cute.jit
     def _ws_store_gate(
@@ -5629,7 +5716,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         n_acc = 2 * self.ws_mb * self.ws_jj * 2 * 4
         iacc = []
         if cutlass.const_expr(self.ws_a8):
-            n_acc = self.ws_mb * 2 * 2 * 4
+            n_acc = self.ws_mb * (1 if self.ws_cur_narrow else 2) * 2 * 4
             iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
         acc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(n_acc)]
         # FITQ SyAv A16 uses producer-warp ZP into SMEM when ws_syav_prod_zp is set;
@@ -5710,6 +5797,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 self._ws_store(
                                     active, n_total, acc + zero, tid, hdr, nt, valid,
                                     scale, c_out, row_scales,
+                                )
+                            elif cutlass.const_expr(self.ws_cur_narrow):
+                                self._ws_store_a8_narrow(
+                                    active, n_total, acc, zero, tid, hdr, nt, valid,
+                                    scale * cutlass.Float32(1.0 / A8_W_SCALE), c_out,
                                 )
                             else:
                                 self._ws_store(
