@@ -888,8 +888,7 @@ def resolve_k4_mul1_ws_policy(
     if (
         cc == (12, 0)
         and str(codebook).strip().lower() == FITQ
-        and int(tier0_bits) in (2, 3)
-        and int(tier1_bits) in (2, 3)
+        and (fitq_q or (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3)))
         and not compact_weights
     ):
         prerot_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
@@ -946,8 +945,7 @@ def resolve_k4_mul1_ws_policy(
     if (
         cc == (12, 1)
         and str(codebook).strip().lower() == FITQ
-        and int(tier0_bits) in (2, 3)
-        and int(tier1_bits) in (2, 3)
+        and (fitq_q or (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3)))
         and not compact_weights
     ):
         can_fuse = (

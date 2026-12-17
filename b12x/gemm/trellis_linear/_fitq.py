@@ -1426,7 +1426,7 @@ def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=N
                 # 2048 + 229 is not representable. Subtract 2276 first,
                 # then one more in the exact small-integer range.
                 dst = 2 * step + pair
-                lines.append(f"add.rn.f16x2 ${dst}, ${dst}, 0xbc00bc00;")
+                lines += ["mov.b32 p, 0xbc00bc00;", f"add.rn.f16x2 ${dst}, ${dst}, p;"]
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [Uint32(r0).ir_value(loc=loc, ip=ip), Uint32(r1).ir_value(loc=loc, ip=ip)],

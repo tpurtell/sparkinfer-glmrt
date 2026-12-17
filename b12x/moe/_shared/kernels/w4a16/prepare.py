@@ -10,6 +10,7 @@ import torch
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_STREAM_BITS,
+    FITQ_A16_LAYOUTS,
     FITQ_T2P5_BITS,
     MCG,
     MCG_MULTIPLIER,
@@ -1607,6 +1608,7 @@ def _trellis256_bits_from_native_tensor(
     name: str,
     fitq: bool = False,
     allow_half_rate: bool = False,
+    marker: int | None = None,
 ) -> int:
     """Recover the trellis bitrate from the native tile's final dimension.
 
@@ -1621,6 +1623,10 @@ def _trellis256_bits_from_native_tensor(
             f"got {tensor.dtype}"
         )
     last = int(tensor.shape[-1])
+    if fitq and marker in FITQ_A16_LAYOUTS:
+        if last * 8 != words_per_bit * trellis_tile_u32(marker):
+            raise ValueError(f"{name} native tile size disagrees with FITQ marker {marker}")
+        return marker
     if (fitq or allow_half_rate) and last * 8 == words_per_bit * trellis_tile_u32(
         MUL1_K2P5_BITS
     ):
@@ -1746,7 +1752,7 @@ def prepare_trellis256_moe_weights(
     # A code id (the tensor's ``fitq`` marker, e.g. 1022 or 1046) names the code;
     # its tile width is that of its stored K and is only checked against it.
     native_bits = (2, 3, 4, 5, 6) + (
-        (FITQ_T2P5_BITS, *FITQ_STREAM_BITS)
+        (FITQ_T2P5_BITS, *FITQ_STREAM_BITS, *FITQ_A16_LAYOUTS)
         if fitq
         else ((MUL1_K2P5_BITS,) if mul1_hint else ())
     )
@@ -1872,10 +1878,10 @@ def prepare_trellis256_moe_weights(
         assert w13 is not None and w2 is not None
         allow_half_rate = fitq or normalized_codebook == MUL1
         w13_bits = _trellis256_bits_from_native_tensor(
-            w13, name="w13", fitq=fitq, allow_half_rate=allow_half_rate
+            w13, name="w13", fitq=fitq, allow_half_rate=allow_half_rate, marker=requested_trellis_bits
         )
         w2_bits = _trellis256_bits_from_native_tensor(
-            w2, name="w2", fitq=fitq, allow_half_rate=allow_half_rate
+            w2, name="w2", fitq=fitq, allow_half_rate=allow_half_rate, marker=requested_trellis_bits
         )
         if w13_bits != w2_bits:
             raise ValueError(

@@ -605,12 +605,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
         tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
         block = int(d.moe_block_size)
+        # Uniform A16 t4 shares Q rotation and activation policy, but still
+        # uses t4's native fragment decoder and its static output unit.
+        self.ws_flat_t4 = bool(d.fc1.fitq and tier0.trellis_bits == tier1.trellis_bits == 4)
         ws_policy = resolve_k4_mul1_ws_policy(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
             top_k=int(d.top_k),
-            tier0_bits=3 if tier0.fc1.fitq_q else int(tier0.trellis_bits),
-            tier1_bits=3 if tier1.fc1.fitq_q else int(tier1.trellis_bits),
+            tier0_bits=int(tier0.trellis_bits),
+            tier1_bits=int(tier1.trellis_bits),
             codebook=str(d.trellis_codebook),
             activation=str(d.activation),
             has_swiglu_limit=bool(getattr(d, "has_swiglu_limit", False)),
@@ -620,7 +623,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             activations=str(activations),
             capacity=int(d.size_m),
             block=block,
-            fitq_q=bool(tier0.fc1.fitq_q),
+            fitq_q=bool(tier0.fc1.fitq_q or self.ws_flat_t4),
         )
         if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
             self.ws_prerotate = bool(ws_policy.override_prerotate)
@@ -733,6 +736,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         if self.ws_q and (activations != "a16" or self.row_addresses or self.ws_wire):
             raise ValueError("fitq Q codes run the A16 warp-specialized kernel over BF16 rows only")
+        self.ws_q = self.ws_q or self.ws_flat_t4
         self.ws_syav = self.ws_q or any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
         self.ws_syav_t0 = bool(tier0.fc1.fitq_syav)
         self.ws_syav_t1 = bool(tier1.fc1.fitq_syav)
@@ -3377,7 +3381,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
             scale = cutlass.Float32(0.0)
             row_scales = None
-            if cutlass.const_expr(self.ws_q):
+            if cutlass.const_expr(self.ws_q and not self.ws_flat_t4):
                 # Q codes: the header scale is the tier table's runtime unit / 2
                 # (the four bytes before the table's first row).
                 row_scales = Int64(0)
@@ -5866,7 +5870,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 )
                         else:
                             if cutlass.const_expr(self.ws_q):
-                                if tier == Int32(0):
+                                if cutlass.const_expr(self.ws_flat_t4):
+                                    step, blk = self._ws_kloop(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                elif tier == Int32(0):
                                     step, blk = self._ws_kloop_q_pipe(
                                         0, active, live_k, acc, base, tid, step, blk
                                     )

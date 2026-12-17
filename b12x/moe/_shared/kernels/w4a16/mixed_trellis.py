@@ -235,7 +235,7 @@ def _normalize_mixed_trellis_format(
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
     # A uniform Q plan reserves the second slot for the empty projection.
-    uniform_q = normalized == FITQ and len(tiers) == 2 and tiers[0] in FITQ_Q_WIDTHS
+    uniform_q = normalized == FITQ and len(tiers) == 2 and (tiers[0] in FITQ_Q_WIDTHS or tiers == (4, 4))
     if len(set(tiers)) != len(tiers) and not uniform_q:
         raise ValueError(
             "mixed Trellis tiers must be distinct; "
@@ -3035,6 +3035,7 @@ def compile_mixed_trellis(
     # decode; everything planned below uses the stored bits per weight K, so a
     # Q pair takes the kernels and policies of the same-width SyAv pair.
     fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
+    flat_t4 = trellis_codebook == FITQ and bits == (4, 4)
     fitq_q = False
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
@@ -3055,7 +3056,9 @@ def compile_mixed_trellis(
     elif trellis_codebook == FITQ:
         # fitq_q4k6 (1046) tiers plan as fitq_t6 tiers; only their kernels' decode differs.
         tier0_bits, tier1_bits = (FITQ_STREAM_BITS.get(value, value) for value in bits)
-        if tier0_bits == tier1_bits:
+        if flat_t4 and (not is_gated or activations != "a16" or row_addresses):
+            raise ValueError("flat FITQ t4 requires gated resident A16")
+        if tier0_bits == tier1_bits and not flat_t4:
             raise ValueError("mixed Trellis tiers must differ in bits per weight")
         fitq_keys = dict(zip((tier0_bits, tier1_bits), bits))
     if trellis_codebook == FITQ and (
@@ -3275,7 +3278,7 @@ def compile_mixed_trellis(
         and not use_fitq_ws_a8
         and not use_syav_ws_a16
         and trellis_codebook == FITQ
-        and not fitq_syav
+        and not fitq_syav and not flat_t4
         and activations == "a16"
         and not compact_weights
         and not row_addresses
@@ -3877,7 +3880,7 @@ def compile_mixed_trellis(
         direct_topk_routes,
     )
     ws_side_claim = 0
-    if (warp_specialized and fitq_q and bits[0] == bits[1] and kernel.ws_dynamic
+    if (warp_specialized and (fitq_q or flat_t4) and bits[0] == bits[1] and kernel.ws_dynamic
             and not ws_shared_fc1_rotation
             and not getattr(kernel, "ws_fc2_in_kernel_finalize", False)):
         from .fitq_ws_a8 import _resolve_target_cc
