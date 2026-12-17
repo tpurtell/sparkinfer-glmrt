@@ -5,7 +5,7 @@ Verifies cooperative A16 native ``KA=2, MASK=0xAAAA`` (40 int16 = 20 u32 = 80 B/
 matching GPTQModel's ``reconstruct_frac_torch(packed, ka=2, mask=0xAAAA)`` bit-for-bit, across:
   - All 32 ring lanes including wrap-around boundaries (lane 0 word 19 -> word 0, lane 31 s2=0)
   - Real Mia DS4.1 checkpoint bytes (when snapshot shard 00001 is present on disk)
-  - Clean separation of ``(MUL1, 25)`` vs ``(FITQ, 25)`` and clean refusal of WS/A8 for key 25
+  - Clean separation of ``(MUL1, 25)`` vs ``(FITQ, 25)`` and native V4.1 WS/A8 admission
   - Single-tier uniform MUL1 K=2.5 (``run_w4a16_moe``) and mixed-tier ``[25, 3]`` (both mixed
     K2.5/K3 and empty-tier K2.5-only matching Mia MAX)
   - DeepSeek V4.1 routed geometry (``H=5120, I=2304`` TP1 and ``I=1152`` TP2, ``E=384, k=6``,
@@ -438,12 +438,12 @@ def _build_mixed_fixture(
 
 
 # ---------------------------------------------------------------------------
-# 1. CPU contract, registry separation, cooperative-only WS/A8 refusal
+# 1. CPU contract, registry separation, resident WS/A8 admission
 # ---------------------------------------------------------------------------
 
 
-def test_mul1_k2p5_registry_and_cooperative_only_contract_on_cpu() -> None:
-    """MUL1 admits key 25 in cooperative A16 only, keeps FITQ distinct, refuses WS/A8."""
+def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
+    """MUL1 supports resident V4.1 WS in both precisions, FITQ stays cooperative."""
     assert MUL1_K2P5_BITS == 25
     assert FITQ_T2P5_BITS == 25
     assert trellis_tile_u32(MUL1_K2P5_BITS) == 20
@@ -506,15 +506,20 @@ def test_mul1_k2p5_registry_and_cooperative_only_contract_on_cpu() -> None:
     assert mul1_coop.tier1.trellis_tile_u32 == 24
     assert mul1_coop.__cache_key__ != fitq_coop.__cache_key__
 
-    # WS is cleanly refused for BOTH MUL1 k2p5 and FITQ t2p5 (never reaches 8*25=200!).
-    with pytest.raises(ValueError, match="mul1 k2p5"):
-        W4A16MixedTrellisWSKernel(
-            driver=make_moe(4, 25, "mul1", block_m=64),
-            tier0=make_moe(2, 25, "mul1", block_m=64),
-            tier1=make_moe(2, 3, "mul1", block_m=64),
+    for precision in ("a16", "a8"):
+        ws = W4A16MixedTrellisWSKernel(
+            driver=make_moe(4, 25, "mul1", block_m=32),
+            tier0=make_moe(2, 25, "mul1", block_m=32),
+            tier1=make_moe(2, 3, "mul1", block_m=32),
             max_shared_mem=101376,
             prerotate=False,
+            ws_tile_n=(192, 256),
+            activations=precision,
         )
+        assert ws.ws_bits == (25, 3)
+        assert ws.ws_max_tile_bytes == 96
+        assert ws.ws_bc_slot == 4 * (256 // 16) * 96
+        assert ws.__cache_key__ != mul1_coop.__cache_key__
     with pytest.raises(ValueError, match="fitq t2p5"):
         W4A16MixedTrellisWSKernel(
             driver=make_moe(4, 25, "fitq", block_m=64),
@@ -524,7 +529,7 @@ def test_mul1_k2p5_registry_and_cooperative_only_contract_on_cpu() -> None:
             prerotate=False,
         )
 
-    # compile_mixed_trellis refuses WS and A8 for MUL1 key 25 before touching CUDA.
+    # Reject non-resident payloads, reversed widths and other families before CUDA.
     base_kwargs = dict(
         size_m=256,
         hidden_size=5120,
@@ -541,10 +546,20 @@ def test_mul1_k2p5_registry_and_cooperative_only_contract_on_cpu() -> None:
         trellis_codebook="mul1",
         moe_block_size=64,
     )
-    with pytest.raises(ValueError, match="mul1 k2p5.*cooperative"):
-        compile_mixed_trellis(**base_kwargs, warp_specialized=True)
-    with pytest.raises(ValueError, match="mul1 k2p5.*INT8"):
-        compile_mixed_trellis(**base_kwargs, warp_specialized=True, activations="a8")
+    for precision in ("a16", "a8"):
+        for invalid in (
+            dict(hidden_size=4096), dict(top_k=8), dict(intermediate_size=1024),
+            dict(tier0_bits=3, tier1_bits=25), dict(compact_weights=True),
+        ):
+            with pytest.raises(ValueError, match="mul1 k2p5|compact"):
+                compile_mixed_trellis(
+                    **(base_kwargs | invalid), warp_specialized=True, activations=precision
+                )
+        with pytest.raises(ValueError, match="fitq t2p5"):
+            compile_mixed_trellis(
+                **(base_kwargs | dict(trellis_codebook="fitq")),
+                warp_specialized=True, activations=precision,
+            )
 
     # MCG still rejects key 25 in W4A16GemmKernel.
     with pytest.raises(ValueError, match="trellis_t256 bits must be one of"):

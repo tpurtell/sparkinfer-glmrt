@@ -1328,7 +1328,7 @@ class W4A16MixedTrellisKernel:
                     if expert_j >= Int32(0):
                         if cutlass.const_expr(self.driver.activation_is_gated):
                             s_off = expert_j * hidden + col
-                            out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
+                            out_off = (cutlass.Int64(token) * self.top_k + j) * cutlass.Int64(hidden) + cutlass.Int64(col)
                             for proj in cutlass.range_constexpr(2):
                                 suh = gate_suh
                                 out = a_gate
@@ -1551,7 +1551,7 @@ class W4A16MixedTrellisKernel:
                         if expert_j >= Int32(0):
                             if cutlass.const_expr(self.driver.activation_is_gated):
                                 s_off = expert_j * hidden + col
-                                out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
+                                out_off = (cutlass.Int64(token) * self.top_k + j) * cutlass.Int64(hidden) + cutlass.Int64(col)
                                 for proj in cutlass.range_constexpr(2):
                                     suh = gate_suh
                                     out = a_gate
@@ -3043,17 +3043,14 @@ def compile_mixed_trellis(
             raise ValueError(
                 "fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel "
                 "only (warp_specialized=False)")
-    # MUL1 half-rate K=2.5 (key 25, KA=2, MASK=0xAAAA) runs the cooperative A16
-    # kernel only, matching fitq t2p5 (no WS or A8 path).
-    if trellis_codebook == MUL1 and MUL1_K2P5_BITS in bits:
-        if activations == "a8":
-            raise ValueError(
-                "mul1 k2p5 (key 25) has no INT8 (A8) kernel; its prefill is A16 "
-                "on the cooperative kernel")
-        if warp_specialized:
-            raise ValueError(
-                "mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel "
-                "only (warp_specialized=False)")
+    # Half-rate WS streams native resident projection planes for V4.1 only.
+    if warp_specialized and trellis_codebook == MUL1 and MUL1_K2P5_BITS in bits:
+        if not (
+            bits == (MUL1_K2P5_BITS, 3) and is_gated and not compact_weights
+            and not row_addresses and input_format == "bf16" and top_k == 6
+            and hidden_size == 5120 and intermediate_size in (384, 768, 1152, 2304)
+        ):
+            raise ValueError("mul1 k2p5 WS requires resident gated V4.1 BF16 input and [25, 3]")
     if fitq_syav and activations == "a8" and a8_schedule == "retrofit":
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) INT8 prefill runs on the fused FITQ WS A8 "

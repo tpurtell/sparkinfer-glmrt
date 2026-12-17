@@ -93,6 +93,8 @@ class K4Mul1WSPolicy:
     input_stages: int | None = None
     # Optional override for ws_prerotate when caller passes prerotate=None.
     override_prerotate: bool | None = None
+    # A8 consumers read the tile's K from its header instead of the constant.
+    a8_header_k: bool = False
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
@@ -268,6 +270,32 @@ def _is_hy4f_mul1_shape(
     )
 
 
+def _is_v41_mul1_shape(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    tier0_bits: int,
+    tier1_bits: int,
+    codebook: str,
+    activation: str,
+    has_swiglu_limit: bool,
+    compact_weights: bool,
+) -> bool:
+    # DeepSeek V4.1 Flash MUL1 (Mia EXL3): H=5120, I_full=2304 (shards 1152,
+    # 768, 384), E=384, k=6, bits=(2.5, 3), silu with SwiGLU clamp.
+    return (
+        int(hidden_size) == 5120
+        and int(intermediate_size) in (384, 768, 1152, 2304)
+        and int(top_k) == 6
+        and not compact_weights
+        and str(activation).strip().lower() == "silu"
+        and bool(has_swiglu_limit)
+        and str(codebook).strip().lower() == MUL1
+        and (int(tier0_bits), int(tier1_bits)) == (25, 3)
+    )
+
+
 def resolve_k4_mul1_ws_policy(
     *,
     hidden_size: int,
@@ -290,6 +318,54 @@ def resolve_k4_mul1_ws_policy(
     """Resolve the static warp-specialized prefill kernel policy.
 
     ``fitq_q``: the tiers are FITQ Q codes (fitq_q2k2 ...), planned as their same-width SyAv pair."""
+    # 0. DeepSeek V4.1 Flash MUL1 K2.5/K3 (A16 and A8 prefill).
+    if _POLICY_MODE.get() != "legacy" and not (row_addresses or ws_wire) and _is_v41_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        v41_cc = _resolve_capability(capability)
+        inter = int(intermediate_size)
+        a8 = activations == "a8"
+        # Width 384 has a three-block FC2 K loop that the compiler unrolls into
+        # register spills when its bound is the constant.
+        a8_header_k = a8 and inter // 128 <= 3
+        # Dynamic claims keep adjacent blocks of a hot expert in flight together.
+        # Each tile still owns the entire K reduction. Tile geometry follows the
+        # exchanged Fable R1 medians against the cooperative A16 kernel, 384 experts,
+        # 2048 and 4096 rows, cold weights (duel #898 A). A8 hoists its input
+        # rotation on both architectures: in-tile A8 rotation was slower than
+        # the A16 kernel it replaces. SM120 FC1 tiles: 256 wide where the gate
+        # half holds whole tiles, else 128 (A16) or 192 (A8). SM121 FC1 tiles:
+        # 192 wide, except hoisted A8 at width 1152, where 128 was faster.
+        if v41_cc == (12, 0):
+            pol = K4Mul1WSPolicy(
+                profile_id="v41_mul1_sm120",
+                force_dynamic_tiles=True,
+                widen_fc1_from_128_to_256=(inter % 256 == 0),
+                widen_fc1_from_128_to_192=(a8 and inter % 256 != 0),
+                override_prerotate=True,
+                a8_header_k=a8_header_k,
+            )
+        elif v41_cc == (12, 1):
+            pol = K4Mul1WSPolicy(
+                profile_id="v41_mul1_sm121",
+                force_dynamic_tiles=True,
+                widen_fc1_from_128_to_192=not (a8 and inter == 1152),
+                override_prerotate=a8,
+                a8_header_k=a8_header_k,
+            )
+        else:
+            pol = K4Mul1WSPolicy()
+        v41_override = _WS_POLICY_OVERRIDE.get()
+        return replace(pol, **v41_override) if v41_override else pol
+
     if compact_weights or row_addresses or ws_wire or activations != "a16":
         return K4Mul1WSPolicy()
     cc = _resolve_capability(capability)
