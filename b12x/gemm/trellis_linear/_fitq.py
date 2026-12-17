@@ -1130,14 +1130,17 @@ FITQ_Q_SPECS = {
 }
 
 
-FITQ_A16_CODES = {layout[0]: layout for layout in FITQ_A16_LAYOUTS.values()}
-for _key, (_code, _step, _fine, _centre, _delta) in FITQ_A16_LAYOUTS.items():
-    FITQ_Q_SPECS[_code] = (_key, _step != 6, _step / 4 + _fine, _delta, _centre)
+FITQ_A16_CODES = {layout.code: layout for layout in FITQ_A16_LAYOUTS.values()}
+FITQ_Q_SPECS.update({
+    spec.code: (key, spec.q3, spec.words / 8, spec.delta, spec.centre2)
+    for key, spec in FITQ_A16_LAYOUTS.items()
+})
 
 
 def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
     """Two native steps from a shared tile, packed in the Q consumer's register order."""
-    _, step, fine_bits, _, delta = FITQ_A16_CODES[kind]
+    spec = FITQ_A16_CODES[kind]
+    step, fine_bits = spec.step, spec.fine
     w0, w1, w2, o0, o1, cross = _ring_layout(lane, step)
 
     def load(index):
@@ -1168,19 +1171,19 @@ def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
     odd = (lane & Int32(1)) != Int32(0)
     result = []
     for i, x in enumerate((x0, x1)):
-        if step == 6:
-            x = x & Uint32(0xffffff)
+        if spec.window < 32:
+            x = x & Uint32((1 << spec.window) - 1)
         a = x * cutlass.select_(odd, Uint32(FITQ_K0[i + 2]), Uint32(FITQ_K0[i]))
         mask = Uint32(0x0f0f0f0f)
         q = (a & mask) + ((a >> 4) & mask)
-        if step != 6:
+        if spec.q3:
             b = x * cutlass.select_(odd, Uint32(FITQ_K1[i + 2]), Uint32(FITQ_K1[i]))
             q = q + (b & mask)
         if fine_bits:
             field = (fine >> (i * fine_bits)) & Uint32(0x01010101 * ((1 << fine_bits) - 1))
-            q = q * Uint32(4 if fine_bits == 3 else 1) + field * Uint32(delta)
+            q = q * Uint32(spec.scale) + field * Uint32(spec.delta)
         # K5 keeps q (max 229), as doubling would overflow a byte.
-        result.append(q * Uint32(2) if step == 10 else q)
+        result.append(q * Uint32(2) if spec.q3 and spec.centre2 <= 127 else q)
     return tuple(result)
 
 
@@ -1413,7 +1416,8 @@ def fitq_q_to_codes(prev: Uint32, coarse: Uint32, fine, consts, kind: str, inter
 def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=None):
     """:func:`fitq_q_to_codes` words as four exact FP16 pairs of ``2q - 2*centre``."""
     _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
-    if q3 and kind != "fitq_q3k5":
+    doubled = q3 and centre2 <= 127
+    if doubled:
         kexp, kneg = 0x64646464, _half_const(centre2)
     else:
         kexp, kneg = 0x68686868, (0xE800 | (centre2 // 2)) * 0x10001
@@ -1422,7 +1426,7 @@ def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=N
         for pair, selector in enumerate((0x4140, 0x4342)):
             lines += [f"prmt.b32 p, ${4 + step}, kexp, {selector:#x};",
                       f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
-            if kind == "fitq_q3k5":
+            if not doubled and centre2 % 2:
                 # 2048 + 229 is not representable. Subtract 2276 first,
                 # then one more in the exact small-integer range.
                 dst = 2 * step + pair

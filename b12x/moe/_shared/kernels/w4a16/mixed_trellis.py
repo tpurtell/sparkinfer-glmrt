@@ -168,8 +168,8 @@ class MixedTrellisCompileResult:
     workspace_sms: int | None = field(default=None, kw_only=True)
     # Dedicated FITQ WS A8 fused direct-to-output FC2 reduction metadata.
     fitq_ws_a8_fused_reduce: bool = field(default=False, kw_only=True)
-    # Q code of each tier (fitq_q2k2 ...), or None: tier0_bits / tier1_bits then hold
-    # the stored bits per weight K, and bind attaches each tier's runtime unit.
+    # Runtime-unit Q codes. K2/K3 use stored widths in tier0_bits / tier1_bits,
+    # extended A16 tiers retain their native markers.
     fitq_q_codes: tuple[str | None, str | None] = field(default=(None, None), kw_only=True)
     # Each tier's width key as compiled: its stored bits, or the code id naming its FITQ decode.
     tier_keys: tuple[int, int] = field(default=(0, 0), kw_only=True)

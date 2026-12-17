@@ -28,6 +28,8 @@ constants, so the ids participate in kernel cache keys.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 MCG = "mcg"
 MUL1 = "mul1"
 SQG_E4M3 = "sqg_e4m3"
@@ -57,16 +59,32 @@ FITQ_Q_WIDTHS = {
     1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
 # Stored bits per weight K of each Q code id (its tile holds 8 * K words).
 FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
+
+
+class FitqA16Layout(NamedTuple):
+    """A native coarse ring of 64 steps followed by packed fine words."""
+    code: str
+    step: int
+    window: int
+    fine: int
+    q3: bool
+    scale: int
+    delta: int
+    centre2: int
+
+    @property
+    def words(self) -> int:
+        return 2 * self.step + 8 * self.fine
+
+
 # A16-only Q markers keep their own keys through planning and addressing.
-# The native coarse ring has 64 steps and each fine bit adds eight u32s.
-# marker -> (code, coarse step, fine bits, doubled centre, fine multiplier)
 FITQ_A16_LAYOUTS = {
-    10325: ("fitq_q3k2p5", 10, 0, 45, 0),
-    10235: ("fitq_q2k3p5", 6, 2, 42, 4),
-    10345: ("fitq_q3k4p5", 10, 2, 57, 4),
-    1035: ("fitq_q3k5", 8, 3, 229, 7),
+    10325: FitqA16Layout("fitq_q3k2p5", 10, 32, 0, True, 1, 0, 45),
+    10235: FitqA16Layout("fitq_q2k3p5", 6, 24, 2, False, 1, 4, 42),
+    10345: FitqA16Layout("fitq_q3k4p5", 10, 32, 2, True, 1, 4, 57),
+    1035: FitqA16Layout("fitq_q3k5", 8, 32, 3, True, 4, 7, 229),
 }
-FITQ_Q_WIDTHS.update({key: layout[0] for key, layout in FITQ_A16_LAYOUTS.items()})
+FITQ_Q_WIDTHS.update({key: layout.code for key, layout in FITQ_A16_LAYOUTS.items()})
 FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The second split-trellis K6 code (its ``fitq`` marker): a ``fitq_t6`` tile with another value
 # function. The width key is the code id; every tile size, plan and policy uses the stored K = 6.
@@ -81,7 +99,7 @@ _TILE_U32_BY_KEY: dict[int, int] = {
 
 
 _TILE_U32_BY_KEY.update({
-    key: 2 * step + 8 * fine for key, (_, step, fine, _, _) in FITQ_A16_LAYOUTS.items()
+    key: layout.words for key, layout in FITQ_A16_LAYOUTS.items()
 })
 
 
@@ -155,4 +173,4 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
             "fitq routed experts are defined only for K2 (t2), K2.5 (t2p5, key 25), "
-            "K3 (t3), K4 (t4), K6 (t6) and the code ids 1022, 1023, 1032, 1033 and 1046")
+            "K3 (t3), K4 (t4), K6 (t6) and registered Q markers")
