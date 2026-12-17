@@ -1773,3 +1773,31 @@ def test_flat_a8_reference_detects_missing_k5_row_sum(monkeypatch, marker):
     faulty = fitq_a8.routed_a8(*args, shift=12)
     assert torch.isfinite(expected).all() and torch.isfinite(faulty).all()
     assert not torch.equal(expected, faulty)
+
+
+@pytest.mark.parametrize("bits", [(1033, 4), (4, 1033), (4, 4), (1033, 1033), (1032, 1033)])
+def test_sm120_centered_decode_tiers(monkeypatch, bits):
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_syav_decode_sm120 import (
+        W4A16MixedTrellisSM120SyAvDecode,
+    )
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    for target, capacity in (("sm120", 1), ("sm120", 16), ("sm120", 80), ("sm120", 128), ("sm121", 16)):
+        kernel, topk = dispatch(
+            aot_target.TARGETS[target], size_m=capacity, tier0_bits=bits[0], tier1_bits=bits[1],
+        )
+        assert topk[0] == "w4a16"
+        if target != "sm120" or capacity > 80:
+            assert type(kernel) is mt.W4A16MixedTrellisKernel
+            continue
+        assert type(kernel) is W4A16MixedTrellisSM120SyAvDecode
+        assert kernel.centered and kernel.chains == 2
+        assert kernel.persistent_ctas_per_sm == 4
+        assert kernel.persistent_stages == (3 if 4 in bits and capacity > 1 else 4)
+        for marker, unit, tier in zip(
+            bits, (kernel.t0_fitq_unit, kernel.t1_fitq_unit), (kernel.tier0, kernel.tier1), strict=True
+        ):
+            assert (unit is None) == (marker != 4)
+            if marker == 4:
+                assert unit == tier.fc1.fitq_output_unit == tier.fc2.fitq_output_unit
