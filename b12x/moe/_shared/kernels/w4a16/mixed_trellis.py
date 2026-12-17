@@ -187,6 +187,10 @@ class MixedTrellisCompileResult:
     # passes with their own route tables in ``buffers.fc2`` (0: always one FC2 pass).
     fitq_ws_a8_fc2_split_rows: int = field(default=0, kw_only=True)
     live_rows: bool = field(default=False, kw_only=True)
+    # Dedicated V4.1 MUL1 (25, 3) persistent decode split-K and scratch metadata.
+    v41_mul1_fc1_split_k: int = field(default=1, kw_only=True)
+    v41_mul1_fc2_scratch_bytes: int = field(default=0, kw_only=True)
+    v41_mul1_inline_route_pack: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -3625,6 +3629,64 @@ def compile_mixed_trellis(
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                     descriptor_bits=descriptor_bits,
                 )
+        if (
+            trellis_codebook == MUL1
+            and (int(tier0_bits), int(tier1_bits)) == (MUL1_K2P5_BITS, 3)
+            and is_gated
+            and _k4_decode_override is not False
+            and not compact_weights
+            and not grouped_m8_fc2
+            and str(activation).strip().lower() == "silu"
+            and swiglu_limit is not None
+            and int(hidden_size) == 5120
+            and int(top_k) == 6
+            and 1 <= int(size_m) <= 128
+            and int(moe_block_size) == 8
+            and rotation_input_dtype == "bf16"
+            and full_rotation_output_dtype in ("fp32", "bf16")
+            and fc2_dtype == "fp16"
+            and not direct_topk_routes
+            and not broadcast_suh
+            and paired_boundary is None
+            and not token_major_rotation
+            and not fused_input_rotation
+            and activations == "a16"
+            and input_format == "bf16"
+            and not row_addresses
+            and not live_rows
+            and int(fc1_tile_k) == 64
+            and int(fc2_tile_k) == 64
+            and int(fc1_tile_n) in (128, 256)
+            and int(fc2_tile_n) in (128, 256)
+            and schedule
+            in (
+                None,
+                MixedTrellisDecodeSchedule(),
+                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+            )
+            and not _w4a16_small_m_splitk_enabled()
+        ):
+            from .fitq_ws_a8 import _resolve_target_cc as _v41_mul1_target_cc
+
+            _v41_cc = _v41_mul1_target_cc()
+            if _v41_cc == (12, 0) and int(intermediate_size) in (1152, 2304):
+                from .v41_mul1_n128_k64 import W4A16MixedTrellisV41Mul1SM120Decode
+
+                return W4A16MixedTrellisV41Mul1SM120Decode(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                )
+            if _v41_cc == (12, 1) and int(intermediate_size) in (384, 768, 1152):
+                from .v41_mul1_decode import W4A16MixedTrellisV41Mul1SM121Decode
+
+                return W4A16MixedTrellisV41Mul1SM121Decode(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                )
         use_sm121_ungated_k4_decode = (
             _sm121_ungated_decode_eligible
             and not grouped_m8_fc2
@@ -3696,6 +3758,10 @@ def compile_mixed_trellis(
         int(max_m_blocks),
         direct_topk_routes,
     )
+    use_v41_mul1_decode = type(kernel).__name__ in (
+        "W4A16MixedTrellisV41Mul1SM120Decode",
+        "W4A16MixedTrellisV41Mul1SM121Decode",
+    )
     if use_fitq_ws_a8:
         from .fitq_ws_a8 import compile_fitq_topk_sum_a8
 
@@ -3718,7 +3784,7 @@ def compile_mixed_trellis(
     else:
         from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_cc
 
-        if fitq_ws_a16_af or (
+        if use_v41_mul1_decode or fitq_ws_a16_af or (
             fitq_syav
             and not fitq_q
             and is_gated
@@ -3969,6 +4035,11 @@ def compile_mixed_trellis(
         fc2_dtype=fc2_dtype,
         fitq_ws_a8_fc2_split_rows=int(kernel.ws_fc2_split_rows) if use_fitq_ws_a8 else 0,
         live_rows=bool(live_rows),
+        v41_mul1_fc1_split_k=int(kernel.fc1_split_k) if use_v41_mul1_decode else 1,
+        v41_mul1_fc2_scratch_bytes=(
+            int(kernel.fc2_scratch_min_bytes) if use_v41_mul1_decode else 0
+        ),
+        v41_mul1_inline_route_pack=bool(use_v41_mul1_decode),
     )
     _CACHE[cache_key] = result
     return result
@@ -4393,10 +4464,42 @@ def _make_mixed_trellis_buffers(
     else:
         fc2 = rotation_gate
         allocation_owners = None
+    v41_fc1_split_k = int(getattr(launch, "v41_mul1_fc1_split_k", 1))
+    v41_fc2_scratch_bytes = int(getattr(launch, "v41_mul1_fc2_scratch_bytes", 0))
+    if v41_fc2_scratch_bytes > 0:
+        fc1_buf = torch.empty(
+            (v41_fc1_split_k * capacity_rows, fc1_cols), dtype=torch.float16, device=device
+        )
+        fc1_scratch_buf = torch.empty((4,), dtype=torch.float32, device=device)
+        fc2_scratch_buf = torch.empty(
+            (max(v41_fc2_scratch_bytes // 4, 4),), dtype=torch.float32, device=device
+        )
+    else:
+        fc1_buf = torch.empty((capacity_rows, fc1_cols), dtype=torch.float16, device=device)
+        fc1_scratch_buf = torch.empty(
+            packed_gemm_scratch_elements(
+                size_n=fc1_cols,
+                route_slots=route_slots,
+                moe_block_size=launch.moe_block_size,
+                sms=sms,
+            ),
+            dtype=torch.float32,
+            device=device,
+        )
+        fc2_scratch_buf = torch.empty(
+            packed_gemm_scratch_elements(
+                size_n=launch.hidden_size,
+                route_slots=route_slots,
+                moe_block_size=launch.moe_block_size,
+                sms=sms,
+            ),
+            dtype=torch.float32,
+            device=device,
+        )
     buf = MixedTrellisBuffers(
         rotation_gate=rotation_gate,
         rotation_up=rotation_up,
-        fc1=torch.empty((capacity_rows, fc1_cols), dtype=torch.float16, device=device),
+        fc1=fc1_buf,
         activated=torch.empty(
             (capacity_rows, launch.intermediate_size),
             dtype=torch.float16,
@@ -4420,26 +4523,8 @@ def _make_mixed_trellis_buffers(
             route_num_experts + 1, dtype=torch.int32, device=device
         ),
         expert_counts=torch.empty(route_num_experts, dtype=torch.int32, device=device),
-        fc1_scratch=torch.empty(
-            packed_gemm_scratch_elements(
-                size_n=fc1_cols,
-                route_slots=route_slots,
-                moe_block_size=launch.moe_block_size,
-                sms=sms,
-            ),
-            dtype=torch.float32,
-            device=device,
-        ),
-        fc2_scratch=torch.empty(
-            packed_gemm_scratch_elements(
-                size_n=launch.hidden_size,
-                route_slots=route_slots,
-                moe_block_size=launch.moe_block_size,
-                sms=sms,
-            ),
-            dtype=torch.float32,
-            device=device,
-        ),
+        fc1_scratch=fc1_scratch_buf,
+        fc2_scratch=fc2_scratch_buf,
         workspace=torch.zeros(
             max(
                 sms * 4,
@@ -5917,7 +6002,30 @@ def run_bound_mixed_trellis(
         if fitq_fused
         else 0
     )
-    if launch.direct_topk_routes:
+    v41_inline = bool(getattr(launch, "v41_mul1_inline_route_pack", False))
+    if v41_inline:
+        v41_sk = int(getattr(launch, "v41_mul1_fc1_split_k", 1))
+        v41_min_fc1 = v41_sk * live_routes * 2 * int(launch.intermediate_size)
+        if int(buffers.fc1.numel()) < v41_min_fc1:
+            raise ValueError(
+                f"V4.1 MUL1 decode fc1 buffer needs {v41_min_fc1} fp16 elements "
+                f"(split_k={v41_sk}), got {int(buffers.fc1.numel())}"
+            )
+        v41_min_sc = int(getattr(launch, "v41_mul1_fc2_scratch_bytes", 0))
+        if int(buffers.fc2_scratch.numel()) * int(buffers.fc2_scratch.element_size()) < v41_min_sc:
+            raise ValueError(
+                f"V4.1 MUL1 decode fc2_scratch buffer needs >= {v41_min_sc} bytes, "
+                f"got {int(buffers.fc2_scratch.numel()) * int(buffers.fc2_scratch.element_size())}"
+            )
+        if int(buffers.workspace.numel()) < 4:
+            raise ValueError(
+                f"V4.1 MUL1 decode workspace needs >= 4 int32 words, got {int(buffers.workspace.numel())}"
+            )
+        packed = buffers.packed_route_indices
+        raw_topk_ids = topk_ids.reshape(-1)
+        block_experts = buffers.block_expert_ids
+        packed_count = buffers.packed_route_count
+    elif launch.direct_topk_routes:
         # Map global expert ids inside the cooperative grid. Uniform Trellis
         # already follows this contract; saving one launch per MoE layer is
         # material for speculative decode's tiny direct-route batches.
