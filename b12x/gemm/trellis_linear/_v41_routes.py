@@ -13,6 +13,8 @@ Routes of ``wo_a`` (eight 4096x1024 slices, BF16):
 - everything else: the prefill GEMM in chunks of 768 rows.
 
 Plain projections take the unpacked weights from 1024 rows on where that fills enough SMs, else the prefill GEMM.
+
+INT8 activations have their own lists (``*_a8``): one quantizing input program and one GEMM at every row count.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from typing import NamedTuple
 
 DECODE_ROWS = 128
 WO_A_CHUNK_ROWS = 768
+WO_A_A8_CHUNK_ROWS = 1024
 WO_A_UNPACKED_MIN_ROWS = 2048
 UNPACKED_MIN_ROWS = 1024
 UNPACKED_MIN_FILL = 0.6  # of the SMs, per launch
@@ -181,6 +184,47 @@ def dense_launches(
     scratch = _pack(rot=rows * k * 2, partial=partial)
     return [Launch("v41_h128_ingress_bf16", (rows, k, limit), {"rot": scratch["rot"]}),
             Launch(f"v41_prefill_a16_k{bits}_s{side}_{dtype}", (rows, k, n, 0, sms, limit, mode, swizzle), scratch,
+                   counter=True)]
+
+
+def _prefill_tiles_a8(k: int, n128: int, rows: int, bits: int, sms: int, wo_a: bool) -> tuple[int, int, int]:
+    """(tile mode, swizzle, split-K bytes) of the INT8 prefill GEMM; its tile mode 0 has 192 rows."""
+    if rows < 128:
+        return 2, 4, 0
+    m192, m128 = _tiles(rows, 192), _tiles(rows, 128)
+    wide = (
+        not wo_a
+        and bits >= 5
+        and rows >= 192
+        and 100 * (192 * m192 - rows) <= 8 * rows
+        and m192 * n128 >= 2 * sms
+        and (k >= 4096 or m192 * n128 >= 4 * sms)
+    )
+    mode, m_tiles, tile = (0, m192, 192) if wide else (1, m128, 128)
+    return mode, -8 if wo_a else _swizzle(n128, m_tiles, sms), _partial_bytes(k, n128, rows, tile, sms)
+
+
+def wo_a_launches_a8(bits: int, rows: int, sms: int) -> list[Launch]:
+    """``attn.wo_a`` with the inverse RoPE in front, INT8 activations."""
+    limit, out = 4 * sms, []
+    for offset in range(0, rows, WO_A_A8_CHUNK_ROWS):
+        chunk = min(WO_A_A8_CHUNK_ROWS, rows - offset)
+        mode, swizzle, partial = _prefill_tiles_a8(SLICE_K, SLICES * SLICE_N // 128, chunk, bits, sms, True)
+        scratch = _pack(aq=SLICES * chunk * SLICE_K, asc=SLICES * chunk * SLICE_K // 128 * 4, partial=partial)
+        out.append(Launch("v41_wo_a_quant_a8", (offset, chunk, limit),
+                          {"aq_chunk": scratch["aq"], "asc_chunk": scratch["asc"]}))
+        out.append(Launch(f"v41_prefill_a8_k{bits}_wo_a",
+                          (chunk, SLICE_K, SLICES * SLICE_N, offset, sms, limit, mode, swizzle), scratch, counter=True))
+    return out
+
+
+def dense_launches_a8(k: int, n: int, bits: int, side: int, rows: int, sms: int, out_f32: bool = False) -> list[Launch]:
+    """One plain MUL1 projection with its input and output transforms, INT8 activations."""
+    limit, dtype = 4 * sms, "f32" if out_f32 else "bf16"
+    mode, swizzle, partial = _prefill_tiles_a8(k, n // 128, rows, bits, sms, False)
+    scratch = _pack(aq=rows * k, asc=rows * k // 128 * 4, partial=partial)
+    return [Launch("v41_h128_quant_a8", (rows, k, limit), {name: scratch[name] for name in ("aq", "asc")}),
+            Launch(f"v41_prefill_a8_k{bits}_s{side}_{dtype}", (rows, k, n, 0, sms, limit, mode, swizzle), scratch,
                    counter=True)]
 
 
