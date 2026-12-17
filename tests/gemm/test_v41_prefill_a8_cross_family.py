@@ -281,6 +281,34 @@ def run_one(case):
         for sline in sass.splitlines():
             if "/*" in sline and "*/" in sline:
                 assert not re.search(r"\\b(?:LDL|STL)(?:\\.[A-Z0-9]+)*\\b", sline), (stem, sline)
+        for fn_blk in sass.split("Function : ")[1:]:
+            fn = fn_blk.splitlines()[0].strip()
+            insns = re.findall(
+                r"/\\*([0-9a-f]+)\\*/\\s+(.+?)\\s*;\\s*/\\*\\s*0x[0-9a-f]+\\s*\\*/\\s*/\\*\\s*0x([0-9a-f]+)\\s*\\*/",
+                fn_blk, re.S,
+            )
+            if not any("UBLKCP" in op for _, op, _ in insns):
+                continue
+            a1t0_sites = [i for i, (_, op, _) in enumerate(insns) if "SYNCS.ARRIVE.TRANS64.A1T0" in op]
+            assert a1t0_sites, (stem, fn, "TMA kernel missing consumer SYNCS.ARRIVE.TRANS64.A1T0")
+            for idx_a in a1t0_sites:
+                f_idx = next(
+                    (j for j in range(idx_a - 1, max(-1, idx_a - 128), -1) if "FENCE.VIEW.ASYNC.S" in insns[j][1]),
+                    None,
+                )
+                assert f_idx is not None, (stem, fn, insns[idx_a], "missing FENCE.VIEW.ASYNC.S before TMA release")
+                wr = (int(insns[f_idx][2], 16) >> 46) & 7
+                assert wr < 6, (stem, fn, insns[f_idx])
+                waited = False
+                for k_i in range(f_idx + 1, idx_a + 1):
+                    _, kop, kctrl = insns[k_i]
+                    assert not re.search(r"\\b(?:BRA|BRX|CALL|RET|EXIT|LDS|LDSM|FENCE|BSSY|BSYNC)\\b", kop), (stem, fn, kop)
+                    if not waited:
+                        if ((int(kctrl, 16) >> 52) & (1 << wr)) and not kop.startswith("@"):
+                            waited = True
+                        else:
+                            assert ((int(kctrl, 16) >> 46) & 7) != wr, (stem, fn, kop)
+                assert waited, (stem, fn, insns[f_idx], insns[idx_a], "FENCE.VIEW.ASYNC.S barrier not drained before SYNCS.ARRIVE")
     return stem, nargs, summary
 
 workers = min(4, os.cpu_count() or 1)
