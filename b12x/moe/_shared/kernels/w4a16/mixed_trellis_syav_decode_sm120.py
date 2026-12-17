@@ -1,7 +1,7 @@
-"""SM120 (RTX PRO 6000 / RTX 5090) FITQ SyAv (K2 t2 / K3 t3) non-cooperative decode kernel.
+"""SM120 (RTX PRO 6000 / RTX 5090) FITQ SyAv, Q2/Q3 and T4 non-cooperative decode kernel.
 
 Targets the SM120 cooperative decode/verify path (``size_m <= 80``, ``moe_block_size == 8``,
-``trellis_codebook == "fitq"``, SyAv bitrates ``(2, 3)`` / ``(2, 2)`` / ``(3, 3)``) for BOTH
+``trellis_codebook == "fitq"``, SyAv or Q at K2/K3, Q3K3 + T4, or flat T4) for BOTH
 2-chain (``tile_k == 64``, e.g. ``m=1, 8, 80``) AND 4-chain (``tile_k == 128``, e.g. ``m=16, 32``)
 geometries.
 
@@ -14,6 +14,7 @@ Structural highlights (100% bitwise identical to ``W4A16MixedTrellisKernel`` & t
    4 pipeline stages at 4 resident CTAs/SM (752 CTAs on 188-SM RTX PRO 6000) across ALL decode
    capacities (``m=1, 8, 32``), and pins ``activated`` A-slabs in SMEM across multi-tile FC2
    chunks whenever ``intermediate_size <= 512`` (``k_slabs <= 4 == stages``).
+   T4 needs 4096 B per slab and uses three stages with full A slabs.
 3. Zero-division hoisted 2-bit (exact 1 ``cp.async.cg``/thread, zero loop, zero predication) and
    3-bit (hoisted ``Int64`` offsets, 1 unconditional + 1 predicated ``cp.async.cg``) B-slab loaders.
 4. Zero-shuffle double-buffered SyAv consumer with predicated ``t2`` LDS for K3 and compact 2-reg
@@ -337,7 +338,7 @@ def _consume_slab_syav(
 
 @cute.jit
 def _centered_tile_words(kind: cutlass.Constexpr[str], tb: Int32, wp_b: Int32, wc_b: Int32, wf_b):
-    """One Q tile's ``(previous coarse, coarse, fine)`` words of this lane: 2 LDS at K = 2, 3 at K = 3
+    """Load T4 with one LDS.64 or one Q tile's ``(previous coarse, coarse, fine)`` words of this lane: 2 LDS at K = 2, 3 at K = 3
     (``wf_b`` is None at K = 2 and the fine word is unused)."""
     if cutlass.const_expr(kind == FITQ_T4):
         # T4 stores adjacent coarse/fine words per lane pair. Previous coarse comes by shuffle.
@@ -1453,9 +1454,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         b3_valid1 = Int32(0)
         if cutlass.const_expr(tile_n == 32):
             if cutlass.const_expr(bits != 3):
-                chunks = 4 * bits
-                k16_0 = tid // Int32(chunks)
-                in_k16_0 = tid & Int32(chunks - 1)
+                chunk_shift = 3 if bits == 2 else 4
+                k16_0 = tid >> Int32(chunk_shift)
+                in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
                 b3_off1 = Int64(16) * b_k16_stride_u32  # T4 second copy starts four K16s later
                 b_base_addr = b_tensor_base + (
                     b_tile_base_u32
@@ -1474,9 +1475,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 b3_valid1 = (tid < Int32(32)).to(Int32)
         else:
             if cutlass.const_expr(bits != 3):
-                chunks = 8 * bits
-                k16_0 = tid // Int32(chunks)
-                in_k16_0 = tid & Int32(chunks - 1)
+                chunk_shift = 4 if bits == 2 else 5
+                k16_0 = tid >> Int32(chunk_shift)
+                in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
                 b3_off1 = Int64(16) * b_k16_stride_u32  # T4 second copy starts four K16s later
                 b_base_addr = b_tensor_base + (
                     b_tile_base_u32
@@ -2672,15 +2673,15 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                     row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(2)
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
-                                    b2_iter_step_bytes = Int64(4) * b_k16_stride * Int64(4)
+                                    b2_iter_step_bytes = Int64(0)
                                     b3_off0 = Int64(0)
                                     b3_off1 = Int64(0)
                                     b3_off2 = Int64(0)
                                     if cutlass.const_expr(bits_t != 3):
-                                        chunks = 16 * bits_t
-                                        k16_0 = tid // Int32(chunks)
-                                        in_k16_0 = tid & Int32(chunks - 1)
-                                        b2_iter_step_bytes = Int64(128 // chunks * 4) * b_k16_stride
+                                        chunk_shift = 5 if bits_t == 2 else 6
+                                        k16_0 = tid >> Int32(chunk_shift)
+                                        in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
+                                        b2_iter_step_bytes = Int64(16 if bits_t == 2 else 8) * b_k16_stride
                                         b_base_addr = b_tensor_base + (
                                             b_tile_base
                                             + Int64(k16_0) * b_k16_stride
