@@ -782,7 +782,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             and int(self.intermediate_size) % tile_fc1 == 0
             and str(d.activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
         )
-        self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
+        # Astra's 32x384 A8 FC1 tile (duel #935, d2fff77e): a 32-row half of a
+        # route block spans 384 columns on twelve 32-column consumer warps, so
+        # width 384 rotates once a projection. FC2 keeps whole 64-row blocks.
+        self.ws_wide_a8 = bool(ws_policy.a8_fc1_32x384 and not self.ws_prerotate)
+        self.ws_claim_state_words = 2 if self.ws_bidir_claim or self.ws_wide_a8 else 0
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
         self.ws_codes = (tier0.fc1.fitq_code, tier1.fc1.fitq_code)  # None for other codebooks
@@ -1132,6 +1136,16 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             else:
                 self.ws_syav_fc1_32x512 = False
 
+        self._wide_layout = None
+        if self.ws_wide_a8:
+            if not self.ws_a8_coop or self.ws_a8_narrow:
+                raise ValueError("the 32x384 A8 FC1 tile needs cooperative rotation and 32-column warps")
+            self.ws_tiles = (384, tile_fc2)
+            self.ws_a_slot = 32 * 256
+            self.ws_bc_slot = 4 * 24 * self.ws_max_tile_bytes
+            self._wide_layout = _make_smem_layout(4, 6)
+            if self._wide_layout["smem_bytes"] > int(max_shared_mem):
+                raise ValueError("V4.1 A8 32x384 exceeds shared memory")
         self._ws_set_phase(True)
         self.blocks_per_sm = 1
         max_smem = self._ws_layout_default["smem_bytes"]
@@ -1139,6 +1153,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             max_smem = max(max_smem, self._ws_layout_fc1_fused["smem_bytes"])
         if self._ws_layout_fc1_32x512 is not None:
             max_smem = max(max_smem, self._ws_layout_fc1_32x512["smem_bytes"])
+        if self._wide_layout is not None:
+            max_smem = max(max_smem, self._wide_layout["smem_bytes"])
         self._ws_max_smem_bytes = max_smem
         self._ws_max_shared_words = (max_smem + 3) // 4
         self.ws_smem_bytes = self._ws_max_smem_bytes
@@ -1185,6 +1201,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             key += (("a8_coop_rotate",),)
         if self.ws_a8_narrow:
             key += (("a8_narrow_warps",),)
+        if self.ws_wide_a8:
+            key += (("a8_fc1_32x384",),)
         if self.ernie_sm120:
             key += (("ernie_sm120",),)
         if self.ernie_sm121:
@@ -1248,7 +1266,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
         self.ws_cur_stream_store = self.ws_stream_store_fc1 if is_fc1 else self.ws_stream_store_fc2
         use_32x512 = is_fc1 and self.ws_syav_fc1_32x512 and self._ws_layout_fc1_32x512 is not None
-        if use_32x512:
+        if is_fc1 and self.ws_wide_a8:
+            self.ws_m = 32
+            self.ws_mb = 2
+            self.ws_sub_shift = 1
+            self.ws_jj = 2
+            self.ws_n = 384
+            self.ws_n16 = 24
+            self.ws_consumer_warps = 12
+            self.ws_cur_coop = True
+            self.ws_cur_narrow = False
+            self.ws_consumer_regs = 136
+            self.ws_consumer_threads = 384
+            self.ws_consumer_slots = 384
+            self.ws_threads = 384 + _PRODUCER_THREADS
+            self.ws_setmaxnreg = True
+            self.ws_a_slot = 32 * 256
+            self.ws_bc_slot = 4 * 24 * self.ws_max_tile_bytes
+            self.ws_tile_slot = self.ws_tile_slot_default
+            self.ws_zp_slot = 0
+            layout = self._wide_layout
+        elif use_32x512:
             self.ws_m = 32
             self.ws_mb = 2
             self.ws_sub_shift = 1
@@ -2150,6 +2188,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 found = Int32(1)
                             else:
                                 _rb, _nt, _comb, c_tier, _local = self._ws_tile_meta(is_fc1, c, *meta)
+                                if cutlass.const_expr(self.ws_wide_a8 and is_fc1):
+                                    if packed_route_indices[_rb * Int32(32)] >= live:
+                                        c_tier = Int32(-1)
                                 if c_tier >= Int32(0):
                                     found = Int32(1)
                                 else:
@@ -2861,8 +2902,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         iters = self.ws_m // (2 * _PRODUCER_WARPS)
         group = min(iters, 2)
         # Cooperative rotation: the producers keep every second 8-row group, or
-        # every fourth beside narrow consumer warps (twelve of them).
-        g_step = 2 if (self.ws_cur_coop and self.ws_cur_narrow) else 1
+        # every fourth beside twelve consumer warps (narrow, or the 32x384 tile).
+        g_step = 2 if (self.ws_cur_coop and (self.ws_cur_narrow or self.ws_m == 32)) else 1
         for g in cutlass.range_constexpr(0, iters // group, g_step):
             first_row = (
                 warp * Int32(16) + Int32(2 * g * group)
@@ -2993,7 +3034,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self._ws_a8_store(a_slot, s_slot, row, l16, [v[e] * rs for e in range(8)])
 
     def _ws_coop_groups(self, active: int) -> list[int]:
-        step = 4 if self.ws_cur_narrow else 2
+        step = 4 if (self.ws_cur_narrow or self.ws_m == 32) else 2
         return [g for g in range(2 * active) if g % step]
 
     @cute.jit

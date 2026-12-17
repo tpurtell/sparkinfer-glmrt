@@ -105,6 +105,8 @@ class K4Mul1WSPolicy:
     a8_coop_rotate: bool = False
     # A8 FC1 consumer warps own 16 columns instead of 32 (twice the warps).
     a8_narrow_warps: bool = False
+    # A8 FC1 tiles of 32 rows by 384 columns (needs a8_coop_rotate).
+    a8_fc1_32x384: bool = False
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
@@ -374,16 +376,23 @@ def resolve_k4_mul1_ws_policy(
             # sixteen narrow warps leave 104 registers a thread). Other
             # widths keep the hoisted INT8 rows.
             a8_intile = a8 and inter in (384, 768, 1152)
+            # Programs for 4096 rows at widths 384 and 1152 take Astra's 32x384
+            # FC1 tile instead (duel #935, d2fff77e): it wins at 4096 rows, the
+            # narrower tiles at 2048 and 2752, and width 768 is level. The
+            # engine runs a prefill unit in the smallest exported capacity that
+            # covers it (2048, 2752, 4096), so the capacity decides at build time.
+            a8_wide = a8 and inter in (384, 1152) and block == 64 and int(capacity) >= 4096
             pol = K4Mul1WSPolicy(
                 profile_id="v41_mul1_sm121",
                 force_dynamic_tiles=True,
-                widen_fc1_from_128_to_256=a8 and inter == 768,
-                widen_fc1_from_128_to_192=not (a8 and inter == 768),
+                widen_fc1_from_128_to_256=a8 and inter == 768 and not a8_wide,
+                widen_fc1_from_128_to_192=not (a8 and inter == 768) and not a8_wide,
                 override_prerotate=a8 and not a8_intile,
                 a8_header_k=a8_header_k,
                 a8_fast_inv=a8,
                 a8_coop_rotate=a8_intile,
-                a8_narrow_warps=a8 and inter in (384, 1152),
+                a8_narrow_warps=a8 and inter in (384, 1152) and not a8_wide,
+                a8_fc1_32x384=a8_wide,
             )
         else:
             pol = K4Mul1WSPolicy()
