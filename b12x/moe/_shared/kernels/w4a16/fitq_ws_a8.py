@@ -127,6 +127,7 @@ from b12x.gemm.trellis_linear._fitq import (
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_Q4K6_KEY,
+    FITQ_A16_LAYOUTS,
     FITQ_Q_STREAM_BITS,
     FITQ_Q_WIDTHS,
     normalize_mixed_codebook,
@@ -217,6 +218,7 @@ FITQ_WS_A8_CODE_MAX_MAG[FITQ_Q4K6_KEY] = FITQ_Q4K6_CENTRE * float(FITQ_WS_A8_OUT
 # Stored bits per weight of every code the A8 K loops decode.
 _FITQ_WS_A8_CODE_BITS = {
     FITQ_T2: 2, FITQ_T3: 3, FITQ_T4: 4, FITQ_T6: 6, FITQ_Q4K6: 6,
+    **{spec.code: key for key, spec in FITQ_A16_LAYOUTS.items()},
     **{FITQ_Q_WIDTHS[key]: bits for key, bits in FITQ_Q_STREAM_BITS.items()},
 }
 
@@ -1250,7 +1252,7 @@ def fitq_ws_a8_fused_eligibility(
         return False, "requires projection-major non-pair trellis256 weights"
     t0_b, t1_b = int(tier0_bits), int(tier1_bits)
     syav_tiers = {t0_b, t1_b} <= set(FITQ_WS_A8_SYAV_BITS)
-    if not ({t0_b, t1_b} <= {4, 6} or syav_tiers):
+    if not ({t0_b, t1_b} <= {4, 6} or syav_tiers or (t0_b == t1_b and t0_b in FITQ_A16_LAYOUTS)):
         return (
             False,
             f"requires FITQ tier bits both in (4, 6) or both SyAv (2, 3), got ({t0_b}, {t1_b})",
@@ -1344,7 +1346,8 @@ def compute_fitq_w2_scale_bound(
     if hidden <= 0 or hidden % 128 != 0:
         raise ValueError(f"FITQ WS A8 scale bound requires hidden_size divisible by 128, got {hidden}")
     t0_b, t1_b = int(tier0_bits), int(tier1_bits)
-    if t0_b not in FITQ_WS_A8_CODE_MAX_MAG or t1_b not in FITQ_WS_A8_CODE_MAX_MAG:
+    if not ({t0_b, t1_b} <= FITQ_WS_A8_CODE_MAX_MAG.keys()
+            or (code_max_mag is not None and t0_b == t1_b and t0_b in FITQ_A16_LAYOUTS)):
         raise ValueError(
             f"FITQ WS A8 scale bound requires tier bits in (2, 3, 4, 6), got ({t0_b}, {t1_b})"
         )
@@ -1947,15 +1950,21 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_mb = block // 16
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
+        self.ws_tile_words = (tier0.trellis_tile_u32, tier1.trellis_tile_u32)
         self.ws_max_bits = max(self.ws_bits)
+        self.ws_native = self.ws_bits[0] in FITQ_A16_LAYOUTS
+        self.ws_flat_t4 = self.ws_bits == (4, 4)
         # FITQ SyAv (t2/t3) tiers: metadata word 1 is the block's exact INT32 row sum.
         self.ws_has_syav = all(b in FITQ_WS_A8_SYAV_BITS for b in self.ws_bits)
         # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
         # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
         self.ws_q = bool(tier0.fc1.fitq_q)
-        # Q fragments are centered exactly. Skip SyAv's row-sum reduction
-        # on both the FC1 and FC2 producers.
-        self.ws_needs_row_sum = self.ws_has_syav and not self.ws_q
+        self.ws_launch_geometry = self.ws_q or self.ws_flat_t4
+        # Both flat launches share one prerotation. Keep its metadata identical
+        # even when only the second width needs a row sum (K5).
+        self.ws_needs_row_sum = ((self.ws_has_syav and not self.ws_q)
+                                 or (cc == (12, 0) and self.ws_launch_geometry
+                                     and self.ws_bits[0] == self.ws_bits[1]))
         if self.ws_q != bool(tier1.fc1.fitq_q):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
@@ -2081,7 +2090,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             want_a: tuple[int, ...] = (4, 3, 2),
         ):
             a_slot = self.ws_a_slot_bytes
-            bc_slot = 4 * (tile_n // 16) * 32 * self.ws_max_bits
+            bc_slot = 4 * (tile_n // 16) * 4 * max(self.ws_tile_words)
             fixed = (
                 gate_hi_bytes
                 + gate_lo_bytes
@@ -2218,6 +2227,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
+        if self.ws_native or self.ws_flat_t4:
+            # These loops only decode the original interleaved streams.
+            m128_fc1_req = m128_fc2_req = False
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
         if (
@@ -2294,7 +2306,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             self.ws_fc2_in_kernel_finalize,
             self.ws_fc2_ep_rows,
             self.ws_tok_exp_off,
-            *(("q_launch_geometry",) if self.ws_q else ()),
+            *(("q_launch_geometry",) if self.ws_launch_geometry else ()),
             self._layout_fc1["a_stages"],
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
@@ -2331,28 +2343,28 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     # Only Q programs use this device ABI. Other codebooks retain theirs.
     @cute.jit
     def _ws_launch_args(self, workspace, claims):
-        if cutlass.const_expr(self.ws_q):
+        if cutlass.const_expr(self.ws_launch_geometry):
             return (workspace, Int64(self.driver.size_m), Int64(self.ws_tok_exp_off), claims)
         else:
             return workspace
 
     @cute.jit
     def _ws_base(self, workspace):
-        if cutlass.const_expr(self.ws_q):
+        if cutlass.const_expr(self.ws_launch_geometry):
             return get_ptr_as_int64(workspace[0], Int64(0))
         else:
             return get_ptr_as_int64(workspace, Int64(0))
 
     @cute.jit
     def _ws_capacity(self, workspace):
-        if cutlass.const_expr(self.ws_q):
+        if cutlass.const_expr(self.ws_launch_geometry):
             return workspace[1]
         else:
             return Int64(self.driver.size_m)
 
     @cute.jit
     def _ws_token_offset(self, workspace):
-        if cutlass.const_expr(self.ws_q):
+        if cutlass.const_expr(self.ws_launch_geometry):
             return workspace[2]
         else:
             return Int64(self.ws_tok_exp_off)
@@ -3636,8 +3648,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             bits = Int32(self.ws_bits[1])
             wbase = get_ptr_as_int64(t1_w, Int64(0))
             gate_count = tier1_gate_experts
-        tile_u32 = Int64(8) * bits.to(Int64)
-        row_bytes = Int32(self.ws_n16 * 32) * bits
+        if cutlass.const_expr(self.ws_native):
+            tile_u32 = Int64(self.ws_tile_words[0])
+            row_bytes = Int32(self.ws_n16 * 4 * self.ws_tile_words[0])
+        else:
+            tile_u32 = Int64(8) * bits.to(Int64)
+            row_bytes = Int32(self.ws_n16 * 32) * bits
         if cutlass.const_expr(is_fc1):
             half_n16 = Int64(n_total // 32)
             local_n16 = Int64(nt) * Int64(self.ws_n16)

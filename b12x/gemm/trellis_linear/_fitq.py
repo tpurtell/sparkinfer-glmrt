@@ -1187,6 +1187,19 @@ def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
     return tuple(result)
 
 
+def fitq_native_s8(base: Int32, lane: Int32, kind: str):
+    """Exact IMMA words for contiguous coarse/fine streams. Wide codes
+    store q - floor(centre) and require a per-block integer correction."""
+    spec = FITQ_A16_CODES[kind]
+    a, b = fitq_a16_codes(base, lane, kind)
+    if not spec.q3:
+        a, b = a + a, b + b
+    centre = spec.centre2 if spec.centre2 <= 127 else spec.centre2 // 2
+    bias = Uint32((128 - centre) * 0x01010101)
+    sign = Uint32(0x80808080)
+    return (a + bias) ^ sign, (b + bias) ^ sign
+
+
 def is_fitq_q(codebook) -> bool:
     """True for a routed Q code with a runtime output unit."""
     return isinstance(codebook, str) and codebook in FITQ_Q_SPECS
