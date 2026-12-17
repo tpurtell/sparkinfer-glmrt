@@ -134,7 +134,7 @@ _A8_P64_CONS_REGS = 208
 
 
 def _a8_p192_layout(bits: int) -> tuple[int, int, int, int, int, int]:
-    full_b_bytes = 64 * (32 * bits)  # 6144 / 8192 / 10240 / 12288 B (K128 x N128!)
+    full_b_bytes = 64 * (32 * bits)  # 6144 / 8192 / 10240 / 12288 / 16384 B (K128 x N128!)
     stage_bytes = _A8_P192_B_IN_STAGE + full_b_bytes
     bar_off = _A8_P192_STAGES * stage_bytes
     flag_off = bar_off + 96
@@ -144,26 +144,28 @@ def _a8_p192_layout(bits: int) -> tuple[int, int, int, int, int, int]:
     return full_b_bytes, stage_bytes, bar_off, flag_off, epi_off, smem_bytes
 
 
-def _a8_p128_layout(bits: int) -> tuple[int, int, int, int, int, int]:
+def _a8_p128_layout(bits: int) -> tuple[int, int, int, int, int, int, int]:
+    stages = 2 if bits == 8 else _A8_P128_STAGES
     full_b_bytes = 64 * (32 * bits)
     stage_bytes = _A8_P128_B_IN_STAGE + full_b_bytes
-    bar_off = _A8_P128_STAGES * stage_bytes
+    bar_off = stages * stage_bytes
     flag_off = bar_off + 96
     epi_off = bar_off + 128
     smem_bytes = epi_off + _EPI_SLOT16_BYTES
-    return full_b_bytes, stage_bytes, bar_off, flag_off, epi_off, smem_bytes
+    return full_b_bytes, stage_bytes, bar_off, flag_off, epi_off, smem_bytes, stages
 
 
-def _a8_p64_layout(bits: int) -> tuple[int, int, int, int, int]:
+def _a8_p64_layout(bits: int) -> tuple[int, int, int, int, int, int]:
+    stages = 3 if bits == 8 else _A8_P64_STAGES
     half_bytes = 32 * (32 * bits)
     stage_bytes = _A8_P64_B_IN_STAGE + half_bytes
-    bar_off = _A8_P64_STAGES * stage_bytes
+    bar_off = stages * stage_bytes
     epi_off = bar_off + 128
     smem_bytes = epi_off + _A8_P64_EPI_BYTES
-    return half_bytes, stage_bytes, bar_off, epi_off, smem_bytes
+    return half_bytes, stage_bytes, bar_off, epi_off, smem_bytes, stages
 
 
-for _b in (3, 4, 5, 6):
+for _b in (3, 4, 5, 6, 8):
     _, _sb192, _bo192, _fo192, _eo192, _sm192 = _a8_p192_layout(_b)
     assert _sm192 <= 101376, f"A8 192x128x128 K{_b} smem {_sm192} > 101376"
     check_mbarriers_clear_of_data(
@@ -172,20 +174,20 @@ for _b in (3, 4, 5, 6):
         [("ring", 0, _A8_P192_STAGES * _sb192), ("flag", _fo192, _fo192 + 32), ("epi", _eo192, _eo192 + _EPI_SLOT16_BYTES)],
         total=_sm192,
     )
-    _, _sb128, _bo128, _fo128, _eo128, _sm128 = _a8_p128_layout(_b)
+    _, _sb128, _bo128, _fo128, _eo128, _sm128, _st128 = _a8_p128_layout(_b)
     assert _sm128 <= 101376, f"A8 128x128x128 K{_b} smem {_sm128} > 101376"
     check_mbarriers_clear_of_data(
         f"V41 A8 TMA 128x128x128 K{_b}",
-        [("bars", _bo128, _bo128 + 24 * _A8_P128_STAGES)],
-        [("ring", 0, _A8_P128_STAGES * _sb128), ("flag", _fo128, _fo128 + 16), ("epi", _eo128, _eo128 + _EPI_SLOT16_BYTES)],
+        [("bars", _bo128, _bo128 + 24 * _st128)],
+        [("ring", 0, _st128 * _sb128), ("flag", _fo128, _fo128 + 16), ("epi", _eo128, _eo128 + _EPI_SLOT16_BYTES)],
         total=_sm128,
     )
-    _, _sb64, _bo64, _eo64, _sm64 = _a8_p64_layout(_b)
+    _, _sb64, _bo64, _eo64, _sm64, _st64 = _a8_p64_layout(_b)
     assert _sm64 <= 50688, f"A8 64x128 K{_b} smem {_sm64} > 50688 (2 CTAs/SM)"
     check_mbarriers_clear_of_data(
         f"V41 A8 TMA 64x128 K{_b}",
-        [("bars", _bo64, _bo64 + 24 * _A8_P64_STAGES)],
-        [("ring", 0, _A8_P64_STAGES * _sb64), ("epi", _eo64, _eo64 + _A8_P64_EPI_BYTES)],
+        [("bars", _bo64, _bo64 + 24 * _st64)],
+        [("ring", 0, _st64 * _sb64), ("epi", _eo64, _eo64 + _A8_P64_EPI_BYTES)],
         total=_sm64,
     )
 
@@ -455,17 +457,27 @@ class V41WoAQuantA8:
 # ---------------------------------------------------------------------------
 
 class V41PrefillA8:
-    """SM120 TMA-B A8 INT8 IMMA prefill (``256x128_sk``, ``128x128_sk``, ``64x128``)."""
+    """SM120 TMA-B A8 INT8 IMMA prefill (``192x128_sk``, ``128x128_sk``, ``64x128``) with fused H128+svh or raw_f32."""
 
-    def __init__(self, bits: int, side: int, out_f32: bool, wo_a_mode: bool = False):
-        if bits not in (3, 4, 5, 6):
+    def __init__(
+        self,
+        bits: int,
+        side: int,
+        out_f32: bool = False,
+        wo_a_mode: bool = False,
+        out_raw_f32: bool = False,
+    ):
+        if bits not in (3, 4, 5, 6, 8):
             raise ValueError(f"Unsupported MUL1 bits={bits}")
         if side not in (1, 2):
             raise ValueError(f"Unsupported side={side}")
+        if wo_a_mode and out_raw_f32:
+            raise ValueError("wo_a_mode does not support out_raw_f32")
         self.bits = int(bits)
         self.side = int(side)
         self.input_units = self.side == 2
-        self.out_f32 = bool(out_f32)
+        self.out_raw_f32 = bool(out_raw_f32)
+        self.out_f32 = bool(out_f32) or self.out_raw_f32
         self.wo_a_mode = bool(wo_a_mode)
         self.has_p192 = (not self.wo_a_mode) and (self.bits >= 5)
         self.tile_bytes = 32 * self.bits
@@ -485,6 +497,7 @@ class V41PrefillA8:
             self.flag128_off,
             self.epi128_off,
             self.smem128_bytes,
+            self.p128_stages,
         ) = _a8_p128_layout(self.bits)
         (
             self.half_bytes,
@@ -492,6 +505,7 @@ class V41PrefillA8:
             self.bar64_off,
             self.epi64_off,
             self.smem64_bytes,
+            self.p64_stages,
         ) = _a8_p64_layout(self.bits)
 
     def _storage_bytes(self, nbytes: int):
@@ -639,7 +653,7 @@ class V41PrefillA8:
         tid_c = Int32(cute.arch.thread_idx()[0])
         lane = tid_c & Int32(31)
         b_cur = cute.make_rmem_tensor((8, 2), Uint32)
-        b_nxt = cute.make_rmem_tensor((8, 2), Uint32)
+        b_nxt = cute.make_rmem_tensor((4 if cutlass.const_expr(self.bits == 8) else 8, 2), Uint32)
 
         sl0 = c_step & Int32(1)
         par0 = (c_step >> Int32(1)) & Int32(1)
@@ -682,17 +696,41 @@ class V41PrefillA8:
                 d0, d1, d2, d3 = imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b_cur[2, 0], b_cur[3, 0])
                 e0, e1, e2, e3 = imma_m16n8k32_s8(e0, e1, e2, e3, a0, a1, a2, a3, b_cur[2, 1], b_cur[3, 1])
 
-                # Cross-stage zero-bubble B-decode: wait bar_b[n_sl] at mb==4 (256+ cyc after bar_empty!)
-                # and decode 1 k16 slice per mb across mb=4..11 overlapping 64 IMMAs!
-                if cutlass.const_expr(mb >= 4):
-                    if has_next:
-                        if cutlass.const_expr(mb == 4):
-                            n_par = (n_step >> Int32(1)) & Int32(1)
-                            _mbar_wait_ticks(ring + Int32(self.bar192_off + 8 * _A8_P192_STAGES) + n_sl * Int32(8), n_par)
-                        wl, wm, wh = mul1_smem_load_words(
-                            bc_nxt + Int32((mb - 4) * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
-                        )
-                        b_nxt[mb - 4, 0], b_nxt[mb - 4, 1] = mul1_words_to_s8x4x2(wl, wm, wh, s2, self.bits)
+                # Cross-stage zero-bubble B-decode: wait bar_b[n_sl] at mb==4 (256+ cyc after bar_empty!).
+                if cutlass.const_expr(self.bits == 8):
+                    # K=8 uses a 4-slice staging buffer (saves 8 live regs in 192x128_sk -> 0 spills):
+                    # decode k16=0..3 at mb=4,6,8,10; at mb==11 retire b_cur[0..3] after use and decode k16=4..5,
+                    # then retire b_cur[4..7] after use and decode k16=6..7 directly into b_cur[6..7].
+                    if cutlass.const_expr(mb in (4, 6, 8, 10)):
+                        if has_next:
+                            if cutlass.const_expr(mb == 4):
+                                n_par = (n_step >> Int32(1)) & Int32(1)
+                                _mbar_wait_ticks(ring + Int32(self.bar192_off + 8 * _A8_P192_STAGES) + n_sl * Int32(8), n_par)
+                            k_idx = (mb - 4) // 2
+                            wl, wm, wh = mul1_smem_load_words(
+                                bc_nxt + Int32(k_idx * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
+                            )
+                            b_nxt[k_idx, 0], b_nxt[k_idx, 1] = mul1_words_to_s8x4x2(wl, wm, wh, s2, self.bits)
+                    elif cutlass.const_expr(mb == 11):
+                        if has_next:
+                            for k_cp in cutlass.range_constexpr(4):
+                                b_cur[k_cp, 0] = b_nxt[k_cp, 0]
+                                b_cur[k_cp, 1] = b_nxt[k_cp, 1]
+                            for k_off in cutlass.range_constexpr(2):
+                                wl, wm, wh = mul1_smem_load_words(
+                                    bc_nxt + Int32((4 + k_off) * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
+                                )
+                                b_nxt[k_off, 0], b_nxt[k_off, 1] = mul1_words_to_s8x4x2(wl, wm, wh, s2, self.bits)
+                else:
+                    if cutlass.const_expr(mb >= 4):
+                        if has_next:
+                            if cutlass.const_expr(mb == 4):
+                                n_par = (n_step >> Int32(1)) & Int32(1)
+                                _mbar_wait_ticks(ring + Int32(self.bar192_off + 8 * _A8_P192_STAGES) + n_sl * Int32(8), n_par)
+                            wl, wm, wh = mul1_smem_load_words(
+                                bc_nxt + Int32((mb - 4) * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
+                            )
+                            b_nxt[mb - 4, 0], b_nxt[mb - 4, 1] = mul1_words_to_s8x4x2(wl, wm, wh, s2, self.bits)
 
                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16_offset(ap0, mb * 1024 + _A8_P192_A_HALF)
                 d0, d1, d2, d3 = imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b_cur[4, 0], b_cur[5, 0])
@@ -705,6 +743,18 @@ class V41PrefillA8:
                 d0, d1, d2, d3 = imma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b_cur[6, 0], b_cur[7, 0])
                 e0, e1, e2, e3 = imma_m16n8k32_s8(e0, e1, e2, e3, a0, a1, a2, a3, b_cur[6, 1], b_cur[7, 1])
 
+                if cutlass.const_expr(self.bits == 8 and mb == 11):
+                    if has_next:
+                        b_cur[4, 0] = b_nxt[0, 0]
+                        b_cur[4, 1] = b_nxt[0, 1]
+                        b_cur[5, 0] = b_nxt[1, 0]
+                        b_cur[5, 1] = b_nxt[1, 1]
+                        for k_hi in cutlass.range_constexpr(2):
+                            wl, wm, wh = mul1_smem_load_words(
+                                bc_nxt + Int32((6 + k_hi) * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
+                            )
+                            b_cur[6 + k_hi, 0], b_cur[6 + k_hi, 1] = mul1_words_to_s8x4x2(wl, wm, wh, s2, self.bits)
+
                 total[mb, 0, 0] = a8_rescale(total[mb, 0, 0], d0, s0)
                 total[mb, 0, 1] = a8_rescale(total[mb, 0, 1], d1, s0)
                 total[mb, 0, 2] = a8_rescale(total[mb, 0, 2], d2, s1)
@@ -716,9 +766,10 @@ class V41PrefillA8:
                 if cutlass.const_expr(mb == 11):
                     _mbar_arrive(ring + Int32(self.bar192_off + 16 * _A8_P192_STAGES) + slot * Int32(8))
 
-            for k16 in cutlass.range_constexpr(8):
-                b_cur[k16, 0] = b_nxt[k16, 0]
-                b_cur[k16, 1] = b_nxt[k16, 1]
+            if cutlass.const_expr(self.bits != 8):
+                for k16 in cutlass.range_constexpr(8):
+                    b_cur[k16, 0] = b_nxt[k16, 0]
+                    b_cur[k16, 1] = b_nxt[k16, 1]
             c_step += Int32(1)
         return c_step
 
@@ -740,21 +791,23 @@ class V41PrefillA8:
         row_lane = lane >> Int32(2)
         col_pair = (lane & Int32(3)) * Int32(2)
         epi_w_r0 = epi_base + row_lane * Int32(_EPI_ROW_BYTES) + (cw * Int32(16) + col_pair) * Int32(4)
-        svh_root_ptr = Int64(svh_or_ptrs_p.toint())
         out_ptr = Int64(out_p.toint())
         out_col = nb_glob * Int32(128) + lane * Int32(4)
-        if cutlass.const_expr(self.wo_a_mode):
-            slice_g = nb_glob >> Int32(3)
-            nb_in = nb_glob & Int32(7)
-            svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
-            sv_col = nb_in * Int32(128) + lane * Int32(4)
-        else:
-            svh_ptr = svh_root_ptr
-            sv_col = out_col
+        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+        if cutlass.const_expr(not self.out_raw_f32):
+            svh_root_ptr = Int64(svh_or_ptrs_p.toint())
+            if cutlass.const_expr(self.wo_a_mode):
+                slice_g = nb_glob >> Int32(3)
+                nb_in = nb_glob & Int32(7)
+                svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
+                sv_col = nb_in * Int32(128) + lane * Int32(4)
+            else:
+                svh_ptr = svh_root_ptr
+                sv_col = out_col
 
-        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-        sv0, sv1 = f16x2_to_f32x2(sv01)
-        sv2, sv3 = f16x2_to_f32x2(sv23)
+            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
+            sv0, sv1 = f16x2_to_f32x2(sv01)
+            sv2, sv3 = f16x2_to_f32x2(sv23)
 
         row_m0 = m_block * Int32(192)
         for mb in cutlass.range_constexpr(12):
@@ -771,21 +824,27 @@ class V41PrefillA8:
                     v0, v1, v2, v3 = ld_shared_v4_f32(
                         epi_base + r_loc * Int32(_EPI_ROW_BYTES) + lane * Int32(16)
                     )
-                    h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                    y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                    y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                     g_row = out_m_off + r_in
-                    if cutlass.const_expr(self.out_f32):
+                    if cutlass.const_expr(self.out_raw_f32):
                         st_global_cs_v4_f32(
                             out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                            y0, y1, y2, y3,
+                            v0, v1, v2, v3,
                         )
                     else:
-                        st_global_cs_v2_u32(
-                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                            f32x2_to_bf16x2_rn(y0, y1),
-                            f32x2_to_bf16x2_rn(y2, y3),
-                        )
+                        h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                        y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                        y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                        if cutlass.const_expr(self.out_f32):
+                            st_global_cs_v4_f32(
+                                out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
+                                y0, y1, y2, y3,
+                            )
+                        else:
+                            st_global_cs_v2_u32(
+                                out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
+                                f32x2_to_bf16x2_rn(y0, y1),
+                                f32x2_to_bf16x2_rn(y2, y3),
+                            )
             bar_sync_named(1, _A8_P192_CONS_THREADS)
 
     # ------------------------------------------------------------------ #
@@ -1004,20 +1063,22 @@ class V41PrefillA8:
                     bar_sync_named(1, _A8_P192_CONS_THREADS)
 
                     if ld_shared_u32(flag_smem) != Uint32(0):
-                        svh_root_ptr = Int64(svh_or_ptrs_p.toint())
                         out_ptr = Int64(out_p.toint())
                         out_col = nb_glob * Int32(128) + lane * Int32(4)
-                        if cutlass.const_expr(self.wo_a_mode):
-                            slice_g = nb_glob >> Int32(3)
-                            nb_in = nb_glob & Int32(7)
-                            svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
-                            sv_col = nb_in * Int32(128) + lane * Int32(4)
-                        else:
-                            svh_ptr = svh_root_ptr
-                            sv_col = out_col
-                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-                        sv0, sv1 = f16x2_to_f32x2(sv01)
-                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                        if cutlass.const_expr(not self.out_raw_f32):
+                            svh_root_ptr = Int64(svh_or_ptrs_p.toint())
+                            if cutlass.const_expr(self.wo_a_mode):
+                                slice_g = nb_glob >> Int32(3)
+                                nb_in = nb_glob & Int32(7)
+                                svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
+                                sv_col = nb_in * Int32(128) + lane * Int32(4)
+                            else:
+                                svh_ptr = svh_root_ptr
+                                sv_col = out_col
+                            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
+                            sv0, sv1 = f16x2_to_f32x2(sv01)
+                            sv2, sv3 = f16x2_to_f32x2(sv23)
 
                         row_m0 = m_block * Int32(192)
                         p_first_base = (
@@ -1042,21 +1103,27 @@ class V41PrefillA8:
                                     acc2 = acc2 + v2
                                     acc3 = acc3 + v3
                                     bc_idx += Int32(1)
-                                h0, h1, h2, h3 = _w4a8_had128_quad(acc0, acc1, acc2, acc3, lane)
-                                y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                                y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                                 g_row = out_m_off + r_in
-                                if cutlass.const_expr(self.out_f32):
+                                if cutlass.const_expr(self.out_raw_f32):
                                     st_global_cs_v4_f32(
                                         out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                                        y0, y1, y2, y3,
+                                        acc0, acc1, acc2, acc3,
                                     )
                                 else:
-                                    st_global_cs_v2_u32(
-                                        out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                                        f32x2_to_bf16x2_rn(y0, y1),
-                                        f32x2_to_bf16x2_rn(y2, y3),
-                                    )
+                                    h0, h1, h2, h3 = _w4a8_had128_quad(acc0, acc1, acc2, acc3, lane)
+                                    y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                                    y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                                    if cutlass.const_expr(self.out_f32):
+                                        st_global_cs_v4_f32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
+                                            y0, y1, y2, y3,
+                                        )
+                                    else:
+                                        st_global_cs_v2_u32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
+                                            f32x2_to_bf16x2_rn(y0, y1),
+                                            f32x2_to_bf16x2_rn(y2, y3),
+                                        )
                     bar_sync_named(1, _A8_P192_CONS_THREADS)
 
     # ------------------------------------------------------------------ #
@@ -1126,8 +1193,12 @@ class V41PrefillA8:
 
         kb = kb_lo
         while kb < kb_hi:
-            slot = p_step % Int32(_A8_P128_STAGES)
-            par = ((p_step // Int32(_A8_P128_STAGES)) & Int32(1)) ^ Int32(1)
+            if cutlass.const_expr(self.p128_stages == 2):
+                slot = p_step & Int32(1)
+                par = ((p_step >> Int32(1)) & Int32(1)) ^ Int32(1)
+            else:
+                slot = p_step % Int32(self.p128_stages)
+                par = ((p_step // Int32(self.p128_stages)) & Int32(1)) ^ Int32(1)
             _mbar_wait_ticks(bar_empty + slot * Int32(8), par)
             s_off = slot * Int32(self.p128_stage)
 
@@ -1188,8 +1259,12 @@ class V41PrefillA8:
         b_cur = cute.make_rmem_tensor((8, 2), Uint32)
         b_nxt = cute.make_rmem_tensor((8, 2), Uint32)
 
-        sl0 = c_step % Int32(_A8_P128_STAGES)
-        par0 = (c_step // Int32(_A8_P128_STAGES)) & Int32(1)
+        if cutlass.const_expr(self.p128_stages == 2):
+            sl0 = c_step & Int32(1)
+            par0 = (c_step >> Int32(1)) & Int32(1)
+        else:
+            sl0 = c_step % Int32(self.p128_stages)
+            par0 = (c_step // Int32(self.p128_stages)) & Int32(1)
         _mbar_wait_ticks(bar_b_full + sl0 * Int32(8), par0)
         bc0 = ring + sl0 * Int32(self.p128_stage) + Int32(_A8_P128_B_IN_STAGE) + t_off
         for k16 in cutlass.range_constexpr(8):
@@ -1200,8 +1275,12 @@ class V41PrefillA8:
 
         kb = kb_lo
         while kb < kb_hi:
-            slot = c_step % Int32(_A8_P128_STAGES)
-            par = (c_step // Int32(_A8_P128_STAGES)) & Int32(1)
+            if cutlass.const_expr(self.p128_stages == 2):
+                slot = c_step & Int32(1)
+                par = (c_step >> Int32(1)) & Int32(1)
+            else:
+                slot = c_step % Int32(self.p128_stages)
+                par = (c_step // Int32(self.p128_stages)) & Int32(1)
             _mbar_wait_ticks(bar_a_full + slot * Int32(8), par)
 
             a_base = ring + slot * Int32(self.p128_stage)
@@ -1210,7 +1289,10 @@ class V41PrefillA8:
             asc_smem = a_base + Int32(_A8_P128_A_BYTES)
             has_next = (kb + Int32(1)) < kb_hi
             n_step = c_step + Int32(1)
-            n_sl = n_step % Int32(_A8_P128_STAGES)
+            if cutlass.const_expr(self.p128_stages == 2):
+                n_sl = n_step & Int32(1)
+            else:
+                n_sl = n_step % Int32(self.p128_stages)
             bc_nxt = ring + n_sl * Int32(self.p128_stage) + Int32(_A8_P128_B_IN_STAGE) + t_off
 
             a0, a1, a2, a3 = ldmatrix_m8n8x4_b16_offset(ap0, 0)
@@ -1226,10 +1308,13 @@ class V41PrefillA8:
                 d0, d1, d2, d3 = imma_m16n8k32_s8(d0, d1, d2, d3, na0, na1, na2, na3, b_cur[2, 0], b_cur[3, 0])
                 e0, e1, e2, e3 = imma_m16n8k32_s8(e0, e1, e2, e3, na0, na1, na2, na3, b_cur[2, 1], b_cur[3, 1])
 
-                # Cross-stage zero-bubble B-decode: 3-stage ring guarantees n_sl TMA-B is in flight!
+                # Cross-stage zero-bubble B-decode: ring guarantees n_sl TMA-B is in flight.
                 if has_next:
                     if cutlass.const_expr(mb == 0):
-                        n_par = (n_step // Int32(_A8_P128_STAGES)) & Int32(1)
+                        if cutlass.const_expr(self.p128_stages == 2):
+                            n_par = (n_step >> Int32(1)) & Int32(1)
+                        else:
+                            n_par = (n_step // Int32(self.p128_stages)) & Int32(1)
                         _mbar_wait_ticks(bar_b_full + n_sl * Int32(8), n_par)
                     wl, wm, wh = mul1_smem_load_words(
                         bc_nxt + Int32(mb * self.k16_stride), i_lo_b, i_mid_b, i_hi_b, self.bits
@@ -1297,9 +1382,11 @@ class V41PrefillA8:
             sv_col = nb_glob * Int32(128) + lane * Int32(4)
             out_col = sv_col
 
-        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-        sv0, sv1 = f16x2_to_f32x2(sv01)
-        sv2, sv3 = f16x2_to_f32x2(sv23)
+        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+        if cutlass.const_expr(not self.out_raw_f32):
+            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
+            sv0, sv1 = f16x2_to_f32x2(sv01)
+            sv2, sv3 = f16x2_to_f32x2(sv23)
 
         row_m0 = m_block * Int32(128)
         for mb in cutlass.range_constexpr(8):
@@ -1316,21 +1403,27 @@ class V41PrefillA8:
                     v0, v1, v2, v3 = ld_shared_v4_f32(
                         epi_base + r_loc * Int32(_EPI_ROW_BYTES) + lane * Int32(16)
                     )
-                    h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                    y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                    y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                     g_row = out_m_off + r_in
-                    if cutlass.const_expr(self.out_f32):
+                    if cutlass.const_expr(self.out_raw_f32):
                         st_global_cs_v4_f32(
                             out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                            y0, y1, y2, y3,
+                            v0, v1, v2, v3,
                         )
                     else:
-                        st_global_cs_v2_u32(
-                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                            f32x2_to_bf16x2_rn(y0, y1),
-                            f32x2_to_bf16x2_rn(y2, y3),
-                        )
+                        h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                        y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                        y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                        if cutlass.const_expr(self.out_f32):
+                            st_global_cs_v4_f32(
+                                out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
+                                y0, y1, y2, y3,
+                            )
+                        else:
+                            st_global_cs_v2_u32(
+                                out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
+                                f32x2_to_bf16x2_rn(y0, y1),
+                                f32x2_to_bf16x2_rn(y2, y3),
+                            )
             bar_sync_named(1, _A8_P128_CONS_THREADS)
 
     @cute.kernel
@@ -1358,9 +1451,9 @@ class V41PrefillA8:
         tid = Int32(cute.arch.thread_idx()[0])
         if tid == Int32(0):
             bar_a0 = ring + Int32(self.bar128_off)
-            bar_b0 = bar_a0 + Int32(8 * _A8_P128_STAGES)
-            bar_e0 = bar_b0 + Int32(8 * _A8_P128_STAGES)
-            for s in cutlass.range_constexpr(_A8_P128_STAGES):
+            bar_b0 = bar_a0 + Int32(8 * self.p128_stages)
+            bar_e0 = bar_b0 + Int32(8 * self.p128_stages)
+            for s in cutlass.range_constexpr(self.p128_stages):
                 _mbar_init(bar_a0 + Int32(8 * s), Int32(_A8_P128_PROD_THREADS))
                 _mbar_init(bar_b0 + Int32(8 * s), Int32(1))
                 _mbar_init(bar_e0 + Int32(8 * s), Int32(_A8_P128_CONS_THREADS))
@@ -1370,8 +1463,8 @@ class V41PrefillA8:
         if tid >= Int32(_A8_P128_CONS_THREADS):
             cute.arch.warpgroup_reg_dealloc(_A8_P128_PROD_REGS)
             bar_a_full = ring + Int32(self.bar128_off)
-            bar_b_full = bar_a_full + Int32(8 * _A8_P128_STAGES)
-            bar_empty = bar_b_full + Int32(8 * _A8_P128_STAGES)
+            bar_b_full = bar_a_full + Int32(8 * self.p128_stages)
+            bar_empty = bar_b_full + Int32(8 * self.p128_stages)
             bid = Int32(cute.arch.block_idx()[0])
             grid_n = Int32(cute.arch.grid_dim()[0])
             n128 = Int32(64) if cutlass.const_expr(self.wo_a_mode) else (n >> Int32(7))
@@ -1417,8 +1510,8 @@ class V41PrefillA8:
         else:
             cute.arch.warpgroup_reg_alloc(_A8_P128_CONS_REGS)
             bar_a_full = ring + Int32(self.bar128_off)
-            bar_b_full = bar_a_full + Int32(8 * _A8_P128_STAGES)
-            bar_empty = bar_b_full + Int32(8 * _A8_P128_STAGES)
+            bar_b_full = bar_a_full + Int32(8 * self.p128_stages)
+            bar_empty = bar_b_full + Int32(8 * self.p128_stages)
             flag_smem = ring + Int32(self.flag128_off)
             epi_base = ring + Int32(self.epi128_off)
             bid = Int32(cute.arch.block_idx()[0])
@@ -1471,7 +1564,7 @@ class V41PrefillA8:
                 )
 
                 m_block, nb_glob = _swizzle_tile(tile_id, m_tiles, n128, swizzle_cfg)
-                svh_root_ptr = Int64(svh_or_ptrs_p.toint())
+                svh_root_ptr = Int64(svh_or_ptrs_p.toint()) if cutlass.const_expr(not self.out_raw_f32) else Int64(0)
                 out_ptr = Int64(out_p.toint())
                 n_out_i64 = Int64(8192) if cutlass.const_expr(self.wo_a_mode) else n.to(Int64)
                 col_pair = (lane & Int32(3)) * Int32(2)
@@ -1520,17 +1613,19 @@ class V41PrefillA8:
 
                     if ld_shared_u32(flag_smem) != Uint32(0):
                         out_col = nb_glob * Int32(128) + lane * Int32(4)
-                        if cutlass.const_expr(self.wo_a_mode):
-                            slice_g = nb_glob >> Int32(3)
-                            nb_in = nb_glob & Int32(7)
-                            svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
-                            sv_col = nb_in * Int32(128) + lane * Int32(4)
-                        else:
-                            svh_ptr = svh_root_ptr
-                            sv_col = out_col
-                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-                        sv0, sv1 = f16x2_to_f32x2(sv01)
-                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                        if cutlass.const_expr(not self.out_raw_f32):
+                            if cutlass.const_expr(self.wo_a_mode):
+                                slice_g = nb_glob >> Int32(3)
+                                nb_in = nb_glob & Int32(7)
+                                svh_ptr = ld_global_nc_i64(svh_root_ptr + slice_g.to(Int64) * Int64(8))
+                                sv_col = nb_in * Int32(128) + lane * Int32(4)
+                            else:
+                                svh_ptr = svh_root_ptr
+                                sv_col = out_col
+                            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
+                            sv0, sv1 = f16x2_to_f32x2(sv01)
+                            sv2, sv3 = f16x2_to_f32x2(sv23)
 
                         row_m0 = m_block * Int32(128)
                         p_first_base = (
@@ -1555,21 +1650,27 @@ class V41PrefillA8:
                                     acc2 = acc2 + v2
                                     acc3 = acc3 + v3
                                     bc_idx += Int32(1)
-                                h0, h1, h2, h3 = _w4a8_had128_quad(acc0, acc1, acc2, acc3, lane)
-                                y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                                y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                                 g_row = out_m_off + r_in
-                                if cutlass.const_expr(self.out_f32):
+                                if cutlass.const_expr(self.out_raw_f32):
                                     st_global_cs_v4_f32(
                                         out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                                        y0, y1, y2, y3,
+                                        acc0, acc1, acc2, acc3,
                                     )
                                 else:
-                                    st_global_cs_v2_u32(
-                                        out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                                        f32x2_to_bf16x2_rn(y0, y1),
-                                        f32x2_to_bf16x2_rn(y2, y3),
-                                    )
+                                    h0, h1, h2, h3 = _w4a8_had128_quad(acc0, acc1, acc2, acc3, lane)
+                                    y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                                    y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                                    if cutlass.const_expr(self.out_f32):
+                                        st_global_cs_v4_f32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
+                                            y0, y1, y2, y3,
+                                        )
+                                    else:
+                                        st_global_cs_v2_u32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
+                                            f32x2_to_bf16x2_rn(y0, y1),
+                                            f32x2_to_bf16x2_rn(y2, y3),
+                                        )
                     bar_sync_named(1, _A8_P128_CONS_THREADS)
 
     # ------------------------------------------------------------------ #
@@ -1595,14 +1696,14 @@ class V41PrefillA8:
         storage = smem.allocate(self._storage_bytes(self.smem64_bytes))
         ring = shared_ptr_to_u32(storage.buf.data_ptr())
         bar_a_full = ring + Int32(self.bar64_off)
-        bar_b_full = bar_a_full + Int32(8 * _A8_P64_STAGES)
-        bar_empty = bar_b_full + Int32(8 * _A8_P64_STAGES)
+        bar_b_full = bar_a_full + Int32(8 * self.p64_stages)
+        bar_empty = bar_b_full + Int32(8 * self.p64_stages)
         epi_base = ring + Int32(self.epi64_off)
 
         tid = Int32(cute.arch.thread_idx()[0])
         step = Int32(cute.arch.grid_dim()[0])
         if tid == Int32(0):
-            for s in cutlass.range_constexpr(_A8_P64_STAGES):
+            for s in cutlass.range_constexpr(self.p64_stages):
                 _mbar_init(bar_a_full + Int32(8 * s), Int32(_A8_P64_PROD_THREADS))
                 _mbar_init(bar_b_full + Int32(8 * s), Int32(1))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_A8_P64_CONS_THREADS))
@@ -1669,8 +1770,12 @@ class V41PrefillA8:
                 kb = Int32(0)
                 while kb < num_kb:
                     for sub in cutlass.range_constexpr(2):
-                        slot = p_step & Int32(3)
-                        par = ((p_step >> Int32(2)) & Int32(1)) ^ Int32(1)
+                        if cutlass.const_expr(self.p64_stages == 4):
+                            slot = p_step & Int32(3)
+                            par = ((p_step >> Int32(2)) & Int32(1)) ^ Int32(1)
+                        else:
+                            slot = p_step % Int32(self.p64_stages)
+                            par = ((p_step // Int32(self.p64_stages)) & Int32(1)) ^ Int32(1)
                         _mbar_wait_ticks(bar_empty + slot * Int32(8), par)
                         s_off = slot * Int32(self.p64_stage)
 
@@ -1701,7 +1806,7 @@ class V41PrefillA8:
                 p_task += step
         else:
             cute.arch.warpgroup_reg_alloc(_A8_P64_CONS_REGS)
-            svh_root_ptr = Int64(svh_or_ptrs_p.toint())
+            svh_root_ptr = Int64(svh_or_ptrs_p.toint()) if cutlass.const_expr(not self.out_raw_f32) else Int64(0)
             out_ptr = Int64(out_p.toint())
             lane = tid & Int32(31)
             cw = tid >> Int32(5)
@@ -1729,8 +1834,12 @@ class V41PrefillA8:
                 kb = Int32(0)
                 while kb < num_kb:
                     for sub in cutlass.range_constexpr(2):
-                        slot = c_step & Int32(3)
-                        par = (c_step >> Int32(2)) & Int32(1)
+                        if cutlass.const_expr(self.p64_stages == 4):
+                            slot = c_step & Int32(3)
+                            par = (c_step >> Int32(2)) & Int32(1)
+                        else:
+                            slot = c_step % Int32(self.p64_stages)
+                            par = (c_step // Int32(self.p64_stages)) & Int32(1)
                         _mbar_wait_ticks(bar_b_full + slot * Int32(8), par)
                         _mbar_wait_ticks(bar_a_full + slot * Int32(8), par)
 
@@ -1884,9 +1993,11 @@ class V41PrefillA8:
                     sv_col = nb_glob * Int32(128) + lane * Int32(4)
                     out_col = sv_col
 
-                sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
-                sv0, sv1 = f16x2_to_f32x2(sv01)
-                sv2, sv3 = f16x2_to_f32x2(sv23)
+                sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                if cutlass.const_expr(not self.out_raw_f32):
+                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + sv_col.to(Int64) * Int64(2))
+                    sv0, sv1 = f16x2_to_f32x2(sv01)
+                    sv2, sv3 = f16x2_to_f32x2(sv23)
 
                 row_m0 = m_block * Int32(64)
                 for mb in cutlass.range_constexpr(4):
@@ -1910,21 +2021,27 @@ class V41PrefillA8:
                                 v0, v1, v2, v3 = ld_shared_v4_f32(
                                     epi_base + r_loc * Int32(_EPI_ROW_BYTES) + lane * Int32(16)
                                 )
-                                h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                                y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                                y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                                 g_row = out_m_off + r_in
-                                if cutlass.const_expr(self.out_f32):
+                                if cutlass.const_expr(self.out_raw_f32):
                                     st_global_cs_v4_f32(
                                         out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
-                                        y0, y1, y2, y3,
+                                        v0, v1, v2, v3,
                                     )
                                 else:
-                                    st_global_cs_v2_u32(
-                                        out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
-                                        f32x2_to_bf16x2_rn(y0, y1),
-                                        f32x2_to_bf16x2_rn(y2, y3),
-                                    )
+                                    h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                                    y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                                    y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                                    if cutlass.const_expr(self.out_f32):
+                                        st_global_cs_v4_f32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(4),
+                                            y0, y1, y2, y3,
+                                        )
+                                    else:
+                                        st_global_cs_v2_u32(
+                                            out_ptr + (g_row.to(Int64) * n_out_i64 + out_col.to(Int64)) * Int64(2),
+                                            f32x2_to_bf16x2_rn(y0, y1),
+                                            f32x2_to_bf16x2_rn(y2, y3),
+                                        )
                         bar_sync_named(1, _A8_P64_CONS_THREADS)
 
                 c_task += step
@@ -2045,6 +2162,33 @@ class V41PrefillA8:
         )
 
 
+class V41PrefillA8Raw(V41PrefillA8):
+    """Raw FP32 pre-egress A8 GEMM (skips output H128 and ``svh``; omits ``svh`` operand)."""
+
+    @cute.jit
+    def __call__(
+        self,
+        aq: cute.Pointer,
+        asc: cute.Pointer,
+        payload: cute.Pointer,
+        output: cute.Pointer,
+        partial: cute.Pointer,
+        counter: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_m_off: Int32,
+        sms: Int32,
+        cta_limit: Int32,
+        tile_mode: Int32,
+        swizzle_cfg: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.run(
+            aq, asc, payload, output, output, partial, counter, rows, k, n, out_m_off, sms, cta_limit, tile_mode, swizzle_cfg, stream,
+        )
+
+
 class V41WoAPrefillA8(V41PrefillA8):
     """The same GEMM over the eight slices of ``wo_a``: payloads and output scales come as pointer tables."""
 
@@ -2106,7 +2250,48 @@ def compile_v41_wo_a_quant_a8_aot():
     )
 
 
-def compile_v41_prefill_a8_aot(bits: int, side: int, out_f32: bool, wo_a_mode: bool = False):
+def compile_v41_prefill_a8_aot(
+    bits: int,
+    side: int,
+    out_f32: bool = False,
+    wo_a_mode: bool = False,
+    out_raw_f32: bool = False,
+):
+    if out_raw_f32:
+        if wo_a_mode:
+            raise ValueError("wo_a_mode does not support out_raw_f32")
+        return compile_program(
+            V41PrefillA8Raw(bits=bits, side=side, out_f32=True, wo_a_mode=False, out_raw_f32=True),
+            name=f"v41_prefill_a8_k{bits}_s{side}_raw_f32",
+            operands=(
+                Operand("aq", torch.int8, "[rows,K]"),
+                Operand("asc", torch.float32, "[K/128,rows]", align=4),
+                Operand("payload", torch.uint8, "[bytes]"),
+                Operand("output", torch.float32, "[rows,N]", "out"),
+                Operand("partial", torch.float32, "[2*sms,256,128]", "scratch"),
+                Operand("counter", torch.int32, "[sms]", "scratch", align=4),
+            ),
+            scalars=(
+                Scalar("rows"),
+                Scalar("k"),
+                Scalar("n"),
+                Scalar("out_m_off"),
+                Scalar("sms"),
+                Scalar("cta_limit"),
+                Scalar("tile_mode"),
+                Scalar("swizzle_cfg"),
+            ),
+            key=("v41_prefill_a8_v5", int(bits), int(side), True, False, "raw_f32"),
+            geometry={
+                "bits": int(bits),
+                "side": int(side),
+                "out_f32": True,
+                "out_raw_f32": True,
+                "output_dtype": "raw_f32",
+                "wo_a_mode": False,
+            },
+            version=5,
+        )
     out_dt = torch.float32 if out_f32 else torch.bfloat16
     mode_tag = "wo_a" if wo_a_mode else f"s{side}_{'f32' if out_f32 else 'bf16'}"
     w_op = (

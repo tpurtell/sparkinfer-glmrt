@@ -214,9 +214,23 @@ def wo_a_launches_a8(bits: int, rows: int, sms: int) -> list[Launch]:
     return out
 
 
-def dense_launches_a8(k: int, n: int, bits: int, side: int, rows: int, sms: int, out_f32: bool = False) -> list[Launch]:
-    """One plain MUL1 projection with its input and output transforms, INT8 activations."""
-    limit, dtype = 4 * sms, "f32" if out_f32 else "bf16"
+def dense_launches_a8(
+    k: int,
+    n: int,
+    bits: int,
+    side: int,
+    rows: int,
+    sms: int,
+    out_f32: bool = False,
+    out_raw_f32: bool = False,
+) -> list[Launch]:
+    """One plain MUL1 projection with its input and output transforms, INT8 activations.
+
+    With ``out_raw_f32=True`` (TP2 ``side=2`` pre-egress), output H128 and ``svh`` are skipped and raw
+    FP32 accumulators are written for post-reduce ``trellis_output``.
+    """
+    limit = 4 * sms
+    dtype = "raw_f32" if out_raw_f32 else ("f32" if out_f32 else "bf16")
     mode, swizzle, partial = _prefill_tiles_a8(k, n // 128, rows, bits, sms, False)
     scratch = _pack(aq=rows * k, asc=rows * k // 128 * 4, partial=partial)
     return [Launch("v41_h128_quant_a8", (rows, k, limit), {name: scratch[name] for name in ("aq", "asc")}),
@@ -236,3 +250,8 @@ def wo_a_scratch_bytes(bits: int, capacity: int, sms: int) -> int:
 def dense_scratch_bytes(k: int, n: int, bits: int, side: int, first: int, capacity: int, sms: int) -> int:
     """Scratch that serves every row count from ``first`` to ``capacity``."""
     return max(launch_scratch_bytes(dense_launches(k, n, bits, side, rows, sms)) for rows in range(first, capacity + 1))
+
+
+def dense_scratch_bytes_a8(k: int, n: int, bits: int, side: int, first: int, capacity: int, sms: int) -> int:
+    """Scratch that serves every row count from ``first`` to ``capacity`` for INT8 dense prefill."""
+    return max(launch_scratch_bytes(dense_launches_a8(k, n, bits, side, rows, sms)) for rows in range(first, capacity + 1))
