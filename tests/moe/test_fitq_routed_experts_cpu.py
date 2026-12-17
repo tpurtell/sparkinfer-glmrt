@@ -1725,3 +1725,24 @@ def test_flat_a8_side_claim_and_shared_stages(monkeypatch, capacity, hidden, wid
             with pytest.raises(ValueError, match="SM120"):
                 dispatch(aot_target.TARGETS["sm121"], **opts)
     assert len(stages) == 1
+
+
+def test_flat_a8_common_bound_uses_both_units():
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _fitq_q_code_max_mag
+    from b12x.moe._shared.trellis_codebooks import FITQ_Q_WIDTHS
+
+    widths = (1032, 10325, 1033, 10235, 4, 10345, 1035)
+    for gap in (1, 2):
+        for lo, hi in zip(widths, widths[gap:]):
+            opts = dict(tier0_bits=lo, tier1_bits=hi, hidden_size=128, broadcast_svh=True,
+                        tier0_w2_srow=torch.full((1, 128), 2.), tier1_w2_srow=torch.full((1, 128), 3.),
+                        down_svh=torch.ones(1, 128))
+            for units in ((1., 0.125), (0.125, 1.)):
+                mags = tuple(FITQ_WS_A8_CODE_MAX_MAG[4] if key == 4 else
+                             _fitq_q_code_max_mag(FITQ_Q_WIDTHS[key], unit)
+                             for key, unit in zip((lo, hi), units))
+                assert compute_fitq_w2_scale_bound(**opts, code_max_mag=mags) == (3., max(2*mags[0], 3*mags[1]))
+            with pytest.raises(ValueError, match="magnitude"):
+                compute_fitq_w2_scale_bound(**opts)
+            with pytest.raises(ValueError, match="finite"):
+                compute_fitq_w2_scale_bound(**opts, code_max_mag=(1., float("nan")))

@@ -1346,11 +1346,13 @@ def compute_fitq_w2_scale_bound(
     if hidden <= 0 or hidden % 128 != 0:
         raise ValueError(f"FITQ WS A8 scale bound requires hidden_size divisible by 128, got {hidden}")
     t0_b, t1_b = int(tier0_bits), int(tier1_bits)
-    if not ({t0_b, t1_b} <= FITQ_WS_A8_CODE_MAX_MAG.keys()
-            or (code_max_mag is not None and t0_b == t1_b and t0_b in FITQ_A16_LAYOUTS)):
-        raise ValueError(
-            f"FITQ WS A8 scale bound requires tier bits in (2, 3, 4, 6), got ({t0_b}, {t1_b})"
-        )
+    # Two overlapping flat launches use one common bound. The two code
+    # markers and their per-tier units may differ even on this flat path.
+    for key in (t0_b, t1_b):
+        if key not in FITQ_WS_A8_CODE_MAX_MAG and (key not in FITQ_Q_WIDTHS or code_max_mag is None):
+            raise ValueError(f"FITQ WS A8 scale bound has no code magnitude for tier {key}")
+    if code_max_mag is not None and not all(math.isfinite(v) and v > 0 for v in code_max_mag):
+        raise ValueError("FITQ WS A8 requires finite positive code magnitudes")
 
     srow0_f = tier0_w2_srow.detach().float()
     srow1_f = tier1_w2_srow.detach().float()
