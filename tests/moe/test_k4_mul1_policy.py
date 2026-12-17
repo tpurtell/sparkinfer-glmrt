@@ -957,10 +957,17 @@ def test_v41_mul1_k2p5_ws_policy(inter: int, activations: str) -> None:
 
     p121 = resolve((12, 1))
     assert p121.profile_id == "v41_mul1_sm121"
-    # A16 rotates in the FC1 producers on GB10; A8 hoists INT8 rows on both.
-    assert p121.override_prerotate is a8
-    assert p121.widen_fc1_from_128_to_192 == (not (a8 and inter == 1152))
-    assert not p121.widen_fc1_from_128_to_256
+    # A16 rotates in the FC1 producers on GB10. A8 rotates in the FC1 tiles at
+    # the TP widths, shared between producer and consumer warps (duel #935);
+    # width 2304 hoists INT8 rows.
+    intile = a8 and inter != 2304
+    assert p121.override_prerotate is (a8 and not intile)
+    assert p121.a8_coop_rotate is intile
+    assert p121.a8_fast_inv is a8
+    assert p121.a8_narrow_warps is (a8 and inter in (384, 1152))
+    assert p121.widen_fc1_from_128_to_192 == (not (a8 and inter == 768))
+    assert p121.widen_fc1_from_128_to_256 == (a8 and inter == 768)
+    assert not (p120.a8_coop_rotate or p120.a8_fast_inv or p120.a8_narrow_warps)
 
     for pol in (p120, p121):
         # Width 384's three-block A8 FC2 K loop reads its bound from the tile header.

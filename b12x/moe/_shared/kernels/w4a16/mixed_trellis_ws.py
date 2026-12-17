@@ -2860,7 +2860,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         sgs = (sg0, sg1, sg2, sg3)
         iters = self.ws_m // (2 * _PRODUCER_WARPS)
         group = min(iters, 2)
-        for g in cutlass.range_constexpr(iters // group):
+        # Cooperative rotation: the producers keep every second 8-row group, or
+        # every fourth beside narrow consumer warps (twelve of them).
+        g_step = 2 if (self.ws_cur_coop and self.ws_cur_narrow) else 1
+        for g in cutlass.range_constexpr(0, iters // group, g_step):
             first_row = (
                 warp * Int32(16) + Int32(2 * g * group)
                 if cutlass.const_expr(syav_contig)
@@ -2989,6 +2992,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         rs = cutlass.Float32(0.088388347648)
         self._ws_a8_store(a_slot, s_slot, row, l16, [v[e] * rs for e in range(8)])
 
+    def _ws_coop_groups(self, active: int) -> list[int]:
+        step = 4 if self.ws_cur_narrow else 2
+        return [g for g in range(2 * active) if g % step]
+
     @cute.jit
     def _ws_coop_rotate(
         self,
@@ -2999,8 +3006,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         tid: Int32,
         valid: Int32,
     ):
-        """Consumer share of the in-tile A8 rotation: the odd 8-row groups below
-        16 * active, a row a half-warp, then the arrive on the stage's full
+        """Consumer share of the in-tile A8 rotation (``_ws_coop_groups``), a row
+        a half-warp, then the arrive on the stage's full
         barrier (which the producers' share completes)."""
         _mbar_wait(
             base + Int32(self.ws_bar_a_raw) + a_slot * Int32(_BARRIER_BYTES),
@@ -3013,11 +3020,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         s_base = base + Int32(self.ws_s_off) + a_slot * Int32(self.ws_s_slot)
         suh_w = ld_shared_v4_u32(s_base + Int32(4 * self.ws_m) + l16 * Int32(16))
         halves = 2 * self.ws_consumer_warps
-        rows = 8 * active
+        # The consumers' 8-row groups below 16 * active: the odd ones, and beside
+        # narrow warps every group the producers leave (all but 0 and 4).
+        groups = self._ws_coop_groups(active)
+        rows = 8 * len(groups)
         for q in cutlass.range_constexpr((rows + halves - 1) // halves):
             i0 = cw * Int32(2) + Int32(halves * q)
             if i0 < Int32(rows):
-                row_lo = Int32(8) * (Int32(2) * (i0 >> Int32(3)) + Int32(1)) + (i0 & Int32(7))
+                group = Int32(groups[0])
+                for gi in cutlass.range_constexpr(1, len(groups)):
+                    group = cutlass.select_((i0 >> Int32(3)) == Int32(gi), Int32(groups[gi]), group)
+                row_lo = Int32(8) * group + (i0 & Int32(7))
                 row = row_lo + (lane >> Int32(4))
                 if row_lo < valid:
                     self._ws_rotate_row_a8(a_base, s_base, row, l16, suh_w)

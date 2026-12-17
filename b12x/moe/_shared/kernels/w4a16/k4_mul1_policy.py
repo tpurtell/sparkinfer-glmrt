@@ -100,7 +100,8 @@ class K4Mul1WSPolicy:
     # division and its zero-row branch cost about a sixth of FC1's time on GB10.
     a8_fast_inv: bool = False
     # In-tile A8 FC1: the consumer warps rotate and quantize half of each K128
-    # block's rows (the odd 8-row groups), the producers the other half.
+    # block's rows (the odd 8-row groups), the producers the other half; beside
+    # narrow consumer warps the consumers take three quarters.
     a8_coop_rotate: bool = False
     # A8 FC1 consumer warps own 16 columns instead of 32 (twice the warps).
     a8_narrow_warps: bool = False
@@ -363,13 +364,16 @@ def resolve_k4_mul1_ws_policy(
                 a8_header_k=a8_header_k,
             )
         elif v41_cc == (12, 1):
-            # A8 (duel #935, GB10): the rotation's cost is its instructions, on
-            # SMs the decode already keeps busy, so it is paid once per tile
-            # that rotates. Widths 768 and 384 rotate in the FC1 tiles (three
-            # 256-wide or two 192-wide tiles a projection) and save the hoisted
-            # rows' trip through memory; width 1152 would rotate six times and
-            # keeps the hoisted launch.
-            a8_intile = a8 and inter in (384, 768)
+            # A8 (duel #935, GB10): the TP widths rotate and quantize the FC1
+            # input inside the FC1 tiles, the work shared between producer and
+            # consumer warps, and drops the hoisted rotation launch with its
+            # rows' trip through memory. Widths 384 and 1152 take 192-wide
+            # tiles on twelve 16-column consumer warps (three on each SM
+            # scheduler); width 768 takes 256-wide tiles on eight 32-column
+            # warps (192-wide tiles would rotate four times a projection, and
+            # sixteen narrow warps leave 104 registers a thread). Other
+            # widths keep the hoisted INT8 rows.
+            a8_intile = a8 and inter in (384, 768, 1152)
             pol = K4Mul1WSPolicy(
                 profile_id="v41_mul1_sm121",
                 force_dynamic_tiles=True,
@@ -379,10 +383,6 @@ def resolve_k4_mul1_ws_policy(
                 a8_header_k=a8_header_k,
                 a8_fast_inv=a8,
                 a8_coop_rotate=a8_intile,
-                # Twelve 16-column consumer warps on the 192-wide tiles of
-                # widths 384 and 1152. Width 768 keeps eight 32-column warps on
-                # 256-wide tiles: 192-wide tiles would rotate four times a
-                # projection, and sixteen narrow warps leave 104 registers.
                 a8_narrow_warps=a8 and inter in (384, 1152),
             )
         else:
