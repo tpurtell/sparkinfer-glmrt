@@ -75,11 +75,16 @@ def _check_list(launches, sms):
         spans = sorted(span for span in launch.scratch.values() if span[1])
         assert all(at % routes.SCRATCH_ALIGN == 0 for at, _ in spans)
         assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
-        if launch.program.startswith("v41_prefill_a16"):
+        if launch.program.startswith(("v41_prefill_a16", "v41_prefill_a8")):
             rows, k, n, *_, mode, _ = launch.scalars
-            assert mode in (0, 1), launch
-            tile = routes.TILE_ROWS[mode]
-            slots, counters = _split_slots(k // 128, n // 128, rows, tile, sms)
+            if "_a8_" in launch.program:
+                assert mode in (0, 1, 2), launch
+                tile = (192, 128, 64)[mode]
+                slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
+            else:
+                assert mode in (0, 1), launch
+                tile = routes.TILE_ROWS[mode]
+                slots, counters = _split_slots(k // 128, n // 128, rows, tile, sms)
             assert launch.scratch["partial"][1] >= slots * tile * 128 * 4, launch
             assert counters <= routes.counter_words(sms)
 
@@ -135,6 +140,19 @@ def test_cross_family_dense_launches_cover_every_column(k, n, bits, side, out_f3
             assert [tile for s in bands for tile in range(s[2], s[2] + s[3])] == list(range(n // 128))
         else:
             assert progs == ["v41_h128_ingress_bf16", a16_name]
+
+
+@pytest.mark.parametrize("sms", SMS)
+def test_a8_launches_cover_every_row(sms):
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    for rows in range(1, 8193):
+        launches = routes.wo_a_launches_a8(5, rows, sms)
+        _check_list(launches, sms)
+        chunks = [launch.scalars for launch in launches if launch.counter]
+        assert [(s[3], s[0]) for s in chunks] == [(at, min(1024, rows - at)) for at in range(0, rows, 1024)]
+        for k, n, bits, side in DENSE:
+            _check_list(routes.dense_launches_a8(k, n, bits, side, rows, sms), sms)
 
 
 def test_wo_a_scratch_at_the_engine_capacities():
