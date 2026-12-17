@@ -53,6 +53,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
     FITQ_Q_WIDTHS,
+    FITQ_A16_LAYOUTS,
     FITQ_Q_STREAM_BITS,
     FITQ_STREAM_BITS,
     FITQ_SYAV_WIDTHS,
@@ -3039,7 +3040,9 @@ def compile_mixed_trellis(
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
         if not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
-        q_stream = tuple(FITQ_Q_STREAM_BITS[value] for value in bits)
+        if any(value in FITQ_A16_LAYOUTS for value in bits) and (bits[0] != bits[1] or activations != "a16"):
+            raise ValueError("extended FITQ markers require flat A16 tiers")
+        q_stream = tuple(FITQ_Q_STREAM_BITS.get(value, value) for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
             raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
         if not is_gated or compact_weights or row_addresses:

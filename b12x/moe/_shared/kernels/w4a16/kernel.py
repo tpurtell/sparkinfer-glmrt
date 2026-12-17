@@ -135,6 +135,8 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_q_codes_to_half2x4,
     fitq_q_lane_consts,
     fitq_q_lane_words,
+    FITQ_A16_CODES,
+    fitq_a16_codes,
     fitq_q_to_codes,
     fitq_syav_lane_keys,
     fitq_syav_lane_layout,
@@ -5155,6 +5157,10 @@ class W4A16GemmKernel:
                 if cutlass.const_expr(cross is not None):
                     t2 = ld_shared_u32(b_region + (tbase + w2) * Int32(4))
                 wa[jj], wb[jj] = fitq_syav_windows(t0, t1, t2, o0, o1, cross, kind)
+        elif cutlass.const_expr(self.fitq_code in FITQ_A16_CODES):
+            for jj in cutlass.range_constexpr(4):
+                addr = b_region + (base_u32 + Int32(jj * tile_u32)) * Int32(4)
+                wa[jj], wb[jj] = fitq_a16_codes(addr, lane, self.fitq_code)
         elif cutlass.const_expr(self.fitq_q):
             # Q codes: the lane's two packed code words, from its two or three tile words.
             kind = self.fitq_code

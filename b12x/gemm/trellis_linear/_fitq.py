@@ -43,6 +43,9 @@ from cutlass import Int32, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from b12x._lib.intrinsics import ld_shared_u32
+from b12x.moe._shared.trellis_codebooks import FITQ_A16_LAYOUTS
+
 FITQ_T4 = "fitq_t4"
 FITQ_T6 = "fitq_t6"
 FITQ_PLAIN8 = "fitq_plain8"
@@ -93,7 +96,7 @@ def fitq_tile_bytes(codebook: str) -> int:
     if codebook in FITQ_SYAV_KS:
         return 8 * FITQ_SYAV_KS[codebook]
     if codebook in FITQ_Q_SPECS:
-        return 32 * FITQ_Q_SPECS[codebook][2]
+        return int(32 * FITQ_Q_SPECS[codebook][2])
     return 32 * FITQ_BITS[codebook]
 
 
@@ -897,7 +900,10 @@ def fitq_syav_lane_layout(lane: Int32, kind: str):
     uncrossed ``o1 = 32``). ``w1``/``w2`` are the following words, circular
     over the tile's ``2*kS`` words.
     """
-    ks = FITQ_SYAV_KS[kind]
+    return _ring_layout(lane, FITQ_SYAV_KS[kind])
+
+
+def _ring_layout(lane: Int32, ks: int):
     stream_bits = 64 * ks
     words = 2 * ks
     a = (Int32(ks) * (Int32(2) * lane + Int32(1)) + Int32(stream_bits - 32)) % Int32(stream_bits)
@@ -906,7 +912,7 @@ def fitq_syav_lane_layout(lane: Int32, kind: str):
     w1 = (w0 + Int32(1)) % Int32(words)
     w2 = (w0 + Int32(2)) % Int32(words)
     o1 = o0 + Int32(ks)
-    if kind == FITQ_T2:
+    if ks == 8:
         return w0, w1, w2, o0, o1, None
     cross = o1 > Int32(32)
     return w0, w1, w2, o0, cutlass.select_(cross, o1 - Int32(32), o1), cross
@@ -1122,6 +1128,60 @@ FITQ_Q_SPECS = {
     FITQ_Q3K2: (1032, True, 2, 0, 45),
     FITQ_Q3K3: (1033, True, 3, 8, 53),
 }
+
+
+FITQ_A16_CODES = {layout[0]: layout for layout in FITQ_A16_LAYOUTS.values()}
+for _key, (_code, _step, _fine, _centre, _delta) in FITQ_A16_LAYOUTS.items():
+    FITQ_Q_SPECS[_code] = (_key, _step != 6, _step / 4 + _fine, _delta, _centre)
+
+
+def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
+    """Two native steps from a shared tile, packed in the Q consumer's register order."""
+    _, step, fine_bits, _, delta = FITQ_A16_CODES[kind]
+    w0, w1, w2, o0, o1, cross = _ring_layout(lane, step)
+
+    def load(index):
+        return ld_shared_u32(base + index * Int32(4))
+
+    a, b = load(w0), load(w1)
+    x0 = _funnel_left(a, b, o0)
+    if step == 8:
+        x1 = _funnel_left(a, b, o1)
+    else:
+        c = load(w2)
+        x1 = _funnel_left(cutlass.select_(cross, b, a), cutlass.select_(cross, c, b), o1)
+
+    fine = Uint32(0)
+    if fine_bits == 2:
+        fine = load(Int32(2 * step) + (lane >> Int32(1))) >> ((lane & Int32(1)) * Int32(4))
+    elif fine_bits == 3:
+        # Six fields use the low six bits of three bytes. The last
+        # two are the concatenation of their three high pairs.
+        start = Int32(2 * step) + (lane >> Int32(2)) * Int32(3)
+        u, v, w = load(start), load(start + Int32(1)), load(start + Int32(2))
+        mask = Uint32(0x03030303)
+        high = ((u >> 6) & mask) | ((v >> 4) & (mask << 2)) | ((w >> 2) & (mask << 4))
+        pair = lane & Int32(3)
+        fine = cutlass.select_(pair < Int32(2), cutlass.select_(pair == Int32(0), u, v),
+                               cutlass.select_(pair == Int32(2), w, high))
+
+    odd = (lane & Int32(1)) != Int32(0)
+    result = []
+    for i, x in enumerate((x0, x1)):
+        if step == 6:
+            x = x & Uint32(0xffffff)
+        a = x * cutlass.select_(odd, Uint32(FITQ_K0[i+2]), Uint32(FITQ_K0[i]))
+        mask = Uint32(0x0f0f0f0f)
+        q = (a & mask) + ((a >> 4) & mask)
+        if step != 6:
+            b = x * cutlass.select_(odd, Uint32(FITQ_K1[i+2]), Uint32(FITQ_K1[i]))
+            q = q + (b & mask)
+        if fine_bits:
+            field = (fine >> (i * fine_bits)) & Uint32(0x01010101 * ((1 << fine_bits) - 1))
+            q = q * Uint32(4 if fine_bits == 3 else 1) + field * Uint32(delta)
+        # K5 keeps q (max 229), as doubling would overflow a byte.
+        result.append(q * Uint32(2) if step == 10 else q)
+    return tuple(result)
 
 
 def is_fitq_q(codebook) -> bool:
@@ -1353,7 +1413,7 @@ def fitq_q_to_codes(prev: Uint32, coarse: Uint32, fine, consts, kind: str, inter
 def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=None):
     """:func:`fitq_q_to_codes` words as four exact FP16 pairs of ``2q - 2*centre``."""
     _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
-    if q3:
+    if q3 and kind != "fitq_q3k5":
         kexp, kneg = 0x64646464, _half_const(centre2)
     else:
         kexp, kneg = 0x68686868, (0xE800 | (centre2 // 2)) * 0x10001
@@ -1362,6 +1422,11 @@ def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=N
         for pair, selector in enumerate((0x4140, 0x4342)):
             lines += [f"prmt.b32 p, ${4 + step}, kexp, {selector:#x};",
                       f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
+            if kind == "fitq_q3k5":
+                # 2048 + 229 is not representable. Subtract 2276 first,
+                # then one more in the exact small-integer range.
+                dst = 2 * step + pair
+                lines.append(f"add.rn.f16x2 ${dst}, ${dst}, 0xbc00bc00;")
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [Uint32(r0).ir_value(loc=loc, ip=ip), Uint32(r1).ir_value(loc=loc, ip=ip)],

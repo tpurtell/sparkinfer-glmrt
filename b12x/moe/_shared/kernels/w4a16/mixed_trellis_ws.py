@@ -121,6 +121,8 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_lane_words,
     fitq_q_lane_consts,
     fitq_q_lane_words,
+    FITQ_A16_CODES,
+    fitq_a16_codes,
     fitq_q_codes_to_half2x4,
     fitq_q_to_codes,
     fitq_split_to_half2x4_hoisted,
@@ -607,8 +609,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
             top_k=int(d.top_k),
-            tier0_bits=int(tier0.trellis_bits),
-            tier1_bits=int(tier1.trellis_bits),
+            tier0_bits=3 if tier0.fc1.fitq_q else int(tier0.trellis_bits),
+            tier1_bits=3 if tier1.fc1.fitq_q else int(tier1.trellis_bits),
             codebook=str(d.trellis_codebook),
             activation=str(d.activation),
             has_swiglu_limit=bool(getattr(d, "has_swiglu_limit", False)),
@@ -2348,7 +2350,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             gate_count = tier1_lo_experts
         tile_u32 = Int64(8) * bits.to(Int64)
         row_bytes = Int32(self.ws_n16 * 32) * bits
-        if cutlass.const_expr(self.ws_k2p5):
+        if cutlass.const_expr(self.ws_k2p5 or self.ws_q):
             # Width key 25 is not bits per weight: take each tier's tile size.
             tile_u32 = Int64(trellis_tile_u32(self.ws_bits[0]))
             row_bytes = Int32(self.ws_n16 * trellis_tile_bytes(self.ws_bits[0]))
@@ -4168,25 +4170,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         nc = self.ws_bc_stages
         mb_count = self.ws_mb
         blocks = Int32(k_size // 128)
-        tile_bytes = 32 * bits
+        tile_bytes = trellis_tile_bytes(bits)
         row_bytes = self.ws_n16 * tile_bytes
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
 
-        wp, wc, wf = fitq_q_lane_words(lane, kind)
-        has_fine = wf is not None
+        extended = kind in FITQ_A16_CODES
         jj_count = self.ws_jj
-        # One hoisted SMEM offset per tile word (the warp's first tile of an N16 row plus the lane's
-        # word); the row, the fragment and the ring slot are constant displacements on top.
         t_off = cw * Int32(jj_count * tile_bytes)
-        off_p = t_off + wp * Int32(4)
-        off_c = t_off + wc * Int32(4)
-        off_f = t_off + wf * Int32(4) if has_fine else None
-        # A uniform plan has one decoder. Hoist its multipliers and shifts
-        # out of the K loop. Wide mixed plans still rematerialize the keys.
-        mixed = self.ws_bits[0] != self.ws_bits[1]
-        qc = fitq_q_lane_consts(lane, kind, lean=mixed and mb_count >= 4)
+        if cutlass.const_expr(not extended):
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            has_fine = wf is not None
+            # One hoisted SMEM offset per tile word (the warp's first tile of an N16 row plus the lane's
+            # word); the row, the fragment and the ring slot are constant displacements on top.
+            off_p = t_off + wp * Int32(4)
+            off_c = t_off + wc * Int32(4)
+            off_f = t_off + wf * Int32(4) if has_fine else None
+            # A uniform plan has one decoder. Hoist its multipliers and shifts
+            # out of the K loop. Wide mixed plans still rematerialize the keys.
+            mixed = self.ws_bits[0] != self.ws_bits[1]
+            qc = fitq_q_lane_consts(lane, kind, lean=mixed and mb_count >= 4)
 
         b = Int32(0)
         while b < blocks:
@@ -4208,11 +4212,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
             # Prefetch q = 0, jj = 0 weight words.
-            p_c = ld_shared_u32(bc0 + off_p)
-            c_c = ld_shared_u32(bc0 + off_c)
-            f_c = c_c
-            if cutlass.const_expr(has_fine):
-                f_c = ld_shared_u32(bc0 + off_f)
+            if cutlass.const_expr(not extended):
+                p_c = ld_shared_u32(bc0 + off_p)
+                c_c = ld_shared_u32(bc0 + off_c)
+                f_c = c_c
+                if cutlass.const_expr(has_fine):
+                    f_c = ld_shared_u32(bc0 + off_f)
 
             for q in cutlass.range_constexpr(8):
                 chain = (q % 4) // 2
@@ -4226,30 +4231,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 for jj in cutlass.range_constexpr(jj_count):
                     # Decode to the two code words first, so the tile words die before the next
                     # fragment's words load (behind this fragment's FP16 conversion and HMMA).
-                    r0, r1 = fitq_q_to_codes(p_c, c_c, f_c, qc, kind, False)
-                    if cutlass.const_expr(jj + 1 < jj_count):
-                        disp = Int32((q % 4) * row_bytes + (jj + 1) * tile_bytes)
-                        p_c = ld_shared_u32(bc_q + off_p + disp)
-                        c_c = ld_shared_u32(bc_q + off_c + disp)
+                    if cutlass.const_expr(extended):
+                        addr = bc_q + t_off + Int32((q % 4) * row_bytes + jj * tile_bytes)
+                        r0, r1 = fitq_a16_codes(addr, lane, kind)
+                    else:
+                        r0, r1 = fitq_q_to_codes(p_c, c_c, f_c, qc, kind, False)
+                    if cutlass.const_expr(q == 3 and jj + 1 == jj_count):
+                        _fence_proxy_async_shared_cta()
+                        _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                        _mbar_wait(
+                            base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                            ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                        )
+                    if cutlass.const_expr(not extended and (jj + 1 < jj_count or q < 7)):
+                        next_q = q + (jj + 1) // jj_count
+                        bc_n = bc0 if cutlass.const_expr(next_q < 4) else bc1
+                        disp = Int32((next_q % 4) * row_bytes + ((jj + 1) % jj_count) * tile_bytes)
+                        p_c = ld_shared_u32(bc_n + off_p + disp)
+                        c_c = ld_shared_u32(bc_n + off_c + disp)
                         f_c = c_c
                         if cutlass.const_expr(has_fine):
-                            f_c = ld_shared_u32(bc_q + off_f + disp)
-                    else:
-                        if cutlass.const_expr(q == 3):
-                            _fence_proxy_async_shared_cta()
-                            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
-                            _mbar_wait(
-                                base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
-                                ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
-                            )
-                        if cutlass.const_expr(q < 7):
-                            bc_n = bc0 if cutlass.const_expr(q + 1 < 4) else bc1
-                            disp_n = Int32(((q + 1) % 4) * row_bytes)
-                            p_c = ld_shared_u32(bc_n + off_p + disp_n)
-                            c_c = ld_shared_u32(bc_n + off_c + disp_n)
-                            f_c = c_c
-                            if cutlass.const_expr(has_fine):
-                                f_c = ld_shared_u32(bc_n + off_f + disp_n)
+                            f_c = ld_shared_u32(bc_n + off_f + disp)
                     b_frag = fitq_q_codes_to_half2x4(r0, r1, kind)
                     self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
 

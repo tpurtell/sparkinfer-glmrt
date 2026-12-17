@@ -57,6 +57,16 @@ FITQ_Q_WIDTHS = {
     1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
 # Stored bits per weight K of each Q code id (its tile holds 8 * K words).
 FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
+# A16-only Q markers keep their own keys through planning and addressing.
+# The native coarse ring has 64 steps and each fine bit adds eight u32s.
+# marker -> (code, coarse step, fine bits, doubled centre, fine multiplier)
+FITQ_A16_LAYOUTS = {
+    10325: ("fitq_q3k2p5", 10, 0, 45, 0),
+    10235: ("fitq_q2k3p5", 6, 2, 42, 4),
+    10345: ("fitq_q3k4p5", 10, 2, 57, 4),
+    1035: ("fitq_q3k5", 8, 3, 229, 7),
+}
+FITQ_Q_WIDTHS.update({key: layout[0] for key, layout in FITQ_A16_LAYOUTS.items()})
 FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The second split-trellis K6 code (its ``fitq`` marker): a ``fitq_t6`` tile with another value
 # function. The width key is the code id; every tile size, plan and policy uses the stored K = 6.
@@ -68,6 +78,11 @@ FITQ_STREAM_BITS: dict[int, int] = {**FITQ_Q_STREAM_BITS, FITQ_Q4K6_KEY: 6}
 # weight (16 * rate int16); every other key K holds 8 * K words.
 _TILE_U32_BY_KEY: dict[int, int] = {
     FITQ_T2P5_BITS: 20, **{key: 8 * k for key, k in FITQ_STREAM_BITS.items()}}
+
+
+_TILE_U32_BY_KEY.update({
+    key: 2 * step + 8 * fine for key, (_, step, fine, _, _) in FITQ_A16_LAYOUTS.items()
+})
 
 
 def trellis_tile_u32(bits: int) -> int:
