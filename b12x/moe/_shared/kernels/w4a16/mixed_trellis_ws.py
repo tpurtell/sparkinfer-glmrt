@@ -623,7 +623,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             activations=str(activations),
             capacity=int(d.size_m),
             block=block,
-            fitq_q=bool(tier0.fc1.fitq_q or self.ws_flat_t4),
+            fitq_q=bool(tier0.fc1.fitq_q or tier1.fc1.fitq_q or self.ws_flat_t4),
         )
         if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
             self.ws_prerotate = bool(ws_policy.override_prerotate)
@@ -732,14 +732,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # layout and policies (ws_syav), with the split-trellis Q decode in the
         # pipelined consumer and no zero point anywhere (ws_syav_t0/t1 stay off).
         self.ws_q = any(bool(moe.fc1.fitq_q) for moe in (tier0, tier1))
-        if self.ws_q and not all(bool(moe.fc1.fitq_q) for moe in (tier0, tier1)):
+        if self.ws_q and not all(moe.fc1.fitq_q or moe.fc1.fitq_code == "fitq_t4" for moe in (tier0, tier1)):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         if self.ws_q and (activations != "a16" or self.row_addresses or self.ws_wire):
             raise ValueError("fitq Q codes run the A16 warp-specialized kernel over BF16 rows only")
         self.ws_q = self.ws_q or self.ws_flat_t4
         # Flat launches can overlap. K4.5/K5 cannot always fit the fused
         # gate tile, so all widths join before a separate activation.
-        flat_a16 = self.ws_q and tier0.fc1.fitq_code == tier1.fc1.fitq_code
+        separate_act = self.ws_q and (
+            tier0.fc1.fitq_code == tier1.fc1.fitq_code
+            or any(moe.trellis_bits not in (2, 3) for moe in (tier0, tier1))
+        )
         self.ws_syav = self.ws_q or any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
         self.ws_syav_t0 = bool(tier0.fc1.fitq_syav)
         self.ws_syav_t1 = bool(tier1.fc1.fitq_syav)
@@ -783,7 +786,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("warp-specialized fused_fc1_act requires ws_bidir_claim")
         want_fused_fc1_act = bool(
             ws_policy.fused_fc1_act
-            and not flat_a16
+            and not separate_act
             and self.ws_bidir_claim
             and not compact_weights
             and activations != "a8"
@@ -1062,7 +1065,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
         self.ws_syav_fc1_32x512 = bool(
             self.ws_syav
-            and not flat_a16  # t4 consumes two N16 fragments per warp
+            and not separate_act  # t4 consumes two N16 fragments per warp
             and ws_policy.syav_fc1_32x512
             and self.ws_bidir_claim
             and not self.ws_fused_fc1_act
@@ -3391,13 +3394,26 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 # (the four bytes before the table's first row).
                 row_scales = Int64(0)
                 if ptid == Int32(0):
-                    scale = ld_global_nc_f32(
-                        cutlass.select_(
+                    if cutlass.const_expr(not self.tier0.fc1.fitq_q):
+                        scale = cutlass.select_(
                             dtier == Int32(1),
-                            get_ptr_as_int64(t1_global, Int32(0)),
-                            get_ptr_as_int64(t0_global, Int32(0)),
-                        ) - Int64(4)
-                    )
+                            ld_global_nc_f32(get_ptr_as_int64(t1_global, Int32(0)) - Int64(4)),
+                            cutlass.Float32(self.tier0.fc1.fitq_output_unit),
+                        )
+                    elif cutlass.const_expr(not self.tier1.fc1.fitq_q):
+                        scale = cutlass.select_(
+                            dtier == Int32(1),
+                            cutlass.Float32(self.tier1.fc1.fitq_output_unit),
+                            ld_global_nc_f32(get_ptr_as_int64(t0_global, Int32(0)) - Int64(4)),
+                        )
+                    else:
+                        scale = ld_global_nc_f32(
+                            cutlass.select_(
+                                dtier == Int32(1),
+                                get_ptr_as_int64(t1_global, Int32(0)),
+                                get_ptr_as_int64(t0_global, Int32(0)),
+                            ) - Int64(4)
+                        )
                     row_scales = cutlass.select_(
                         dtier == Int32(1),
                         self._ws_fitq_row_scales(is_fc1, n_total, t1_global, dlocal, dnt),
@@ -5880,13 +5896,23 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
                                     )
                                 elif tier == Int32(0):
-                                    step, blk = self._ws_kloop_q_pipe(
-                                        0, active, live_k, acc, base, tid, step, blk
-                                    )
+                                    if cutlass.const_expr(self.tier0.fc1.fitq_q):
+                                        step, blk = self._ws_kloop_q_pipe(
+                                            0, active, live_k, acc, base, tid, step, blk
+                                        )
+                                    else:
+                                        step, blk = self._ws_kloop(
+                                            is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                        )
                                 else:
-                                    step, blk = self._ws_kloop_q_pipe(
-                                        1, active, live_k, acc, base, tid, step, blk
-                                    )
+                                    if cutlass.const_expr(self.tier1.fc1.fitq_q):
+                                        step, blk = self._ws_kloop_q_pipe(
+                                            1, active, live_k, acc, base, tid, step, blk
+                                        )
+                                    else:
+                                        step, blk = self._ws_kloop(
+                                            is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                        )
                                 if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                     half_tiles = Int32((n_total // 2) // self.ws_n)
                                     if nt < half_tiles:

@@ -235,7 +235,7 @@ def _normalize_mixed_trellis_format(
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
     if normalized == FITQ and len(tiers) != 2 and any(key in FITQ_A16_LAYOUTS for key in tiers):
-        raise ValueError("extended FITQ markers require flat A16 tiers")
+        raise ValueError("extended FITQ markers require two A16 tiers")
     # A uniform FITQ plan reserves the second slot for the empty projection.
     uniform_fitq = normalized == FITQ and len(tiers) == 2 and (tiers[0] in FITQ_Q_WIDTHS or tiers == (4, 4))
     if len(set(tiers)) != len(tiers) and not uniform_fitq:
@@ -3040,10 +3040,14 @@ def compile_mixed_trellis(
     fitq_q = False
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
-        if not all(value in FITQ_Q_WIDTHS for value in bits):
+        if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
+            # Native half steps are four u32 words per tile. Legacy SyAv
+            # markers (including 25) cannot stand in for the Q codes.
+            if (activations != "a16" or not set(bits) <= {1032, 1033, 4, *FITQ_A16_LAYOUTS}
+                    or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
+                raise ValueError("expected an A16 FITQ pair at most one bit apart")
+        elif not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
-        if any(value in FITQ_A16_LAYOUTS for value in bits) and (bits[0] != bits[1] or activations != "a16"):
-            raise ValueError("extended FITQ markers require flat A16 tiers")
         q_stream = tuple(FITQ_Q_STREAM_BITS.get(value, value) for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
             raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
@@ -3052,7 +3056,7 @@ def compile_mixed_trellis(
                 "fitq Q codes run gated resident routed experts only "
                 "(no compact or row-address variant)")
         fitq_keys, fitq_q = dict(zip(q_stream, bits)), True
-        fitq_q_codes = tuple(FITQ_Q_WIDTHS[value] for value in bits)
+        fitq_q_codes = tuple(FITQ_Q_WIDTHS.get(value) for value in bits)
         tier0_bits, tier1_bits = q_stream
     elif trellis_codebook == FITQ:
         # fitq_q4k6 (1046) tiers plan as fitq_t6 tiers; only their kernels' decode differs.
@@ -5115,9 +5119,13 @@ def fitq_q_default_unit(code: str) -> float:
     return struct.unpack("<f", struct.pack("<f", float(row["unit"])))[0]
 
 
-def _fitq_q_bind_tier(tier, code: str, unit: float | None):
+def _fitq_q_bind_tier(tier, code: str | None, unit: float | None):
     """One Q tier with its row-scale tables carrying the runtime unit (see fitq_q_bound_row_scales),
     and that unit."""
+    if code is None:  # t4 in a Q + t4 pair keeps its static unit.
+        if unit is not None:
+            raise ValueError("fitq_t4 uses a static unit")
+        return tier, None
     if unit is None:
         unit = getattr(tier, "fitq_unit", None)
     if unit is None:
@@ -5622,7 +5630,10 @@ def bind_mixed_trellis(
         total_experts=total_experts,
         route_num_experts=route_num_experts,
         device=device,
-        tier_pointers=tuple(_mixed_trellis_tier_pointers(tier, q_headers=any(fitq_q_codes)) for tier in tiers),
+        tier_pointers=tuple(
+            _mixed_trellis_tier_pointers(tier, q_headers=code is not None)
+            for tier, code in zip(tiers, fitq_q_codes, strict=True)
+        ),
         descriptor_map_ptr=make_ptr(
             cutlass.Int32,
             descriptor_map.data_ptr(),

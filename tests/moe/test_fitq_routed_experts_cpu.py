@@ -1649,7 +1649,7 @@ def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hi
     assert len(stages) == 1
 
 
-def test_extended_q_needs_its_marker_and_flat_a16(monkeypatch):
+def test_extended_q_needs_its_marker_and_a16(monkeypatch):
     from b12x._lib import aot_target
     from b12x.moe._shared.kernels.w4a16.prepare import _trellis256_bits_from_native_tensor
 
@@ -1659,11 +1659,11 @@ def test_extended_q_needs_its_marker_and_flat_a16(monkeypatch):
         with pytest.raises(ValueError, match="tile size"):
             _trellis256_bits_from_native_tensor(tile[:-1], name="w", fitq=True, marker=marker)
     dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    for key, act in ((1033, "a16"), (10325, "a8")):
-        with pytest.raises(ValueError, match="flat A16"):
+    for key, act in ((10345, "a16"), (25, "a16"), (10325, "a8")):
+        with pytest.raises(ValueError, match="A16"):
             dispatch(aot_target.TARGETS["sm120"], size_m=1024, moe_block_size=64, warp_specialized=True,
                      tier0_bits=10325, tier1_bits=key, activations=act, broadcast_suh=act == "a8")
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import _normalize_mixed_trellis_format
 
-    with pytest.raises(ValueError, match="flat A16"):
+    with pytest.raises(ValueError, match="A16"):
         _normalize_mixed_trellis_format("fitq", (1032, 10325, 1033))

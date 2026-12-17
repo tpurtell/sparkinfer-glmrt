@@ -2332,3 +2332,21 @@ def test_flat_a16_native_golden_fragments(marker, name):
 
     launch(from_dlpack(words), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     assert torch.equal(out.view(torch.float16).cpu(), expected.half())
+
+
+@pytest.mark.parametrize("bits,assign", [
+    ((1033, 4), None),
+    ((1033, 4), UNIFORM_TIERS),
+    ((1033, 4), ((1,) * 4,) * 3),
+    ((1033, 4), (GATE_TIERS, GATE_TIERS, DOWN_TIERS)),
+    *((pair, None) for pair in (
+        (1032, 10325), (10325, 1033), (1033, 10235), (10235, 4), (4, 10345), (10345, 1035),
+        (1032, 1033), (10325, 10235), (10235, 10345), (4, 1035),
+    )),
+])
+@pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
+def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
+    units = tuple(None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
+    _check_bitwise_against_oracle(
+        capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
+    )
