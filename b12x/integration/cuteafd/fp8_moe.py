@@ -81,7 +81,7 @@ from b12x._lib.quant.mxfp8_rows import _WARP_SUBGROUP_WIDTH, _MXFP8RowsQuantLaun
 from b12x._lib.utils import runtime_num_sm
 
 from ._common import AotProgram, Operand, Scalar, compile_program
-from ._decode_recipe import route_recipes
+from ._decode_recipe import distinct_recipes, route_recipes
 from ._live_rows import with_live_rows
 from ._fp8_moe_kernels import (
     GatherRows, GroupedFp8Gemm, GroupedFp8Gemv, MoeCombine, MoePrep, MoeSwiGLU, meta_words,
@@ -1170,6 +1170,9 @@ class _StreamNvfp4DynRoute:
         self.small_m_hybrid = self.fast_small_m and int(max_rows) > 1
         if self.fast_small_m:
             max_live = 8 if int(max_rows) == 1 else 16
+            # The condition of ``_LIVE_BOUND``: a row names an expert once, so an expert gets at most max_rows.
+            if int(max_rows) > max_live:
+                raise ValueError(f"small-row kernels for {max_live} live rows cannot run {int(max_rows)} rows")
             self.prep_quant_small = PrepQuantSmallDyn(k=h, experts=e, top_k=k, max_tiles=self.max_tiles,
                                                       input_kind=input_kind or "bf16")
             self.gate_small_reg = GateUpSmallDynReg(inter=i, hidden=h, experts=e, max_live=max_live, **caps)
@@ -1339,8 +1342,8 @@ class _Fp8Moe:
 
     def decode_recipes(self) -> list:
         """What every kernel of this program computes (``_decode_recipe``), for the exporter."""
-        return [kernel for part in (self.decode, self.prefill) if part is not None
-                for kernel in part.decode_recipes()]
+        return distinct_recipes(kernel for part in (self.decode, self.prefill) if part is not None
+                                for kernel in part.decode_recipes())
 
     def arithmetic_routes(self, weights: str, max_rows: int) -> list[dict]:
         """Row-only arithmetic intervals, independent of traffic grouping.

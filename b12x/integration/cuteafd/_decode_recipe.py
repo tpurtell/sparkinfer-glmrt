@@ -15,6 +15,8 @@ with equal statements return equal bits.
 
 from __future__ import annotations
 
+from functools import cached_property
+
 #: FP32 accumulation of one NVFP4 product: ``mma.sync.aligned.m16n8k64.row.col.f32.e2m1``.
 NVFP4_MMA_K = 64
 
@@ -33,8 +35,10 @@ class Stated:
     def _attributes(self) -> set:
         names = set(vars(self._kernel))
         for cls in type(self._kernel).__mro__[:-1]:
-            names |= {name for name, value in vars(cls).items()
-                      if not name.startswith("__") and not callable(value) and not hasattr(value, "__get__")}
+            # Methods are the kernel code itself; a property is an attribute like any other.
+            names |= {name for name, value in vars(cls).items() if not name.startswith("__")
+                      and (isinstance(value, (property, cached_property))
+                           or not callable(value) and not hasattr(value, "__get__"))}
         return names
 
     def recipe(self, stages, statement: dict, *, schedule: tuple) -> dict:
@@ -58,19 +62,48 @@ def kernel_symbol(kernel) -> str:
     return type(kernel).__module__.replace(".", "") + type(kernel).__qualname__
 
 
+def _parts(value):
+    """The objects in ``value``, through any nesting of containers."""
+    if isinstance(value, dict):
+        value = tuple(value.values())
+    if isinstance(value, (tuple, list, set, frozenset)):
+        for item in value:
+            yield from _parts(item)
+    else:
+        yield value
+
+
+def distinct_recipes(entries) -> list[dict]:
+    """``entries`` without repetitions, in order. A route may hold several instances of one
+    class (tiles for few and for many rows), and a package names classes, not instances: two
+    instances that state one stage differently are an error."""
+    kept, stated = [], {}
+    for entry in entries:
+        if entry in kept:
+            continue
+        for stage, statement in (entry["recipe"] or {}).items():
+            other = stated.setdefault((entry["kernel"], stage), statement)
+            if other != statement:
+                raise ValueError(f"two {entry['kernel']} of one program compute {stage} differently: {other}, {statement}")
+        kept.append(entry)
+    return kept
+
+
 def route_recipes(route, runs: tuple) -> list[dict]:
     """``[{"kernel": symbol, "recipe": {stage: statement} | None}]`` of ``route``'s kernels.
 
     ``runs`` pairs each kernel object with its stages. Every kernel object the route holds
-    must be in it; a kernel without a statement is listed with ``None``."""
+    must be in it. A kernel without a statement is listed with ``None``, also when its parent
+    class has one: a subclass may compute otherwise, so it has to state its own."""
     listed = {id(kernel) for kernel, _ in runs}
     for name, value in vars(route).items():
-        for part in value if isinstance(value, tuple) else (value,):
-            if (hasattr(part, "key") or hasattr(part, "kernel")) and id(part) not in listed:
+        for part in _parts(value):
+            if (callable(part) or hasattr(part, "key") or hasattr(part, "kernel")) and id(part) not in listed:
                 raise ValueError(f"{type(route).__name__}.{name} ({type(part).__name__}) has no decode stage")
-    return [{"kernel": kernel_symbol(kernel),
-             "recipe": kernel.decode_recipe(stages) if hasattr(kernel, "decode_recipe") else None}
-            for kernel, stages in runs]
+    return distinct_recipes(
+        {"kernel": kernel_symbol(kernel),
+         "recipe": kernel.decode_recipe(stages) if "decode_recipe" in vars(type(kernel)) else None}
+        for kernel, stages in runs)
 
 
 def nvfp4_sum(k: int) -> dict:

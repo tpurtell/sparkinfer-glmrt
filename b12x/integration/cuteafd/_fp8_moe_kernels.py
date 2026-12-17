@@ -550,6 +550,8 @@ class GroupedFp8Gemv:
 
     def decode_recipe(self, stages) -> dict:
         # Each warp sums its own K range; the warp totals fold in warp order.
+        # "ascending" is the order of the partials. Within one, every MMA takes a strided K slice (four
+        # lanes 16 apart); a kernel that took contiguous K there would have to state it.
         a = Stated(self)
         (stage,) = stages
         blocks = ({"partial_k": 16, "factor": "none"} if a.native_bf16

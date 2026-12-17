@@ -88,6 +88,17 @@ from ._nvfp4_moe_kernels import nvfp4_alpha_offset
 
 # Options of the calibrated parent kernels that the dynamic-amax kernels do not read.
 _CALIBRATION = ("divisor", "modelopt")
+# ``max_live``: the most rows one expert may get in the small-row kernels. At 8 or less they leave out
+# the code for rows 8..15, so it only schedules, and cannot change a result, while that bound holds.
+# A kernel cannot see whether it does; the route that picks it checks it (``_StreamNvfp4DynRoute``).
+_LIVE_BOUND = ("max_live",)
+
+
+def _live_bound(max_live: int) -> int:
+    if not 0 < int(max_live) <= 16:
+        raise ValueError(f"small-row kernels take 1 to 16 live rows per expert, not {max_live}")
+    return int(max_live)
+
 
 __all__ = ["ChunkRowsDyn", "StreamNvfp4GateUpDyn", "StreamNvfp4LinearDyn", "nvfp4_amax_offset",
            "nvfp4_denominator_offset", "FP32_MAX"]
@@ -1180,7 +1191,7 @@ class GateUpSmallDyn:
     def decode_recipe(self, stages) -> dict:
         a = Stated(self)
         return a.recipe(stages, {"gate_up": nvfp4_dynamic_sum(a.hidden), "activation": situ_gamma(a.gate_cap, a.up_cap)},
-                        schedule=("inter", "experts", "max_live", "threads", "half_n", "x_stride", "row_bytes",
+                        schedule=("inter", "experts", *_LIVE_BOUND, "threads", "half_n", "x_stride", "row_bytes",
                                   "scale_bytes", "k_bytes", "w_ring", "k_steps", "half_bytes", "amax_offset", "denominator_offset"))
 
     def _w_layout(self):
@@ -1502,7 +1513,7 @@ class DownSmallDyn:
 
     def __init__(self, *, n: int, k: int, experts: int, max_live: int = 16):
         self.n, self.k, self.experts = int(n), int(k), int(experts)
-        self.max_live = int(max_live)
+        self.max_live = _live_bound(max_live)
         if self.n <= 0 or self.n % self.tile_n or self.k != 576:
             raise ValueError("DownSmallDyn requires N % 32 == 0 and K == 576")
         self.row_bytes = self.k // 2       # 288 B
@@ -1517,7 +1528,7 @@ class DownSmallDyn:
     def decode_recipe(self, stages) -> dict:
         a = Stated(self)
         return a.recipe(stages, {"down": nvfp4_dynamic_sum(a.k)}, schedule=(
-            "n", "experts", "max_live", "threads", "tile_n", "row_bytes", "scale_bytes", "tile_bytes", "amax_offset",
+            "n", "experts", *_LIVE_BOUND, "threads", "tile_n", "row_bytes", "scale_bytes", "tile_bytes", "amax_offset",
             "denominator_offset"))
 
     def _storage(self):
@@ -1759,7 +1770,7 @@ class GateUpSmallDynReg:
                  up_cap: float = 25.0, max_live: int = 16):
         self.inter, self.hidden, self.experts = int(inter), int(hidden), int(experts)
         self.gate_cap, self.up_cap = float(gate_cap), float(up_cap)
-        self.max_live = int(max_live)
+        self.max_live = _live_bound(max_live)
         if self.hidden <= 0 or self.hidden % 512 or self.inter <= 0 or self.inter % self.half_n:
             raise ValueError("GateUpSmallDynReg requires H % 512 == 0 and I % 16 == 0")
         self.blocks512 = self.hidden // 512
@@ -1775,7 +1786,7 @@ class GateUpSmallDynReg:
     def decode_recipe(self, stages) -> dict:
         a = Stated(self)
         return a.recipe(stages, {"gate_up": nvfp4_dynamic_sum(a.hidden), "activation": situ_gamma(a.gate_cap, a.up_cap)},
-                        schedule=("inter", "experts", "max_live", "threads", "half_n", "x_stride", "row_bytes",
+                        schedule=("inter", "experts", *_LIVE_BOUND, "threads", "half_n", "x_stride", "row_bytes",
                                   "scale_bytes", "blocks512", "amax_offset", "denominator_offset"))
 
     def _storage(self):
@@ -1997,7 +2008,7 @@ class DownSmallDynReg:
 
     def __init__(self, *, n: int, k: int, experts: int, max_live: int = 16):
         self.n, self.k, self.experts = int(n), int(k), int(experts)
-        self.max_live = int(max_live)
+        self.max_live = _live_bound(max_live)
         if self.n <= 0 or self.n % self.tile_n or self.k != 576:
             raise ValueError("DownSmallDynReg requires N % 32 == 0 and K == 576")
         self.row_bytes = self.k // 2       # 288 B
@@ -2011,7 +2022,7 @@ class DownSmallDynReg:
     def decode_recipe(self, stages) -> dict:
         a = Stated(self)
         return a.recipe(stages, {"down": nvfp4_dynamic_sum(a.k)}, schedule=(
-            "n", "experts", "max_live", "threads", "tile_n", "row_bytes", "scale_bytes", "amax_offset",
+            "n", "experts", *_LIVE_BOUND, "threads", "tile_n", "row_bytes", "scale_bytes", "amax_offset",
             "denominator_offset"))
 
     @cute.jit
