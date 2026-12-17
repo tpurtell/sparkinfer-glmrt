@@ -2435,3 +2435,82 @@ def test_paired_a16_m1_order():
                 buffers.output.fill_(float("nan"))
                 actual = run_bound_mixed_trellis(x[:live], weights[:live], ids[:live], binding, buffers)
                 assert_bitwise_equal(actual, singles[:live], f"paired A16 m{cap} live={live}")
+
+
+@pytest.mark.parametrize("marker", [1032, 10325, 1033, 10235, 4, 10345, 1035])
+def test_flat_a8_native_imma(marker):
+    """The actual SM120 consumer, one K128 block with unit activation scales.
+
+    The SM12x IMMA instruction and SMEM protocol can run on either chip.
+    Check all coordinates, including both output halves and both N tiles,
+    against the independent CPU decoder and an integer matrix multiply.
+    """
+    from cutlass import Uint32
+    from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav_sm120 import FitqMixedTrellisSM120SyAvWSA8Kernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import _mbar_init, _mbar_arrive, _fence_mbar_init
+
+    code = CODES[marker]
+    words = ref.TILE_WORDS[code]
+    proj = FitqProjection(128, 32, marker, 923, torch.device("cpu"))
+    x = torch.randint(-127, 128, (64, 128), generator=torch.Generator().manual_seed(923), dtype=torch.int8)
+    expected = x.long() @ proj.fragments.long()
+    # K16 tiles are stored in IMMA lane order. Swizzle each row's
+    # 16-byte chunks by row number, as in the A8 producer.
+    packed = x.reshape(64, 8, 2, 4, 2).transpose(2, 3).contiguous().reshape(64, 8, 16)
+    rows = torch.arange(64)[:, None]
+    payload = packed[rows, (rows ^ torch.arange(8)) % 8].view(torch.int32).flatten()
+    meta = torch.stack([torch.ones(64).view(torch.int32), x.sum(1).int()], dim=1)
+    staged = torch.cat([payload, meta.flatten(), proj.trellis.view(torch.int32).flatten()]).cuda()
+    out = torch.empty(64 * 32, dtype=torch.float32, device="cuda")
+    n = staged.numel()
+
+    class Probe(FitqMixedTrellisSM120SyAvWSA8Kernel):
+        def __init__(self):
+            self.ws_codes = (code, code)
+            self.ws_q = marker != 4
+            self.ws_flat_t4 = marker == 4
+            self.ws_bits = (marker, marker)
+            self.ws_native = marker not in (1032, 1033, 4)
+            self.ws_wide = marker == 1035
+            self.ws_tile_words = (words, words)
+            self.ws_n16 = 2
+            self.ws_a_stages, self.ws_bc_stages = 1, 2
+            self.ws_a_off, self.ws_a_payload_bytes = 0, 64 * 128
+            self.ws_a_slot = self.ws_bc_off = 64 * 136
+            self.ws_bc_slot = 8 * words * 4
+            self.ws_bar_a_full, self.ws_bar_a_empty = n * 4, n * 4 + 8
+            self.ws_bar_bc_full, self.ws_bar_bc_empty = n * 4 + 16, n * 4 + 32
+
+        @cute.kernel
+        def dot(self, src: cute.Tensor, dst: cute.Tensor):
+            lane = cute.arch.thread_idx()[0]
+            smem = cutlass.utils.SmemAllocator()
+            buf = smem.allocate_tensor(Int32, cute.make_layout(n + 12), byte_alignment=16)
+            base = shared_ptr_to_u32(buf.iterator)
+            for i in range(lane, n, 32):
+                buf[i] = src[i]
+            if lane == Int32(0):
+                for j in cutlass.range_constexpr(6):
+                    _mbar_init(base + Int32(4 * n + 8 * j), Int32(32))
+                _fence_mbar_init()
+            cute.arch.sync_threads()
+            _mbar_arrive(base + Int32(self.ws_bar_a_full))
+            _mbar_arrive(base + Int32(self.ws_bar_bc_full))
+            _mbar_arrive(base + Int32(self.ws_bar_bc_full + 8))
+            acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(64)]
+            iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(64)]
+            for i in cutlass.range_constexpr(64):
+                acc[i][0] = Float32(0.0)
+            self._ws_kloop_syav_a8(0, 4, 128, acc, iacc, base, lane, Int32(0), Int32(0))
+            for i in cutlass.range_constexpr(64):
+                row = Int32(i // 16 * 16 + (i // 2 % 2) * 8) + (lane >> Int32(2))
+                col = Int32(i // 4 % 4 * 8 + i % 2) + (lane & Int32(3)) * Int32(2)
+                dst[row * Int32(32) + col] = acc[i][0]
+
+        @cute.jit
+        def __call__(self, src: cute.Tensor, dst: cute.Tensor, stream):
+            self.dot(src, dst).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+
+    Probe()(from_dlpack(staged), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    torch.testing.assert_close(out.cpu().reshape(64, 32), expected.float(), atol=0, rtol=0)
