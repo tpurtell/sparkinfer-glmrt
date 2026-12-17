@@ -1,6 +1,8 @@
 """Expert kernels cannot change without a decision about their decode recipe. No GPU needed."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pytest
 
 pytest.importorskip("cutlass")
@@ -104,3 +106,36 @@ def test_the_package_kernels_state_every_attribute(monkeypatch, geometry, tp, wi
             launch.decode_recipes()
         del kernel.undecided
     launch.decode_recipes()
+
+
+def test_the_small_row_kernels_state_what_the_ordinary_ones_state(monkeypatch):
+    """Exactly 576 columns (package tp4-w576) run other kernel classes up to 16 rows."""
+    from b12x.integration.cuteafd import fp8_moe
+
+    base = fp8_moe.GEOMETRIES["inkling2_nvfp4"]
+
+    @dataclass(frozen=True)
+    class ExactSlice(type(base)):
+        @property
+        def slice(self):
+            return 576
+
+    monkeypatch.setattr(fp8_moe, "compile_program", lambda launch, **_: launch)
+    g = ExactSlice(**vars(base.with_tp(4)))
+    stages, classes = {}, {}
+    for rows in (1, 16, 80, 128):
+        launch = fp8_moe.compile_fp8_moe_aot(g, route="auto", max_rows=rows, wire=False)
+        assert launch.prefill.fast_small_m == (rows <= 16)
+        classes[rows] = {entry["kernel"] for entry in launch.decode_recipes()}
+        for entry in launch.decode_recipes():
+            for stage, statement in entry["recipe"].items():
+                assert stages.setdefault(stage, statement) == statement, (rows, entry["kernel"], stage)
+        small = [value for name, value in vars(launch.prefill).items()
+                 if name.endswith(("_small", "_small_reg")) and hasattr(value, "decode_recipe")]
+        assert len(small) == {1: 5, 16: 7}.get(rows, 0)
+        for kernel in small:
+            kernel.undecided = 1
+            with pytest.raises(ValueError, match="undecided"):
+                launch.decode_recipes()
+            del kernel.undecided
+    assert classes[80] == classes[128] and classes[80] < classes[1] < classes[16]
