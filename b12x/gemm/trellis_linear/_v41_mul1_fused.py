@@ -11,7 +11,7 @@ Unified zero-spill AOT engine (Round 2) featuring:
    and dedicated ``s_epi`` SMEM for ``m <= 8`` eliminating pre-store barriers.
 3. ``K64`` split-K wave-fitting (e.g. ``v41_q_a_k5`` / ``v41_mtp_q_a_k4`` at 160 CTAs = 1
    SM120 wave) with exact canonical group reduction preserving 100% IEEE-754 bitwise
-   invariance across ``m = 1..64``, ``live_rows``, and arbitrary ``cta_limit``.
+   invariance across ``m = 1..128``, ``live_rows``, and arbitrary ``cta_limit``.
 4. Compile-time-specialized single-launch last-CTA reduction (per-warp barrier-free ``m=1``
    inline H128, 256-byte padded arrival counters with single-fence ``atom.acq_rel.gpu``,
    warp-0 coalesced partial store with ``sync_warp``, and 8-warp cooperative multi-row
@@ -1122,7 +1122,7 @@ class FusedMul1Decode:
         bits: int,
         sharded_side: int = 1,
         output_dtype: str = "bf16",
-        max_rows: int = 64,
+        max_rows: int = 128,
         n_warps_lo: int = 8,
         n_warps_hi: int = 8,
         nw_switch: int = 0,
@@ -1147,8 +1147,8 @@ class FusedMul1Decode:
             raise ValueError(f"sharded_side must be 1 or 2, got {sharded_side}")
         if output_dtype not in ("bf16", "f32"):
             raise ValueError(f"output_dtype must be 'bf16' or 'f32', got {output_dtype!r}")
-        if not (1 <= max_rows <= 64):
-            raise ValueError(f"max_rows must be in 1..64, got {max_rows}")
+        if not (1 <= max_rows <= 128):
+            raise ValueError(f"max_rows must be in 1..128, got {max_rows}")
         if n_warps_lo not in (4, 8) or n_warps_hi not in (4, 8):
             raise ValueError("n_warps_lo and n_warps_hi must be 4 or 8")
         if mma_mode not in ("f16_f16_k128", "f16_f32", "bf16_f32"):
@@ -1240,7 +1240,9 @@ class FusedMul1Decode:
     def _nw_for_bucket(self, bucket_max: int) -> int:
         return self.n_warps_lo if bucket_max <= self.nw_switch else self.n_warps_hi
 
-    def _min_blocks_for(self, n_warps: int, eff_active: int) -> int:
+    def _min_blocks_for(self, n_warps: int, eff_active: int, stages: int = 2) -> int:
+        if eff_active > 4:
+            return 2 if stages == 1 else 1
         if n_warps == 4 and eff_active <= 2:
             return 4
         return 2
@@ -1803,12 +1805,11 @@ class FusedMul1Decode:
         elem_b = 2 if partial_f16 else 4
         row_b = Int64(128 * elem_b)
         sp_stride = row_cap_p.to(Int64) * row_b
-        mgrp_stride = Int64(s_live) * sp_stride
-        nb_stride = Int64(m_split) * mgrp_stride
+        nb_stride = Int64(s_live) * sp_stride
         base_mgrp = (
             partial_ptr
             + nb.to(Int64) * nb_stride
-            + m_grp.to(Int64) * mgrp_stride
+            + r_base.to(Int64) * row_b
             + (lane * Int32(4)).to(Int64) * Int64(elem_b)
         )
         G_red = self.reduce_groups if s_live == self.splits else 1
@@ -2123,9 +2124,9 @@ class FusedMul1Decode:
         eff_active: cutlass.Constexpr,
         b0: Uint32, b1: Uint32, b2: Uint32, b3: Uint32,
     ):
-        """Execute all eff_active x 2 MMAs for one k16 step (no na double-buf when eff_active==4 to save 4 regs)."""
-        if cutlass.const_expr(eff_active == 4):
-            for mb in cutlass.range_constexpr(4):
+        """Execute all eff_active x 2 MMAs for one k16 step (no na double-buf when eff_active>=4 to save 4 regs)."""
+        if cutlass.const_expr(eff_active >= 4):
+            for mb in cutlass.range_constexpr(eff_active):
                 ca0, ca1, ca2, ca3 = _ldmatrix_x4(
                     sx_rd + Int32(((2 * k16_idx) * M_PAD + mb * 16) * 16)
                 )
@@ -2437,6 +2438,7 @@ class FusedMul1Decode:
         rows: Int32, policy: Uint64,
         prev_lane: Int32, shift: Int32, lane_pred: Int32,
         idx_a: Int32, idx_b: Int32, sel_flag: Int32,
+        dynamic_m_split: cutlass.Constexpr = False,
     ):
         M_PAD = 9
         stage_bytes = 16 * M_PAD * 16
@@ -2985,6 +2987,7 @@ class FusedMul1Decode:
         rows: Int32, policy: Uint64,
         prev_lane: Int32, shift: Int32, lane_pred: Int32,
         idx_a: Int32, idx_b: Int32, sel_flag: Int32,
+        dynamic_m_split: cutlass.Constexpr = False,
     ):
         M = 16 * eff_active
         M_PAD = M + 1
@@ -3011,13 +3014,23 @@ class FusedMul1Decode:
         lane_c = (lane & Int32(3)) * Int32(2)
         smem_out_w = sx + (lane_r * Int32(132) + warp * Int32(16) + lane_c) * Int32(4)
 
-        while task < total_tiles:
-            nb, half, sp, m_grp = self._decode_task_coords(task, nw, s_live, m_split)
+        if cutlass.const_expr(dynamic_m_split):
+            m_hi = (rows > Int32(64)).to(Int32)
+            eff_total_tiles = total_tiles << m_hi
+        else:
+            m_hi = Int32(0)
+            eff_total_tiles = total_tiles
+
+        while task < eff_total_tiles:
+            if cutlass.const_expr(dynamic_m_split):
+                m_grp = task & m_hi
+                t2 = task >> m_hi
+                nb, half, sp, _ = self._decode_task_coords(t2, nw, s_live, 1)
+                r_base = m_grp << Int32(6)
+            else:
+                nb, half, sp, m_grp = self._decode_task_coords(task, nw, s_live, m_split)
+                r_base = m_grp * Int32(M) if cutlass.const_expr(m_split > 1) else Int32(0)
             warp_n16 = half * Int32(4) + warp if cutlass.const_expr(nw == 4) else warp
-            r_base = m_grp * Int32(M) if cutlass.const_expr(m_split > 1) else Int32(0)
-            grp_rows = (
-                min(Int32(M), rows - r_base) if cutlass.const_expr(m_split > 1) else rows
-            )
 
             total = cute.make_rmem_tensor((eff_active, 2, 4), Float32)
             k128_f16 = cute.make_rmem_tensor((eff_active, 2, 2), Uint32)
@@ -3330,13 +3343,12 @@ class FusedMul1Decode:
                 elem_b = 2 if partial_f16 else 4
                 row_b = Int64(128 * elem_b)
                 sp_stride = row_cap_p.to(Int64) * row_b
-                mgrp_stride = Int64(s_live) * sp_stride
-                nb_stride = Int64(m_split) * mgrp_stride
+                nb_stride = Int64(s_live) * sp_stride
                 nb_sp_row_base = (
                     partial_ptr
                     + nb.to(Int64) * nb_stride
-                    + m_grp.to(Int64) * mgrp_stride
                     + sp.to(Int64) * sp_stride
+                    + r_base.to(Int64) * row_b
                 )
                 use_smem_pstore = (nw == 8) and (
                     partial_f16 or not (fused_reduce and max_grp_rows == 0 and eff_active >= 3)
@@ -3451,12 +3463,21 @@ class FusedMul1Decode:
                         _st_shared_u32(flag_addr, is_last_u)
                     cute.arch.sync_threads()
                     if _ld_shared_u32_sync(flag_addr) != Uint32(0):
+                        if cutlass.const_expr(m_split > 1 or dynamic_m_split):
+                            rem_rows = rows - r_base
+                            grp_rows = cutlass.select_(
+                                rem_rows > Int32(0),
+                                cutlass.select_(rem_rows < Int32(M), rem_rows, Int32(M)),
+                                Int32(0),
+                            )
+                        else:
+                            grp_rows = rows
                         self._last_cta_reduce_and_egress(
                             partial_ptr, svh_ptr, output_ptr, sx, nb, m_grp, r_base,
                             grp_rows, row_cap_p, warp, lane, nw, m_split, s_live, max_grp_rows, partial_f16,
                         )
 
-            if task + step < total_tiles:
+            if task + step < eff_total_tiles:
                 cute.arch.sync_threads()
             task += step
 
@@ -3550,8 +3571,7 @@ class FusedMul1Decode:
         elem_b = 2 if partial_f16 else 4
         row_b = Int64(128 * elem_b)
         sp_stride = row_cap_p.to(Int64) * row_b
-        mgrp_stride = Int64(s_live) * sp_stride
-        nb_stride = Int64(m_split) * mgrp_stride
+        nb_stride = Int64(s_live) * sp_stride
         inv_s = Float32(_INV_SQRT_128)
 
         while task < total_tasks:
@@ -3560,17 +3580,10 @@ class FusedMul1Decode:
             col_out = nb * Int32(128) + lane * Int32(4)
             if cutlass.const_expr(r_cta == 1):
                 r = rg
-                if cutlass.const_expr(m_split > 1):
-                    m_grp = r // Int32(m_tile)
-                    rl = r - m_grp * Int32(m_tile)
-                else:
-                    m_grp = Int32(0)
-                    rl = r
                 row_base = (
                     partial_ptr
                     + nb.to(Int64) * nb_stride
-                    + m_grp.to(Int64) * mgrp_stride
-                    + rl.to(Int64) * row_b
+                    + r.to(Int64) * row_b
                     + (lane * Int32(4)).to(Int64) * Int64(elem_b)
                 )
                 sv01, sv23 = Uint32(0), Uint32(0)
@@ -3603,13 +3616,7 @@ class FusedMul1Decode:
                 for ri in cutlass.range_constexpr(r_cta):
                     r = r0 + Int32(ri)
                     if r < rows:
-                        if cutlass.const_expr(m_split > 1):
-                            m_grp = r // Int32(m_tile)
-                            rl = r - m_grp * Int32(m_tile)
-                        else:
-                            m_grp = Int32(0)
-                            rl = r
-                        row_base = nb_base + m_grp.to(Int64) * mgrp_stride + rl.to(Int64) * row_b
+                        row_base = nb_base + r.to(Int64) * row_b
                         g0, g1, g2, g3 = self._load_and_sum_group(row_base, sp_stride, warp, partial_f16)
                         _st_shared_v4_f32(
                             sbuf + ((Int32(ri * G_red) + warp) * Int32(132) + lane * Int32(4)) * Int32(4),
@@ -3647,8 +3654,7 @@ class FusedMul1Decode:
         elem_b = 2 if partial_f16 else 4
         row_b = Int64(128 * elem_b)
         sp_stride = row_cap_p.to(Int64) * row_b
-        mgrp_stride = Int64(s_live) * sp_stride
-        nb_stride = Int64(m_split) * mgrp_stride
+        nb_stride = Int64(s_live) * sp_stride
         inv_s = Float32(_INV_SQRT_128)
 
         t_base = task * Int32(warps_per_cta)
@@ -3658,17 +3664,10 @@ class FusedMul1Decode:
             if tw < total_tasks:
                 nb = tw % Int32(self.n128)
                 r = tw // Int32(self.n128)
-                if cutlass.const_expr(m_split > 1):
-                    m_grp = r // Int32(m_tile)
-                    rl = r - m_grp * Int32(m_tile)
-                else:
-                    m_grp = Int32(0)
-                    rl = r
                 row_base = (
                     partial_ptr
                     + nb.to(Int64) * nb_stride
-                    + m_grp.to(Int64) * mgrp_stride
-                    + rl.to(Int64) * row_b
+                    + r.to(Int64) * row_b
                     + (lane * Int32(4)).to(Int64) * Int64(elem_b)
                 )
                 col_out = nb * Int32(128) + lane * Int32(4)
@@ -3819,7 +3818,7 @@ class FusedMul1Decode:
 
         w_base = self._lane_w_base(payload_ptr, lane)
         prev_lane, shift, lane_pred, idx_a, idx_b, sel_flag = self._lane_consts(lane)
-        policy = weight_stream_policy(Int32(1))
+        policy = weight_stream_policy(Int32(1 if m_split == 1 else 0))
         total_tiles = Int32(self.n128 * (8 // nw) * s_live * m_split)
 
         if rows > Int32(0):
@@ -3832,7 +3831,13 @@ class FusedMul1Decode:
                 )
             else:
                 guaranteed = (
-                    0 if m_split > 1 else (8 if eff_active == 1 else 16 * (eff_active - 1))
+                    0
+                    if m_split > 1
+                    else (
+                        8
+                        if eff_active == 1
+                        else (64 if eff_active == 6 else (96 if eff_active == 8 else 16 * (eff_active - 1)))
+                    )
                 )
                 self._run_active_loop(
                     task, step, total_tiles, tid, warp, lane, sx, flag_addr, nw,
@@ -3894,6 +3899,11 @@ class FusedMul1Decode:
             if (self.use_f16_k128 and not self.use_k64 and self.k128_per_split > 1 and self.output_dtype == "f32")
             else self._prefetch_k16_for(4, self.splits)
         )
+        pf_hi_dyn = (
+            2
+            if (self.max_rows > 64 and self.use_f16_k128 and not self.use_k64 and self.k128_per_split > 1)
+            else pf_hi
+        )
 
         if live <= Int32(8):
             self._run_m8_loop(
@@ -3925,10 +3935,11 @@ class FusedMul1Decode:
             )
         else:
             self._run_active_loop(
-                task, step, total_tiles, tid, warp, lane, sx, flag_addr, nw, 4, stages_hi, pf_hi, 0,
+                task, step, total_tiles, tid, warp, lane, sx, flag_addr, nw, 4, stages_hi, pf_hi_dyn, 0,
                 pre_rotated, fused_reduce, 1, self.splits, 0, live,
                 x_ptr, suh_ptr, xrot_ptr, payload_ptr, svh_ptr, partial_ptr, counters_ptr, output_ptr,
                 w_base, live, policy, prev_lane, shift, lane_pred, idx_a, idx_b, sel_flag,
+                dynamic_m_split=self.max_rows > 64,
             )
 
     @cute.jit
@@ -3996,10 +4007,12 @@ class FusedMul1Decode:
                 grid=(ing_grid, 1, 1), block=(128, 1, 1), stream=stream
             )
         m_tile = 8 if eff_active == 0 else 16 * eff_active
-        row_cap_p = rows if cutlass.const_expr(m_split == 1) else Int32(m_tile)
+        row_cap_p = rows
         partial_f16 = self._partial_is_f16(s_live)
+        k128_cta = 0 if self.use_k64 else (self.k128 // s_live)
+        stages = 1 if (not self.use_k64 and k128_cta == 1) else 2
         grid_x = min(Int32(self.n128 * (8 // nw) * s_live * m_split), cta_limit)
-        mb = self._min_blocks_for(nw, eff_active)
+        mb = self._min_blocks_for(nw, eff_active, stages)
         self.kernel_exact(
             x, suh, x_rot, payload, svh, partial, counters, output,
             rows, row_cap_p, nw, eff_active, use_pre_rot, not use_par_red,
@@ -4093,9 +4106,16 @@ class FusedMul1Decode:
             elif cutlass.const_expr(active == 3):
                 ms = 1
                 sl = self.splits
-            else:
+            elif cutlass.const_expr(active == 4):
                 ms = self.m_split_64
                 sl = self.s_live_64
+            else:
+                single_pass_128 = (
+                    (self.n128 >= 256)
+                    or (not self.use_k64 and self.k128_per_split == 1 and self.n128 * self.splits >= 256)
+                )
+                ms = 1 if single_pass_128 else 2
+                sl = self.splits
             eff_active = active // ms
             if cutlass.const_expr(eff_active >= 3 and sl < self.splits and (self.use_k64 or self.k128_per_split > 1)):
                 sl = self.splits
@@ -4104,9 +4124,13 @@ class FusedMul1Decode:
             use_pre_rot = bucket_max > self.pre_rot_thresh
             use_par_red = up and (bucket_max > self.par_red_thresh)
             G_red = self.reduce_groups if sl == self.splits else 1
-            use_1w_red = (G_red == 1) or (self.n128 * bucket_max >= self.red_1w_thresh)
             tasks_est = self.n128 * bucket_max
             pf16_b = self._partial_is_f16(sl)
+            use_1w_red = (
+                (G_red == 1)
+                or (tasks_est >= self.red_1w_thresh)
+                or (active >= 6 and G_red == 2 and not pf16_b and tasks_est >= 4096)
+            )
             r_cta = (
                 4 if (pf16_b and G_red >= 4 and tasks_est >= 512)
                 else (2 if (pf16_b and G_red >= 2 and tasks_est >= 256) else 1)
@@ -4145,7 +4169,12 @@ class FusedMul1Decode:
                     self.kernel_ingress_live(x, suh, x_rot, live_rows_ptr, rows).launch(
                         grid=(ing_grid, 1, 1), block=(128, 1, 1), stream=stream
                     )
-                grid_x = min(Int32(self.n128 * (8 // nw_live) * self.splits), cta_limit)
+                base_tiles = Int32(self.n128 * (8 // nw_live) * self.splits)
+                if cutlass.const_expr(self.max_rows > 64):
+                    live_tiles = cutlass.select_(rows > Int32(64), base_tiles * Int32(2), base_tiles)
+                else:
+                    live_tiles = base_tiles
+                grid_x = min(live_tiles, cta_limit)
                 self.kernel_live(
                     x, suh, x_rot, payload, svh, partial, counters, output,
                     live_rows_ptr, rows, nw_live, use_pre_rot_live, not use_par_red_live,
@@ -4154,9 +4183,13 @@ class FusedMul1Decode:
                 )
                 if cutlass.const_expr(use_par_red_live):
                     pf16_live = self._partial_is_f16(self.splits)
+                    use_1w_live = (
+                        (self.reduce_groups == 1)
+                        or (self.max_rows > 64 and self.reduce_groups == 2 and not pf16_live and self.n128 >= 256)
+                    )
                     self._launch_reduce(
                         partial, svh, output, rows, rows, cta_limit, stream,
-                        self.reduce_groups == 1, 1, 64, self.splits, pf16_live,
+                        use_1w_live, 1, 64, self.splits, pf16_live,
                         live_rows_ptr=live_rows_ptr,
                     )
             else:
@@ -4180,8 +4213,30 @@ class FusedMul1Decode:
                         x, suh, x_rot, payload, svh, partial, counters, output,
                         rows, cta_limit, stream, 3,
                     )
-                else:
+                elif cutlass.const_expr(self.max_rows <= 64):
                     self._launch_exact_bucket(
                         x, suh, x_rot, payload, svh, partial, counters, output,
                         rows, cta_limit, stream, 4,
                     )
+                else:
+                    if rows <= Int32(64):
+                        self._launch_exact_bucket(
+                            x, suh, x_rot, payload, svh, partial, counters, output,
+                            rows, cta_limit, stream, 4,
+                        )
+                    elif cutlass.const_expr(self.max_rows <= 96):
+                        self._launch_exact_bucket(
+                            x, suh, x_rot, payload, svh, partial, counters, output,
+                            rows, cta_limit, stream, 6,
+                        )
+                    else:
+                        if rows <= Int32(96):
+                            self._launch_exact_bucket(
+                                x, suh, x_rot, payload, svh, partial, counters, output,
+                                rows, cta_limit, stream, 6,
+                            )
+                        else:
+                            self._launch_exact_bucket(
+                                x, suh, x_rot, payload, svh, partial, counters, output,
+                                rows, cta_limit, stream, 8,
+                            )
