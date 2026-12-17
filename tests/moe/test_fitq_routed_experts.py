@@ -2514,3 +2514,38 @@ def test_flat_a8_native_imma(marker):
 
     Probe()(from_dlpack(staged), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     torch.testing.assert_close(out.cpu().reshape(64, 32), expected.float(), atol=0, rtol=0)
+
+
+def test_flat_a8_prerotation_matches_pair_and_exact_sums():
+    """Changing the quad assignment must leave every activation byte and scale unchanged."""
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
+
+    rows, hidden = 129, 2048
+
+    class Rotation(FitqMixedTrellisWSA8Kernel):
+        def __init__(self, flat):
+            self.hidden_size = hidden
+            self.row_addresses = self.ws_needs_row_sum = self.ws_has_t6 = False
+            self.ws_flat_rotation = flat
+
+        @cute.jit
+        def __call__(self, x, data, meta, gate, up, stream):
+            self.ws_token_prerotate_a8_kernel(x, data, meta, gate, up, Int32(rows)).launch(
+                grid=(5, 1, 1), block=(256, 1, 1), stream=stream)
+
+    rng = torch.Generator().manual_seed(923)
+    x = torch.randn(rows, hidden, generator=rng).bfloat16().cuda()
+    gate, up = [torch.randn(hidden, generator=rng).half().cuda() for _ in range(2)]
+
+    def run(flat):
+        data = torch.empty((rows, 2, hidden), dtype=torch.int8, device="cuda")
+        meta = torch.empty((rows, 2, hidden // 128, 2), dtype=torch.int32, device="cuda")
+        Rotation(flat)(*(from_dlpack(t.flatten()) for t in (x, data, meta, gate, up)),
+                       cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        return data, meta
+
+    orig, pair = run(False)
+    actual, flat = run(True)
+    assert torch.equal(orig, actual)
+    assert torch.equal(pair[..., 0], flat[..., 0])
+    assert torch.equal(actual.reshape(rows, 2, -1, 128).sum(-1), flat[..., 1])

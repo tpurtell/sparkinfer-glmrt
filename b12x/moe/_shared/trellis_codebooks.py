@@ -77,7 +77,7 @@ class FitqA16Layout(NamedTuple):
         return 2 * self.step + 8 * self.fine
 
 
-# A16-only Q markers keep their own keys through planning and addressing.
+# Native Q markers keep their own keys through planning and addressing.
 FITQ_A16_LAYOUTS = {
     10325: FitqA16Layout("fitq_q3k2p5", 10, 32, 0, True, 1, 0, 45),
     10235: FitqA16Layout("fitq_q2k3p5", 6, 24, 2, False, 1, 4, 42),
