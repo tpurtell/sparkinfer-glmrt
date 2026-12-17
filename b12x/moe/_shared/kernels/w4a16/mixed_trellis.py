@@ -234,6 +234,8 @@ def _normalize_mixed_trellis_format(
     tiers = tuple(int(value) for value in bits)
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
+    if normalized == FITQ and len(tiers) != 2 and any(key in FITQ_A16_LAYOUTS for key in tiers):
+        raise ValueError("extended FITQ markers require flat A16 tiers")
     # A uniform FITQ plan reserves the second slot for the empty projection.
     uniform_fitq = normalized == FITQ and len(tiers) == 2 and (tiers[0] in FITQ_Q_WIDTHS or tiers == (4, 4))
     if len(set(tiers)) != len(tiers) and not uniform_fitq:

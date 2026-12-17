@@ -1661,4 +1661,9 @@ def test_extended_q_needs_its_marker_and_flat_a16(monkeypatch):
     dispatch, _, _ = _aot_dispatcher(monkeypatch)
     for key, act in ((1033, "a16"), (10325, "a8")):
         with pytest.raises(ValueError, match="flat A16"):
-            dispatch(aot_target.TARGETS["sm120"], tier0_bits=10325, tier1_bits=key, activations=act)
+            dispatch(aot_target.TARGETS["sm120"], size_m=1024, moe_block_size=64, warp_specialized=True,
+                     tier0_bits=10325, tier1_bits=key, activations=act, broadcast_suh=act == "a8")
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _normalize_mixed_trellis_format
+
+    with pytest.raises(ValueError, match="flat A16"):
+        _normalize_mixed_trellis_format("fitq", (1032, 10325, 1033))
