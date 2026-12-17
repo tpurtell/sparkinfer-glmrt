@@ -2362,7 +2362,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             gate_count = tier1_lo_experts
         tile_u32 = Int64(8) * bits.to(Int64)
         row_bytes = Int32(self.ws_n16 * 32) * bits
-        if cutlass.const_expr(self.ws_k2p5 or self.ws_codes[0] in FITQ_A16_CODES):
+        if cutlass.const_expr(self.ws_k2p5 or self.ws_codes[0] in FITQ_A16_CODES or self.ws_codes[1] in FITQ_A16_CODES):
             # Marker keys are not bit counts. Use each native tile size.
             tile_u32 = Int64(trellis_tile_u32(self.ws_bits[0]))
             row_bytes = Int32(self.ws_n16 * trellis_tile_bytes(self.ws_bits[0]))
