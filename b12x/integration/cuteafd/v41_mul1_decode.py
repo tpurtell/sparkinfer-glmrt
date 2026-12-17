@@ -1,10 +1,15 @@
-"""AOT wrapper for SM120 adaptive fused V4.1 MUL1 dense decode (K=3/4/5/6).
+"""AOT wrapper for SM120 adaptive fused MUL1 dense decode (K=3/4/5/6/8).
 
 Official Duel #898-B R2 winner (``abi_version=16``):
 
-* Covers all V4.1 MUL1 bit-widths ``K in {3, 4, 5, 6}``, ``sharded_side in {1, 2}``
-  (including ``FUSED_EGRESS`` BF16 partial output on ``side=2``), and ``output_dtype``
-  in ``{"bf16", "f32"}``.
+* Covers MUL1 bit-widths ``K in {3, 4, 5, 6, 8}``, ``sharded_side in {1, 2}``
+  (including ``FUSED_EGRESS`` BF16 partial output on V4.1 ``side=2`` and
+  ``FUSED_RAW`` unrotated FP32 pre-egress ``output_dtype="raw_f32"`` for TP2
+  F32 all-reduce followed by post-reduce ``trellis_output``), and ``output_dtype``
+  in ``{"bf16", "f32", "raw_f32"}``.
+* When ``output_dtype == "raw_f32"``, ``svh`` is omitted from the operand list
+  (matching ``trellis_linear_fused`` / ``dense_trellis.rs`` ``FUSED_RAW``), and
+  output H128 + ``svh`` are skipped at compile time.
 * Strict IEEE-754 bitwise invariance across ``rows in 1..128`` (``exact_row_cap``
   configurable in ``1..128``, default ``128``), both ``exact`` and ``live_rows=True``
   bucketed CUDA graphs, and arbitrary ``cta_limit``.
@@ -140,10 +145,17 @@ def v41_mul1_decode_scratch_bytes(
         int(sharded_side),
         int(max_rows),
     )
+    odt = str(output_dtype)
+    if b not in (3, 4, 5, 6, 8):
+        raise ValueError(f"bits must be in (3, 4, 5, 6, 8), got {b}")
+    if side not in (1, 2):
+        raise ValueError(f"sharded_side must be 1 or 2, got {side}")
+    if odt not in ("bf16", "f32", "raw_f32"):
+        raise ValueError(f"output_dtype must be 'bf16', 'f32', or 'raw_f32', got {odt!r}")
     if not (1 <= cap <= V41_MUL1_DECODE_MAX_ROWS):
         raise ValueError(f"max_rows must be in 1..{V41_MUL1_DECODE_MAX_ROWS}, got {cap}")
-    in_table = (k, n, b, side, str(output_dtype)) in V41_MUL1_DECODE_POLICY
-    policy = v41_mul1_decode_policy(k, n, b, side, output_dtype)
+    in_table = (k, n, b, side, odt) in V41_MUL1_DECODE_POLICY
+    policy = v41_mul1_decode_policy(k, n, b, side, odt)
     s = policy.splits if splits is None else int(splits)
     prt = policy.pre_rot_thresh if pre_rot_thresh is None else int(pre_rot_thresh)
     if par_red_thresh is None:
@@ -256,6 +268,80 @@ class _V41FusedPointersLive:
         )
 
 
+class _V41FusedRawPointers:
+    """Fused MUL1 decode with ``output_dtype == 'raw_f32'`` (no ``svh`` operand)."""
+
+    def __init__(self, g: dict):
+        self.core = _make_core(g)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        suh: cute.Pointer,
+        x_rot: cute.Pointer,
+        payload: cute.Pointer,
+        partial: cute.Pointer,
+        counters: cute.Pointer,
+        output: cute.Pointer,
+        rows: cutlass.Int32,
+        cta_limit: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        lay = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(x, lay),
+            cute.make_tensor(suh, lay),
+            cute.make_tensor(x_rot, lay),
+            cute.make_tensor(payload, lay),
+            cute.make_tensor(suh, lay),  # constexpr-unused when output_dtype == "raw_f32"
+            cute.make_tensor(partial, lay),
+            cute.make_tensor(counters, lay),
+            cute.make_tensor(output, lay),
+            rows,
+            cta_limit,
+            stream,
+        )
+
+
+class _V41FusedRawPointersLive:
+    """Live-row variant of :class:`_V41FusedRawPointers` (no ``svh`` operand)."""
+
+    def __init__(self, g: dict):
+        self.core = _make_core(g)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        suh: cute.Pointer,
+        x_rot: cute.Pointer,
+        payload: cute.Pointer,
+        partial: cute.Pointer,
+        counters: cute.Pointer,
+        output: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: cutlass.Int32,
+        cta_limit: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        lay = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(x, lay),
+            cute.make_tensor(suh, lay),
+            cute.make_tensor(x_rot, lay),
+            cute.make_tensor(payload, lay),
+            cute.make_tensor(suh, lay),  # constexpr-unused when output_dtype == "raw_f32"
+            cute.make_tensor(partial, lay),
+            cute.make_tensor(counters, lay),
+            cute.make_tensor(output, lay),
+            rows,
+            cta_limit,
+            stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
 def compile_v41_mul1_fused_aot(
     *,
     input_features: int,
@@ -292,8 +378,12 @@ def compile_v41_mul1_fused_aot(
     side = int(sharded_side)
     odt = str(output_dtype)
     cap = int(max_rows)
-    if odt not in ("bf16", "f32"):
-        raise ValueError(f"output_dtype must be 'bf16' or 'f32', got {odt!r}")
+    if b not in (3, 4, 5, 6, 8):
+        raise ValueError(f"bits must be in (3, 4, 5, 6, 8), got {b}")
+    if side not in (1, 2):
+        raise ValueError(f"sharded_side must be 1 or 2, got {side}")
+    if odt not in ("bf16", "f32", "raw_f32"):
+        raise ValueError(f"output_dtype must be 'bf16', 'f32', or 'raw_f32', got {odt!r}")
     if not (1 <= cap <= V41_MUL1_DECODE_MAX_ROWS):
         raise ValueError(f"max_rows must be in 1..{V41_MUL1_DECODE_MAX_ROWS}, got {cap}")
     nw_lo = int(n_warps_lo)
@@ -348,20 +438,35 @@ def compile_v41_mul1_fused_aot(
     xrot_dt = torch.float16 if mm != "bf16_f32" else torch.bfloat16
     xrot_dtype_name = "float16" if xrot_dt == torch.float16 else "bfloat16"
 
-    operands = with_live_rows(
-        (
-            Operand("x", torch.bfloat16, f"[rows,{k}]"),
-            Operand("suh", torch.float16, f"[{k}]"),
-            Operand("x_rot", xrot_dt, f"[{xrot_elems}]", "scratch"),
-            Operand("payload", torch.uint8, f"[{payload_bytes}]"),
-            Operand("svh", torch.float16, f"[{n}]"),
-            Operand("partial", torch.float32, f"[{partial_elems}]", "scratch"),
-            Operand("counters", torch.int32, f"[{counter_elems}]", "scratch"),
-            Operand("output", out_dt, f"[rows,{n}]", "out"),
-        ),
-        live_rows,
-    )
-    pointers = _V41FusedPointersLive(g) if live_rows else _V41FusedPointers(g)
+    if odt == "raw_f32":
+        operands = with_live_rows(
+            (
+                Operand("x", torch.bfloat16, f"[rows,{k}]"),
+                Operand("suh", torch.float16, f"[{k}]"),
+                Operand("x_rot", xrot_dt, f"[{xrot_elems}]", "scratch"),
+                Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+                Operand("partial", torch.float32, f"[{partial_elems}]", "scratch"),
+                Operand("counters", torch.int32, f"[{counter_elems}]", "scratch"),
+                Operand("output", out_dt, f"[rows,{n}]", "out"),
+            ),
+            live_rows,
+        )
+        pointers = _V41FusedRawPointersLive(g) if live_rows else _V41FusedRawPointers(g)
+    else:
+        operands = with_live_rows(
+            (
+                Operand("x", torch.bfloat16, f"[rows,{k}]"),
+                Operand("suh", torch.float16, f"[{k}]"),
+                Operand("x_rot", xrot_dt, f"[{xrot_elems}]", "scratch"),
+                Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+                Operand("svh", torch.float16, f"[{n}]"),
+                Operand("partial", torch.float32, f"[{partial_elems}]", "scratch"),
+                Operand("counters", torch.int32, f"[{counter_elems}]", "scratch"),
+                Operand("output", out_dt, f"[rows,{n}]", "out"),
+            ),
+            live_rows,
+        )
+        pointers = _V41FusedPointersLive(g) if live_rows else _V41FusedPointers(g)
     return compile_program(
         pointers,
         name="v41_mul1_fused_decode",
