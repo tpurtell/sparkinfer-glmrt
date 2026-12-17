@@ -1046,7 +1046,10 @@ def test_fitq_q_tables_and_tile_geometry():
     from b12x.moe._shared import trellis_codebooks as tc
     from tests._reference import fitq_trellis as ref
 
-    assert tc.FITQ_Q_WIDTHS == {key: code for key, (code, _) in Q_CODES.items()}
+    assert tc.FITQ_Q_WIDTHS == {
+        **{key: code for key, (code, _) in Q_CODES.items()},
+        10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
+    }
     for key, (code, qmax) in Q_CODES.items():
         k = key % 10
         assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code) and not _fitq.is_fitq_syav(code)
@@ -1604,7 +1607,12 @@ def test_flat_q_launch_geometry_and_claim_workspace(monkeypatch, activations):
         assert slot == ("workspace" if activations == "a16" else "fc2_scratch")
         with pytest.raises(ValueError, match="workspace"):
             launch.side_claim_binding(buffers.workspace[:offset // 4 + 1])
-        assert offset % 16 == 0 and 8 <= offset <= buffers.workspace.numel() * 4 - 8
+        assert offset == 1344 and offset + 8 <= buffers.workspace.numel() * 4
+        if activations == "a16":
+            tiny = replace(launch, workspace_sms=None)
+            small = mt.make_mixed_trellis_buffers(tiny, device=torch.device("meta"), sms=1)
+            assert small.workspace.numel() * 4 == 1352
+            assert tiny.side_claim_binding(small.workspace) == ("workspace", 1344)
         if activations == "a8":
             assert topk["launch_geometry"]
             assert offset >= kernel.WS_SLOT_READY_OFF + 64 * 4

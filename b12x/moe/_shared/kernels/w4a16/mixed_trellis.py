@@ -3885,9 +3885,11 @@ def compile_mixed_trellis(
             and not getattr(kernel, "ws_fc2_in_kernel_finalize", False)):
         from .fitq_ws_a8 import _resolve_target_cc
         if _resolve_target_cc() == (12, 0):
-            # A16 uses only the initial claim pair. A8 reserves a table
-            # of 64 ready flags before the aligned accumulator bank.
-            ws_side_claim = kernel.WS_SLOT_READY_OFF + 64 * 4 if use_fitq_ws_a8 else 16
+            # Keep A16 and A8 claim pairs on separate cache lines using
+            # the same offset. A8 has 64 ready flags before that offset.
+            ws_side_claim = 1344
+            if use_fitq_ws_a8 and ws_side_claim < kernel.WS_SLOT_READY_OFF + 64 * 4:
+                raise ValueError("side claim counters overlap FITQ ready flags")
             if use_fitq_ws_a8 and ws_side_claim + 8 > kernel.WS_ACCUM_BASE_OFF:
                 raise ValueError("side claim counters overlap FITQ accumulators")
             if use_fitq_ws_a8:
@@ -4669,6 +4671,7 @@ def _make_mixed_trellis_buffers(
                 sms * 4,
                 launch.blocks_per_sm * sms,
                 int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0)),
+                int(getattr(launch, "ws_side_claim", 0)) // 4,  # +2 counter words below
             )
             + 2,
             dtype=torch.int32,

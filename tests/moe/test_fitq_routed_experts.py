@@ -50,7 +50,8 @@ from tests.moe.test_mul1_routed_experts import (
     assert_bitwise_equal,
 )
 
-CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
+CODES = {10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
+         2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
          1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3", 1046: "fitq_q4k6"}
 K6_KEYS = (6, 1046)  # fitq_t6 and fitq_q4k6: one tile layout, two decodes
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
@@ -472,7 +473,7 @@ def test_fitq_syav_decode_kernel_selection(monkeypatch):
 
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
-                                  assign=None, magnitude=False):
+                                  assign=None, magnitude=False, units=None):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
@@ -493,7 +494,8 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]))
+                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
+                                 fitq_units=units)
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     rng = torch.Generator(device="cpu").manual_seed(463 + capacity)
     x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
@@ -2275,3 +2277,12 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
                 activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
             ).float()
             assert (got.float() - expected).norm() / expected.norm() < 0.025
+
+@pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035, 4, 1033])
+@pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
+def test_flat_a16_native_routes(marker, capacity, block, ws):
+    units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
+    _check_bitwise_against_oracle(
+        capacity, block, False, ws, (512, 256, (64, 256, 64, 256)),
+        (marker, marker), assign=UNIFORM_TIERS, units=units,
+    )

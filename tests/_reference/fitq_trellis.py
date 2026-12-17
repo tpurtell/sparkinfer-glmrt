@@ -32,7 +32,8 @@ import os
 import numpy as np
 import torch
 
-BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
+A16_BITS = {"fitq_q3k2p5": 2.5, "fitq_q2k3p5": 3.5, "fitq_q3k4p5": 4.5, "fitq_q3k5": 5}
+BITS = {**A16_BITS, "fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
         "fitq_q2k2": 2, "fitq_q2k3": 3, "fitq_q3k2": 2, "fitq_q3k3": 3, "fitq_q4k6": 6}
 # Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
 Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
@@ -54,12 +55,15 @@ SYAV_CODE_IDS = {"fitq_t2": 2, "fitq_t2p5": 25, "fitq_t3": 3}
 SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 SYAV_M = 0x87878787
 SYAV_CENTRE = 32347 / 256
-CENTRE = {"fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
+CENTRE = {"fitq_q3k2p5": 22.5, "fitq_q2k3p5": 21, "fitq_q3k4p5": 28.5, "fitq_q3k5": 114.5,
+          "fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
           "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0,
           "fitq_q2k2": 15.0, "fitq_q2k3": 18.0, "fitq_q3k2": 22.5, "fitq_q3k3": 26.5,
           "fitq_q4k6": 120.0}
 # FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
-UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
+UNIT_BITS = {"fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
+             "fitq_q3k4p5": 0x3DFCE181, "fitq_q3k5": 0x3D073D59,
+             "fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
              "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, "fitq_q4k6": 0x3D116618, **Q_UNIT_BITS}
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
@@ -121,6 +125,8 @@ def decode_codes(data, codebook):
         return syav_ring_codes(words, codebook)
     if codebook == "fitq_plain8":
         return torch.from_numpy(np.frombuffer(bytes(data), dtype=np.uint8).astype(np.int64)).reshape(tiles, 256)
+    if codebook in A16_BITS:
+        return a16_codes(words, codebook)
     if codebook in Q_CODES:
         return q_codes(words, codebook)
     width = 2 if codebook == "fitq_t4" else 3
@@ -146,6 +152,33 @@ def decode_codes(data, codebook):
         for v in range(4):
             q[:, 4 * t + v] = (r >> (8 * v)) & 255
     return q
+
+
+def a16_codes(words, codebook):
+    """GPTQModel layout sections 3.3 and 3.7, in stream and byte order."""
+    width = A16_BITS[codebook]
+    step = {2.5: 10, 3.5: 6, 4.5: 10, 5: 8}[width]
+    window = 24 if width == 3.5 else 32
+    coarse, fine = words[:, :2 * step], words[:, 2 * step:]
+    stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).flatten(1)
+    end = (torch.arange(64) + 1) * step
+    x = sum(stream[:, (end - b) % (64 * step)] << (b - 1) for b in range(1, window + 1))
+    shifts = torch.arange(4) * 8
+    a = ((x * torch.tensor(K0 * 16))[:, :, None] >> shifts) & 255
+    q = (a & 15) + (a >> 4)
+    if width != 3.5:
+        q += ((x * torch.tensor(K1 * 16))[:, :, None] >> shifts) & 15
+    f = (fine[:, :, None] >> shifts) & 255
+    if width in (3.5, 4.5):
+        for i in range(4):
+            q[:, i::4] += 4 * ((f >> (2 * i)) & 3)
+    if width == 5:
+        q *= 4
+        for i in range(6):
+            q[:, i::8] += 7 * ((f[:, i // 2::3] >> (3 * (i % 2))) & 7)
+        q[:, 6::8] += 7 * ((f[:, 0::3] >> 6) | ((f[:, 1::3] >> 4) & 4))
+        q[:, 7::8] += 7 * ((f[:, 1::3] >> 7) | ((f[:, 2::3] >> 5) & 6))
+    return q.flatten(1)
 
 
 def q_codes(words, codebook):
