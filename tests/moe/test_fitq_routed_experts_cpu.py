@@ -1649,7 +1649,7 @@ def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hi
     assert len(stages) == 1
 
 
-def test_extended_q_needs_its_marker_and_a16(monkeypatch):
+def test_extended_q_needs_its_marker_and_supported_pair(monkeypatch):
     from b12x._lib import aot_target
     from b12x.moe._shared.kernels.w4a16.prepare import _trellis256_bits_from_native_tensor
 
@@ -1659,7 +1659,7 @@ def test_extended_q_needs_its_marker_and_a16(monkeypatch):
         with pytest.raises(ValueError, match="tile size"):
             _trellis256_bits_from_native_tensor(tile[:-1], name="w", fitq=True, marker=marker)
     dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    for key, act in ((10345, "a16"), (25, "a16"), (10325, "a8")):
+    for key, act in ((10345, "a16"), (25, "a16"), (1033, "a8")):
         with pytest.raises(ValueError, match="A16"):
             dispatch(aot_target.TARGETS["sm120"], size_m=1024, moe_block_size=64, warp_specialized=True,
                      tier0_bits=10325, tier1_bits=key, activations=act, broadcast_suh=act == "a8")
@@ -1700,3 +1700,28 @@ def test_paired_a16_widths_and_units(monkeypatch, target):
     assert mt._fitq_q_bind_tier(tier, None, None) == (tier, None)
     with pytest.raises(ValueError, match="static unit"):
         mt._fitq_q_bind_tier(tier, None, 0.125)
+
+
+@pytest.mark.parametrize("capacity,hidden,width", [(256, 2048, 512), (1024, 2048, 512), (4096, 4096, 1024)])
+def test_flat_a8_side_claim_and_shared_stages(monkeypatch, capacity, hidden, width):
+    from b12x._lib import aot_target
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    stages = set()
+    for key, words in ((1032, 16), (10325, 20), (1033, 24), (10235, 28), (4, 32), (10345, 36), (1035, 40)):
+        opts = dict(size_m=capacity, hidden_size=hidden, intermediate_size=width,
+                    tier0_bits=key, tier1_bits=key, warp_specialized=True, ws_dynamic_tiles=True,
+                    moe_block_size=64, broadcast_suh=True, activations="a8", full_rotation_output_dtype="fp32")
+        kernel, (_, topk) = dispatch(aot_target.TARGETS["sm120"], **opts)
+        launch, = mt._CACHE.values()
+        assert kernel.ws_tile_words == (words, words)
+        assert kernel.WS_SLOT_READY_OFF + 64 * 4 <= launch.ws_side_claim == 1344
+        assert launch.ws_side_claim + 8 <= kernel.WS_ACCUM_BASE_OFF
+        assert topk["launch_geometry"] and kernel.ws_prerotate_a8 and kernel.ws_flat_rotation
+        assert kernel.ws_needs_row_sum == (key == 1035)
+        assert not kernel.ws_fc2_in_kernel_finalize
+        stages.add((kernel.ws_tok_exp_off, kernel.ws_tiles, kernel.ws_accum_bits, kernel.ws_fp16_gate))
+        if key not in (1032, 1033):
+            with pytest.raises(ValueError, match="SM120"):
+                dispatch(aot_target.TARGETS["sm121"], **opts)
+    assert len(stages) == 1

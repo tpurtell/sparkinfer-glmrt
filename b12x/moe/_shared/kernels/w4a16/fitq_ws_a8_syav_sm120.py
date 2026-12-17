@@ -46,10 +46,6 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import (
-    FITQ_T2,
-    FITQ_T3,
-    FITQ_A16_CODES,
-    FITQ_T4,
     fitq_lane_decode_consts,
     fitq_lane_words,
     fitq_native_s8,
@@ -838,11 +834,10 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         step: Int32,
         blk: Int32,
     ):
-        bits = self.ws_bits[tier_idx]
         is_q = self.ws_q or self.ws_flat_t4
         kind = self.ws_codes[tier_idx]
         native = self.ws_native
-        wide = native and FITQ_A16_CODES[kind].centre2 > 127
+        wide = self.ws_wide
         tile_bytes = 4 * self.ws_tile_words[tier_idx]
         row_bytes = self.ws_n16 * tile_bytes
         lane = tid & Int32(31)
@@ -997,13 +992,11 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                             if cutlass.const_expr(wide):
                                 # Convert biased dot(q - floor(centre)) to the exact
                                 # doubled centered dot before the block's FP32 FMA.
-                                for j in cutlass.range_constexpr(2):
-                                    for c in cutlass.range_constexpr(8):
-                                        o = (mb * 2 + j) * 8 + c
-                                        row_sum = ru0 if cutlass.const_expr(c % 4 < 2) else ru1
-                                        if cutlass.const_expr(j == 0):
-                                            val = iacc[o][0]
-                                            iacc[o][0] = val + val - magic - row_sum
+                                for c in cutlass.range_constexpr(8):
+                                    o = mb * 16 + c
+                                    row_sum = ru0 if cutlass.const_expr(c % 4 < 2) else ru1
+                                    val = iacc[o][0]
+                                    iacc[o][0] = val + val - magic - row_sum
                             for h in cutlass.range_constexpr(2):
                                 o = ((mb * 2 + 1) * 2 + h) * 4
                                 ic0, ic1, ic2, ic3 = (

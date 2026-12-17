@@ -1960,11 +1960,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
         self.ws_q = bool(tier0.fc1.fitq_q)
         self.ws_launch_geometry = self.ws_q or self.ws_flat_t4
+        self.ws_wide = self.ws_native and FITQ_A16_LAYOUTS[self.ws_bits[0]].centre2 > 127
+        self.ws_needs_row_sum = (self.ws_has_syav and not self.ws_q) or self.ws_wide
         # Both flat launches share one prerotation. Keep its metadata identical
         # even when only the second width needs a row sum (K5).
-        self.ws_needs_row_sum = ((self.ws_has_syav and not self.ws_q)
-                                 or (cc == (12, 0) and self.ws_launch_geometry
-                                     and self.ws_bits[0] == self.ws_bits[1]))
+        self.ws_flat_rotation = (cc == (12, 0) and self.ws_launch_geometry
+                                 and self.ws_bits[0] == self.ws_bits[1] and not shared_fc1_rotation)
         if self.ws_q != bool(tier1.fc1.fitq_q):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
@@ -2891,7 +2892,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         nblk = Int32(self.hidden_size // 128)
         unit = Int32(bidx) * Int32(64) + quad_id
         stride = Int32(gdim) * Int32(64)
+        # With row sums, let each quad rotate one projection to retire X
+        # before quantization and keep the transform in registers.
         total = active_m * nblk
+        if cutlass.const_expr(self.ws_flat_rotation):
+            total = total * Int32(2)
         h_i64 = Int64(self.hidden_size)
         meta_row_b = Int64(self.hidden_size // 8)
         meta_half_b = Int64(self.hidden_size // 16)
@@ -2904,6 +2909,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
+            if cutlass.const_expr(self.ws_flat_rotation):
+                which = tok & Int32(1)
+                tok = tok >> Int32(1)
             blk_col = Int64(kb) * Int64(128) + part_col
             xb = []
             for i in cutlass.range_constexpr(4):
@@ -2922,22 +2930,27 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             xh = [cvt_bf16x2_to_f16x2(_bf16x2_mul(xb[i], pre_bf16x2)) for i in range(16)]
             row_rot = rot_base + Int64(tok) * (Int64(2) * h_i64)
             row_meta = meta_base + Int64(tok) * meta_row_b + Int64(kb) * Int64(8)
-            for proj in cutlass.range_constexpr(2):
+            for proj in cutlass.range_constexpr(1 if self.ws_flat_rotation else 2):
+                suh = suh_bases[proj]
+                plane = Int64(proj)
+                if cutlass.const_expr(self.ws_flat_rotation):
+                    suh = cutlass.select_(which == Int32(0), suh_bases[0], suh_bases[1])
+                    plane = Int64(which)
                 sw = []
                 for i in cutlass.range_constexpr(4):
                     s0, s1, s2, s3 = ld_global_nc_v4_u32(
-                        suh_bases[proj] + blk_col * Int64(2) + Int64(16 * i)
+                        suh + blk_col * Int64(2) + Int64(16 * i)
                     )
                     sw.extend((s0, s1, s2, s3))
-                q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum)
-                out_ptr = row_rot + (Int64(0) if cutlass.const_expr(proj == 0) else h_i64) + blk_col
+                q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum or self.ws_flat_rotation)
+                out_ptr = row_rot + plane * h_i64 + blk_col
                 for ch in cutlass.range_constexpr(2):
                     st_global_v4_u32(
                         out_ptr + Int64(16 * ch),
                         q[4 * ch], q[4 * ch + 1], q[4 * ch + 2], q[4 * ch + 3],
                     )
                 if part == Int32(0):
-                    m_ptr = row_meta + (Int64(0) if cutlass.const_expr(proj == 0) else meta_half_b)
+                    m_ptr = row_meta + plane * meta_half_b
                     st_global_v2_u32(m_ptr, _f32_as_u32(a_sc), _f32_as_u32(bias))
             unit += stride
 
@@ -3108,7 +3121,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                             + Int64(16 * i)
                         )
                         sw.extend((s0, s1, s2, s3))
-                    q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum)
+                    q, a_sc, bias = _a8_rot32_h2(xh, sw, unscale, lane, self.ws_has_t6, self.ws_needs_row_sum or self.ws_flat_rotation)
                     if ok != Int32(0):
                         out_ptr = (
                             row_rot
