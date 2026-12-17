@@ -2286,3 +2286,49 @@ def test_flat_a16_native_routes(marker, capacity, block, ws):
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)),
         (marker, marker), assign=UNIFORM_TIERS, units=units,
     )
+
+
+@pytest.mark.parametrize("marker,name", [
+    (10325, "q325"), (10235, "tiles"), (10345, "q3k4p5"), (1035, "q3k5"),
+])
+def test_flat_a16_native_golden_fragments(marker, name):
+    """Exact packed FP16 fragments against GPTQModel goldens from CuteAFD #922."""
+    import os
+    from pathlib import Path
+
+    from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.gemm.trellis_linear._fitq import fitq_a16_codes, fitq_q_codes_to_half2x4
+
+    if "FITQ_A16_GOLDENS" not in os.environ:
+        pytest.skip("set FITQ_A16_GOLDENS to loader-placement/tests/fitq_3p5/goldens")
+    root = Path(os.environ["FITQ_A16_GOLDENS"])
+    code = CODES[marker]
+    width = ref.TILE_WORDS[code]
+    raw = (root / (name + (".trellis.i16" if name == "tiles" else ".trellis"))).read_bytes()
+    q = np.fromfile(root / (name + (".q.u8" if name == "tiles" else ".q")), dtype=np.uint8)
+    assert q.size == 4096 and len(raw) == 16 * width * 4
+    expected = 2 * torch.from_numpy(q).long() - int(2 * ref.CENTRE[code])
+    assert torch.equal(ref.engine_fragments(raw, code).flatten(), expected)
+    words = torch.from_numpy(np.frombuffer(raw, dtype="<i4").copy()).cuda()
+    out = torch.empty(q.size // 2, dtype=torch.int32, device="cuda")
+
+    @cute.kernel
+    def decode(weights: cute.Tensor, output: cute.Tensor):
+        lane = cute.arch.thread_idx()[0]
+        tile = cute.arch.block_idx()[0]
+        smem = cutlass.utils.SmemAllocator()
+        buf = smem.allocate_tensor(Int32, cute.make_layout(width), byte_alignment=16)
+        for i in range(lane, width, 32):
+            buf[i] = weights[tile * Int32(width) + i]
+        cute.arch.sync_threads()
+        r0, r1 = fitq_a16_codes(shared_ptr_to_u32(buf.iterator), lane, code)
+        pairs = fitq_q_codes_to_half2x4(r0, r1, code)
+        for j in cutlass.range_constexpr(4):
+            output[tile * Int32(128) + lane * Int32(4) + Int32(j)] = Int32(pairs[j])
+
+    @cute.jit
+    def launch(weights: cute.Tensor, output: cute.Tensor, stream):
+        decode(weights, output).launch(grid=(16, 1, 1), block=(32, 1, 1), stream=stream)
+
+    launch(from_dlpack(words), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    assert torch.equal(out.view(torch.float16).cpu(), expected.half())

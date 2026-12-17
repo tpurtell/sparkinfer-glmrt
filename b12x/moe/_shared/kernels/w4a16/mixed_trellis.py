@@ -234,9 +234,9 @@ def _normalize_mixed_trellis_format(
     tiers = tuple(int(value) for value in bits)
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
-    # A uniform Q plan reserves the second slot for the empty projection.
-    uniform_q = normalized == FITQ and len(tiers) == 2 and (tiers[0] in FITQ_Q_WIDTHS or tiers == (4, 4))
-    if len(set(tiers)) != len(tiers) and not uniform_q:
+    # A uniform FITQ plan reserves the second slot for the empty projection.
+    uniform_fitq = normalized == FITQ and len(tiers) == 2 and (tiers[0] in FITQ_Q_WIDTHS or tiers == (4, 4))
+    if len(set(tiers)) != len(tiers) and not uniform_fitq:
         raise ValueError(
             "mixed Trellis tiers must be distinct; "
             f"got {tuple(f'K{value}' for value in tiers)}"
@@ -3031,9 +3031,8 @@ def compile_mixed_trellis(
             (tier0_bits, tier1_bits),
         )
     tier0_bits, tier1_bits = bits
-    # Q code ids (1022 / 1023 / 1032 / 1033): the ids name each tier kernel's
-    # decode; everything planned below uses the stored bits per weight K, so a
-    # Q pair takes the kernels and policies of the same-width SyAv pair.
+    # K2/K3 Q tiers plan as SyAv widths. Extended A16 markers stay
+    # intact so all address calculations can use the native tile size.
     fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
     flat_t4 = trellis_codebook == FITQ and bits == (4, 4)
     fitq_q = False

@@ -1627,3 +1627,38 @@ def test_flat_q_launch_geometry_and_claim_workspace(monkeypatch, activations):
             pair.side_claim_binding(buffers.workspace)
     if activations == "a8":
         assert footprints[0] < footprints[1]
+
+
+@pytest.mark.parametrize("target", ["sm120", "sm121"])
+@pytest.mark.parametrize("capacity,hidden,width", [(256, 2048, 512), (1024, 2048, 512), (4096, 4096, 1024)])
+def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hidden, width):
+    from b12x._lib import aot_target
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    stages = set()
+    for key, words in ((1032, 16), (10325, 20), (1033, 24), (10235, 28), (4, 32), (10345, 36), (1035, 40)):
+        kernel, _ = dispatch(
+            aot_target.TARGETS[target], size_m=capacity, hidden_size=hidden, intermediate_size=width,
+            tier0_bits=key, tier1_bits=key, warp_specialized=True, ws_dynamic_tiles=True, moe_block_size=64,
+        )
+        launch, = mt._CACHE.values()
+        assert launch.ws_side_claim == (1344 if target == "sm120" else 0)
+        assert kernel.ws_max_tile_bytes == 4 * words
+        assert not kernel.ws_fused_fc1_act
+        stages.add((kernel.ws_prerotate, kernel.ws_tiles, kernel.ws_syav_fc1_32x512))
+    assert len(stages) == 1
+
+
+def test_extended_q_needs_its_marker_and_flat_a16(monkeypatch):
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16.prepare import _trellis256_bits_from_native_tensor
+
+    for marker, count in ((10325, 40), (10235, 56), (10345, 72), (1035, 80)):
+        tile = torch.empty(count, dtype=torch.int16, device="meta")
+        assert _trellis256_bits_from_native_tensor(tile, name="w", fitq=True, marker=marker) == marker
+        with pytest.raises(ValueError, match="tile size"):
+            _trellis256_bits_from_native_tensor(tile[:-1], name="w", fitq=True, marker=marker)
+    dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    for key, act in ((1033, "a16"), (10325, "a8")):
+        with pytest.raises(ValueError, match="flat A16"):
+            dispatch(aot_target.TARGETS["sm120"], tier0_bits=10325, tier1_bits=key, activations=act)

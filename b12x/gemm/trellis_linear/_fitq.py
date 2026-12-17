@@ -1170,11 +1170,11 @@ def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
     for i, x in enumerate((x0, x1)):
         if step == 6:
             x = x & Uint32(0xffffff)
-        a = x * cutlass.select_(odd, Uint32(FITQ_K0[i+2]), Uint32(FITQ_K0[i]))
+        a = x * cutlass.select_(odd, Uint32(FITQ_K0[i + 2]), Uint32(FITQ_K0[i]))
         mask = Uint32(0x0f0f0f0f)
         q = (a & mask) + ((a >> 4) & mask)
         if step != 6:
-            b = x * cutlass.select_(odd, Uint32(FITQ_K1[i+2]), Uint32(FITQ_K1[i]))
+            b = x * cutlass.select_(odd, Uint32(FITQ_K1[i + 2]), Uint32(FITQ_K1[i]))
             q = q + (b & mask)
         if fine_bits:
             field = (fine >> (i * fine_bits)) & Uint32(0x01010101 * ((1 << fine_bits) - 1))
@@ -1185,7 +1185,7 @@ def fitq_a16_codes(base: Int32, lane: Int32, kind: str):
 
 
 def is_fitq_q(codebook) -> bool:
-    """True for an experimental Q code id (``fitq_q2k2`` / ``q2k3`` / ``q3k2`` / ``q3k3``)."""
+    """True for a routed Q code with a runtime output unit."""
     return isinstance(codebook, str) and codebook in FITQ_Q_SPECS
 
 

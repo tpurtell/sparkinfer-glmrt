@@ -737,6 +737,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if self.ws_q and (activations != "a16" or self.row_addresses or self.ws_wire):
             raise ValueError("fitq Q codes run the A16 warp-specialized kernel over BF16 rows only")
         self.ws_q = self.ws_q or self.ws_flat_t4
+        # Flat launches can overlap. K4.5/K5 cannot always fit the fused
+        # gate tile, so all widths join before a separate activation.
+        flat_a16 = self.ws_q and tier0.fc1.fitq_code == tier1.fc1.fitq_code
         self.ws_syav = self.ws_q or any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
         self.ws_syav_t0 = bool(tier0.fc1.fitq_syav)
         self.ws_syav_t1 = bool(tier1.fc1.fitq_syav)
@@ -780,6 +783,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("warp-specialized fused_fc1_act requires ws_bidir_claim")
         want_fused_fc1_act = bool(
             ws_policy.fused_fc1_act
+            and not flat_a16
             and self.ws_bidir_claim
             and not compact_weights
             and activations != "a8"
@@ -1058,6 +1062,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
         self.ws_syav_fc1_32x512 = bool(
             self.ws_syav
+            and not flat_a16  # t4 consumes two N16 fragments per warp
             and ws_policy.syav_fc1_32x512
             and self.ws_bidir_claim
             and not self.ws_fused_fc1_act
@@ -2354,8 +2359,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             gate_count = tier1_lo_experts
         tile_u32 = Int64(8) * bits.to(Int64)
         row_bytes = Int32(self.ws_n16 * 32) * bits
-        if cutlass.const_expr(self.ws_k2p5 or self.ws_q):
-            # Width key 25 is not bits per weight: take each tier's tile size.
+        if cutlass.const_expr(self.ws_k2p5 or self.ws_codes[0] in FITQ_A16_CODES):
+            # Marker keys are not bit counts. Use each native tile size.
             tile_u32 = Int64(trellis_tile_u32(self.ws_bits[0]))
             row_bytes = Int32(self.ws_n16 * trellis_tile_bytes(self.ws_bits[0]))
             if tier == Int32(1):
