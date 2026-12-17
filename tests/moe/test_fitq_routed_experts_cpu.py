@@ -1794,10 +1794,37 @@ def test_sm120_centered_decode_tiers(monkeypatch, bits):
         assert type(kernel) is W4A16MixedTrellisSM120SyAvDecode
         assert kernel.centered and kernel.chains == 2
         assert kernel.persistent_ctas_per_sm == 4
-        assert kernel.persistent_stages == (3 if 4 in bits and capacity > 1 else 4)
+        narrow = 4 in bits and capacity == 1
+        assert kernel.persistent_tile_n == (32 if narrow else 64)
+        assert kernel.persistent_warps == 4
+        for width, ring in zip(bits, (kernel.ring0, kernel.ring1), strict=True):
+            depth = 3 if width == 4 and not narrow else 4
+            stride = (4 if width == 4 else 3) * (512 if narrow else 1024)
+            assert ring == (depth, stride)
+        if 4 in bits:
+            assert kernel.persistent_a_slab_bytes == 2048
+            a_off, fold_off, _, _, words = kernel.persistent_layout
+            assert a_off == (8192 if narrow else 12288)
+            assert fold_off == a_off + (3 if bits == (4, 4) and not narrow else 4) * 2048
+            assert words * 4 + 1024 <= 102400 // 4
         for marker, unit, tier in zip(
             bits, (kernel.t0_fitq_unit, kernel.t1_fitq_unit), (kernel.tier0, kernel.tier1), strict=True
         ):
             assert (unit is None) == (marker != 4)
             if marker == 4:
                 assert unit == tier.fc1.fitq_output_unit == tier.fc2.fitq_output_unit
+
+
+@pytest.mark.parametrize("intermediate, tile_k, tile_n", [(1024, 64, 32), (2048, 64, 64), (512, 128, 64)])
+def test_sm120_q3_t4_one_token_tiles(monkeypatch, intermediate, tile_k, tile_n):
+    from b12x._lib import aot_target
+
+    dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    kernel, _ = dispatch(
+        aot_target.TARGETS["sm120"], size_m=1, intermediate_size=intermediate,
+        tier0_bits=1033, tier1_bits=4, force_tile_config=(tile_k, 128, tile_k, 128),
+    )
+    assert kernel.persistent_tile_n == tile_n
+    assert kernel.persistent_warps == 4
+    assert kernel.ring0[0] == 4
+    assert kernel.ring1[0] == (4 if tile_n == 32 else 3)
