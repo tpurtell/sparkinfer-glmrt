@@ -1,4 +1,4 @@
-"""High-roofline SM120 MUL1 dense decode engine for DeepSeek-V4.1 (K=3/4/5/6).
+"""High-roofline SM120 MUL1 dense decode engine (K=3/4/5/6/8, bf16/f32/raw_f32).
 
 Unified zero-spill AOT engine (Round 2) featuring:
 1. Native bit-exact MUL1 FP16 ``half2`` decode (``dp4a`` + ``prmt`` + ``fma.rn.f16x2``)
@@ -1032,6 +1032,69 @@ def _decode_mul1_k6_v1(u0, u1, prev_lane, shift, to_f16: cutlass.Constexpr, *, l
     return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
+def _mul1_pair_ptx(to_f16: bool, out_pair: str, r_lo: str, r_hi: str) -> str:
+    if to_f16:
+        return "\n".join((
+            f"mul.lo.u32 {r_lo}, {r_lo}, {_MUL1_MULT:#x}; dp4a.u32.u32 {r_lo}, {r_lo}, 0x01010101, {_MUL1_F16_ACC:#x};",
+            f"mul.lo.u32 {r_hi}, {r_hi}, {_MUL1_MULT:#x}; dp4a.u32.u32 {r_hi}, {r_hi}, 0x01010101, {_MUL1_F16_ACC:#x};",
+            f"prmt.b32 h, {r_lo}, {r_hi}, 0x5410;",
+            f"fma.rn.f16x2 {out_pair}, h, kinv, kbias;",
+        ))
+    return "\n".join((
+        f"mul.lo.u32 {r_lo}, {r_lo}, {_MUL1_MULT:#x}; dp4a.u32.u32 {r_lo}, {r_lo}, 0x01010101, {_MUL1_MAGIC_F32:#x};",
+        f"mul.lo.u32 {r_hi}, {r_hi}, {_MUL1_MULT:#x}; dp4a.u32.u32 {r_hi}, {r_hi}, 0x01010101, {_MUL1_MAGIC_F32:#x};",
+        f"mov.b32 f0, {r_lo}; mov.b32 f1, {r_hi};",
+        f"fma.rn.f32 f0, f0, {_MUL1_INV_F32_HEX}, {_MUL1_BIAS_F32_HEX};",
+        f"fma.rn.f32 f1, f1, {_MUL1_INV_F32_HEX}, {_MUL1_BIAS_F32_HEX};",
+        f"cvt.rn.bf16x2.f32 {out_pair}, f1, f0;",
+    ))
+
+
+@dsl_user_op
+def _decode_mul1_k8(u0, u1, prev_lane, to_f16: cutlass.Constexpr, *, loc=None, ip=None):
+    f16 = bool(to_f16)
+    hdr = (
+        f".reg .b32 h, kinv, kbias;\n"
+        f"mov.b32 kinv, {_MUL1_F16_KINV:#x};\n"
+        f"mov.b32 kbias, {_MUL1_F16_KBIAS:#x};"
+        if f16
+        else ".reg .f32 f0, f1;"
+    )
+    asm = f"""{{
+        .reg .b32 z0, t0, t1, t2;
+        {hdr}
+        prmt.b32 t0, $5, 0, 0x4421;
+        and.b32 t1, $5, 0xffff;
+        {_mul1_pair_ptx(f16, "$3", "t0", "t1")}
+        shf.r.wrap.b32 t0, $5, $4, 24; and.b32 t0, t0, 0xffff;
+        shr.u32 t1, $5, 16;
+        {_mul1_pair_ptx(f16, "$2", "t0", "t1")}
+        shfl.sync.idx.b32 z0, $5, $6, 0x1f, 0xffffffff;
+        shf.r.wrap.b32 z0, $4, z0, 24; and.b32 z0, z0, 0xffff;
+        shr.u32 t2, $4, 16;
+        prmt.b32 t0, $4, 0, 0x4421;
+        and.b32 t1, $4, 0xffff;
+        {_mul1_pair_ptx(f16, "$1", "t0", "t1")}
+        {_mul1_pair_ptx(f16, "$0", "z0", "t2")}
+    }}"""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(u0).ir_value(loc=loc, ip=ip),
+            Uint32(u1).ir_value(loc=loc, ip=ip),
+            Int32(prev_lane).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=&r,=&r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 # ---------------------------------------------------------------------------
 # Shape -> Static Geometry Policy Helpers
 # ---------------------------------------------------------------------------
@@ -1112,7 +1175,7 @@ def v41_fused_xrot_elems(max_rows: int, k: int, pre_rot_thresh: int) -> int:
 # ---------------------------------------------------------------------------
 
 class FusedMul1Decode:
-    """Adaptive SM120 MUL1 dense decode engine (K=3/4/5/6, FP16-K128/FP32 MMA, M-split & canonical S-live)."""
+    """Adaptive SM120 MUL1 dense decode engine (K=3/4/5/6/8, bf16/f32/raw_f32, FP16-K128/FP32 MMA)."""
 
     def __init__(
         self,
@@ -1141,12 +1204,12 @@ class FusedMul1Decode:
     ):
         if k % 128 != 0 or n % 128 != 0:
             raise ValueError("FusedMul1Decode requires H128-aligned K and N")
-        if bits not in (3, 4, 5, 6):
-            raise ValueError(f"FusedMul1Decode supports bits in (3,4,5,6), got {bits}")
+        if bits not in (3, 4, 5, 6, 8):
+            raise ValueError(f"FusedMul1Decode supports bits in (3,4,5,6,8), got {bits}")
         if sharded_side not in (1, 2):
             raise ValueError(f"sharded_side must be 1 or 2, got {sharded_side}")
-        if output_dtype not in ("bf16", "f32"):
-            raise ValueError(f"output_dtype must be 'bf16' or 'f32', got {output_dtype!r}")
+        if output_dtype not in ("bf16", "f32", "raw_f32"):
+            raise ValueError(f"output_dtype must be 'bf16', 'f32', or 'raw_f32', got {output_dtype!r}")
         if not (1 <= max_rows <= 128):
             raise ValueError(f"max_rows must be in 1..128, got {max_rows}")
         if n_warps_lo not in (4, 8) or n_warps_hi not in (4, 8):
@@ -1166,6 +1229,7 @@ class FusedMul1Decode:
         self.input_units = int(sharded_side) == 2
         self.output_dtype = str(output_dtype)
         self.out_bf16 = self.output_dtype == "bf16"
+        self.raw_f32 = self.output_dtype == "raw_f32"
         self.max_rows = int(max_rows)
         self.k128 = self.k // 128
         self.k64 = self.k // 64
@@ -1203,7 +1267,7 @@ class FusedMul1Decode:
         self.reduce_groups = canonical_reduce_groups(self.splits, min_nw) if self.splits > 1 else 1
         self.reduce_gq = self.splits // self.reduce_groups
         self.reduce_gr = self.splits % self.reduce_groups
-        self.needs_u1 = self.bits in (5, 6)
+        self.needs_u1 = self.bits in (5, 6, 8)
         self.use_v2 = False if use_v2 is None else bool(use_v2)
         self.pre_rot_thresh = (
             default_pre_rot_thresh(self.n) if pre_rot_thresh is None else int(pre_rot_thresh)
@@ -1251,13 +1315,17 @@ class FusedMul1Decode:
         if self.use_k64:
             if eff_active <= 1:
                 return 4
+            if self.bits == 8 and eff_active >= 2:
+                return 2
             if eff_active >= 2 and s_live < self.splits:
                 return 2
             return 4
         if eff_active <= 1:
-            return 8
+            return 4 if self.bits == 8 else 8
         need_chunk_f32 = (s_live < self.splits) and (self.k128_per_split > 1)
         if eff_active >= 2 and need_chunk_f32:
+            return 2
+        if self.bits == 8 and 2 <= eff_active <= 4:
             return 2
         return 4
 
@@ -1314,7 +1382,7 @@ class FusedMul1Decode:
     def _lane_w_base(self, payload_ptr: Int64, lane: Int32) -> Int64:
         if cutlass.const_expr(self.bits == 3 or self.bits == 4):
             return payload_ptr + lane.to(Int64) * Int64(4)
-        if cutlass.const_expr(self.use_v2):
+        if cutlass.const_expr(self.bits == 8 or self.use_v2):
             return payload_ptr + lane.to(Int64) * Int64(8)
         if cutlass.const_expr(self.bits == 5):
             return payload_ptr + ((lane + (lane >> Int32(2))) * Int32(4)).to(Int64)
@@ -1327,7 +1395,7 @@ class FusedMul1Decode:
             ia, ib, s2, _ = trellis256_lane_geom_bits(lane, 0, 8, 3)
             lane_pred = (lane < Int32(24)).to(Int32)
             return prev_lane, s2, lane_pred, ia, ib, Int32(0)
-        if cutlass.const_expr(self.bits == 4):
+        if cutlass.const_expr(self.bits == 4 or self.bits == 8):
             return prev_lane, Int32(0), Int32(1), Int32(0), Int32(0), Int32(0)
         if cutlass.const_expr(self.bits == 5):
             lane_r = lane & Int32(3)
@@ -1368,6 +1436,11 @@ class FusedMul1Decode:
             return _ld_l2_u32_off_pf_pred(w_kb, byte_off, policy, lane_pred), Uint32(0)
         if cutlass.const_expr(self.bits == 4):
             return _ld_l2_u32_off_pf(w_kb, byte_off, policy), Uint32(0)
+        if cutlass.const_expr(self.bits == 8):
+            return (
+                _ld_l2_u32_off_pf(w_kb, byte_off, policy),
+                _ld_l2_u32_off_pf(w_kb, byte_off + 4, policy),
+            )
         if cutlass.const_expr(self.use_v2):
             return _ld_l2_v2_off_pf_pred(w_kb, byte_off, policy, lane_pred)
         return (
@@ -1385,6 +1458,8 @@ class FusedMul1Decode:
             return _decode_mul1_k3(u0, idx_a, idx_b, shift, to_f16)
         if cutlass.const_expr(self.bits == 4):
             return _decode_mul1_k4(u0, prev_lane, to_f16)
+        if cutlass.const_expr(self.bits == 8):
+            return _decode_mul1_k8(u0, u1, prev_lane, to_f16)
         if cutlass.const_expr(self.bits == 5):
             if cutlass.const_expr(self.use_v2):
                 return _decode_mul1_k5_v2(u0, u1, idx_a, idx_b, prev_lane, shift, sel_flag, to_f16)
@@ -1669,18 +1744,22 @@ class FusedMul1Decode:
         sv0: Float32, sv1: Float32, sv2: Float32, sv3: Float32,
         output_ptr: Int64, row: Int32, col_out: Int32, lane: Int32,
     ):
-        h0, h1, h2, h3 = _had128_quad_fast(v0, v1, v2, v3, lane)
-        h0, h1, h2, h3 = _mul(h0, sv0), _mul(h1, sv1), _mul(h2, sv2), _mul(h3, sv3)
-        if cutlass.const_expr(self.out_bf16):
-            out_addr = output_ptr + (row.to(Int64) * Int64(self.n) + col_out.to(Int64)) * Int64(2)
-            st_global_v2_u32(
-                out_addr,
-                _pack_f32x2_to_bf16x2_rn(h0, h1),
-                _pack_f32x2_to_bf16x2_rn(h2, h3),
-            )
-        else:
+        if cutlass.const_expr(self.raw_f32):
             out_addr = output_ptr + (row.to(Int64) * Int64(self.n) + col_out.to(Int64)) * Int64(4)
-            st_global_v4_f32(out_addr, h0, h1, h2, h3)
+            st_global_v4_f32(out_addr, v0, v1, v2, v3)
+        else:
+            h0, h1, h2, h3 = _had128_quad_fast(v0, v1, v2, v3, lane)
+            h0, h1, h2, h3 = _mul(h0, sv0), _mul(h1, sv1), _mul(h2, sv2), _mul(h3, sv3)
+            if cutlass.const_expr(self.out_bf16):
+                out_addr = output_ptr + (row.to(Int64) * Int64(self.n) + col_out.to(Int64)) * Int64(2)
+                st_global_v2_u32(
+                    out_addr,
+                    _pack_f32x2_to_bf16x2_rn(h0, h1),
+                    _pack_f32x2_to_bf16x2_rn(h2, h3),
+                )
+            else:
+                out_addr = output_ptr + (row.to(Int64) * Int64(self.n) + col_out.to(Int64)) * Int64(4)
+                st_global_v4_f32(out_addr, h0, h1, h2, h3)
 
     @cute.jit
     def _ld_partial_quad(self, addr: Int64, partial_f16: cutlass.Constexpr):
@@ -1818,8 +1897,9 @@ class FusedMul1Decode:
         if cutlass.const_expr(max_grp_rows == 1):
             if cutlass.const_expr(G_red > 1 and G_red <= nw):
                 sv01, sv23 = Uint32(0), Uint32(0)
-                if warp == Int32(0):
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                if cutlass.const_expr(not self.raw_f32):
+                    if warp == Int32(0):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                 g0, g1, g2, g3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                 if warp < Int32(G_red):
                     g0, g1, g2, g3 = self._load_and_sum_group(base_mgrp, sp_stride, warp, partial_f16)
@@ -1829,9 +1909,11 @@ class FusedMul1Decode:
                         )
                 cute.arch.sync_threads()
                 if warp == Int32(0):
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     t0, t1, t2, t3 = g0, g1, g2, g3
                     for gi in cutlass.range_constexpr(1, G_red):
                         q0, q1, q2, q3 = _ld_shared_v4_f32(
@@ -1842,10 +1924,12 @@ class FusedMul1Decode:
                     self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r_base, col_out, lane)
             else:
                 if warp == Int32(0):
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     t0, t1, t2, t3 = self._reduce_row_canonical_1w(base_mgrp, sp_stride, s_live, partial_f16)
                     self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r_base, col_out, lane)
         elif cutlass.const_expr(max_grp_rows > 0 and max_grp_rows <= nw):
@@ -1853,8 +1937,9 @@ class FusedMul1Decode:
                 sim_row = warp // Int32(G_red)
                 sim_g = warp - sim_row * Int32(G_red)
                 sv01, sv23 = Uint32(0), Uint32(0)
-                if sim_row < grp_rows and sim_g == Int32(0):
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                if cutlass.const_expr(not self.raw_f32):
+                    if sim_row < grp_rows and sim_g == Int32(0):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                 g0, g1, g2, g3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                 if sim_row < grp_rows:
                     r_addr = base_mgrp + sim_row.to(Int64) * row_b
@@ -1866,9 +1951,11 @@ class FusedMul1Decode:
                         )
                 cute.arch.sync_threads()
                 if sim_row < grp_rows and sim_g == Int32(0):
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     s_base = sx + (sim_row * Int32(G_red) * Int32(132) + lane * Int32(4)) * Int32(4)
                     t0, t1, t2, t3 = g0, g1, g2, g3
                     for gi in cutlass.range_constexpr(1, G_red):
@@ -1879,8 +1966,9 @@ class FusedMul1Decode:
             elif cutlass.const_expr(max_grp_rows in (2, 4) and G_red > 1 and G_red <= nw):
                 # 8-warp cooperative multi-row reduction: 1 single BAR.SYNC for all rows + parallel H128 egress!
                 sv01, sv23 = Uint32(0), Uint32(0)
-                if warp < grp_rows:
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                if cutlass.const_expr(not self.raw_f32):
+                    if warp < grp_rows:
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                 if warp < Int32(G_red):
                     for ri in cutlass.range_constexpr(max_grp_rows):
                         if Int32(ri) < grp_rows:
@@ -1892,9 +1980,11 @@ class FusedMul1Decode:
                             )
                 cute.arch.sync_threads()
                 if warp < grp_rows:
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     s_base = sx + (warp * Int32(G_red * 132) + lane * Int32(4)) * Int32(4)
                     t0, t1, t2, t3 = _ld_shared_v4_f32(s_base)
                     for gi in cutlass.range_constexpr(1, G_red):
@@ -1904,10 +1994,12 @@ class FusedMul1Decode:
                     self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r_base + warp, col_out, lane)
             else:
                 if warp < grp_rows:
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     r_addr = base_mgrp + warp.to(Int64) * row_b
                     t0, t1, t2, t3 = self._reduce_row_canonical_1w(r_addr, sp_stride, s_live, partial_f16)
                     self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r_base + warp, col_out, lane)
@@ -1917,8 +2009,9 @@ class FusedMul1Decode:
                 # Dynamic live_rows: use G-warp cooperative when grp_rows == 1, zero-barrier 1w when >= 2
                 if grp_rows == Int32(1) and cutlass.const_expr(G_red > 1 and G_red <= nw):
                     sv01, sv23 = Uint32(0), Uint32(0)
-                    if warp == Int32(0):
-                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                    if cutlass.const_expr(not self.raw_f32):
+                        if warp == Int32(0):
+                            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                     g0, g1, g2, g3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                     if warp < Int32(G_red):
                         g0, g1, g2, g3 = self._load_and_sum_group(base_mgrp, sp_stride, warp, partial_f16)
@@ -1928,9 +2021,11 @@ class FusedMul1Decode:
                             )
                     cute.arch.sync_threads()
                     if warp == Int32(0):
-                        sv0, sv1 = f16x2_to_f32x2(sv01)
-                        sv2, sv3 = f16x2_to_f32x2(sv23)
-                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                        if cutlass.const_expr(not self.raw_f32):
+                            sv0, sv1 = f16x2_to_f32x2(sv01)
+                            sv2, sv3 = f16x2_to_f32x2(sv23)
+                            sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                         t0, t1, t2, t3 = g0, g1, g2, g3
                         for gi in cutlass.range_constexpr(1, G_red):
                             q0, q1, q2, q3 = _ld_shared_v4_f32(
@@ -1941,10 +2036,12 @@ class FusedMul1Decode:
                         self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r_base, col_out, lane)
                 else:
                     if warp < grp_rows:
-                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                        sv0, sv1 = f16x2_to_f32x2(sv01)
-                        sv2, sv3 = f16x2_to_f32x2(sv23)
-                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                        if cutlass.const_expr(not self.raw_f32):
+                            sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                            sv0, sv1 = f16x2_to_f32x2(sv01)
+                            sv2, sv3 = f16x2_to_f32x2(sv23)
+                            sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                         rl = warp
                         while rl < grp_rows:
                             r_addr = base_mgrp + rl.to(Int64) * row_b
@@ -1953,10 +2050,12 @@ class FusedMul1Decode:
                             rl += Int32(nw)
             else:
                 if warp < grp_rows:
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     rl = warp
                     while rl < grp_rows:
                         r_addr = base_mgrp + rl.to(Int64) * row_b
@@ -2684,11 +2783,13 @@ class FusedMul1Decode:
                 cute.arch.sync_threads()
                 if warp < rows:
                     col_out = nb * Int32(128) + lane * Int32(4)
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    inv_s = Float32(_INV_SQRT_128)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        inv_s = Float32(_INV_SQRT_128)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     v0, v1, v2, v3 = _ld_shared_v4_f32(s_epi + (warp * Int32(132) + lane * Int32(4)) * Int32(4))
                     self._emit_h128_row(v0, v1, v2, v3, sv0, sv1, sv2, sv3, output_ptr, warp, col_out, lane)
             else:
@@ -3293,11 +3394,13 @@ class FusedMul1Decode:
             # Epilogue: Direct H128 Egress vs Partial Store (+ optional fused reduce)
             if cutlass.const_expr(not uses_partial):
                 col_out = nb * Int32(128) + lane * Int32(4)
-                sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                inv_s = Float32(_INV_SQRT_128)
-                sv0, sv1 = f16x2_to_f32x2(sv01)
-                sv2, sv3 = f16x2_to_f32x2(sv23)
-                sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                if cutlass.const_expr(not self.raw_f32):
+                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                    inv_s = Float32(_INV_SQRT_128)
+                    sv0, sv1 = f16x2_to_f32x2(sv01)
+                    sv2, sv3 = f16x2_to_f32x2(sv23)
+                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                 if cutlass.const_expr(eff_active >= 2 and (eff_active % 2 == 0)):
                     # Emit 32 rows per barrier pair (halves epilogue BAR.SYNC count!)
                     for mb2 in cutlass.range_constexpr(eff_active // 2):
@@ -3587,8 +3690,9 @@ class FusedMul1Decode:
                     + (lane * Int32(4)).to(Int64) * Int64(elem_b)
                 )
                 sv01, sv23 = Uint32(0), Uint32(0)
-                if warp == Int32(0):
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                if cutlass.const_expr(not self.raw_f32):
+                    if warp == Int32(0):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                 if cutlass.const_expr(G_red > 1):
                     g0, g1, g2, g3 = self._load_and_sum_group(row_base, sp_stride, warp, partial_f16)
                 else:
@@ -3597,9 +3701,11 @@ class FusedMul1Decode:
                     _st_shared_v4_f32(sbuf + (warp * Int32(132) + lane * Int32(4)) * Int32(4), g0, g1, g2, g3)
                 cute.arch.sync_threads()
                 if warp == Int32(0):
-                    sv0, sv1 = f16x2_to_f32x2(sv01)
-                    sv2, sv3 = f16x2_to_f32x2(sv23)
-                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                    sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                    if cutlass.const_expr(not self.raw_f32):
+                        sv0, sv1 = f16x2_to_f32x2(sv01)
+                        sv2, sv3 = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                     t0, t1, t2, t3 = g0, g1, g2, g3
                     for gi in cutlass.range_constexpr(1, G_red):
                         q0, q1, q2, q3 = _ld_shared_v4_f32(sbuf + (Int32(gi * 132) + lane * Int32(4)) * Int32(4))
@@ -3610,8 +3716,9 @@ class FusedMul1Decode:
                 # Multi-row cooperative reduction: r_cta rows per CTA -> 1 BAR.SYNC, r_cta-way parallel H128!
                 r0 = rg * Int32(r_cta)
                 sv01, sv23 = Uint32(0), Uint32(0)
-                if warp < Int32(r_cta):
-                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                if cutlass.const_expr(not self.raw_f32):
+                    if warp < Int32(r_cta):
+                        sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
                 nb_base = partial_ptr + nb.to(Int64) * nb_stride + (lane * Int32(4)).to(Int64) * Int64(elem_b)
                 for ri in cutlass.range_constexpr(r_cta):
                     r = r0 + Int32(ri)
@@ -3626,9 +3733,11 @@ class FusedMul1Decode:
                 if warp < Int32(r_cta):
                     r_out = r0 + warp
                     if r_out < rows:
-                        sv0, sv1 = f16x2_to_f32x2(sv01)
-                        sv2, sv3 = f16x2_to_f32x2(sv23)
-                        sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                        sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                        if cutlass.const_expr(not self.raw_f32):
+                            sv0, sv1 = f16x2_to_f32x2(sv01)
+                            sv2, sv3 = f16x2_to_f32x2(sv23)
+                            sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                         s_base = sbuf + (warp * Int32(G_red * 132) + lane * Int32(4)) * Int32(4)
                         t0, t1, t2, t3 = _ld_shared_v4_f32(s_base)
                         for gi in cutlass.range_constexpr(1, G_red):
@@ -3671,10 +3780,12 @@ class FusedMul1Decode:
                     + (lane * Int32(4)).to(Int64) * Int64(elem_b)
                 )
                 col_out = nb * Int32(128) + lane * Int32(4)
-                sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
-                sv0, sv1 = f16x2_to_f32x2(sv01)
-                sv2, sv3 = f16x2_to_f32x2(sv23)
-                sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
+                sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                if cutlass.const_expr(not self.raw_f32):
+                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col_out.to(Int64) * Int64(2))
+                    sv0, sv1 = f16x2_to_f32x2(sv01)
+                    sv2, sv3 = f16x2_to_f32x2(sv23)
+                    sv0, sv1, sv2, sv3 = _mul(sv0, inv_s), _mul(sv1, inv_s), _mul(sv2, inv_s), _mul(sv3, inv_s)
                 t0, t1, t2, t3 = self._reduce_row_canonical_1w(row_base, sp_stride, s_live, partial_f16)
                 self._emit_h128_row(t0, t1, t2, t3, sv0, sv1, sv2, sv3, output_ptr, r, col_out, lane)
             t_base += t_step
@@ -3896,7 +4007,7 @@ class FusedMul1Decode:
         total_tiles = Int32(self.n128 * (8 // nw) * self.splits)
         pf_hi = (
             2
-            if (self.use_f16_k128 and not self.use_k64 and self.k128_per_split > 1 and self.output_dtype == "f32")
+            if (self.use_f16_k128 and not self.use_k64 and self.k128_per_split > 1 and not self.out_bf16)
             else self._prefetch_k16_for(4, self.splits)
         )
         pf_hi_dyn = (
@@ -3920,8 +4031,9 @@ class FusedMul1Decode:
                 w_base, live, policy, prev_lane, shift, lane_pred, idx_a, idx_b, sel_flag,
             )
         elif live <= Int32(32):
+            pf_mid = 2 if self.bits == 8 else 4
             self._run_active_loop(
-                task, step, total_tiles, tid, warp, lane, sx, flag_addr, nw, 2, stages_hi, 4, 0,
+                task, step, total_tiles, tid, warp, lane, sx, flag_addr, nw, 2, stages_hi, pf_mid, 0,
                 pre_rotated, fused_reduce, 1, self.splits, 0, live,
                 x_ptr, suh_ptr, xrot_ptr, payload_ptr, svh_ptr, partial_ptr, counters_ptr, output_ptr,
                 w_base, live, policy, prev_lane, shift, lane_pred, idx_a, idx_b, sel_flag,

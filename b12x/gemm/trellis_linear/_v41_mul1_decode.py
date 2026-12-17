@@ -467,10 +467,10 @@ def mul1_smem_lane_geom(lane: Int32, bits: cutlass.Constexpr):
 def mul1_smem_load_words(
     tile_smem: Int32, i_lo_b: Int32, i_mid_b: Int32, i_hi_b: Int32, bits: cutlass.Constexpr,
 ):
-    """Load lane's 2 (K3/K4) or 3 (K5/K6) compressed ring words from SMEM."""
+    """Load lane's 2 (K3/K4) or 3 (K5/K6/K8) compressed ring words from SMEM."""
     w_lo = ld_shared_u32(tile_smem + i_lo_b)
     w_mid = ld_shared_u32(tile_smem + i_mid_b)
-    if cutlass.const_expr(bits in (5, 6)):
+    if cutlass.const_expr(bits in (5, 6, 8)):
         w_hi = ld_shared_u32(tile_smem + i_hi_b)
     else:
         w_hi = Uint32(0)
@@ -543,6 +543,12 @@ def mul1_words_to_bf16x2x4(
         lines += _emit_pair("$2", "shf.r.wrap.b32 t0, lo, hi, 18; and.b32 t0, t0, 0xffff;", "shr.u32 t1, lo, 12; and.b32 t1, t1, 0xffff;")
         lines += _emit_pair("$1", "shf.r.wrap.b32 t0, lo, hi, 30; and.b32 t0, t0, 0xffff;", "shf.r.wrap.b32 t1, lo, hi, 24; and.b32 t1, t1, 0xffff;")
         lines += _emit_pair("$0", "shr.u32 t0, hi, 10; and.b32 t0, t0, 0xffff;", "shr.u32 t1, hi, 4; and.b32 t1, t1, 0xffff;")
+    elif b == 8:
+        # $4=w_lo=u1, $5=w_mid=u0, $6=w_hi=z0 (s2 == 0 identically for K=8)
+        lines += _emit_pair("$3", "prmt.b32 t0, $4, 0, 0x4421;", "and.b32 t1, $4, 0xffff;")
+        lines += _emit_pair("$2", "shf.r.wrap.b32 t0, $4, $5, 24; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $4, 16;")
+        lines += _emit_pair("$1", "prmt.b32 t0, $5, 0, 0x4421;", "and.b32 t1, $5, 0xffff;")
+        lines += _emit_pair("$0", "shf.r.wrap.b32 t0, $5, $6, 24; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $5, 16;")
     else:
         raise ValueError(f"Unsupported MUL1 bits={b}")
 
@@ -579,8 +585,10 @@ def mul1_bf16_unpack(
     w_lo: Uint32, w_mid: Uint32, w_hi: Uint32, s2: Int32, bits: cutlass.Constexpr,
     *, loc=None, ip=None,
 ):
-    """Unpack SMEM ring words into 2 (K3/K5/K6) or 4 (K4) aligned bitstreams for interleaved decode."""
+    """Unpack SMEM ring words into 2 (K3/K5/K6), 3 (K8), or 4 (K4) aligned bitstreams for interleaved decode."""
     b = int(bits)
+    if b == 8:
+        return (w_lo, w_mid, w_hi, Uint32(0))
     if b == 4:
         asm = (
             "{\n"
@@ -701,6 +709,15 @@ def mul1_bf16_pair(
             2: ("shf.r.wrap.b32 t0, $1, $2, 18; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $1, 12; and.b32 t1, t1, 0xffff;"),
             1: ("shf.r.wrap.b32 t0, $1, $2, 30; and.b32 t0, t0, 0xffff;", "shf.r.wrap.b32 t1, $1, $2, 24; and.b32 t1, t1, 0xffff;"),
             0: ("shr.u32 t0, $2, 10; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $2, 4; and.b32 t1, t1, 0xffff;"),
+        }
+        e_lo, e_hi = table[p]
+    elif b == 8:
+        # u0=w_lo=u1 ($1), u1=w_mid=u0 ($2), u2=w_hi=z0 ($3)
+        table = {
+            3: ("prmt.b32 t0, $1, 0, 0x4421;", "and.b32 t1, $1, 0xffff;"),
+            2: ("shf.r.wrap.b32 t0, $1, $2, 24; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $1, 16;"),
+            1: ("prmt.b32 t0, $2, 0, 0x4421;", "and.b32 t1, $2, 0xffff;"),
+            0: ("shf.r.wrap.b32 t0, $2, $3, 24; and.b32 t0, t0, 0xffff;", "shr.u32 t1, $2, 16;"),
         }
         e_lo, e_hi = table[p]
     else:

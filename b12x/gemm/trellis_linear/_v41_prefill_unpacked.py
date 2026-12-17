@@ -334,7 +334,7 @@ class V41Mul1Unpack:
     """
 
     def __init__(self, bits: int, side: int):
-        if bits not in (3, 4, 5, 6):
+        if bits not in (3, 4, 5, 6, 8):
             raise ValueError(f"Unsupported MUL1 bits={bits}")
         if side not in (1, 2):
             raise ValueError(f"Unsupported side={side}")
@@ -379,7 +379,7 @@ class V41Mul1Unpack:
                 w_lo = ld_global_nc_u32(words + i_lo.to(Int64))
                 w_mid = ld_global_nc_u32(words + i_mid.to(Int64))
                 w_hi = w_mid
-                if cutlass.const_expr(self.bits in (5, 6)):
+                if cutlass.const_expr(self.bits in (5, 6, 8)):
                     w_hi = ld_global_nc_u32(words + i_hi.to(Int64))
                 b0, b1, b2, b3 = mul1_words_to_bf16x2x4(w_lo, w_mid, w_hi, s2, self.bits)
                 at = (k16 // 2) * W_TILE_BYTES + (k16 % 2) * 32
@@ -416,8 +416,9 @@ class V41PrefillUnpacked:
     row tile past ``rows`` are computed from whatever the buffer holds and never stored.
     """
 
-    def __init__(self, out_f32: bool):
-        self.out_f32 = bool(out_f32)
+    def __init__(self, out_f32: bool = False, out_raw_f32: bool = False):
+        self.out_raw_f32 = bool(out_raw_f32)
+        self.out_f32 = bool(out_f32) or self.out_raw_f32
 
     def _storage(self):
         class Storage:
@@ -550,8 +551,9 @@ class V41PrefillUnpacked:
             epi_r = wm * Int32(_EPI_SLOT_BYTES) + wn * Int32(4 * _EPI_ROW_BYTES) + lane * Int32(16)
             out_elem = 4 if cutlass.const_expr(self.out_f32) else 2
             sign = cute.make_rmem_tensor((5,), Float32)
-            for i in cutlass.range_constexpr(5):
-                sign[i] = Float32(1.0) - ((lane >> Int32(i)) & Int32(1)).to(Float32) * Float32(2.0)
+            if cutlass.const_expr(not self.out_raw_f32):
+                for i in cutlass.range_constexpr(5):
+                    sign[i] = Float32(1.0) - ((lane >> Int32(i)) & Int32(1)).to(Float32) * Float32(2.0)
 
             # Indexed [register of the MMA tuple, column tile, row tile]: memory order = tuple order.
             total = cute.make_rmem_tensor((4, 8, 4), Float32)
@@ -580,9 +582,11 @@ class V41PrefillUnpacked:
                 bar_sync_named(1, _CONS_THREADS)
 
                 col = (nt_first + nt_local) * Int32(TILE_N) + lane * Int32(4)
-                sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col.to(Int64) * Int64(2))
-                sv0, sv1 = f16x2_to_f32x2(sv01)
-                sv2, sv3 = f16x2_to_f32x2(sv23)
+                sv0 = sv1 = sv2 = sv3 = Float32(0.0)
+                if cutlass.const_expr(not self.out_raw_f32):
+                    sv01, sv23 = ld_global_nc_v2_u32(svh_ptr + col.to(Int64) * Int64(2))
+                    sv0, sv1 = f16x2_to_f32x2(sv01)
+                    sv2, sv3 = f16x2_to_f32x2(sv23)
                 out_col = out_ptr + col.to(Int64) * Int64(out_elem)
                 out_row_bytes = out_stride.to(Int64) * Int64(out_elem)
                 row0 = tile_row0 + wm * Int32(64) + wn * Int32(4)
@@ -592,20 +596,26 @@ class V41PrefillUnpacked:
                             st_shared_v2_f32_offset(last + epi_w, j * 32, total[2 * half, j, i], total[2 * half + 1, j, i])
                         bar_sync_named(1, _CONS_THREADS)
                         for r in cutlass.range_constexpr(4):
-                            # The transform runs for dead rows too: shuffles stay outside branches.
-                            v0, v1, v2, v3 = ld_shared_v4_f32(last + epi_r + Int32(r * _EPI_ROW_BYTES))
-                            h0, h1, h2, h3 = _had128_quad(
-                                v0, v1, v2, v3, sign[0], sign[1], sign[2], sign[3], sign[4],
-                            )
-                            y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
-                            y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
                             g_row = row0 + Int32(i * 16 + half * 8 + r)
-                            if g_row < rows:
-                                dst = out_col + g_row.to(Int64) * out_row_bytes
-                                if cutlass.const_expr(self.out_f32):
-                                    st_global_cs_v4_f32(dst, y0, y1, y2, y3)
-                                else:
-                                    st_global_cs_v2_u32(dst, f32x2_to_bf16x2_rn(y0, y1), f32x2_to_bf16x2_rn(y2, y3))
+                            if cutlass.const_expr(self.out_raw_f32):
+                                if g_row < rows:
+                                    v0, v1, v2, v3 = ld_shared_v4_f32(last + epi_r + Int32(r * _EPI_ROW_BYTES))
+                                    dst = out_col + g_row.to(Int64) * out_row_bytes
+                                    st_global_cs_v4_f32(dst, v0, v1, v2, v3)
+                            else:
+                                # The transform runs for dead rows too: shuffles stay outside branches.
+                                v0, v1, v2, v3 = ld_shared_v4_f32(last + epi_r + Int32(r * _EPI_ROW_BYTES))
+                                h0, h1, h2, h3 = _had128_quad(
+                                    v0, v1, v2, v3, sign[0], sign[1], sign[2], sign[3], sign[4],
+                                )
+                                y0, y1 = _mul(h0, sv0), _mul(h1, sv1)
+                                y2, y3 = _mul(h2, sv2), _mul(h3, sv3)
+                                if g_row < rows:
+                                    dst = out_col + g_row.to(Int64) * out_row_bytes
+                                    if cutlass.const_expr(self.out_f32):
+                                        st_global_cs_v4_f32(dst, y0, y1, y2, y3)
+                                    else:
+                                        st_global_cs_v2_u32(dst, f32x2_to_bf16x2_rn(y0, y1), f32x2_to_bf16x2_rn(y2, y3))
                         bar_sync_named(1, _CONS_THREADS)
                 _mbar_arrive_release_tma(bar_empty + c_slot * Int32(8))
                 c_slot += Int32(1)
@@ -639,6 +649,37 @@ class V41PrefillUnpacked:
                 grid_x = Int32(1)
             self.gemm(
                 a, w, svh, output, rows, k, m_tiles, nt_first, n_tiles, w_nt_first, group_tiles, slabs,
+                out_stride,
+            ).launch(grid=(grid_x, 1, 1), block=(_THREADS, 1, 1), min_blocks_per_mp=1, stream=stream)
+
+
+class V41PrefillUnpackedRaw(V41PrefillUnpacked):
+    """Raw FP32 pre-egress unpacked prefill GEMM (skips output H128 and ``svh``; omits ``svh`` operand)."""
+
+    @cute.jit
+    def __call__(
+        self,
+        a: cute.Pointer,
+        w: cute.Pointer,
+        output: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        nt_first: Int32,
+        n_tiles: Int32,
+        w_nt_first: Int32,
+        group_tiles: Int32,
+        slabs: Int32,
+        out_stride: Int32,
+        cta_limit: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0) and n_tiles > Int32(0):
+            m_tiles = (rows + Int32(TILE_M - 1)) >> Int32(8)
+            grid_x = min(m_tiles * n_tiles, cta_limit)
+            if grid_x < Int32(1):
+                grid_x = Int32(1)
+            self.gemm(
+                a, w, output, output, rows, k, m_tiles, nt_first, n_tiles, w_nt_first, group_tiles, slabs,
                 out_stride,
             ).launch(grid=(grid_x, 1, 1), block=(_THREADS, 1, 1), min_blocks_per_mp=1, stream=stream)
 
@@ -694,7 +735,24 @@ def compile_v41_mul1_unpack_aot(bits: int, side: int = 1):
     )
 
 
-def compile_v41_prefill_unpacked_aot(out_f32: bool = False):
+def compile_v41_prefill_unpacked_aot(out_f32: bool = False, out_raw_f32: bool = False):
+    if out_raw_f32:
+        return compile_program(
+            V41PrefillUnpackedRaw(out_f32=True, out_raw_f32=True),
+            name="v41_prefill_unpacked_raw_f32",
+            operands=(
+                Operand("a", torch.bfloat16, "staged[slabs,rows,K]"),
+                Operand("w", torch.bfloat16, "staged[blocks,K]"),
+                Operand("output", torch.float32, "[rows,N]", "out"),
+            ),
+            scalars=(
+                Scalar("rows"), Scalar("k"), Scalar("nt_first"), Scalar("n_tiles"), Scalar("w_nt_first"),
+                Scalar("group_tiles"), Scalar("slabs"), Scalar("out_stride"), Scalar("cta_limit"),
+            ),
+            key=("v41_prefill_unpacked_v3", True, _WAIT_TRAP_ROUNDS, "raw_f32"),
+            geometry={"out_f32": True, "out_raw_f32": True, "output_dtype": "raw_f32"},
+            version=2,
+        )
     return compile_program(
         V41PrefillUnpacked(out_f32=out_f32),
         name=f"v41_prefill_unpacked_{'f32' if out_f32 else 'bf16'}",
