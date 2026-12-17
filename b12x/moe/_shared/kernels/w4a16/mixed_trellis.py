@@ -3876,6 +3876,7 @@ def compile_mixed_trellis(
             accum_bits=int(kernel.ws_accum_bits),
             size_m=int(size_m),
             slice_halves=int(kernel.ws_fc2_slice_halves),
+            launch_geometry=bool(fitq_q),
             tok_exp_rel_off=int(kernel.ws_tok_exp_off - kernel.WS_ACCUM_BASE_OFF),
             row_addresses=row_addresses,
         )

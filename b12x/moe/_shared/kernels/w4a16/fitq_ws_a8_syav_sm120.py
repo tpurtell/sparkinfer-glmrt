@@ -617,6 +617,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                 )
             fc1_a_src = rotation_gate
 
+        workspace = self._ws_launch_args(workspace, Int32(0))
         self._ws_set_phase(True)
         if cutlass.const_expr(self.ws_m128_fc1):
             fc1_lay = self._m128_fc1_layout
@@ -1152,7 +1153,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         c_out: cute.Tensor,
         intermediate_rotations: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
     ):
         """Fuse bank-conflict-free FP16 gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8."""
         lane = tid & Int32(31)
@@ -1201,7 +1202,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
         if cutlass.const_expr(self.ws_gather_routes):
             w_lanes, _ = self._ws_route_gather(hdr, tid, topk_weights_base)
-        tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
+        tok_exp_base = self._ws_base(workspace) + self._ws_token_offset(workspace)
 
         row_bytes = self.ws_gate_row_bytes
         up_tmp = base + Int32(self.ws_fc2_meta_off)
@@ -1473,7 +1474,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         row_scales: Int64,
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         if cutlass.const_expr(not (self.ws_fc2_pingpong_ep8 and self.ws_n in (128, 256))):
@@ -1517,8 +1518,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         elem_b = 8 if self.ws_accum_bits == 64 else 4
         half_stride_b = Int64(128 * elem_b)
         tok_stride_b = Int64(self.ws_fc2_slice_halves) * half_stride_b
-        slot_stride_b = Int64(self.driver.size_m) * tok_stride_b
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        slot_stride_b = self._ws_capacity(workspace) * tok_stride_b
+        ws_base = self._ws_base(workspace)
         accum_slot_base = (
             ws_base
             + Int64(self.WS_ACCUM_BASE_OFF)
@@ -1527,7 +1528,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             + Int64(lane) * Int64(elem_b)
         )
         sub_step = Int64(32 * elem_b)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        tok_exp_base = ws_base + self._ws_token_offset(workspace)
         wt_base = get_ptr_as_int64(topk_weights, Int64(0))
 
         fitq_sc_u32 = []
@@ -1678,7 +1679,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         intermediate_rotations: cute.Tensor,
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         n_acc = self.ws_mb * 2 * 2 * 4
@@ -1687,13 +1688,13 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         valid_rbs = Int32(0)
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
             valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 8))
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        ws_base = self._ws_base(workspace)
         slice_done_base = ws_base + Int64(self.WS_SLICE_DONE_OFF)
         fin_cursor_base = ws_base + Int64(self.WS_FIN_CURSOR_OFF)
         fin_done_base = ws_base + Int64(self.WS_FIN_DONE_OFF)
         slot_epoch_base = ws_base + Int64(self.WS_SLOT_EPOCH_OFF)
         slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        tok_exp_base = ws_base + self._ws_token_offset(workspace)
         cons_done_addr = ws_base + Int64(8)
         expected_slice_tiles = valid_rbs * Int32(self.ws_fc2_slice_nt)
         step = Int32(0)

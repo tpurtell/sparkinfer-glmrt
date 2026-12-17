@@ -1558,6 +1558,7 @@ class FitqTopKSumA8Kernel:
         size_m: int = 2048,
         slice_halves: int = 32,
         tok_exp_rel_off: int = 0,
+        launch_geometry: bool = False,
         row_addresses: bool = False,
     ):
         if hidden_size % 128:
@@ -1572,6 +1573,7 @@ class FitqTopKSumA8Kernel:
         self.size_m = int(size_m)
         self.slice_halves = int(slice_halves)
         self.tok_exp_rel_off = int(tok_exp_rel_off)
+        self.launch_geometry = launch_geometry
         self.row_addresses = bool(row_addresses)
 
     @cute.jit
@@ -1599,7 +1601,10 @@ class FitqTopKSumA8Kernel:
                     grid=[1, 1, 1], block=[32, 1, 1], stream=stream
                 )
         else:
-            self.kernel_finalize(fc2_flat, output_flat, active_m, accum_shift).launch(
+            geometry = None
+            if cutlass.const_expr(self.launch_geometry):
+                geometry = (Int64(self.size_m), Int64(self.tok_exp_rel_off))
+            self.kernel_finalize(fc2_flat, output_flat, active_m, accum_shift, geometry).launch(
                 grid=[active_m, 1, 1], block=[self.THREADS_PER_CTA, 1, 1], stream=stream
             )
 
@@ -1614,6 +1619,7 @@ class FitqTopKSumA8Kernel:
         output_flat: cute.Tensor,
         active_m: Int32,
         accum_shift: Int32,
+        geometry,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1624,7 +1630,11 @@ class FitqTopKSumA8Kernel:
             warp = tid >> Int32(5)
             accum_base = get_ptr_as_int64(accum_flat, Int64(0))
             out_base = get_ptr_as_int64(output_flat, Int64(0))
-            tok_exp_addr = accum_base + Int64(self.tok_exp_rel_off) + Int64(tok) * Int64(4)
+            capacity = Int64(self.size_m)
+            token_offset = Int64(self.tok_exp_rel_off)
+            if cutlass.const_expr(self.launch_geometry):
+                capacity, token_offset = geometry
+            tok_exp_addr = accum_base + token_offset + Int64(tok) * Int64(4)
             e_max = _ld_relaxed_gpu_u32(tok_exp_addr)
             cute.arch.sync_threads()
             if tid == Int32(0):
@@ -1634,7 +1644,7 @@ class FitqTopKSumA8Kernel:
             half_stride_b = Int64(128 * elem_b)
             slice_halves = self.slice_halves
             tok_stride_b = Int64(slice_halves) * half_stride_b
-            slot_stride_b = Int64(self.size_m) * tok_stride_b
+            slot_stride_b = capacity * tok_stride_b
             nblk = self.hidden_size // 128
             h_i64 = Int64(self.hidden_size)
             policy = create_l2_evict_first_policy()
@@ -1719,6 +1729,7 @@ def compile_fitq_topk_sum_a8(
     size_m: int = 2048,
     slice_halves: int = 32,
     tok_exp_rel_off: int = 0,
+    launch_geometry: bool = False,
     row_addresses: bool = False,
 ) -> W4A16TopKSumCompileResult:
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -1742,6 +1753,8 @@ def compile_fitq_topk_sum_a8(
     )
     if row_addresses:
         cache_key += (("row_addresses",),)
+    if launch_geometry:
+        cache_key += ("q_launch_geometry",)
     cached = _FITQ_TOPK_SUM_A8_CACHE.get(cache_key)
     if cached is not None:
         return attach_programs(
@@ -1763,6 +1776,7 @@ def compile_fitq_topk_sum_a8(
         size_m=size_m,
         slice_halves=slice_halves,
         tok_exp_rel_off=tok_exp_rel_off,
+        launch_geometry=launch_geometry,
         row_addresses=row_addresses,
     )
     fc2_fake = make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -2279,6 +2293,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             self.ws_fc2_in_kernel_finalize,
             self.ws_fc2_ep_rows,
             self.ws_tok_exp_off,
+            *(("q_launch_geometry",) if self.ws_q else ()),
             self._layout_fc1["a_stages"],
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
@@ -2309,6 +2324,44 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             if self.ws_m128_fc2
             else ()
         )
+
+    # The host wrapper knows the planned capacity. Pass the geometry into
+    # the GPU launches, keeping active_m (the live prefix) independent.
+    # Only Q programs use this device ABI. Other codebooks retain theirs.
+    @cute.jit
+    def _ws_launch_args(self, workspace, claim_byte: Int32):
+        if cutlass.const_expr(self.ws_q):
+            return (workspace, Int64(self.driver.size_m), Int64(self.ws_tok_exp_off), claim_byte)
+        else:
+            return workspace
+
+    @cute.jit
+    def _ws_base(self, workspace):
+        if cutlass.const_expr(self.ws_q):
+            return get_ptr_as_int64(workspace[0], Int64(0))
+        else:
+            return get_ptr_as_int64(workspace, Int64(0))
+
+    @cute.jit
+    def _ws_capacity(self, workspace):
+        if cutlass.const_expr(self.ws_q):
+            return workspace[1]
+        else:
+            return Int64(self.driver.size_m)
+
+    @cute.jit
+    def _ws_token_offset(self, workspace):
+        if cutlass.const_expr(self.ws_q):
+            return workspace[2]
+        else:
+            return Int64(self.ws_tok_exp_off)
+
+    @cute.jit
+    def _ws_claim_addr(self, workspace):
+        if cutlass.const_expr(self.ws_q):
+            return self._ws_base(workspace) + Int64(workspace[3])
+        else:
+            return self._ws_base(workspace)
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2602,6 +2655,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 )
             fc1_a_src = rotation_gate
 
+        workspace = self._ws_launch_args(workspace, Int32(0))
         self._ws_set_phase(True)
         if cutlass.const_expr(self.ws_m128_fc1):
             fc1_lay = self._m128_fc1_layout
@@ -3085,7 +3139,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         tier0_up_experts: Int32,
         tier1_up_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
     ):
         self._ws_gemm_a8(
             True,
@@ -3136,7 +3190,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         tier0_fc2_experts: Int32,
         tier1_fc2_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         self._ws_gemm_a8(
@@ -3188,7 +3242,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         tier0_fc2_experts: Int32,
         tier1_fc2_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
         tok_base: Int32,
     ):
@@ -3252,7 +3306,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         tier0_hi_experts: Int32,
         tier1_hi_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -3946,7 +4000,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         tier1_lo_experts: Int32,
         tier0_hi_experts: Int32,
         tier1_hi_experts: Int32,
-        workspace: cute.Tensor,
+        workspace,
     ):
         lane = ptid & Int32(31)
         n_tiles = Int32((n_total // 2) // self.ws_n if is_fc1 else n_total // self.ws_n)
@@ -3969,7 +4023,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             tier1_hi_experts,
         )
         claim_base = base + Int32(self.ws_claim_off)
-        counter_addr = get_ptr_as_int64(workspace, Int64(0))
+        counter_addr = self._ws_claim_addr(workspace)
         claim = (cta, grid, route_blocks, n_tiles, claim_base, counter_addr, ptid)
         nclaimed = Int32(0)
 
@@ -4443,7 +4497,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         )
         if cutlass.const_expr(self.ws_dynamic):
             if ptid == Int32(0):
-                done_addr = get_ptr_as_int64(workspace, Int64(1))
+                done_addr = self._ws_claim_addr(workspace) + Int64(4)
                 if _atom_add_acq_rel_gpu(done_addr, Int32(1)) == grid - Int32(1):
                     _st_relaxed_gpu_u32(counter_addr, Int32(0))
                     _st_relaxed_gpu_u32(done_addr, Int32(0))
@@ -4998,7 +5052,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         c_out: cute.Tensor,
         intermediate_rotations: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
     ):
         """Fuse pre-row-scale 10-bit gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8 + tok_exp."""
         lane = tid & Int32(31)
@@ -5047,7 +5101,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
         if cutlass.const_expr(self.ws_gather_routes):
             w_lanes, _ = self._ws_route_gather(hdr, tid, topk_weights_base)
-        tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
+        tok_exp_base = self._ws_base(workspace) + self._ws_token_offset(workspace)
 
         up_tmp = base + Int32(self.ws_fc2_meta_off)
         up_st_col = cw * Int32(32) + Int32(8) * q
@@ -5224,7 +5278,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         row_scales: Int64,
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         """Zero-bank-conflict FP32 SMEM transpose -> exact H128*svh*wt -> associative fixed-point REDG."""
@@ -5272,8 +5326,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         elem_b = 8 if self.ws_accum_bits == 64 else 4
         half_stride_b = Int64(128 * elem_b)
         tok_stride_b = Int64(self.ws_fc2_slice_halves) * half_stride_b
-        slot_stride_b = Int64(self.driver.size_m) * tok_stride_b
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        slot_stride_b = self._ws_capacity(workspace) * tok_stride_b
+        ws_base = self._ws_base(workspace)
         accum_slot_base = (
             ws_base
             + Int64(self.WS_ACCUM_BASE_OFF)
@@ -5282,7 +5336,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             + Int64(lane) * Int64(elem_b)
         )
         sub_step = Int64(32 * elem_b)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        tok_exp_base = ws_base + self._ws_token_offset(workspace)
         if cutlass.const_expr(self._ws_fc2_tok_base is not None):
             tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         wt_base = get_ptr_as_int64(topk_weights, Int64(0))
@@ -5414,7 +5468,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         base: Int32,
         active_m: Int32,
         c_out: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         """Multi-CTA cooperative finalize: claim 64-unit chunks, store output, zero accum, release slot."""
@@ -5424,8 +5478,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         elem_b = 8 if self.ws_accum_bits == 64 else 4
         half_stride_b = Int64(128 * elem_b)
         tok_stride_b = Int64(slice_halves) * half_stride_b
-        slot_stride_b = Int64(self.driver.size_m) * tok_stride_b
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        slot_stride_b = self._ws_capacity(workspace) * tok_stride_b
+        ws_base = self._ws_base(workspace)
         accum_slot_base = (
             ws_base
             + Int64(self.WS_ACCUM_BASE_OFF)
@@ -5433,7 +5487,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             + Int64(lane) * Int64(elem_b)
         )
         sub_step = Int64(32 * elem_b)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        tok_exp_base = ws_base + self._ws_token_offset(workspace)
         if cutlass.const_expr(self._ws_fc2_tok_base is not None):
             tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         fin_cursor_addr = ws_base + Int64(self.WS_FIN_CURSOR_OFF) + Int64(slice_id) * Int64(4)
@@ -5544,11 +5598,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         base: Int32,
         active_m: Int32,
         c_out: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         """Wait until slot_epoch[ring_slot] >= target_ep, helping finalize whenever ready."""
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        ws_base = self._ws_base(workspace)
         slot_epoch_addr = ws_base + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(ring_slot) * Int64(4)
         slot_ready_addr = ws_base + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4)
         waiting = Int32(1)
@@ -5629,7 +5683,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         intermediate_rotations: cute.Tensor,
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         n_acc = self.ws_mb * 2 * 2 * 4
@@ -5638,13 +5692,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         valid_rbs = Int32(0)
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
             valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 8))
-        ws_base = get_ptr_as_int64(workspace, Int64(0))
+        ws_base = self._ws_base(workspace)
         slice_done_base = ws_base + Int64(self.WS_SLICE_DONE_OFF)
         fin_cursor_base = ws_base + Int64(self.WS_FIN_CURSOR_OFF)
         fin_done_base = ws_base + Int64(self.WS_FIN_DONE_OFF)
         slot_epoch_base = ws_base + Int64(self.WS_SLOT_EPOCH_OFF)
         slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        tok_exp_base = ws_base + self._ws_token_offset(workspace)
         if cutlass.const_expr(self._ws_fc2_tok_base is not None):
             tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         cons_done_addr = ws_base + Int64(8)

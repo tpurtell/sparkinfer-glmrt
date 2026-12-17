@@ -1584,7 +1584,7 @@ class CoopSM120M128A8Mixin:
         c_out: cute.Tensor,
         intermediate_rotations: cute.Tensor,
         topk_weights: cute.Tensor,
-        workspace: cute.Tensor,
+        workspace,
     ):
         """Consumer: fuse in-SMEM gate + ping-pong stmatrix up -> SwiGLU/SiTU -> H128 -> INT8."""
         from .fitq_ws_a8 import (
@@ -1667,7 +1667,7 @@ class CoopSM120M128A8Mixin:
         act_base_ptr = get_ptr_as_int64(c_out, Int64(0))
         act_col_ptr = act_base_ptr + Int64(act_col0)
         act_meta_ptr = act_base_ptr + isz_i64 + Int64(act_kb) * Int64(8)
-        tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
+        tok_exp_base = self._ws_base(workspace) + self._ws_token_offset(workspace)
 
         r_stm = lane & Int32(7)
         up_c16 = (w_n * Int32(4) + (lane >> Int32(3))) ^ r_stm
@@ -1826,7 +1826,7 @@ class CoopSM120M128A8Mixin:
         tier0_up_experts: Int32,
         tier1_up_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
     ):
         from .fitq_ws_a8 import _warp_all_i32
 
@@ -1885,7 +1885,7 @@ class CoopSM120M128A8Mixin:
             cute.arch.warpgroup_reg_dealloc(_WS_M128_PROD_REGS)
             ptid = tid - Int32(256)
             plane = ptid & Int32(31)
-            ws_base_p = get_ptr_as_int64(workspace, Int64(0))
+            ws_base_p = self._ws_claim_addr(workspace)
             claim_idx = Int32(0)
             ti = Int32(0)
             a_step = Int32(0)
@@ -2944,7 +2944,7 @@ class CoopSM120M128A8Mixin:
         tier0_fc2_experts: Int32,
         tier1_fc2_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         from .fitq_ws_a8 import (
@@ -3002,9 +3002,9 @@ class CoopSM120M128A8Mixin:
         claim_idx = Int32(0)
         rb0 = Int32(0)
         while rb0 >= Int32(0):
-            ws_base_c = get_ptr_as_int64(workspace, Int64(0))
+            ws_base_c = self._ws_base(workspace)
             claim_idx, rb0, rb1, nt, comb, dt, dl = self._m128_claim_tile_fc2(
-                lay, tid, cta, grid, route_blocks, n_tiles, base, ws_base_c, claim_idx,
+                lay, tid, cta, grid, route_blocks, n_tiles, base, self._ws_claim_addr(workspace), claim_idx,
                 block_expert_ids, descriptor_map,
                 tier0_num_experts, tier1_num_experts,
                 tier0_fc2_experts, tier1_fc2_experts,
@@ -3033,7 +3033,7 @@ class CoopSM120M128A8Mixin:
                             )
                             _cp_async_u32_pred(
                                 emax_smem + tid * Int32(4),
-                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4),
+                                ws_base_c + self._ws_token_offset(workspace) + Int64(tok_p) * Int64(4),
                                 Int32(1),
                             )
                         else:
@@ -3041,7 +3041,7 @@ class CoopSM120M128A8Mixin:
                                 get_ptr_as_int64(topk_weights, Int64(0)) + Int64(r_val) * Int64(4)
                             )
                             em_bits = ld_global_nc_u32(
-                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4)
+                                ws_base_c + self._ws_token_offset(workspace) + Int64(tok_p) * Int64(4)
                             )
                             self._m128_fc2_fold_meta(wt_smem, emax_smem, tid, wt_bits, em_bits, accum_shift)
                     else:
@@ -3129,7 +3129,7 @@ class CoopSM120M128A8Mixin:
                         )
                         dsc[wi, 0], dsc[wi, 1] = rs0_i * dscale, rs1_i * dscale
 
-                    ws_base_e = get_ptr_as_int64(workspace, Int64(0))
+                    ws_base_e = self._ws_base(workspace)
                     elem_b = 8 if self.ws_accum_bits == 64 else 4
                     half_stride_b = Int64(128 * elem_b)
                     tok_stride_b = Int64(self.ws_fc2_slice_halves) * half_stride_b
@@ -3287,7 +3287,7 @@ class CoopSM120M128A8Mixin:
                 cute.arch.sync_threads()
 
         if tid == Int32(0):
-            ws_base_f = get_ptr_as_int64(workspace, Int64(0))
+            ws_base_f = self._ws_claim_addr(workspace)
             done_addr = ws_base_f + Int64(4)
             if _atom_add_acq_rel_gpu(done_addr, Int32(1)) == grid - Int32(1):
                 _st_relaxed_gpu_u32(ws_base_f, Int32(0))
