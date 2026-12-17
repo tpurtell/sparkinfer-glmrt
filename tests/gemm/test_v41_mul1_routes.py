@@ -113,6 +113,49 @@ def test_wo_a_scratch_at_the_engine_capacities():
     assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 66519040, 2752: 78659584, 4096: 78659584}
 
 
+def test_every_entry_point_names_its_parameters_like_its_abi_table(monkeypatch):
+    """The AOT export writes a C wrapper from the parameter names of ``__call__`` and checks it against the operand and
+    scalar tables, so a program where they differ runs from Python but cannot be exported. Compiles nothing."""
+    import inspect
+
+    from b12x.gemm.trellis_linear import _v41_prefill_a16, _v41_prefill_unpacked, _v41_routes as routes, _v41_wo_a
+
+    seen = {}
+
+    def record(launch, *, name, operands, scalars, **_):
+        names = list(inspect.signature(type(launch).__call__).parameters)
+        assert names[0] == "self" and names[-1] == "stream", name
+        seen[name] = names[1:-1]
+        assert seen[name] == [o.name for o in operands] + [s.name for s in scalars], name
+
+    for module in (_v41_wo_a, _v41_prefill_a16, _v41_prefill_unpacked):
+        monkeypatch.setattr(module, "compile_program", record)
+    for bits in (3, 4, 5):
+        _v41_wo_a.compile_v41_wo_a_decode_aot(bits, splits=8)
+        _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, 1, False, wo_a_mode=True)
+    _v41_prefill_a16.compile_v41_h128_ingress_bf16_aot()
+    _v41_prefill_a16.compile_v41_wo_a_ingress_bf16_aot()
+    _v41_prefill_unpacked.compile_v41_staged_ingress_aot()
+    _v41_prefill_unpacked.compile_v41_wo_a_staged_ingress_aot()
+    for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1)):
+        _v41_prefill_unpacked.compile_v41_mul1_unpack_aot(bits, side)
+        for out_f32 in (False, True):
+            _v41_prefill_a16.compile_v41_prefill_a16_aot(bits, side, out_f32)
+    for out_f32 in (False, True):
+        _v41_prefill_unpacked.compile_v41_prefill_unpacked_aot(out_f32)
+    # The launch lists place their scratch by the same names, and pass as many scalars as the table has.
+    launches = [launch for rows in (*EDGE_ROWS, 4096) for launch in (
+        *(one for bits in (3, 4, 5) for one in routes.wo_a_launches(bits, rows, 188)),
+        *(one for k, n, bits, side in DENSE for f32 in (False, True) for one in routes.dense_launches(k, n, bits, side, rows, 188, f32)))]
+    assert {launch.program for launch in launches} <= set(seen)
+    tensors = {"x", "frequencies", "payload", "suh", "svh", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "counter"}
+    for launch in launches:
+        names = seen[launch.program]
+        pointers = names[:len(names) - len(launch.scalars)]
+        assert set(pointers) <= tensors | set(launch.scratch), launch
+        assert not set(names[len(pointers):]) & (tensors | set(launch.scratch)), launch
+
+
 def _mul1(rng, count, k, bits):
     """`count` payloads of one 1024-column block set with one repeated 128-column unit, and the units in FP64."""
     import numpy as np
@@ -187,7 +230,6 @@ def test_wo_a_routes_share_one_scratch_and_one_set_of_counters(bits):
                 bound["payload"] = payloads[launch.slice]
             for name, (at, size) in launch.scratch.items():
                 bound[name] = backing[guard + at:guard + at + max(size, 1)]
-            bound.setdefault("rot_chunk", bound.get("rot"))
             program.launch(*(bound[o.name] for o in program.operands), scalars=launch.scalars)
         torch.cuda.synchronize()
         assert not counter.any(), f"counters left by {rows} rows"

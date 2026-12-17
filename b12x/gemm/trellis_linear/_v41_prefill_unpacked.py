@@ -235,7 +235,7 @@ class V41StagedIngress:
 
     @cute.jit
     def __call__(
-        self, x_p: cute.Pointer, suh_p: cute.Pointer, a_p: cute.Pointer,
+        self, x: cute.Pointer, suh: cute.Pointer, a: cute.Pointer,
         rows: Int32, k: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         if rows > Int32(0):
@@ -243,7 +243,7 @@ class V41StagedIngress:
             grid_x = min(total, cta_limit)
             if grid_x < Int32(1):
                 grid_x = Int32(1)
-            self.kernel(x_p, suh_p, a_p, rows, k).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+            self.kernel(x, suh, a, rows, k).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
 
 class V41WoAStagedIngress:
@@ -298,8 +298,8 @@ class V41WoAStagedIngress:
 
     @cute.jit
     def __call__(
-        self, x_p: cute.Pointer, freq_p: cute.Pointer, suh_ptrs_p: cute.Pointer, svh_ptrs_p: cute.Pointer,
-        a_p: cute.Pointer, svh_cat_p: cute.Pointer,
+        self, x: cute.Pointer, frequencies: cute.Pointer, suh_ptrs: cute.Pointer, svh_ptrs: cute.Pointer,
+        a: cute.Pointer, svh_cat: cute.Pointer,
         rows: Int32, first_slice: Int32, slices: Int32, slabs: Int32, cta_limit: Int32,
         stream: cuda.CUstream,
     ):
@@ -308,7 +308,7 @@ class V41WoAStagedIngress:
             if grid_x < Int32(1):
                 grid_x = Int32(1)
             self.kernel(
-                x_p, freq_p, suh_ptrs_p, svh_ptrs_p, a_p, svh_cat_p, rows, first_slice, slices, slabs,
+                x, frequencies, suh_ptrs, svh_ptrs, a, svh_cat, rows, first_slice, slices, slabs,
             ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
 
@@ -376,7 +376,7 @@ class V41Mul1Unpack:
 
     @cute.jit
     def __call__(
-        self, payload_p: cute.Pointer, w_p: cute.Pointer,
+        self, payload: cute.Pointer, w: cute.Pointer,
         k: Int32, n: Int32, nb_first: Int32, nb_count: Int32, w_nb_first: Int32, cta_limit: Int32,
         stream: cuda.CUstream,
     ):
@@ -385,7 +385,7 @@ class V41Mul1Unpack:
             grid_x = min(total, cta_limit)
             if grid_x < Int32(1):
                 grid_x = Int32(1)
-            self.kernel(payload_p, w_p, k, n, nb_first, nb_count, w_nb_first).launch(
+            self.kernel(payload, w, k, n, nb_first, nb_count, w_nb_first).launch(
                 grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream,
             )
 
@@ -602,10 +602,10 @@ class V41PrefillUnpacked:
     @cute.jit
     def __call__(
         self,
-        a_p: cute.Pointer,
-        w_p: cute.Pointer,
-        svh_p: cute.Pointer,
-        out_p: cute.Pointer,
+        a: cute.Pointer,
+        w: cute.Pointer,
+        svh: cute.Pointer,
+        output: cute.Pointer,
         rows: Int32,
         k: Int32,
         nt_first: Int32,
@@ -623,7 +623,7 @@ class V41PrefillUnpacked:
             if grid_x < Int32(1):
                 grid_x = Int32(1)
             self.gemm(
-                a_p, w_p, svh_p, out_p, rows, k, m_tiles, nt_first, n_tiles, w_nt_first, group_tiles, slabs,
+                a, w, svh, output, rows, k, m_tiles, nt_first, n_tiles, w_nt_first, group_tiles, slabs,
                 out_stride,
             ).launch(grid=(grid_x, 1, 1), block=(_THREADS, 1, 1), min_blocks_per_mp=1, stream=stream)
 
