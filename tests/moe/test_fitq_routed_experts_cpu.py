@@ -1580,3 +1580,42 @@ def test_fitq_q_unit_factor_must_survive_fp32_halving():
     bound, unit = _fitq_q_bind_tier(SimpleNamespace(w13_global_scale=rows, w2_global_scale=rows), "fitq_q2k2", 0.5)
     assert unit == 0.5 and torch.equal(bound.w13_global_scale, rows)
 
+
+
+@pytest.mark.parametrize("activations", ["a16", "a8"])
+def test_flat_q_launch_geometry_and_claim_workspace(monkeypatch, activations):
+    """Two counter pairs fit each admitted workspace, before the A8 accumulator."""
+    from b12x._lib import aot_target
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    options = dict(
+        tier0_bits=1032, moe_block_size=64, warp_specialized=True, ws_dynamic_tiles=True,
+        activations=activations, full_rotation_output_dtype="fp32", broadcast_suh=activations == "a8",
+    )
+    footprints = []
+    for capacity in (1024, 4096):
+        kernel, (_, topk) = dispatch(
+            aot_target.TARGETS["sm120"], **options, size_m=capacity, tier1_bits=1032,
+        )
+        launch, = mt._CACHE.values()
+        launch = replace(launch, topk_sum=SimpleNamespace(**topk))
+        buffers = mt.make_mixed_trellis_buffers(launch, device=torch.device("meta"), sms=launch.sms)
+        slot, offset = launch.side_claim_binding(buffers.workspace)
+        assert slot == ("workspace" if activations == "a16" else "fc2_scratch")
+        with pytest.raises(ValueError, match="workspace"):
+            launch.side_claim_binding(buffers.workspace[:offset // 4 + 1])
+        assert offset % 16 == 0 and 8 <= offset <= buffers.workspace.numel() * 4 - 8
+        if activations == "a8":
+            assert topk["launch_geometry"]
+            assert offset >= kernel.WS_SLOT_READY_OFF + 64 * 4
+            assert offset + 8 <= kernel.WS_ACCUM_BASE_OFF
+            assert topk["size_m"] == launch.size_m == capacity
+            assert topk["tok_exp_rel_off"] + kernel.WS_ACCUM_BASE_OFF == kernel.ws_tok_exp_off
+            assert kernel.ws_tok_exp_off + capacity * 4 <= buffers.workspace.numel() * 4
+            footprints.append(kernel.ws_tok_exp_off)
+        dispatch(aot_target.TARGETS["sm120"], **options, size_m=capacity, tier1_bits=1033)
+        pair, = mt._CACHE.values()
+        with pytest.raises(ValueError, match="no independent"):
+            pair.side_claim_binding(buffers.workspace)
+    if activations == "a8":
+        assert footprints[0] < footprints[1]

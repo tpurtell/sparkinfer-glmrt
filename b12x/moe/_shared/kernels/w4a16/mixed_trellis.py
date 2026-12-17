@@ -149,6 +149,9 @@ class MixedTrellisCompileResult:
     # launches of producer/consumer CTAs; FC1 rotates its input rows itself.
     warp_specialized: bool = field(default=False, kw_only=True)
     ws_prerotate: bool = field(default=False, kw_only=True)
+    # Nonzero only for flat Q prefill with a separate sum. In bytes.
+    ws_side_claim: int = field(default=0, kw_only=True)
+    ws_claim_slot: str | None = field(default=None, kw_only=True)
     # FC1 input rows: "bf16" [M, H], or "e4m3_k32" wire rows [M, H + H/32]
     # bytes (E4M3 values, then one UE8M0 scale per 32) that the
     # warp-specialized producers widen in shared memory.
@@ -191,6 +194,20 @@ class MixedTrellisCompileResult:
     v41_mul1_fc1_split_k: int = field(default=1, kw_only=True)
     v41_mul1_fc2_scratch_bytes: int = field(default=0, kw_only=True)
     v41_mul1_inline_route_pack: bool = field(default=False, kw_only=True)
+
+    def side_claim_binding(self, workspace: torch.Tensor) -> tuple[str, int]:
+        """Pointer slot and byte offset from workspace for the second flat launch.
+
+        A16 shifts its claims-only workspace. A8 keeps workspace at its base
+        for the shared scales and sums and uses FC2 scratch as a selector.
+        """
+        slot, offset = self.ws_claim_slot, self.ws_side_claim
+        if not slot or offset < 8 or offset % 16:
+            raise ValueError("launch has no independent FITQ claim counters")
+        if (workspace.dtype != torch.int32 or not workspace.is_contiguous()
+                or workspace.numel() * workspace.element_size() < offset + 8):
+            raise ValueError("invalid flat FITQ workspace for the side claim counters")
+        return slot, offset
 
 
 @dataclass(frozen=True)
@@ -3856,6 +3873,20 @@ def compile_mixed_trellis(
         int(max_m_blocks),
         direct_topk_routes,
     )
+    ws_side_claim = 0
+    if (warp_specialized and fitq_q and bits[0] == bits[1] and kernel.ws_dynamic
+            and not ws_shared_fc1_rotation
+            and not getattr(kernel, "ws_fc2_in_kernel_finalize", False)):
+        from .fitq_ws_a8 import _resolve_target_cc
+        if _resolve_target_cc() == (12, 0):
+            # A16 uses only the initial claim pair. A8 reserves a table
+            # of 64 ready flags before the aligned accumulator bank.
+            ws_side_claim = kernel.WS_SLOT_READY_OFF + 64 * 4 if use_fitq_ws_a8 else 16
+            if use_fitq_ws_a8 and ws_side_claim + 8 > kernel.WS_ACCUM_BASE_OFF:
+                raise ValueError("side claim counters overlap FITQ accumulators")
+            if use_fitq_ws_a8:
+                kernel.ws_side_claim = ws_side_claim
+            cache_key += (("side_claim_ptr", ws_side_claim),)
     use_v41_mul1_decode = type(kernel).__name__ in (
         "W4A16MixedTrellisV41Mul1SM120Decode",
         "W4A16MixedTrellisV41Mul1SM121Decode",
@@ -4117,6 +4148,8 @@ def compile_mixed_trellis(
         activations=activations,
         decode_schedule=decode_schedule,
         workspace_sms=workspace_sms,
+        ws_side_claim=ws_side_claim,
+        ws_claim_slot=("fc2_scratch" if use_fitq_ws_a8 else "workspace") if ws_side_claim else None,
         fitq_ws_a8_fused_reduce=bool(use_fitq_ws_a8),
         fitq_q_codes=fitq_q_codes,
         tier_keys=tuple(int(value) for value in bits),
@@ -5969,6 +6002,8 @@ def run_bound_mixed_trellis(
         raise ValueError(f"mixed Trellis requires at least one active row, got {m}")
     if m > launch.size_m:
         raise ValueError(f"active rows {m} exceed launch capacity {launch.size_m}")
+    if getattr(launch, "ws_side_claim", 0):
+        launch.side_claim_binding(buffers.workspace)
     expected_route_shape = (m, int(launch.top_k))
     for name, tensor in (("topk_ids", topk_ids), ("topk_weights", topk_weights)):
         if tuple(tensor.shape) != expected_route_shape:

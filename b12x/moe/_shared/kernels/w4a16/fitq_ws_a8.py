@@ -1843,6 +1843,7 @@ _SM120_SHARED_SUH_DECODE_MIN_ROUTES = 64
 class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
+    ws_side_claim = 0
     WS_ABI_VERSION = 315
     WS_ROT_CTAS_PER_SM = 12
     WS_SLICE_DONE_OFF = 64     # workspace[16..79]: 64 int32s
@@ -2329,9 +2330,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     # the GPU launches, keeping active_m (the live prefix) independent.
     # Only Q programs use this device ABI. Other codebooks retain theirs.
     @cute.jit
-    def _ws_launch_args(self, workspace, claim_byte: Int32):
+    def _ws_launch_args(self, workspace, claims):
         if cutlass.const_expr(self.ws_q):
-            return (workspace, Int64(self.driver.size_m), Int64(self.ws_tok_exp_off), claim_byte)
+            return (workspace, Int64(self.driver.size_m), Int64(self.ws_tok_exp_off), claims)
         else:
             return workspace
 
@@ -2358,10 +2359,14 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
 
     @cute.jit
     def _ws_claim_addr(self, workspace):
-        if cutlass.const_expr(self.ws_q):
-            return self._ws_base(workspace) + Int64(workspace[3])
-        else:
-            return self._ws_base(workspace)
+        base = self._ws_base(workspace)
+        if cutlass.const_expr(self.ws_side_claim != 0):
+            # Treat FC2 scratch only as a selector, never as an address
+            # to dereference. Ordinary scratch always selects the main pair.
+            side = base + Int64(self.ws_side_claim)
+            if get_ptr_as_int64(workspace[3], Int64(0)) == side:
+                base = side
+        return base
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2655,7 +2660,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 )
             fc1_a_src = rotation_gate
 
-        workspace = self._ws_launch_args(workspace, Int32(0))
+        workspace = self._ws_launch_args(workspace, workspace)
         self._ws_set_phase(True)
         if cutlass.const_expr(self.ws_m128_fc1):
             fc1_lay = self._m128_fc1_layout

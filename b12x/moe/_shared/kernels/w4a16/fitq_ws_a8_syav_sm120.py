@@ -617,7 +617,13 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                 )
             fc1_a_src = rotation_gate
 
-        workspace = self._ws_launch_args(workspace, Int32(0))
+        # Separate-finalize flat Q uses the otherwise unused FC2 scratch
+        # pointer for the two counters. Scale and accumulator addresses
+        # always use the unshifted workspace.
+        claims = workspace
+        if cutlass.const_expr(self.ws_side_claim != 0):
+            claims = fc2_scratch
+        workspace = self._ws_launch_args(workspace, claims)
         self._ws_set_phase(True)
         if cutlass.const_expr(self.ws_m128_fc1):
             fc1_lay = self._m128_fc1_layout
