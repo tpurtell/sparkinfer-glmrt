@@ -1,4 +1,4 @@
-"""PeerSwarm Duel #898-B (Neon XHigh) Entry Adapter — Hybrid N64/N128 Fused SM120 MUL1 Decode."""
+"""PeerSwarm Duel #898-B (Neon XHigh, Round 2) Entry Adapter — Adaptive SM120 MUL1 Decode."""
 from __future__ import annotations
 
 from common import (
@@ -30,45 +30,45 @@ def _alloc_aligned_64k(numel: int, dtype, device, *, zero: bool = False):
 
 
 # Static per-shape policy table (never depends on live rows!):
-# shape_id -> (n_warps_lo, n_warps_hi, nw_switch, splits, use_v2, pre_rot_thresh, par_red_thresh)
-SHAPE_POLICY: dict[str, tuple[int, int, int, int, bool, int, int]] = {
-    "v41_head":                  (8, 8, 0, 1,  False, 2,  64),
-    "v41_head_tp2":              (8, 8, 0, 2,  False, 0,  64),
-    "v41_indexer_q_b":           (8, 8, 0, 10, False, 64, 1),
-    "v41_q_a_k5":                (8, 8, 0, 20, False, 16, 1),
-    "v41_kv_k5":                 (8, 8, 0, 40, False, 64, 1),
-    "v41_q_b_k5":                (8, 8, 0, 1,  False, 2,  64),
-    "v41_o_a_slice_k5":          (8, 8, 0, 32, False, 32, 1),
-    "v41_o_b_k5":                (8, 8, 0, 8,  False, 2,  1),
-    "v41_shared_gate_up_k5":     (8, 8, 0, 20, False, 8,  1),
-    "v41_shared_gate_up_tp2_k5": (8, 8, 0, 40, False, 64, 1),
-    "v41_shared_down_k5":        (8, 8, 0, 9,  False, 8,  1),
-    "v41_shared_down_tp2_k5":    (8, 8, 0, 9,  False, 64, 1),
-    "v41_mtp_main_proj_k4":      (8, 8, 0, 8,  False, 4,  1),
-    "v41_mtp_q_a_k4":            (8, 8, 0, 20, False, 16, 1),
-    "v41_mtp_kv_k4":             (8, 8, 0, 40, False, 64, 1),
-    "v41_mtp_q_b_k4":            (8, 8, 0, 1,  False, 2,  64),
-    "v41_mtp_o_a_slice_k4":      (8, 8, 0, 32, False, 32, 1),
-    "v41_mtp_o_b_k4":            (8, 8, 0, 8,  False, 2,  1),
-    "v41_mtp_shared_gate_up_k4": (8, 8, 0, 20, False, 8,  1),
-    "v41_mtp_shared_down_k4":    (8, 8, 0, 9,  False, 8,  1),
-    "v41_mtp_main_proj_k3":      (8, 8, 0, 8,  False, 4,  1),
-    "v41_mtp_q_a_k3":            (8, 8, 0, 20, False, 16, 1),
-    "v41_mtp_kv_k3":             (8, 8, 0, 40, False, 64, 1),
-    "v41_mtp_q_b_k3":            (8, 8, 0, 1,  False, 2,  64),
-    "v41_mtp_o_a_slice_k3":      (8, 8, 0, 32, False, 32, 1),
-    "v41_mtp_o_b_k3":            (8, 8, 0, 8,  False, 2,  1),
-    "v41_mtp_shared_gate_up_k3": (8, 8, 0, 20, False, 8,  1),
-    "v41_mtp_shared_down_k3":    (8, 8, 0, 9,  False, 8,  1),
+# shape_id -> (splits, k_granularity, pre_rot_thresh, par_red_thresh, mma_mode)
+SHAPE_POLICY: dict[str, tuple[int, int, int, int, str]] = {
+    "v41_head":                  (1,  128, 2,  64, "bf16_f32"),
+    "v41_head_tp2":              (2,  128, 0,  64, "f16_f16_k128"),
+    "v41_indexer_q_b":           (10, 128, 32, 4,  "f16_f16_k128"),
+    "v41_q_a_k5":                (16, 64,  16, 4,  "f16_f16_k128"),
+    "v41_kv_k5":                 (40, 128, 64, 2,  "f16_f16_k128"),
+    "v41_q_b_k5":                (1,  128, 2,  64, "f16_f16_k128"),
+    "v41_o_a_slice_k5":          (32, 128, 32, 2,  "f16_f16_k128"),
+    "v41_o_b_k5":                (8,  128, 2,  1,  "f16_f16_k128"),
+    "v41_shared_gate_up_k5":     (20, 128, 8,  1,  "f16_f16_k128"),
+    "v41_shared_gate_up_tp2_k5": (40, 128, 32, 2,  "f16_f16_k128"),
+    "v41_shared_down_k5":        (9,  128, 8,  2,  "f16_f16_k128"),
+    "v41_shared_down_tp2_k5":    (9,  128, 32, 4,  "f16_f16_k128"),
+    "v41_mtp_main_proj_k4":      (8,  128, 4,  1,  "f16_f16_k128"),
+    "v41_mtp_q_a_k4":            (16, 64,  16, 4,  "f16_f16_k128"),
+    "v41_mtp_kv_k4":             (40, 128, 64, 2,  "f16_f16_k128"),
+    "v41_mtp_q_b_k4":            (1,  128, 2,  64, "f16_f16_k128"),
+    "v41_mtp_o_a_slice_k4":      (32, 128, 32, 2,  "f16_f16_k128"),
+    "v41_mtp_o_b_k4":            (8,  128, 2,  1,  "f16_f16_k128"),
+    "v41_mtp_shared_gate_up_k4": (20, 128, 8,  1,  "f16_f16_k128"),
+    "v41_mtp_shared_down_k4":    (9,  128, 8,  2,  "f16_f16_k128"),
+    "v41_mtp_main_proj_k3":      (8,  128, 4,  1,  "f16_f16_k128"),
+    "v41_mtp_q_a_k3":            (20, 128, 16, 2,  "f16_f16_k128"),
+    "v41_mtp_kv_k3":             (40, 128, 64, 2,  "f16_f16_k128"),
+    "v41_mtp_q_b_k3":            (1,  128, 2,  64, "f16_f16_k128"),
+    "v41_mtp_o_a_slice_k3":      (32, 128, 32, 2,  "f16_f16_k128"),
+    "v41_mtp_o_b_k3":            (8,  128, 2,  1,  "f16_f16_k128"),
+    "v41_mtp_shared_gate_up_k3": (20, 128, 8,  1,  "f16_f16_k128"),
+    "v41_mtp_shared_down_k3":    (9,  128, 8,  2,  "f16_f16_k128"),
 }
 
 
 def _policy_for_shape(shape: DenseShapeSpec):
-    return SHAPE_POLICY.get(shape.shape_id, (8, 8, 0, None, False, None, None))
+    return SHAPE_POLICY.get(shape.shape_id, (None, 128, None, None, "f16_f16_k128"))
 
 
 class NeonDuelBAdapter(DuelBAdapter):
-    """Hybrid N64/N128 fused SM120 MUL1 decode (K=3/4/5/6, pure raw speed, zero neighbour credit)."""
+    """Adaptive SM120 MUL1 dense decode (K=3/4/5/6, FP16-K128/K64, coalesced partial stores, coop multi-row reduce)."""
 
     def extra_aot_programs(self, arch: str):
         if arch != "sm120":
@@ -77,10 +77,10 @@ class NeonDuelBAdapter(DuelBAdapter):
 
         progs = []
         for sh in V41_DENSE_SHAPES:
-            nw_lo, nw_hi, nws, sp, v2, prt, rth = _policy_for_shape(sh)
+            sp, kg, prt, rth, mm = _policy_for_shape(sh)
             progs.append((
                 f"v41_fused_{sh.shape_id}_exact",
-                lambda s=sh, nw_lo=nw_lo, nw_hi=nw_hi, nws=nws, sp=sp, v2=v2, prt=prt, rth=rth: compile_v41_mul1_fused_aot(
+                lambda s=sh, sp=sp, kg=kg, prt=prt, rth=rth, mm=mm: compile_v41_mul1_fused_aot(
                     input_features=s.k,
                     output_features=s.n,
                     bits=s.bits,
@@ -88,13 +88,16 @@ class NeonDuelBAdapter(DuelBAdapter):
                     output_dtype=s.output_dtype,
                     max_rows=64,
                     live_rows=False,
-                    n_warps_lo=nw_lo,
-                    n_warps_hi=nw_hi,
-                    nw_switch=nws,
+                    n_warps_lo=8,
+                    n_warps_hi=8,
+                    nw_switch=0,
                     splits=sp,
-                    use_v2=v2,
+                    use_v2=False,
                     pre_rot_thresh=prt,
                     par_red_thresh=rth,
+                    mma_mode=mm,
+                    red_1w_thresh=999999,
+                    k_granularity=kg,
                 ),
             ))
         live_audit_ids = (
@@ -109,10 +112,10 @@ class NeonDuelBAdapter(DuelBAdapter):
         )
         for sid in live_audit_ids:
             sh = V41_DENSE_BY_ID[sid]
-            nw_lo, nw_hi, nws, sp, v2, prt, rth = _policy_for_shape(sh)
+            sp, kg, prt, rth, mm = _policy_for_shape(sh)
             progs.append((
                 f"v41_fused_{sh.shape_id}_live",
-                lambda s=sh, nw_lo=nw_lo, nw_hi=nw_hi, nws=nws, sp=sp, v2=v2, prt=prt, rth=rth: compile_v41_mul1_fused_aot(
+                lambda s=sh, sp=sp, kg=kg, prt=prt, rth=rth, mm=mm: compile_v41_mul1_fused_aot(
                     input_features=s.k,
                     output_features=s.n,
                     bits=s.bits,
@@ -120,13 +123,16 @@ class NeonDuelBAdapter(DuelBAdapter):
                     output_dtype=s.output_dtype,
                     max_rows=64,
                     live_rows=True,
-                    n_warps_lo=nw_lo,
-                    n_warps_hi=nw_hi,
-                    nw_switch=nws,
+                    n_warps_lo=8,
+                    n_warps_hi=8,
+                    nw_switch=0,
                     splits=sp,
-                    use_v2=v2,
+                    use_v2=False,
                     pre_rot_thresh=prt,
                     par_red_thresh=rth,
+                    mma_mode=mm,
+                    red_1w_thresh=999999,
+                    k_granularity=kg,
                 ),
             ))
         return progs
@@ -152,7 +158,7 @@ class NeonDuelBAdapter(DuelBAdapter):
         dev = bindings.x.device
         cap = 64
         limit = bindings.cta_limit
-        nw_lo, nw_hi, nws, sp_cfg, v2_cfg, prt_cfg, rth_cfg = _policy_for_shape(shape)
+        sp_cfg, kg, prt_cfg, rth_cfg, mm = _policy_for_shape(shape)
         splits = (
             default_v41_splits(shape.k, shape.n, shape.bits, shape.side)
             if sp_cfg is None
@@ -169,19 +175,23 @@ class NeonDuelBAdapter(DuelBAdapter):
             output_dtype=shape.output_dtype,
             max_rows=cap,
             live_rows=live_rows,
-            n_warps_lo=nw_lo,
-            n_warps_hi=nw_hi,
-            nw_switch=nws,
+            n_warps_lo=8,
+            n_warps_hi=8,
+            nw_switch=0,
             splits=splits,
-            use_v2=v2_cfg,
+            use_v2=False,
             pre_rot_thresh=prt,
             par_red_thresh=rth,
+            mma_mode=mm,
+            red_1w_thresh=999999,
+            k_granularity=kg,
         )
 
         xrot_elems = v41_fused_xrot_elems(cap, shape.k, prt)
-        partial_elems = v41_fused_partial_floats(cap, shape.n, splits, nw_lo, nw_hi)
-        counter_elems = v41_fused_counter_ints(shape.n, splits, nw_lo, nw_hi)
-        xr_backing, x_rot = _alloc_aligned_64k(xrot_elems, torch.bfloat16, dev, zero=False)
+        partial_elems = v41_fused_partial_floats(cap, shape.n, splits, 8, 8)
+        counter_elems = v41_fused_counter_ints(shape.n, splits, 8, 8, 1)
+        xrot_dt = torch.float16 if mm != "bf16_f32" else torch.bfloat16
+        xr_backing, x_rot = _alloc_aligned_64k(xrot_elems, xrot_dt, dev, zero=False)
         p_backing, partial = _alloc_aligned_64k(partial_elems, torch.float32, dev, zero=False)
         c_backing, counters = _alloc_aligned_64k(counter_elems, torch.int32, dev, zero=True)
         scratches = (xr_backing, x_rot, p_backing, partial, c_backing, counters)
