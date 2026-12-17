@@ -149,9 +149,23 @@ def _unpacked_bands(k: int, n: int, rows: int, sms: int) -> list[tuple[int, int]
     return [(first, min(count, blocks - first)) for first in range(0, blocks, count)]
 
 
-def dense_launches(k: int, n: int, bits: int, side: int, rows: int, sms: int, out_f32: bool = False) -> list[Launch]:
-    """One plain MUL1 projection with its input and output transforms, 16-bit activations."""
-    limit, dtype = 4 * sms, "f32" if out_f32 else "bf16"
+def dense_launches(
+    k: int,
+    n: int,
+    bits: int,
+    side: int,
+    rows: int,
+    sms: int,
+    out_f32: bool = False,
+    out_raw_f32: bool = False,
+) -> list[Launch]:
+    """One plain MUL1 projection with its input and output transforms, 16-bit activations.
+
+    With ``out_raw_f32=True`` (TP2 ``side=2`` pre-egress), output H128 and ``svh`` are skipped and raw
+    FP32 accumulators are written for post-reduce ``trellis_output``.
+    """
+    limit = 4 * sms
+    dtype = "raw_f32" if out_raw_f32 else ("f32" if out_f32 else "bf16")
     if rows >= UNPACKED_MIN_ROWS:
         bands = _unpacked_bands(k, n, rows, sms)
         if (n // 128) * _tiles(rows, 256) >= UNPACKED_MIN_FILL * sms * len(bands):
