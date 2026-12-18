@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from b12x.integration.cuteafd import _glmf_kernels
-from b12x.integration.cuteafd._glmf_kernels import GlmfPoolKeysTail, last_row_steps
+from b12x.integration.cuteafd._glmf_kernels import GlmfPoolKeysTail, IndexTailRows, last_row_steps
 
 KPOOL = 4
 
@@ -41,11 +41,11 @@ def _host_method(cls, name: str):
     return namespace[name]
 
 
-_LAST_ROW = _host_method(GlmfPoolKeysTail, "_last_row")
+_LAST_ROW = _host_method(IndexTailRows, "_last_row")
 
 
 def host_last_row(seq_first, first: int, row: int, rows: int, steps: int) -> int:
-    """``GlmfPoolKeysTail._last_row`` unrolled ``steps`` deep."""
+    """``IndexTailRows._last_row`` unrolled ``steps`` deep."""
     return _LAST_ROW(SimpleNamespace(search_steps=steps), seq_first, first, row, rows)
 
 
@@ -62,8 +62,8 @@ class _Split:
 
 def tail_counts(lengths, starts, steps: int) -> list[list[int]]:
     """The tail counts written for each sequence of a non-speculative step: sequence ``i``
-    has ``lengths[i]`` rows starting at position ``starts[i]``. Mirrors the tail write of
-    ``GlmfPoolKeysTail.kernel``: the row completing the pool open before the step writes
+    has ``lengths[i]`` rows starting at position ``starts[i]``. Mirrors
+    ``IndexTailRows._advance``: the row completing the pool open before the step writes
     (else the sequence's last row), and it stores ``(positions[end] + 1) % 4`` for the
     sequence's last row ``end``, found by the search unless the writer is that row."""
     seq_first, positions, index = [], [], {}

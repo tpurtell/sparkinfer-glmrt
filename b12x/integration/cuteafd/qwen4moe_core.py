@@ -9,8 +9,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 import torch
 
-from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_rht128 as rht128, \
-    qwen4moe_split as split
+from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_index_tail as tail, \
+    qwen4_rht128 as rht128, qwen4moe_split as split
 from ._common import QWEN4_MOE, Operand, Scalar, compile_program, qwen4moe_decode_tiles, qwen4moe_split_k
 from . import _qwen4moe_splitk as splitk
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
@@ -188,12 +188,16 @@ def compile_router_scores(g, *, live_rows: bool = False):
         geometry=geometry)
 
 
-def program_inventory(*, include_bms: bool = False, include_rht128: bool = False, include_compact: bool = False):
+def program_inventory(*, include_bms: bool = False, include_rht128: bool = False, include_compact: bool = False,
+                      index_tail: bool = False):
     """Map the public link names to (capacity, compiler). All inputs here are static.
 
     ``include_compact`` adds the MC compact-core (K8/K6 trellis) projection seams
     (``qwen4moe_split``): the GDN layer over projected q|k|v and z rows per capacity and the
-    row-generic attention pack / gate and shared-expert stages."""
+    row-generic attention pack / gate and shared-expert stages.
+
+    ``index_tail`` replaces every ``attn_post`` by ``attn_post_c`` (``qwen4_index_tail``: raw index
+    keys only for each sequence's open block) and adds ``index_commit`` per decode capacity."""
     g = QWEN4_MOE
     items = {}
     def add(stem, rows, compiler, **options):
@@ -261,18 +265,29 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
                 max_rows=64, kv_format=fmt, route="decode")
             add(f"sparse_gqa{tag}_m4096", 4096, rht128.compile_qwen4_rht128_selected_attention_aot,
                 max_rows=4096, kv_format=fmt, route="prefill")
+    if index_tail:
+        for stem in [name.removeprefix("qwen4moe_") for name in items]:
+            if stem.startswith("attn_post"):
+                options = items.pop(f"qwen4moe_{stem}")[1].keywords
+                if options["kv_format"] == "i8:i4mr":  # No serving path: neither exported nor loaded.
+                    continue
+                add(stem.replace("attn_post", "attn_post_c", 1), 4096, tail.compile_qwen4_attn_post_c_aot, **options)
+        for cap in (cap for cap in CAPACITIES if cap <= 128):
+            add("index_commit" if cap == 64 else f"index_commit_m{cap}", cap, tail.compile_qwen4_index_commit_aot,
+                replay_rows=cap)
     return items
 
 
 def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
-        _, build = program_inventory(include_bms=True, include_rht128=True, include_compact=True)[name]
+        options = dict(include_bms=True, include_rht128=True, include_compact=True)
+        _, build = (program_inventory(**options) | program_inventory(**options, index_tail=True))[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
     if live_rows:
         suffix = name.removeprefix("qwen4moe_")
-        if suffix.startswith(("ple_commit", "gdn_commit", "bms_seal")):
+        if suffix.startswith(("ple_commit", "gdn_commit", "index_commit", "bms_seal")):
             raise ValueError(f"{name!r} is an eager program and does not support live_rows")
         return replace(build(live_rows=True), name=name)
     return replace(build(), name=name)
