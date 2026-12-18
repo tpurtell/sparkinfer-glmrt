@@ -86,6 +86,10 @@ from .kernel import (
     compile_w4a16_topk_sum,
     pack_topk_routes_by_expert,
 )
+
+# Exporters require the synchronized persistent policy for compact ML4 TP5.
+ML4_COMPACT_SM121 = True
+
 # Projection descriptors pack the tier in the high bits and the tier-local
 # expert in the low bits. Preserve nine bits for existing E<=512 geometries;
 # E896 uses ten. This is an in-process int32 artifact, not a checkpoint ABI.
@@ -3600,6 +3604,7 @@ def compile_mixed_trellis(
                 sm121_policy = replace(
                     _decode_policy,
                     profile_id="ml4_compact_sm121",
+                    sync_before_poll_and_epilogue=True,
                     static_persistent_dispatch=True,
                 )
             return W4A16MixedTrellisK4Decode(

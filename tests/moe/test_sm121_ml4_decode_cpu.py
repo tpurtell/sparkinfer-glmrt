@@ -62,6 +62,7 @@ def test_ml4_compact_singleton_and_packed_selection(plan):
         assert type(control.compiled) is mt.W4A16MixedTrellisKernel
         assert isinstance(result.compiled, W4A16MixedTrellisK4Decode)
         assert result.compiled.static_persistent_dispatch
+        assert result.compiled.sync_before_poll_and_epilogue
         assert result.compiled.decode_policy_profile == "ml4_compact_sm121"
         assert "ml4_compact_sm121" in result.compiled.__cache_key__[-1]
         assert result.compiled.is_m1_bucket == (capacity == 1)
@@ -85,6 +86,8 @@ def test_ml4_neighbors_and_overrides(plan):
         dict(intermediate_size=1152),
         dict(intermediate_size=896),
         dict(tier1_bits=6),
+        dict(tier0_bits=3),
+        dict(activation="silu_post_clamp", swiglu_limit=10.0),
         dict(trellis_codebook="mul1"),
         dict(swiglu_limit=10.0),
         dict(full_rotation_output_dtype="fp32"),
