@@ -3,14 +3,19 @@
 Covers Item #964 (M2-A):
 1. Pure-CPU SM120 & SM121 offline AOT export, C header ABI validation,
    zero register spills (``STACK=0, LOCAL=0``), RFC §4.2B replay sizing,
-   and fail-closed argument checks.
-2. Exact Torch oracle parity against ``families.nemochonk.ops`` (and
-   ``GDPAttention``) on BOTH Nano (``H=24, lower_bound=None``) and Flash
-   (``H=40, lower_bound=-20.0``) across decode, verify, forced 0..3 accept
-   commit, unaligned prefix-cache restore, and baseline prefill.
+   and fail-closed argument & replay-pairing checks.
+2. Exact Torch oracle parity against authoritative ``families.nemochonk.ops``
+   (``causal_conv1d_silu``, ``compute_gdp_log_decay``, ``gdp_recurrent``,
+   ``rms_norm_gated`` — fail-closed if missing, zero inline fallback) on BOTH
+   Nano (``H=24, lower_bound=None``) and Flash (``H=40, lower_bound=-20.0``)
+   across decode, Flash ``lower_bound=-20`` decay clamp vs Nano unclamped,
+   multi-seq verify, slow-decay long prefill (``T=2051 >= 2048``) from nonzero
+   initial ``(conv_state, S)``, chunked continuation, forced 0..3 accept commit,
+   and unaligned prefix-cache restore.
 3. Strict decode/verify batch-width bitwise invariance across ``1..=128``
-   (``m64 == m128`` on ``1..=64``, ``spec == decode``, ``live_rows`` with
-   poisoned tails, rejected-row invariance on partial commit).
+   (``m64 == m128`` on ``1..=64``, ``spec == decode``, ``spec=0`` with
+   ``replay=None``, ``live_rows`` with poisoned tails, rejected-row invariance
+   on partial commit, and ``m64``/``m128`` replay-rows commit pairing).
 4. Frozen kernel resolution reuse across live row counts + CUDA graph
    capture/replay with zero replay allocation.
 5. Mandatory 64-bit ``Int64`` big-pid pool addressing test placing live slots
@@ -20,6 +25,8 @@ Covers Item #964 (M2-A):
 
 from __future__ import annotations
 
+import importlib
+import math
 import os
 import struct
 import subprocess
@@ -33,95 +40,97 @@ import torch.nn.functional as F
 from ..conftest import require_b12x
 
 ROOT = Path(__file__).resolve().parents[2]
+_LOGGED_REF_PATH: str | None = None
 
 
 # ---------------------------------------------------------------------------
-# Reference oracle loader (prefers authoritative families.nemochonk.ops)
+# Authoritative reference oracle loader (fail-closed; zero inline fallback)
 # ---------------------------------------------------------------------------
+
+def _candidate_ref_dirs() -> list[Path]:
+    """Ordered candidate directories that may contain ``families/nemochonk/ops.py``."""
+    cands: list[Path] = []
+    for env_key in ("NEMOCHONK_REF_ROOT", "CUTEAFD_PYTHON_PATH"):
+        raw = os.environ.get(env_key)
+        if raw:
+            for item in raw.split(os.pathsep):
+                if not item:
+                    continue
+                p = Path(item)
+                cands.append(p)
+                cands.append(p / "reference")
+    # Standard repo / worktree locations (used only when explicit env vars were not set).
+    if not os.environ.get("NEMOCHONK_REF_ROOT"):
+        cands.extend(
+            [
+                Path("/workspace/cuteafd/python/reference"),
+                Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/tasks/nemochonk-ref-963/python/reference"),
+                Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/main/python/reference"),
+                Path("/home/tj/Developer/cuteafd/python/reference"),
+                ROOT.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent / "nemochonk-ref-963" / "python" / "reference",
+            ]
+        )
+    return cands
+
 
 def _load_nemochonk_ops():
-    """Import ``families.nemochonk.ops`` from PYTHONPATH or NEMOCHONK_REF_ROOT;
-    falls back to a mathematically identical local copy only if unavailable."""
-    ref_root = os.environ.get("NEMOCHONK_REF_ROOT")
-    if ref_root and ref_root not in sys.path:
-        sys.path.insert(0, ref_root)
-    try:
-        from families.nemochonk import ops as ref_ops
-        return ref_ops, True
-    except ImportError:
-        if ref_root:
-            raise
+    """Import authoritative ``families.nemochonk.ops``; fail closed if unavailable.
 
-    class _FallbackOps:
-        @staticmethod
-        def causal_conv1d_silu(x, weight, conv_state=None):
-            t_len, channels = x.shape
-            k_c = weight.shape[1]
-            state_len = k_c - 1
-            prior = x.new_zeros((channels, state_len)) if conv_state is None else conv_state.to(device=x.device, dtype=x.dtype)
-            if t_len == 0:
-                return x.new_empty((0, channels)), prior.clone()
-            seq = torch.cat([prior, x.transpose(0, 1)], dim=1)
-            new_state = seq[:, seq.shape[1] - state_len :].contiguous()
-            seq_f32 = seq.float()
-            w_f32 = weight.float()
-            acc = torch.zeros((channels, t_len), dtype=torch.float32, device=x.device)
-            for j in range(k_c):
-                acc = acc + seq_f32[:, j : j + t_len] * w_f32[:, j : j + 1]
-            return F.silu(acc).transpose(0, 1).to(x.dtype), new_state
+    Never falls back to a local copy. Respects ``NEMOCHONK_REF_ROOT`` (strict if
+    set) and ``CUTEAFD_PYTHON_PATH``, then existing ``sys.path``, then known
+    CuteAFD reference paths.
+    """
+    global _LOGGED_REF_PATH
 
-        @staticmethod
-        def compute_gdp_log_decay(a_log, decay, dt_bias, lower_bound=None):
-            log_decay = -a_log.float().exp() * F.softplus(decay.float() + dt_bias.float())
-            if lower_bound is not None:
-                log_decay = log_decay.clamp_min(lower_bound)
-            return log_decay
-
-        @staticmethod
-        def gdp_recurrent(q, k, v, g, beta, initial_state=None, *, l2_eps=1e-6):
-            t_len, h_k, r_steps, d_k = k.shape
-            h_v, d_v = v.shape[1], v.shape[3]
-            state = (
-                torch.zeros((h_v, d_v, d_k), dtype=torch.float32, device=q.device)
-                if initial_state is None
-                else initial_state.float().clone()
+    explicit_root = os.environ.get("NEMOCHONK_REF_ROOT")
+    if explicit_root:
+        matched = None
+        for item in explicit_root.split(os.pathsep):
+            if not item:
+                continue
+            for cand in (Path(item), Path(item) / "reference"):
+                if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                    matched = cand.resolve()
+                    break
+            if matched is not None:
+                break
+        if matched is None:
+            raise ImportError(
+                f"NEMOCHONK_REF_ROOT={explicit_root!r} does not contain families/nemochonk/ops.py "
+                "(failing closed; inline fallback is forbidden)"
             )
-            if t_len == 0:
-                return q.new_empty((0, h_v, d_v)), state
-            scale = d_k ** -0.5
-            v_f32, g_f32, beta_f32 = v.float(), g.float(), beta.float()
-            outputs = torch.empty((t_len, h_v, d_v), dtype=torch.float32, device=q.device)
-            for t in range(t_len):
-                qf = q[t].float()
-                q_hat = qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + l2_eps) * scale
-                kf = k[t].float()
-                k_hat = kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + l2_eps)
-                state = state * torch.exp(g_f32[t])[:, None, None]
-                for r in range(r_steps):
-                    kr, vr, br = k_hat[:, r, :], v_f32[t, :, r, :], beta_f32[t, :, r]
-                    v_pred = torch.einsum("hvk,hk->hv", state, kr)
-                    delta = (vr - v_pred) * br[:, None]
-                    state = state + delta[:, :, None] * kr[:, None, :]
-                outputs[t] = torch.einsum("hvk,hk->hv", state, q_hat)
-            return outputs.to(q.dtype), state
+        if str(matched) not in sys.path:
+            sys.path.insert(0, str(matched))
+    else:
+        for cand in _candidate_ref_dirs():
+            if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                resolved = str(cand.resolve())
+                if resolved not in sys.path:
+                    sys.path.insert(0, resolved)
+                break
 
-        @staticmethod
-        def rms_norm_gated(x, z, weight, eps, group_size, *, norm_before_gate=False, activation="silu"):
-            orig_dtype = x.dtype
-            xf = x.float()
-            zf = z.float()
-            act = F.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
-            if not norm_before_gate:
-                xf = xf * act
-            xg = xf.reshape(*xf.shape[:-1], -1, group_size)
-            var = xg.pow(2).mean(dim=-1, keepdim=True)
-            x_normed = (xg * torch.rsqrt(var + eps)).reshape_as(xf)
-            out = x_normed * weight.float()
-            if norm_before_gate:
-                out = out * act
-            return out.to(orig_dtype)
+    try:
+        ref_ops = importlib.import_module("families.nemochonk.ops")
+    except ImportError as exc:
+        raise ImportError(
+            "Authoritative families.nemochonk.ops could not be imported. "
+            "Set NEMOCHONK_REF_ROOT or CUTEAFD_PYTHON_PATH to a directory containing "
+            "families/nemochonk/ops.py (or reference/families/nemochonk/ops.py). "
+            "Failing closed — silent fallback is forbidden."
+        ) from exc
 
-    return _FallbackOps, False
+    ops_file = Path(getattr(ref_ops, "__file__", "")).resolve()
+    if ops_file.parts[-3:] != ("families", "nemochonk", "ops.py") or not ops_file.is_file():
+        raise ImportError(f"Unexpected families.nemochonk.ops __file__: {ops_file}")
+    for sym in ("causal_conv1d_silu", "compute_gdp_log_decay", "gdp_recurrent", "rms_norm_gated"):
+        if not hasattr(ref_ops, sym):
+            raise ImportError(f"families.nemochonk.ops ({ops_file}) missing required symbol {sym!r}")
+
+    if _LOGGED_REF_PATH != str(ops_file):
+        _LOGGED_REF_PATH = str(ops_file)
+        print(f"\n[nemochonk-gdp-oracle] authoritative reference loaded: {ops_file}", flush=True)
+    return ref_ops
 
 
 def _ref_gdp_core_seq(
@@ -231,9 +240,34 @@ def test_nemochonk_gdp_geometry_and_replay_contract():
         NemoChonkGeometry(decay_lower_bound=float("-inf"))
 
 
+def test_nemochonk_gdp_reference_loader_fails_closed(tmp_path: Path):
+    """Pure-CPU check: _load_nemochonk_ops() refuses missing reference rather than falling back."""
+    script = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from tests.integration.test_cuteafd_nemochonk_gdp import _load_nemochonk_ops\n"
+        "try:\n"
+        "    _load_nemochonk_ops()\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected ImportError when NEMOCHONK_REF_ROOT is missing')\n"
+    )
+    env = {
+        **os.environ,
+        "NEMOCHONK_REF_ROOT": str(tmp_path / "does_not_exist"),
+        "CUTEAFD_PYTHON_PATH": "",
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+
+
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_nemochonk_gdp_offline_aot_export_abi_zero_spill(tmp_path: Path, arch: str):
-    """Pure-CPU SM120/SM121 AOT export for Nano & Flash: headers, ABI, STACK=0 & LOCAL=0, fail-closed."""
+    """Pure-CPU SM120/SM121 AOT export for Nano & Flash: headers, ABI, STACK=0 & LOCAL=0,
+    explicit replay_rows pairing, and fail-closed API checks."""
     script = r"""
 import shutil, struct, subprocess, sys
 from pathlib import Path
@@ -249,22 +283,27 @@ CUOBJDUMP = "/usr/local/cuda/bin/cuobjdump" if Path("/usr/local/cuda/bin/cuobjdu
 assert CUOBJDUMP is not None
 
 out = Path(out_str)
+compiled = {}
 cases = [
     ("nano_gdp_m64", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=64)),
+    ("nano_gdp_m64_r128", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=64, replay_rows=128)),
     ("nano_gdp_m128_live", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=128, decode=True, live_rows=True)),
     ("nano_gdp_m8192", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=8192)),
     ("nano_gdp_core_m64", lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_NANO, max_rows=64)),
     ("nano_gdp_core_m128_live", lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_NANO, max_rows=128, decode=True, live_rows=True)),
+    ("nano_gdp_commit_m64", lambda: gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_NANO, replay_rows=64)),
     ("nano_gdp_commit_m128", lambda: gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_NANO, replay_rows=128)),
     ("flash_gdp_m64", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_FLASH, max_rows=64)),
     ("flash_gdp_m128_live", lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_FLASH, max_rows=128, decode=True, live_rows=True)),
     ("flash_gdp_core_m128", lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_FLASH, max_rows=128, decode=True)),
+    ("flash_gdp_commit_m64", lambda: gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_FLASH, replay_rows=64)),
     ("flash_gdp_commit_m128", lambda: gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_FLASH, replay_rows=128)),
 ]
 
 for stem, fn in cases:
     with exportable_compilation():
         prog = fn()
+    compiled[stem] = prog
     prog.export_to_c(str(out), stem, "cuteafd_" + stem)
     checked = validate_exported_header(prog, out / f"{stem}.h", "cuteafd_" + stem)
     assert checked["argument_count"] == len(prog.operands) + len(prog.scalars) + 1
@@ -309,13 +348,41 @@ for stem, fn in cases:
         off = start + end
     assert found_fn > 0, f"no GPU functions found in {stem}"
 
-# Fail-closed API checks
+# Replay pairing contract checks (valid pairings pass, mismatched pairings fail closed)
+gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m64"], compiled["nano_gdp_commit_m64"])
+gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m64_r128"], compiled["nano_gdp_commit_m128"])
+gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m128_live"], compiled["nano_gdp_commit_m128"])
+gdp.validate_nemochonk_gdp_commit_pairing(compiled["flash_gdp_m64"], compiled["flash_gdp_commit_m64"])
+gdp.validate_nemochonk_gdp_commit_pairing(compiled["flash_gdp_m128_live"], compiled["flash_gdp_commit_m128"])
+with exportable_compilation():
+    c_for = gdp.compile_nemochonk_gdp_commit_for(compiled["nano_gdp_m128_live"], NEMOCHONK_NANO)
+assert c_for.geometry["replay_rows"] == 128
+
+# Calling compile_nemochonk_gdp_commit_aot without explicit replay_rows must fail with TypeError
+try:
+    gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_NANO)
+except TypeError:
+    pass
+else:
+    raise AssertionError("expected TypeError when replay_rows is omitted")
+
+# Fail-closed API & pairing mismatch checks
 for bad in (
     lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=0),
     lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=512, live_rows=True),
     lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_NANO, max_rows=512, live_rows=True),
     lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=64, norm_dtype=torch.float16),
+    lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=128, decode=True, replay_rows=64),
+    lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_NANO, max_rows=128, decode=True, replay_rows=64),
+    lambda: gdp.compile_nemochonk_gdp_aot(NEMOCHONK_NANO, max_rows=256, replay_rows=64),
+    lambda: gdp.compile_nemochonk_gdp_core_aot(NEMOCHONK_NANO, max_rows=256, replay_rows=64),
     lambda: gdp.compile_nemochonk_gdp_commit_aot(NEMOCHONK_NANO, replay_rows=0),
+    lambda: gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m128_live"], compiled["nano_gdp_commit_m64"]),
+    lambda: gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m64"], compiled["nano_gdp_commit_m128"]),
+    lambda: gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m8192"], compiled["nano_gdp_commit_m64"]),
+    lambda: gdp.validate_nemochonk_gdp_commit_pairing(compiled["nano_gdp_m64"], compiled["flash_gdp_commit_m64"]),
+    lambda: gdp.compile_nemochonk_gdp_commit_for(compiled["nano_gdp_m8192"], NEMOCHONK_NANO),
+    lambda: gdp.compile_nemochonk_gdp_commit_for(compiled["nano_gdp_m64"], NEMOCHONK_FLASH),
 ):
     try:
         bad()
@@ -410,16 +477,27 @@ def _unpack_gdp_replay(g, replay: torch.Tensor, replay_rows: int, rows: int):
 
 
 def _launch_core(
-    prog, g, inp, w, conv_state, state, slots, seq_first, *, spec: int | None = None, live_rows_ptr=None
+    prog,
+    g,
+    inp,
+    w,
+    conv_state,
+    state,
+    slots,
+    seq_first,
+    *,
+    spec: int | None = None,
+    live_rows_ptr=None,
+    null_replay: bool = False,
 ):
     rows = inp["mixed_qkv"].shape[0]
     out = torch.empty((rows, g.gdp_value_width), dtype=torch.bfloat16, device=conv_state.device)
     scratch = torch.empty(prog.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device=conv_state.device)
     has_replay = prog.geometry["replay_bytes"] is not None
     replay = (
-        torch.zeros(prog.geometry["replay_bytes"] // 4, dtype=torch.float32, device=conv_state.device)
-        if has_replay
-        else None
+        None
+        if (not has_replay or null_replay)
+        else torch.zeros(prog.geometry["replay_bytes"] // 4, dtype=torch.float32, device=conv_state.device)
     )
     args = [
         inp["mixed_qkv"], inp["gate"], inp["decay"], inp["beta_logits"],
@@ -438,16 +516,27 @@ def _launch_core(
 
 
 def _launch_full(
-    prog, g, x, w, conv_state, state, slots, seq_first, *, spec: int | None = None, live_rows_ptr=None
+    prog,
+    g,
+    x,
+    w,
+    conv_state,
+    state,
+    slots,
+    seq_first,
+    *,
+    spec: int | None = None,
+    live_rows_ptr=None,
+    null_replay: bool = False,
 ):
     rows = x.shape[0]
     out = torch.empty((rows, g.hidden), dtype=torch.bfloat16, device=conv_state.device)
     scratch = torch.empty(prog.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device=conv_state.device)
     has_replay = prog.geometry["replay_bytes"] is not None
     replay = (
-        torch.zeros(prog.geometry["replay_bytes"] // 4, dtype=torch.float32, device=conv_state.device)
-        if has_replay
-        else None
+        None
+        if (not has_replay or null_replay)
+        else torch.zeros(prog.geometry["replay_bytes"] // 4, dtype=torch.float32, device=conv_state.device)
     )
     args = [
         x, w["w_in"], w["conv_w"], w["a_log"], w["dt_bias"], w["norm_w"], w["w_out"],
@@ -464,29 +553,43 @@ def _launch_full(
     return out, replay
 
 
+def _launch_commit_paired(decode_prog, commit_prog, state, conv_state, replay, tables, *, sequences: int, layers: int, slots: int):
+    from b12x.integration.cuteafd.nemochonk_gdp import validate_nemochonk_gdp_commit_pairing
+
+    validate_nemochonk_gdp_commit_pairing(decode_prog, commit_prog)
+    expected_elems = layers * (int(commit_prog.geometry["replay_bytes"]) // 4)
+    if replay.numel() != expected_elems:
+        raise ValueError(
+            f"replay buffer element count {replay.numel()} != expected {expected_elems} "
+            f"(layers={layers}, replay_rows={commit_prog.geometry['replay_rows']})"
+        )
+    commit_prog.launch(state, conv_state, replay, tables, scalars=(sequences, layers, slots))
+    torch.cuda.synchronize()
+
+
 # ---------------------------------------------------------------------------
 # GPU Oracle tests: Nano (H=24, lower_bound=None) & Flash (H=40, lower_bound=-20)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("family", ["nano", "flash"])
 def test_nemochonk_gdp_core_oracle_decode_verify_prefill_and_edge_numerics(family: str):
-    """Verify GDP core against exact Torch oracle on decode, multi-seq verify,
-    prefill, Flash lower_bound=-20 clamp vs Nano unbounded, FP32 beta precision,
-    and negative null slot handling."""
+    """Verify GDP core against authoritative ``families.nemochonk.ops`` on decode,
+    multi-seq verify, prefill, Flash ``lower_bound=-20`` clamp vs Nano unbounded,
+    FP32 beta precision, ``spec=0`` with ``replay=None``, and negative null slot."""
     require_b12x()
-    ref_ops, _ = _load_nemochonk_ops()
+    ref_ops = _load_nemochonk_ops()
     g = _get_geom(family)
     w = _make_weights(g, seed=101 if family == "nano" else 202)
     p64 = _get_prog("core", family, max_rows=64)
     p_pre = _get_prog("core", family, max_rows=2048)
 
-    # 1. Single-token decode with extreme negative decay (tests lower_bound=-20 vs None)
-    #    and large beta_logits (+8.0 -> sigmoid=0.99966465, must stay FP32, not snap to 1.0!)
+    # 1. Single-token decode with extreme negative decay and large beta_logits
+    #    (+8.0 -> sigmoid=0.99966465, must stay FP32, not snap to 1.0 in BF16)
     gen = torch.Generator(device="cuda").manual_seed(303)
     inp1 = _make_core_inputs(g, 1, seed=304)
-    inp1["decay"].fill_(30.0)       # large positive -> huge negative log_decay (~ -30 * exp(A_log))
-    w_ext = {**w, "a_log": torch.full_like(w["a_log"], 1.0)}  # exp(1) * 30 ~ 81.5 > 20 -> clamps on Flash!
-    inp1["beta_logits"].fill_(8.0)  # FP32 sigmoid ~ 0.99966465 vs BF16 1.0
+    inp1["decay"].fill_(30.0)
+    w_ext = {**w, "a_log": torch.full_like(w["a_log"], 1.0)}
+    inp1["beta_logits"].fill_(8.0)
     conv0 = (torch.randn((2, 3, g.gdp_conv_width), generator=gen, device="cuda") * 0.4).bfloat16()
     state0 = torch.randn((2, g.gdp_heads, 64, 128), generator=gen, device="cuda") * 0.25
 
@@ -497,26 +600,54 @@ def test_nemochonk_gdp_core_oracle_decode_verify_prefill_and_edge_numerics(famil
     c_act, s_act = conv0.clone(), state0.clone()
     slots = torch.tensor([1], dtype=torch.int32, device="cuda")
     sf = torch.tensor([0], dtype=torch.int32, device="cuda")
-    out1, _ = _launch_core(p64, g, inp1, w_ext, c_act, s_act, slots, sf, spec=0)
+    # Pass replay=None when spec=0 to prove non-spec execution never dereferences replay
+    out1, _ = _launch_core(p64, g, inp1, w_ext, c_act, s_act, slots, sf, spec=0, null_replay=True)
     assert torch.isfinite(out1).all() and torch.count_nonzero(out1) > 0
     assert torch.equal(c_act[1], ref_conv1)
     assert torch.equal(c_act[0], conv0[0]) and torch.equal(s_act[0], state0[0])
     assert _cosine(out1, ref_out1) >= 0.99999 and _rel_err(out1, ref_out1) <= 2e-3
     assert _cosine(s_act[1], ref_s1) >= 0.999999 and _rel_err(s_act[1], ref_s1) <= 1e-4
 
-    # Verify Flash clamp actually fired (log_decay == -20 => exp(-20) ~ 2.06e-9 > 0, whereas Nano exp(-81) ~ 0)
-    # Also test moderate negative decay where log_decay = -25 (exp(-20)=2e-9 vs exp(-25)=1.4e-11) and -12
+    # 1b. Direct clamp discriminator: isolate decay factor exp(g) by setting
+    #     decay=30.0, a_log=1.0, dt_bias=0.0 (unclamped g ~ -81.55, exp(g) ~ 3.8e-36;
+    #     Flash clamped g = -20.0, exp(-20) = 2.0611536e-9), beta_logits=-80.0
+    #     (beta ~ 1.8e-35 without exp overflow so S1 == S0 * exp(g)), and |S0| = 1e6
+    #     so Flash |S1| ~ 2.06e-3 >> 0 while Nano |S1| ~ 3.8e-30 < 1e-25.
     inp_clamp = _make_core_inputs(g, 1, seed=305)
-    inp_clamp["decay"].fill_(8.0)
+    inp_clamp["decay"].fill_(30.0)
+    inp_clamp["beta_logits"].fill_(-80.0)
     w_clamp = {**w, "a_log": torch.full_like(w["a_log"], 1.0), "dt_bias": torch.zeros_like(w["dt_bias"])}
-    c_cl, s_cl = conv0.clone(), state0.clone()
-    out_cl, _ = _launch_core(p64, g, inp_clamp, w_clamp, c_cl, s_cl, slots, sf, spec=0)
+    sign_pat = torch.where(state0 >= 0, torch.ones_like(state0), -torch.ones_like(state0))
+    state_big = sign_pat * 1.0e6
+    expected_flash_decay = math.exp(-20.0)
+
+    # Check exact replay gate written under spec=1
+    c_cl_sp, s_cl_sp = conv0.clone(), state_big.clone()
+    _, rep_cl = _launch_core(p64, g, inp_clamp, w_clamp, c_cl_sp, s_cl_sp, slots, sf, spec=1)
+    _, _, gates_cl, _ = _unpack_gdp_replay(g, rep_cl, 64, 1)
+    dec_recorded = gates_cl[0, :, 0]
+    if family == "flash":
+        assert torch.allclose(dec_recorded, torch.full_like(dec_recorded, expected_flash_decay), rtol=1e-6, atol=0.0)
+        assert float(dec_recorded.min().item()) > 2.0e-9
+    else:
+        assert float(dec_recorded.max().item()) < 1.0e-30
+
+    # Check updated FP32 state S1 = S0 * exp(g) under spec=0 vs authoritative reference
+    c_cl, s_cl = conv0.clone(), state_big.clone()
+    out_cl, _ = _launch_core(p64, g, inp_clamp, w_clamp, c_cl, s_cl, slots, sf, spec=0, null_replay=True)
     ref_cl, _, ref_s_cl = _ref_gdp_core_seq(
         ref_ops, g, inp_clamp["mixed_qkv"], inp_clamp["gate"], inp_clamp["decay"], inp_clamp["beta_logits"],
-        w_clamp["conv_w"], w_clamp["a_log"], w_clamp["dt_bias"], w_clamp["norm_w"], conv0[1], state0[1],
+        w_clamp["conv_w"], w_clamp["a_log"], w_clamp["dt_bias"], w_clamp["norm_w"], conv0[1], state_big[1],
     )
-    assert _cosine(out_cl, ref_cl) >= 0.99999
-    assert _cosine(s_cl[1], ref_s_cl) >= 0.999999
+    if family == "flash":
+        ratio = s_cl[1] / state_big[1]
+        assert float(s_cl[1].abs().min().item()) > 2.0e-3, "Flash -20.0 decay clamp did not fire on S"
+        assert torch.allclose(ratio, torch.full_like(ratio, expected_flash_decay), rtol=1e-5, atol=0.0)
+        assert _cosine(s_cl[1], ref_s_cl) >= 0.999999 and _rel_err(s_cl[1], ref_s_cl) <= 1e-5
+        assert _cosine(out_cl, ref_cl) >= 0.99999
+    else:
+        assert float(s_cl[1].abs().max().item()) < 1.0e-20, "Nano decay should stay unclamped (no -20.0 floor)"
+        assert float(ref_s_cl.abs().max().item()) < 1.0e-20
 
     # 2. Multi-sequence mixed verify step (lengths 4, 2, 3 + null slot -1 of length 2)
     lens = [4, 2, 3, 2]
@@ -588,10 +719,102 @@ def test_nemochonk_gdp_core_oracle_decode_verify_prefill_and_edge_numerics(famil
 
 
 @pytest.mark.parametrize("family", ["nano", "flash"])
-def test_nemochonk_gdp_full_layer_oracle(family: str):
-    """Verify full GDP layer (BF16 in_proj + core + BF16 o_proj) against reference."""
+def test_nemochonk_gdp_slow_decay_long_prefill_nonzero_init_oracle(family: str):
+    """Long-memory slow-decay prefill (T=2051 >= 2048 across 8-row tiles) starting
+    from nonzero initial ``(conv_state, S)`` compared numerically against authoritative
+    ``families.nemochonk.ops``, plus chunked-prefill continuation (1029 + 1022).
+
+    Regime: per-token log-decay ``g in [-0.02, -0.002]`` (retention ``~0.98..0.998``)
+    with moderate ``beta ~ 0.08..0.35`` so initial state carries across hundreds of
+    steps and any tile-boundary carry bug or FP32 accumulation drift surfaces directly.
+
+    Parity gate tolerances (slow-decay T >= 2048):
+    - BF16 output: ``cosine >= 0.9999``, ``rel_err <= 5e-3``
+    - FP32 final state ``S``: ``cosine >= 0.99999``, ``rel_err <= 1e-3``
+    - BF16 ``conv_state``: exact bitwise ``torch.equal``
+    - Chunked continuation (1029 + 1022) vs uninterrupted 2051: exact bitwise ``torch.equal``
+    """
     require_b12x()
-    ref_ops, _ = _load_nemochonk_ops()
+    ref_ops = _load_nemochonk_ops()
+    g = _get_geom(family)
+    w = _make_weights(g, seed=551 if family == "nano" else 552)
+    # Slow-decay head parameters: A_log = 0, dt_bias = 0, decay logits in [-6.2, -3.9]
+    # => softplus(decay) in [0.00203, 0.02004], g in [-0.02004, -0.00203], exp(g) in [0.980, 0.998].
+    w_slow = {
+        **w,
+        "a_log": torch.zeros_like(w["a_log"]),
+        "dt_bias": torch.zeros_like(w["dt_bias"]),
+    }
+
+    t_len = 2051  # >= 2048 and unaligned to t_block=8 (256 full tiles + 3-row tail)
+    chunk1 = 1029  # unaligned split for chunked-prefill continuation
+    p_pre = _get_prog("core", family, max_rows=2056)
+
+    gen = torch.Generator(device="cuda").manual_seed(553 if family == "nano" else 554)
+    inp = _make_core_inputs(g, t_len, seed=555 if family == "nano" else 556)
+    head_logits = torch.linspace(-6.2, -3.9, g.gdp_heads, device="cuda")
+    noise = torch.randn((t_len, g.gdp_heads), generator=gen, device="cuda") * 0.05
+    inp["decay"] = (head_logits[None, :] + noise).clamp(-6.2, -3.9).bfloat16().contiguous()
+    # Moderate beta (~0.08..0.35) so state retains long-range memory instead of resetting quickly
+    inp["beta_logits"] = (torch.randn((t_len, g.gdp_beta_width), generator=gen, device="cuda") * 0.5 - 1.5).bfloat16().contiguous()
+
+    # Verify the decay regime actually spans slow-decay heads (g ~ -0.002..-0.02, retention ~ 0.98..0.998)
+    g_check = ref_ops.compute_gdp_log_decay(w_slow["a_log"], inp["decay"], w_slow["dt_bias"], g.decay_lower_bound)
+    ret_check = torch.exp(g_check)
+    assert float(g_check.max().item()) >= -0.0025 and float(g_check.min().item()) <= -0.015
+    assert float(ret_check.min().item()) >= 0.975 and float(ret_check.max().item()) >= 0.997
+
+    # Nonzero initial (conv_state, S)
+    conv0 = (torch.randn((1, 3, g.gdp_conv_width), generator=gen, device="cuda") * 0.4).bfloat16()
+    state0 = torch.randn((1, g.gdp_heads, 64, 128), generator=gen, device="cuda") * 0.25
+
+    ref_out, ref_conv, ref_s = _ref_gdp_core_seq(
+        ref_ops, g, inp["mixed_qkv"], inp["gate"], inp["decay"], inp["beta_logits"],
+        w_slow["conv_w"], w_slow["a_log"], w_slow["dt_bias"], w_slow["norm_w"],
+        conv0[0], state0[0],
+    )
+
+    # Confirm nonzero initial state materially affects the trajectory (not damped out trivially)
+    ref_out_zero, _, _ = _ref_gdp_core_seq(
+        ref_ops, g, inp["mixed_qkv"][:256], inp["gate"][:256], inp["decay"][:256], inp["beta_logits"][:256],
+        w_slow["conv_w"], w_slow["a_log"], w_slow["dt_bias"], w_slow["norm_w"],
+        None, None,
+    )
+    assert _rel_err(ref_out[:256], ref_out_zero) > 0.05, "nonzero initial state did not materially affect slow-decay output"
+
+    # 1. Single long prefill (T=2051) starting from nonzero (conv0, state0)
+    c_full, s_full = conv0.clone(), state0.clone()
+    z_all = torch.zeros((t_len,), dtype=torch.int32, device="cuda")
+    out_full, _ = _launch_core(p_pre, g, inp, w_slow, c_full, s_full, z_all, z_all)
+    assert torch.isfinite(out_full).all() and torch.count_nonzero(out_full) > 0
+    assert torch.equal(c_full[0], ref_conv)
+    out_cos, out_rel = _cosine(out_full, ref_out), _rel_err(out_full, ref_out)
+    s_cos, s_rel = _cosine(s_full[0], ref_s), _rel_err(s_full[0], ref_s)
+    print(
+        f"\n[nemochonk-gdp-slow-decay {family} T={t_len}] "
+        f"g=[{float(g_check.min().item()):.5f}, {float(g_check.max().item()):.5f}] "
+        f"out(cos={out_cos:.7f}, rel={out_rel:.3e}) S(cos={s_cos:.7f}, rel={s_rel:.3e})",
+        flush=True,
+    )
+    assert out_cos >= 0.9999 and out_rel <= 5e-3
+    assert s_cos >= 0.99999 and s_rel <= 1e-3
+
+    # 2. Chunked-prefill continuation (1029 then 1022) from the same nonzero initial state
+    c_chk, s_chk = conv0.clone(), state0.clone()
+    inp_c1 = {k: v[:chunk1].contiguous() for k, v in inp.items()}
+    inp_c2 = {k: v[chunk1:].contiguous() for k, v in inp.items()}
+    o_c1, _ = _launch_core(p_pre, g, inp_c1, w_slow, c_chk, s_chk, z_all[:chunk1], z_all[:chunk1])
+    o_c2, _ = _launch_core(p_pre, g, inp_c2, w_slow, c_chk, s_chk, z_all[: t_len - chunk1], z_all[: t_len - chunk1])
+    out_chk = torch.cat([o_c1, o_c2], dim=0)
+    assert torch.equal(out_chk, out_full), f"{family} chunked continuation diverged from uninterrupted prefill"
+    assert torch.equal(c_chk, c_full) and torch.equal(s_chk, s_full)
+
+
+@pytest.mark.parametrize("family", ["nano", "flash"])
+def test_nemochonk_gdp_full_layer_oracle(family: str):
+    """Verify full GDP layer (BF16 in_proj + core + BF16 o_proj) against authoritative reference."""
+    require_b12x()
+    ref_ops = _load_nemochonk_ops()
     g = _get_geom(family)
     w = _make_weights(g, seed=601 if family == "nano" else 602)
     p64 = _get_prog("full", family, max_rows=64)
@@ -672,6 +895,11 @@ def test_nemochonk_gdp_batch_width_m64_m128_and_spec_bitwise(family: str):
                 assert torch.equal(c_b[idx], single_conv[idx]), f"{family} B={b} idx={idx} conv"
                 assert torch.equal(s_b[idx], single_state[idx]), f"{family} B={b} idx={idx} state"
 
+        # spec=0 with replay=None must match spec=0 with replay buffer bit-for-bit
+        c_n, s_n = conv_init[:b].clone(), state_init[:b].clone()
+        out_n, _ = _launch_full(p128, g, x_all[:b].contiguous(), w, c_n, s_n, slots, sf, spec=0, null_replay=True)
+        assert torch.equal(out_n, out_b) and torch.equal(c_n, c_b) and torch.equal(s_n, s_b)
+
         # spec=1 output must be bit-identical to spec=0 AND leave (conv_state, S) untouched
         c_sp, s_sp = conv_init[:b].clone(), state_init[:b].clone()
         out_sp, rep128 = _launch_full(p128, g, x_all[:b].contiguous(), w, c_sp, s_sp, slots, sf, spec=1)
@@ -681,13 +909,121 @@ def test_nemochonk_gdp_batch_width_m64_m128_and_spec_bitwise(family: str):
         # m64 == m128 bit-for-bit on b <= 64
         if b <= 64:
             c64, s64 = conv_init[:b].clone(), state_init[:b].clone()
-            out64, _ = _launch_full(p64, g, x_all[:b].contiguous(), w, c64, s64, slots, sf, spec=0)
+            out64, _ = _launch_full(p64, g, x_all[:b].contiguous(), w, c64, s64, slots, sf, spec=0, null_replay=True)
             assert torch.equal(out64, out_b) and torch.equal(c64, c_b) and torch.equal(s64, s_b)
             c64_s, s64_s = conv_init[:b].clone(), state_init[:b].clone()
             out64_s, rep64 = _launch_full(p64, g, x_all[:b].contiguous(), w, c64_s, s64_s, slots, sf, spec=1)
             assert torch.equal(out64_s, out_sp)
             for a, bb in zip(_unpack_gdp_replay(g, rep64, 64, b), _unpack_gdp_replay(g, rep128, 128, b)):
                 assert torch.equal(a.view(torch.uint8), bb.view(torch.uint8))
+
+
+@pytest.mark.parametrize("family", ["nano", "flash"])
+def test_nemochonk_gdp_replay_rows_pairing_m64_m128_and_shared_commit(family: str):
+    """Regression test for replay_rows pairing:
+    1. m64 (replay_rows=64) + commit(replay_rows=64) matches serial decode bit-for-bit.
+    2. m128 (replay_rows=128) + commit(replay_rows=128) across >64 verify rows (80 rows)
+       matches serial decode bit-for-bit.
+    3. m64 (replay_rows=128) and m128 (replay_rows=128) share ONE commit(replay_rows=128)
+       program cleanly and match serial decode bit-for-bit.
+    4. Mismatched decode/commit replay_rows (m128 + commit64, m64 + commit128, prefill + commit)
+       and mismatched replay buffer sizes are refused fail-closed.
+    """
+    require_b12x()
+    from b12x.integration.cuteafd.nemochonk_gdp import (
+        compile_nemochonk_gdp_commit_for,
+        validate_nemochonk_gdp_commit_pairing,
+    )
+
+    g = _get_geom(family)
+    w = _make_weights(g, seed=751 if family == "nano" else 752)
+    p64_r64 = _get_prog("core", family, max_rows=64)
+    p64_r128 = _get_prog("core", family, max_rows=64, replay_rows=128)
+    p128_r128 = _get_prog("core", family, max_rows=128, decode=True)
+    p_pre = _get_prog("core", family, max_rows=256)
+    commit64 = compile_nemochonk_gdp_commit_for(p64_r64, g)
+    commit128 = compile_nemochonk_gdp_commit_for(p128_r128, g)
+
+    # Mismatched pairings MUST fail closed
+    with pytest.raises(ValueError, match="replay layout mismatch"):
+        validate_nemochonk_gdp_commit_pairing(p128_r128, commit64)
+    with pytest.raises(ValueError, match="replay layout mismatch"):
+        validate_nemochonk_gdp_commit_pairing(p64_r64, commit128)
+    with pytest.raises(ValueError, match="no replay record"):
+        validate_nemochonk_gdp_commit_pairing(p_pre, commit64)
+    # Shared replay_rows=128 pairing MUST succeed for both m64_r128 and m128_r128
+    validate_nemochonk_gdp_commit_pairing(p64_r128, commit128)
+    validate_nemochonk_gdp_commit_pairing(p128_r128, commit128)
+
+    gen = torch.Generator(device="cuda").manual_seed(753 if family == "nano" else 754)
+    # 20 sequences x 4 verify tokens = 80 rows (exercises rows > 64 on m128!)
+    num_seqs = 20
+    win = 4
+    total_rows = num_seqs * win
+    keeps = [(i % 5) for i in range(num_seqs)]  # cycles 0, 1, 2, 3, 4
+    firsts = [i * win for i in range(num_seqs)]
+    inp80 = _make_core_inputs(g, total_rows, seed=755 if family == "nano" else 756)
+    conv0 = (torch.randn((num_seqs, 3, g.gdp_conv_width), generator=gen, device="cuda") * 0.3).bfloat16()
+    state0 = torch.randn((num_seqs, g.gdp_heads, 64, 128), generator=gen, device="cuda") * 0.05
+
+    # Serial ground truth for all 20 sequences
+    ser_conv, ser_state = conv0.clone(), state0.clone()
+    z1 = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    for seq_i, keep in enumerate(keeps):
+        sl_1 = torch.tensor([seq_i], dtype=torch.int32, device="cuda")
+        for k in range(keep):
+            r_idx = firsts[seq_i] + k
+            inp_1 = {kk: vv[r_idx : r_idx + 1].contiguous() for kk, vv in inp80.items()}
+            _launch_core(p128_r128, g, inp_1, w, ser_conv, ser_state, sl_1, z1, spec=0, null_replay=True)
+
+    # Case A: m128 (80 rows > 64) + matched commit128
+    slots80 = torch.tensor([i for i in range(num_seqs) for _ in range(win)], dtype=torch.int32, device="cuda")
+    sf80 = torch.tensor([firsts[i] for i in range(num_seqs) for _ in range(win)], dtype=torch.int32, device="cuda")
+    c_128, s_128 = conv0.clone(), state0.clone()
+    _, rep_128 = _launch_core(p128_r128, g, inp80, w, c_128, s_128, slots80, sf80, spec=1)
+    assert torch.equal(c_128, conv0) and torch.equal(s_128, state0)
+    tables80 = torch.tensor([list(range(num_seqs)), firsts, keeps], dtype=torch.int32, device="cuda")
+    # Passing mismatched commit64 to _launch_commit_paired must fail closed
+    with pytest.raises(ValueError, match="replay layout mismatch"):
+        _launch_commit_paired(
+            p128_r128, commit64, s_128.unsqueeze(0), c_128.unsqueeze(0), rep_128.unsqueeze(0), tables80,
+            sequences=num_seqs, layers=1, slots=num_seqs,
+        )
+    _launch_commit_paired(
+        p128_r128, commit128, s_128.unsqueeze(0), c_128.unsqueeze(0), rep_128.unsqueeze(0), tables80,
+        sequences=num_seqs, layers=1, slots=num_seqs,
+    )
+    assert torch.equal(c_128, ser_conv) and torch.equal(s_128, ser_state)
+
+    # Case B: m64 (replay_rows=64, 10 seqs = 40 rows) + matched commit64
+    n10 = 10
+    rows40 = n10 * win
+    inp40 = {kk: vv[:rows40].contiguous() for kk, vv in inp80.items()}
+    slots40 = slots80[:rows40].contiguous()
+    sf40 = sf80[:rows40].contiguous()
+    tables40 = torch.tensor([list(range(n10)), firsts[:n10], keeps[:n10]], dtype=torch.int32, device="cuda")
+    c_64, s_64 = conv0[:n10].clone(), state0[:n10].clone()
+    _, rep_64 = _launch_core(p64_r64, g, inp40, w, c_64, s_64, slots40, sf40, spec=1)
+    # Passing 64-row replay to commit128 with mismatched size must fail closed
+    with pytest.raises(ValueError):
+        _launch_commit_paired(
+            p64_r128, commit128, s_64.unsqueeze(0), c_64.unsqueeze(0), rep_64.unsqueeze(0), tables40,
+            sequences=n10, layers=1, slots=n10,
+        )
+    _launch_commit_paired(
+        p64_r64, commit64, s_64.unsqueeze(0), c_64.unsqueeze(0), rep_64.unsqueeze(0), tables40,
+        sequences=n10, layers=1, slots=n10,
+    )
+    assert torch.equal(c_64, ser_conv[:n10]) and torch.equal(s_64, ser_state[:n10])
+
+    # Case C: m64 (replay_rows=128) sharing commit128 with m128!
+    c_64_sh, s_64_sh = conv0[:n10].clone(), state0[:n10].clone()
+    _, rep_64_sh = _launch_core(p64_r128, g, inp40, w, c_64_sh, s_64_sh, slots40, sf40, spec=1)
+    _launch_commit_paired(
+        p64_r128, commit128, s_64_sh.unsqueeze(0), c_64_sh.unsqueeze(0), rep_64_sh.unsqueeze(0), tables40,
+        sequences=n10, layers=1, slots=n10,
+    )
+    assert torch.equal(c_64_sh, ser_conv[:n10]) and torch.equal(s_64_sh, ser_state[:n10])
 
 
 @pytest.mark.parametrize("family", ["nano", "flash"])
@@ -768,13 +1104,18 @@ def test_nemochonk_gdp_forced_0_to_3_accept_commit_and_unaligned_restore_bitwise
     conv_stack = torch.stack([d[2].clone() for d in layer_data])
     replay_stack = torch.stack([d[4] for d in layer_data])
     tables = torch.tensor([list(range(num_seqs)), firsts, keeps], dtype=torch.int32, device="cuda")
-    commit.launch(state_stack, conv_stack, replay_stack, tables, scalars=(num_seqs, 2, num_seqs))
+    _launch_commit_paired(
+        p128, commit, state_stack, conv_stack, replay_stack, tables,
+        sequences=num_seqs, layers=2, slots=num_seqs,
+    )
 
     state_stack_mut = torch.stack([d[3].clone() for d in layer_data])
     conv_stack_mut = torch.stack([d[2].clone() for d in layer_data])
     replay_stack_mut = torch.stack([d[5] for d in layer_data])
-    commit.launch(state_stack_mut, conv_stack_mut, replay_stack_mut, tables, scalars=(num_seqs, 2, num_seqs))
-    torch.cuda.synchronize()
+    _launch_commit_paired(
+        p128, commit, state_stack_mut, conv_stack_mut, replay_stack_mut, tables,
+        sequences=num_seqs, layers=2, slots=num_seqs,
+    )
 
     sl_all = torch.arange(num_seqs, dtype=torch.int32, device="cuda")
     for layer_idx, d in enumerate(layer_data):
@@ -825,8 +1166,10 @@ def test_nemochonk_gdp_forced_0_to_3_accept_commit_and_unaligned_restore_bitwise
         spec=1,
     )
     t_restore = torch.tensor([[3], [0], [2]], dtype=torch.int32, device="cuda")
-    commit.launch(s_rest.unsqueeze(0), c_rest.unsqueeze(0), rep_ver.unsqueeze(0), t_restore, scalars=(1, 1, 4))
-    torch.cuda.synchronize()
+    _launch_commit_paired(
+        p128, commit, s_rest.unsqueeze(0), c_rest.unsqueeze(0), rep_ver.unsqueeze(0), t_restore,
+        sequences=1, layers=1, slots=4,
+    )
     o_final, _ = _launch_full(
         p128, g, x_seq[39:40].contiguous(), w0, c_rest, s_rest,
         torch.tensor([3], dtype=torch.int32, device="cuda"),
@@ -991,9 +1334,17 @@ def test_nemochonk_gdp_big_pid_int64_past_2gb_and_2g_elements():
     AND 2^31 / element_stride on Flash (H=40), covering decode, verify, and
     multi-layer commit. Matches slot 0 in a small pool bit-for-bit."""
     require_b12x()
-    free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < 22 * (1 << 30):
-        pytest.skip(f"need >= 22 GiB free VRAM for >2^31 element big-pid test, have {free_bytes / (1 << 30):.1f} GiB")
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    need_bytes = 16 * (1 << 30)
+    if free_bytes < need_bytes:
+        msg = (
+            f"big-pid Int64 test requires >= {need_bytes / (1 << 30):.0f} GiB free VRAM "
+            f"(have {free_bytes / (1 << 30):.1f} / {total_bytes / (1 << 30):.1f} GiB)"
+        )
+        # Never silently skip on >= 32 GiB GPUs (e.g. 96 GiB RTX PRO 6000) or when explicitly required.
+        if total_bytes >= 32 * (1 << 30) or os.environ.get("B12X_REQUIRE_BIG_PID") == "1":
+            pytest.fail(msg)
+        pytest.skip(msg)
 
     g = _get_geom("flash")
     w = _make_weights(g, seed=1101)

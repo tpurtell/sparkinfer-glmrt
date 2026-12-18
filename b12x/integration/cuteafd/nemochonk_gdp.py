@@ -56,6 +56,29 @@ conv1d + SiLU, 3-update Householder recurrence, ``RMSNormGated(norm_before_gate=
 ``compile_nemochonk_gdp_commit_aot(g, replay_rows=R)`` applies each sequence's
 accepted prefix ``0..keep`` from ``replay`` onto committed ``(state, conv_state)``
 across all GDP layers in parallel, matching serial decode bit-for-bit.
+
+Replay layout & pairing contract:
+- Every section offset in ``gdp_replay_layout(H, C, replay_rows)`` (``v``, ``gates``,
+  ``proj``) scales with ``replay_rows``.
+- ``replay_rows`` is REQUIRED on ``compile_nemochonk_gdp_commit_aot`` (no silent
+  default) and MUST equal the producing decode program's ``geometry["replay_rows"]``.
+- Decode programs accept an explicit ``replay_rows`` (default ``max(max_rows, 64)``,
+  must be ``>= max_rows``) so ``m64`` and ``m128`` decode owners can share a single
+  ``replay_rows=128`` buffer and a single ``commit(replay_rows=128)`` program.
+- Use ``compile_nemochonk_gdp_commit_for(decode_program, g)`` or
+  ``validate_nemochonk_gdp_commit_pairing(decode_program, commit_program)`` (and
+  compare ``geometry["replay_rows"]`` in native loaders) to fail closed on mismatches.
+
+Commit table contract (``tables`` is contiguous ``int32 [3, sequences]``,
+row stride = ``sequences``):
+- ``tables[0, seq] = slot_idx``: physical pool slot (``0 <= slot_idx < slots``,
+  or ``< 0`` to skip as a null slot). Active sequences (``slot_idx >= 0`` and
+  ``keep_count > 0``) must refer to distinct ``slot_idx`` values.
+- ``tables[1, seq] = first``: starting row index of ``seq`` in ``replay`` (``>= 0``).
+- ``tables[2, seq] = keep_count``: accepted prefix length (``0 <= keep_count <= window``;
+  ``0`` is a no-op).
+- Bounds invariant (assumed by the commit kernels, not clamped): for every active
+  sequence, ``first + keep_count <= replay_rows``.
 """
 
 from __future__ import annotations
@@ -92,10 +115,12 @@ from ._nemochonk_gdp_kernels import (
 __all__ = [
     "compile_nemochonk_gdp_aot",
     "compile_nemochonk_gdp_commit_aot",
+    "compile_nemochonk_gdp_commit_for",
     "compile_nemochonk_gdp_core_aot",
     "gdp_core_scratch_bytes",
     "gdp_replay_layout",
     "gdp_scratch_bytes",
+    "validate_nemochonk_gdp_commit_pairing",
 ]
 
 _ALIGN = 1024
@@ -135,26 +160,27 @@ def gdp_core_scratch_bytes(g: NemoChonkGeometry, rows: int) -> int:
 class _GdpFull:
     """Full NemoChonk GDP layer (BF16 in/out projections + conv + 3-update recurrence + gated norm)."""
 
-    def __init__(self, g: NemoChonkGeometry, *, spec: bool, replay_rows: int):
+    def __init__(self, g: NemoChonkGeometry, *, spec: bool, replay_rows: int | None):
         self.g = g
         self.spec = bool(spec)
-        self.replay_rows = int(replay_rows)
+        self.replay_rows = int(replay_rows) if self.spec else None
         c, v, p = g.gdp_conv_width, g.gdp_value_width, g.gdp_in_width
         self.c, self.v, self.p = c, v, p
         self.in_proj = TmaBf16Projection(p, g.hidden)
         self.o_proj = TmaBf16Projection(g.hidden, v)
         self.conv = NemoChonkGdpConv(channels=c, proj_width=p)
-        self.conv_state = NemoChonkGdpConvState(channels=c, proj_width=p)
+        self.conv_state = NemoChonkGdpConvState(channels=c, proj_width=p, enable_spec=self.spec)
         self.recurrent = NemoChonkGdpRecurrent(
             heads=g.gdp_heads,
             decay_stride=p,
             beta_stride=p,
             decay_lower_bound=g.decay_lower_bound,
             l2_eps=g.l2_eps,
-            replay_rows=self.replay_rows,
+            replay_rows=self.replay_rows if self.spec else REPLAY_ROWS,
+            enable_spec=self.spec,
         )
         self.norm = NemoChonkGdpGatedNorm(heads=g.gdp_heads, eps=g.norm_eps, gate_stride=p)
-        self.replay = gdp_replay_layout(g.gdp_heads, c, self.replay_rows)
+        self.replay = gdp_replay_layout(g.gdp_heads, c, self.replay_rows) if self.spec else None
 
     def key(self) -> tuple:
         return (self.in_proj.key(), self.o_proj.key(), self.g, self.spec, self.replay_rows)
@@ -174,7 +200,7 @@ class _GdpFull:
         slots: cute.Pointer,
         seq_first: cute.Pointer,
         out: cute.Pointer,
-        replay: cute.Pointer,
+        replay: cute.Pointer | None,
         scratch: cute.Pointer,
         rows: Int32,
         spec: Int32,
@@ -194,12 +220,15 @@ class _GdpFull:
                 proj, conv_w, conv_state, slots, seq_first, _ptr(BFloat16, qkv_off), rows, stream,
                 live_rows_ptr=live_rows_ptr,
             )
+            replay_proj = None
+            if cutlass.const_expr(self.spec):
+                replay_proj = _ptr(BFloat16, Int64(replay.toint()) + Int64(self.replay["proj"]))
             self.conv_state._launch(
                 proj,
                 conv_state,
                 slots,
                 seq_first,
-                _ptr(BFloat16, Int64(replay.toint()) + Int64(self.replay["proj"])),
+                replay_proj,
                 spec,
                 rows,
                 stream,
@@ -218,7 +247,7 @@ class _GdpFull:
                 slots,
                 seq_first,
                 _ptr(BFloat16, o_off),
-                replay,
+                replay if cutlass.const_expr(self.spec) else None,
                 spec,
                 rows,
                 stream,
@@ -251,7 +280,7 @@ class _GdpFull:
     ):
         self.body(
             x, w_in, conv_w, a_log, dt_bias, norm_w, w_out, conv_state, state, slots, seq_first,
-            out, state, scratch, rows, Int32(0), stream,
+            out, None, scratch, rows, Int32(0), stream,
         )
 
 
@@ -320,24 +349,25 @@ class _GdpFullSpecLive:
 class _GdpCore:
     """Projection-free NemoChonk GDP core (conv + conv_state + 3-update recurrence + gated norm)."""
 
-    def __init__(self, g: NemoChonkGeometry, *, spec: bool, replay_rows: int):
+    def __init__(self, g: NemoChonkGeometry, *, spec: bool, replay_rows: int | None):
         self.g = g
         self.spec = bool(spec)
-        self.replay_rows = int(replay_rows)
+        self.replay_rows = int(replay_rows) if self.spec else None
         c, v = g.gdp_conv_width, g.gdp_value_width
         self.c, self.v = c, v
         self.conv = NemoChonkGdpConv(channels=c, proj_width=c)
-        self.conv_state = NemoChonkGdpConvState(channels=c, proj_width=c)
+        self.conv_state = NemoChonkGdpConvState(channels=c, proj_width=c, enable_spec=self.spec)
         self.recurrent = NemoChonkGdpRecurrent(
             heads=g.gdp_heads,
             decay_stride=g.gdp_heads,
             beta_stride=g.gdp_beta_width,
             decay_lower_bound=g.decay_lower_bound,
             l2_eps=g.l2_eps,
-            replay_rows=self.replay_rows,
+            replay_rows=self.replay_rows if self.spec else REPLAY_ROWS,
+            enable_spec=self.spec,
         )
         self.norm = NemoChonkGdpGatedNorm(heads=g.gdp_heads, eps=g.norm_eps, gate_stride=v)
-        self.replay = gdp_replay_layout(g.gdp_heads, c, self.replay_rows)
+        self.replay = gdp_replay_layout(g.gdp_heads, c, self.replay_rows) if self.spec else None
 
     def key(self) -> tuple:
         return (self.g, self.spec, self.replay_rows)
@@ -358,7 +388,7 @@ class _GdpCore:
         slots: cute.Pointer,
         seq_first: cute.Pointer,
         out: cute.Pointer,
-        replay: cute.Pointer,
+        replay: cute.Pointer | None,
         scratch: cute.Pointer,
         rows: Int32,
         spec: Int32,
@@ -374,12 +404,15 @@ class _GdpCore:
                 mixed_qkv, conv_w, conv_state, slots, seq_first, _ptr(BFloat16, base), rows, stream,
                 live_rows_ptr=live_rows_ptr,
             )
+            replay_proj = None
+            if cutlass.const_expr(self.spec):
+                replay_proj = _ptr(BFloat16, Int64(replay.toint()) + Int64(self.replay["proj"]))
             self.conv_state._launch(
                 mixed_qkv,
                 conv_state,
                 slots,
                 seq_first,
-                _ptr(BFloat16, Int64(replay.toint()) + Int64(self.replay["proj"])),
+                replay_proj,
                 spec,
                 rows,
                 stream,
@@ -395,7 +428,7 @@ class _GdpCore:
                 slots,
                 seq_first,
                 _ptr(BFloat16, o_off),
-                replay,
+                replay if cutlass.const_expr(self.spec) else None,
                 spec,
                 rows,
                 stream,
@@ -427,7 +460,7 @@ class _GdpCore:
     ):
         self.body(
             mixed_qkv, gate, decay, beta_logits, conv_w, a_log, dt_bias, norm_w, conv_state, state,
-            slots, seq_first, out, state, scratch, rows, Int32(0), stream,
+            slots, seq_first, out, None, scratch, rows, Int32(0), stream,
         )
 
 
@@ -495,17 +528,36 @@ class _GdpCoreSpecLive:
         )
 
 
-def _validate_gdp_scalars(max_rows: int, spec: bool, replay_rows: int):
+def _resolve_replay_rows(max_rows: int, spec: bool, replay_rows: int | None, prog_name: str) -> int | None:
+    if not spec:
+        if replay_rows is not None:
+            raise ValueError(f"replay_rows is supported only for decode {prog_name} programs")
+        return None
+    if replay_rows is None:
+        return max(max_rows, REPLAY_ROWS)
+    r = int(replay_rows)
+    if r < max_rows:
+        raise ValueError(f"replay_rows={r} must be >= max_rows={max_rows} for decode {prog_name}")
+    return r
+
+
+def _validate_gdp_scalars(max_rows: int, spec: bool, replay_rows: int | None):
     def _validate(scalars):
         rows = int(scalars[0])
         if rows < 0 or rows > max_rows:
             raise ValueError(f"rows={rows} outside [0, {max_rows}]")
         if spec:
             spec_flag = int(scalars[1])
-            if spec_flag != 0 and rows > replay_rows:
+            if spec_flag != 0 and rows > int(replay_rows):
                 raise ValueError(f"spec rows={rows} exceeds replay_rows={replay_rows}")
 
     return _validate
+
+
+def _validate_commit_scalars(scalars):
+    sequences, layers, slots = (int(scalars[0]), int(scalars[1]), int(scalars[2]))
+    if sequences < 0 or layers < 0 or slots < 0:
+        raise ValueError(f"commit scalars must be non-negative, got sequences={sequences}, layers={layers}, slots={slots}")
 
 
 def compile_nemochonk_gdp_aot(
@@ -513,10 +565,20 @@ def compile_nemochonk_gdp_aot(
     *,
     max_rows: int,
     decode: bool | None = None,
+    replay_rows: int | None = None,
     norm_dtype: torch.dtype = torch.bfloat16,
     live_rows: bool = False,
 ) -> AotProgram:
-    """Compile one full NemoChonk GDP layer for ``rows <= max_rows``."""
+    """Compile one full NemoChonk GDP layer for ``rows <= max_rows``.
+
+    Decode programs (``decode=True``, or ``decode=None`` with ``max_rows <= 64``)
+    record speculative verify inputs into ``gdp_replay_layout(..., replay_rows)``
+    when ``spec != 0`` and never touch ``replay`` when ``spec == 0``. Pass an
+    explicit ``replay_rows >= max_rows`` (e.g. ``replay_rows=128`` on both ``m64``
+    and ``m128``) to share one replay buffer and one ``compile_nemochonk_gdp_commit_aot``
+    program across decode capacities; otherwise pair with
+    ``compile_nemochonk_gdp_commit_for(prog, g)`` (matching ``geometry["replay_rows"]``).
+    """
     if norm_dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("GDP norm weights must be native BF16 or FP32")
     max_rows = int(max_rows)
@@ -525,10 +587,10 @@ def compile_nemochonk_gdp_aot(
     spec = (max_rows <= REPLAY_ROWS) if decode is None else bool(decode)
     if live_rows and not spec:
         raise ValueError("live_rows is supported only for decode nemochonk_gdp programs")
-    replay_rows = max(max_rows, REPLAY_ROWS) if spec else REPLAY_ROWS
-    launch = (_GdpFullSpec if spec else _GdpFull)(g, spec=spec, replay_rows=replay_rows)
+    r_rows = _resolve_replay_rows(max_rows, spec, replay_rows, "nemochonk_gdp")
+    launch = (_GdpFullSpec if spec else _GdpFull)(g, spec=spec, replay_rows=r_rows)
     program_launch = _GdpFullSpecLive(launch) if live_rows else launch
-    record = launch.replay["bytes"]
+    record = launch.replay["bytes"] if spec else None
     h, c, v, p, heads = g.hidden, g.gdp_conv_width, g.gdp_value_width, g.gdp_in_width, g.gdp_heads
     operands = with_live_rows(
         (
@@ -551,7 +613,7 @@ def compile_nemochonk_gdp_aot(
                         torch.float32,
                         f"[{record // 4}]",
                         "out",
-                        note="speculative replay record (gdp_replay_layout)",
+                        note="speculative replay record (gdp_replay_layout; ignored when spec==0)",
                     ),
                 )
                 if spec
@@ -582,13 +644,13 @@ def compile_nemochonk_gdp_aot(
             "decay_lower_bound": g.decay_lower_bound,
             "norm_eps": g.norm_eps,
             "l2_eps": g.l2_eps,
-            "replay_rows": replay_rows if spec else None,
-            "replay_bytes": record if spec else None,
+            "replay_rows": r_rows,
+            "replay_bytes": record,
             **({"live_rows": True} if live_rows else {}),
         },
         scratch={"scratch": lambda rows: gdp_scratch_bytes(g, rows)},
         doc=__doc__,
-        validate_scalars=_validate_gdp_scalars(max_rows, spec, replay_rows),
+        validate_scalars=_validate_gdp_scalars(max_rows, spec, r_rows),
     )
 
 
@@ -597,10 +659,14 @@ def compile_nemochonk_gdp_core_aot(
     *,
     max_rows: int,
     decode: bool | None = None,
+    replay_rows: int | None = None,
     norm_dtype: torch.dtype = torch.bfloat16,
     live_rows: bool = False,
 ) -> AotProgram:
-    """Compile projection-free NemoChonk GDP core (conv + 3-update recurrence + gated norm)."""
+    """Compile projection-free NemoChonk GDP core (conv + 3-update recurrence + gated norm).
+
+    Follows the same ``replay_rows`` pairing contract as ``compile_nemochonk_gdp_aot``.
+    """
     if norm_dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("GDP norm weights must be native BF16 or FP32")
     max_rows = int(max_rows)
@@ -609,10 +675,10 @@ def compile_nemochonk_gdp_core_aot(
     spec = (max_rows <= REPLAY_ROWS) if decode is None else bool(decode)
     if live_rows and not spec:
         raise ValueError("live_rows is supported only for decode nemochonk_gdp_core programs")
-    replay_rows = max(max_rows, REPLAY_ROWS) if spec else REPLAY_ROWS
-    launch = (_GdpCoreSpec if spec else _GdpCore)(g, spec=spec, replay_rows=replay_rows)
+    r_rows = _resolve_replay_rows(max_rows, spec, replay_rows, "nemochonk_gdp_core")
+    launch = (_GdpCoreSpec if spec else _GdpCore)(g, spec=spec, replay_rows=r_rows)
     program_launch = _GdpCoreSpecLive(launch) if live_rows else launch
-    record = launch.replay["bytes"]
+    record = launch.replay["bytes"] if spec else None
     c, v, heads = g.gdp_conv_width, g.gdp_value_width, g.gdp_heads
     operands = with_live_rows(
         (
@@ -636,7 +702,7 @@ def compile_nemochonk_gdp_core_aot(
                         torch.float32,
                         f"[{record // 4}]",
                         "out",
-                        note="speculative replay record (gdp_replay_layout)",
+                        note="speculative replay record (gdp_replay_layout; ignored when spec==0)",
                     ),
                 )
                 if spec
@@ -666,18 +732,18 @@ def compile_nemochonk_gdp_core_aot(
             "decay_lower_bound": g.decay_lower_bound,
             "norm_eps": g.norm_eps,
             "l2_eps": g.l2_eps,
-            "replay_rows": replay_rows if spec else None,
-            "replay_bytes": record if spec else None,
+            "replay_rows": r_rows,
+            "replay_bytes": record,
             **({"live_rows": True} if live_rows else {}),
         },
         scratch={"scratch": lambda rows: gdp_core_scratch_bytes(g, rows)},
         doc=__doc__,
-        validate_scalars=_validate_gdp_scalars(max_rows, spec, replay_rows),
+        validate_scalars=_validate_gdp_scalars(max_rows, spec, r_rows),
     )
 
 
 class _GdpCommit:
-    def __init__(self, g: NemoChonkGeometry, replay_rows: int = REPLAY_ROWS):
+    def __init__(self, g: NemoChonkGeometry, *, replay_rows: int):
         self.g = g
         c = g.gdp_conv_width
         self.recurrent = NemoChonkGdpCommit(heads=g.gdp_heads, channels=c, replay_rows=replay_rows)
@@ -699,12 +765,66 @@ class _GdpCommit:
         self.conv(conv_state, replay, tables, sequences, layers, slots, stream)
 
 
+def validate_nemochonk_gdp_commit_pairing(
+    decode_program: AotProgram,
+    commit_program: AotProgram,
+) -> None:
+    """Fail closed unless ``decode_program`` and ``commit_program`` share the exact
+    same replay layout (``heads``, ``conv_width``/``channels``, ``replay_rows``,
+    and ``replay_bytes``).
+    """
+    dec_r = decode_program.geometry.get("replay_rows")
+    dec_b = decode_program.geometry.get("replay_bytes")
+    if dec_r is None or dec_b is None:
+        raise ValueError(
+            f"{decode_program.name} has no replay record (replay_rows={dec_r!r}); "
+            "only decode/spec GDP programs can be paired with nemochonk_gdp_commit"
+        )
+    com_r = commit_program.geometry.get("replay_rows")
+    com_b = commit_program.geometry.get("replay_bytes")
+    if com_r is None or com_b is None:
+        raise ValueError(
+            f"{commit_program.name} has no replay layout (replay_rows={com_r!r}); "
+            "expected a nemochonk_gdp_commit program"
+        )
+    dec_heads = decode_program.geometry.get("heads")
+    com_heads = commit_program.geometry.get("heads")
+    dec_ch = decode_program.geometry.get("conv_width")
+    com_ch = commit_program.geometry.get("channels")
+    if (dec_heads, dec_ch) != (com_heads, com_ch):
+        raise ValueError(
+            f"GDP decode/commit geometry mismatch: {decode_program.name} "
+            f"(heads={dec_heads}, conv_width={dec_ch}) vs {commit_program.name} "
+            f"(heads={com_heads}, channels={com_ch})"
+        )
+    if int(dec_r) != int(com_r) or int(dec_b) != int(com_b):
+        raise ValueError(
+            f"GDP replay layout mismatch: {decode_program.name} uses "
+            f"replay_rows={dec_r} ({dec_b} B) while {commit_program.name} uses "
+            f"replay_rows={com_r} ({com_b} B); compile commit with replay_rows={dec_r} "
+            "or use compile_nemochonk_gdp_commit_for()"
+        )
+
+
 def compile_nemochonk_gdp_commit_aot(
     g: NemoChonkGeometry = NEMOCHONK_NANO,
     *,
-    replay_rows: int = REPLAY_ROWS,
+    replay_rows: int,
 ) -> AotProgram:
-    """Verify-by-replay commit across all GDP layers for accepted prefix ``0..keep``."""
+    """Verify-by-replay commit across all GDP layers for accepted prefix ``0..keep``.
+
+    ``replay_rows`` is REQUIRED (no silent default) and MUST match the producing
+    decode program's ``geometry["replay_rows"]``.
+
+    Commit table contract (``tables`` is contiguous ``int32 [3, sequences]``,
+    row stride = ``sequences``):
+    - ``tables[0, seq] = slot_idx``: physical pool slot (``0 <= slot_idx < slots``,
+      or ``< 0`` to skip; distinct across all active sequences in one launch).
+    - ``tables[1, seq] = first``: starting row index of ``seq`` in ``replay`` (``>= 0``).
+    - ``tables[2, seq] = keep_count``: accepted prefix length (``0 <= keep_count <= window``;
+      ``0`` is a no-op).
+    - Bounds invariant: ``first + keep_count <= replay_rows`` for every active sequence.
+    """
     r = int(replay_rows)
     if r <= 0:
         raise ValueError("replay_rows must be positive")
@@ -732,4 +852,30 @@ def compile_nemochonk_gdp_commit_aot(
             "replay_bytes": record,
         },
         doc=compile_nemochonk_gdp_commit_aot.__doc__,
+        validate_scalars=_validate_commit_scalars,
     )
+
+
+def compile_nemochonk_gdp_commit_for(
+    decode_program: AotProgram,
+    g: NemoChonkGeometry,
+) -> AotProgram:
+    """Compile a ``nemochonk_gdp_commit`` program bound to ``decode_program``'s
+    exact ``geometry["replay_rows"]``, failing closed on geometry or non-decode mismatch.
+    """
+    dec_r = decode_program.geometry.get("replay_rows")
+    if dec_r is None:
+        raise ValueError(
+            f"{decode_program.name} has no replay record; only decode/spec GDP programs "
+            "can construct a paired commit program"
+        )
+    dec_heads = decode_program.geometry.get("heads")
+    dec_ch = decode_program.geometry.get("conv_width")
+    if (dec_heads, dec_ch) != (g.gdp_heads, g.gdp_conv_width):
+        raise ValueError(
+            f"geometry {g.name} (heads={g.gdp_heads}, conv_width={g.gdp_conv_width}) "
+            f"does not match {decode_program.name} (heads={dec_heads}, conv_width={dec_ch})"
+        )
+    commit_prog = compile_nemochonk_gdp_commit_aot(g, replay_rows=int(dec_r))
+    validate_nemochonk_gdp_commit_pairing(decode_program, commit_prog)
+    return commit_prog

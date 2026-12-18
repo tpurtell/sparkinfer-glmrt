@@ -238,17 +238,22 @@ class NemoChonkGdpConv:
 
 
 class NemoChonkGdpConvState:
-    """Updates committed ``conv_state`` when ``spec == 0``; when ``spec != 0``,
-    leaves ``conv_state`` immutable and copies pre-conv raw rows to ``replay``.
+    """Updates committed ``conv_state`` when ``spec == 0``; when ``enable_spec``
+    is True and ``spec != 0``, leaves ``conv_state`` immutable and copies
+    pre-conv raw rows to ``replay``.
+
+    When ``enable_spec`` is False (prefill / non-spec programs), all replay
+    pointer operands and branches are compiled out via ``const_expr``.
 
     Grid ``(rows, ceil(C / 256))``. All pool offsets are ``Int64``.
     """
 
     threads = 256
 
-    def __init__(self, *, channels: int, proj_width: int):
+    def __init__(self, *, channels: int, proj_width: int, enable_spec: bool = True):
         self.channels = int(channels)
         self.proj_width = int(proj_width)
+        self.enable_spec = bool(enable_spec)
         if self.channels <= 0 or self.proj_width < self.channels:
             raise ValueError("conv state requires positive channels <= proj_width")
         self.ch_blocks = (self.channels + self.threads - 1) // self.threads
@@ -260,7 +265,7 @@ class NemoChonkGdpConvState:
         conv_state: cute.Pointer,
         slots: cute.Pointer,
         seq_first: cute.Pointer,
-        replay_proj: cute.Pointer,
+        replay_proj: cute.Pointer | None,
         spec: Int32,
         rows: Int32,
         stream: cuda.CUstream,
@@ -272,15 +277,25 @@ class NemoChonkGdpConvState:
             proj_t = cute.make_tensor(proj, cute.make_layout((m, self.proj_width), stride=(self.proj_width, 1)))
             slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
             sf_t = cute.make_tensor(seq_first, cute.make_layout((m,)))
-            rep_t = cute.make_tensor(replay_proj, cute.make_layout((m, c), stride=(c, 1)))
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(proj_t, conv_state, slots_t, sf_t, rep_t, spec, rows).launch(
-                    grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
-                )
+            if cutlass.const_expr(self.enable_spec):
+                rep_t = cute.make_tensor(replay_proj, cute.make_layout((m, c), stride=(c, 1)))
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kernel(proj_t, conv_state, slots_t, sf_t, rep_t, spec, rows).launch(
+                        grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
+                    )
+                else:
+                    self.kernel(proj_t, conv_state, slots_t, sf_t, rep_t, spec, rows, live_rows_ptr).launch(
+                        grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
+                    )
             else:
-                self.kernel(proj_t, conv_state, slots_t, sf_t, rep_t, spec, rows, live_rows_ptr).launch(
-                    grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
-                )
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kernel(proj_t, conv_state, slots_t, sf_t, None, None, rows).launch(
+                        grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
+                    )
+                else:
+                    self.kernel(proj_t, conv_state, slots_t, sf_t, None, None, rows, live_rows_ptr).launch(
+                        grid=(rows, self.ch_blocks, 1), block=(self.threads, 1, 1), stream=stream
+                    )
 
     @cute.jit
     def __call__(
@@ -296,6 +311,31 @@ class NemoChonkGdpConvState:
     ):
         self._launch(proj, conv_state, slots, seq_first, replay_proj, spec, rows, stream)
 
+    @cute.jit
+    def _update_conv_state(
+        self,
+        proj: cute.Tensor,
+        conv_state: cute.Pointer,
+        slots: cute.Tensor,
+        seq_first: cute.Tensor,
+        row: Int64,
+        ch: Int64,
+        live: Int32,
+    ):
+        first = Int64(seq_first[row])
+        last = row + Int64(1) == Int64(live)
+        if not last:
+            last = Int64(seq_first[row + Int64(1)]) != first
+        slot = Int64(slots[row])
+        if last and slot >= Int64(0):
+            _shift_conv_state(
+                _conv_state(conv_state, slot, self.channels),
+                proj,
+                first,
+                row - first + Int64(1),
+                ch,
+            )
+
     @cute.kernel
     def kernel(
         self,
@@ -303,8 +343,8 @@ class NemoChonkGdpConvState:
         conv_state: cute.Pointer,
         slots: cute.Tensor,
         seq_first: cute.Tensor,
-        replay_proj: cute.Tensor,
-        spec: Int32,
+        replay_proj: cute.Tensor | None,
+        spec: Int32 | None,
         rows: Int32,
         live_rows_ptr: cute.Pointer | None = None,
     ):
@@ -317,22 +357,13 @@ class NemoChonkGdpConvState:
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if ch >= Int64(self.channels):
             exit_thread()
-        if spec != Int32(0):
-            replay_proj[row, ch] = proj[row, ch]
+        if cutlass.const_expr(self.enable_spec):
+            if spec != Int32(0):
+                replay_proj[row, ch] = proj[row, ch]
+            else:
+                self._update_conv_state(proj, conv_state, slots, seq_first, row, ch, live)
         else:
-            first = Int64(seq_first[row])
-            last = row + Int64(1) == Int64(live)
-            if not last:
-                last = Int64(seq_first[row + Int64(1)]) != first
-            slot = Int64(slots[row])
-            if last and slot >= Int64(0):
-                _shift_conv_state(
-                    _conv_state(conv_state, slot, self.channels),
-                    proj,
-                    first,
-                    row - first + Int64(1),
-                    ch,
-                )
+            self._update_conv_state(proj, conv_state, slots, seq_first, row, ch, live)
 
 
 class NemoChonkGdpRecurrent:
@@ -365,6 +396,7 @@ class NemoChonkGdpRecurrent:
         decay_lower_bound: float | None = None,
         l2_eps: float = 1.0e-6,
         replay_rows: int = REPLAY_ROWS,
+        enable_spec: bool = True,
         use_pdl: bool = True,
     ):
         self.heads = int(heads)
@@ -380,6 +412,7 @@ class NemoChonkGdpRecurrent:
         self.l2_eps = float(l2_eps)
         self.scale = GDP_K_DIM ** -0.5
         self.replay_rows = int(replay_rows)
+        self.enable_spec = bool(enable_spec)
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
@@ -394,7 +427,7 @@ class NemoChonkGdpRecurrent:
         slots: cute.Pointer,
         seq_first: cute.Pointer,
         out: cute.Pointer,
-        replay: cute.Pointer,
+        replay: cute.Pointer | None,
         spec: Int32,
         rows: Int32,
         stream: cuda.CUstream,
@@ -416,9 +449,11 @@ class NemoChonkGdpRecurrent:
             gz = rows
             if rows > Int32(_MAX_SEQ_CTAS):
                 gz = Int32(_MAX_SEQ_CTAS)
+            rep_arg = replay if cutlass.const_expr(self.enable_spec) else None
+            spec_arg = spec if cutlass.const_expr(self.enable_spec) else None
             if cutlass.const_expr(live_rows_ptr is None):
                 self.kernel(
-                    qkv_t, decay_t, beta_t, alog_t, dt_t, state, slots_t, sf_t, out_t, replay, spec, rows
+                    qkv_t, decay_t, beta_t, alog_t, dt_t, state, slots_t, sf_t, out_t, rep_arg, spec_arg, rows
                 ).launch(
                     grid=(self.heads, GDP_V_DIM // self.v_block, gz),
                     block=(self.threads, 1, 1),
@@ -436,8 +471,8 @@ class NemoChonkGdpRecurrent:
                     slots_t,
                     sf_t,
                     out_t,
-                    replay,
-                    spec,
+                    rep_arg,
+                    spec_arg,
                     rows,
                     live_rows_ptr,
                 ).launch(
@@ -505,8 +540,8 @@ class NemoChonkGdpRecurrent:
         slots: cute.Tensor,
         seq_first: cute.Tensor,
         out: cute.Tensor,
-        replay_ptr: cute.Pointer,
-        spec: Int32,
+        replay_ptr: cute.Pointer | None,
+        spec: Int32 | None,
         rows: Int32,
         live_rows_ptr: cute.Pointer | None = None,
     ):
@@ -571,7 +606,7 @@ class NemoChonkGdpRecurrent:
         s_q_addr = shared_ptr_to_u32(s_q.iterator)
         s_k_addr = shared_ptr_to_u32(s_k.iterator)
 
-        layout = gdp_replay_layout(self.heads, self.qkv_width, self.replay_rows)
+        layout = gdp_replay_layout(self.heads, self.qkv_width, self.replay_rows) if self.enable_spec else None
         first_cta = Int32(cute.arch.block_idx()[1]) == Int32(0)
 
         v_row = v_cta * Int64(self.v_block) + Int64(warp_id)
@@ -637,16 +672,17 @@ class NemoChonkGdpRecurrent:
                             )
                             sm_k_off = ((warp_id - Int32(1)) * Int32(GDP_K_DIM) + Int32(k0)) * Int32(4)
                             st_shared_v4_f32(s_k_addr + sm_k_off, k_0, k_1, k_2, k_3)
-                            if spec != Int32(0):
-                                if first_cta:
-                                    rk_addr = (
-                                        Int64(replay_ptr.toint())
-                                        + Int64(layout["k"])
-                                        + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + r)
-                                           * Int64(GDP_K_DIM) + k0)
-                                        * Int64(4)
-                                    )
-                                    st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
+                            if cutlass.const_expr(self.enable_spec):
+                                if spec != Int32(0):
+                                    if first_cta:
+                                        rk_addr = (
+                                            Int64(replay_ptr.toint())
+                                            + Int64(layout["k"])
+                                            + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + r)
+                                               * Int64(GDP_K_DIM) + k0)
+                                            * Int64(4)
+                                        )
+                                        st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
                         elif warp_id == Int32(4):
                             if lane == Int32(0):
                                 dec, b0, b1, b2 = self._compute_gates(decay_raw, beta_raw, p_row, head, rate, bias)
@@ -654,15 +690,16 @@ class NemoChonkGdpRecurrent:
                                 s_beta[Int32(0), Int32(0)] = b0
                                 s_beta[Int32(0), Int32(1)] = b1
                                 s_beta[Int32(0), Int32(2)] = b2
-                                if spec != Int32(0):
-                                    if first_cta:
-                                        rg_addr = (
-                                            Int64(replay_ptr.toint())
-                                            + Int64(layout["gates"])
-                                            + ((p_row * Int64(self.heads) + head) * Int64(1 + GDP_HOUSEHOLDER))
-                                            * Int64(4)
-                                        )
-                                        st_global_v4_f32(rg_addr, dec, b0, b1, b2)
+                                if cutlass.const_expr(self.enable_spec):
+                                    if spec != Int32(0):
+                                        if first_cta:
+                                            rg_addr = (
+                                                Int64(replay_ptr.toint())
+                                                + Int64(layout["gates"])
+                                                + ((p_row * Int64(self.heads) + head) * Int64(1 + GDP_HOUSEHOLDER))
+                                                * Int64(4)
+                                            )
+                                            st_global_v4_f32(rg_addr, dec, b0, b1, b2)
                         elif warp_id == Int32(5):
                             if lane < Int32(self.v_block):
                                 v_idx = v_cta * Int64(self.v_block) + Int64(lane)
@@ -674,15 +711,16 @@ class NemoChonkGdpRecurrent:
                                 for r in cutlass.range_constexpr(GDP_HOUSEHOLDER):
                                     vr = Float32(qkv[p_row, v_base_col + Int64(r * GDP_V_DIM)])
                                     s_v[Int32(0), Int32(r), lane] = vr
-                                    if spec != Int32(0):
-                                        rv_addr = (
-                                            Int64(replay_ptr.toint())
-                                            + Int64(layout["v"])
-                                            + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + Int64(r))
-                                               * Int64(GDP_V_DIM) + v_idx)
-                                            * Int64(4)
-                                        )
-                                        cute.make_ptr(Float32, rv_addr, cute.AddressSpace.gmem, assumed_align=4)[Int32(0)] = vr
+                                    if cutlass.const_expr(self.enable_spec):
+                                        if spec != Int32(0):
+                                            rv_addr = (
+                                                Int64(replay_ptr.toint())
+                                                + Int64(layout["v"])
+                                                + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + Int64(r))
+                                                   * Int64(GDP_V_DIM) + v_idx)
+                                                * Int64(4)
+                                            )
+                                            cute.make_ptr(Float32, rv_addr, cute.AddressSpace.gmem, assumed_align=4)[Int32(0)] = vr
                     else:
                         if warp_id < tile_len:
                             p_row = Int64(t0 + warp_id)
@@ -710,16 +748,17 @@ class NemoChonkGdpRecurrent:
                                     (warp_id * Int32(GDP_HOUSEHOLDER) + r) * Int32(GDP_K_DIM) + Int32(k0)
                                 ) * Int32(4)
                                 st_shared_v4_f32(s_k_addr + sm_k_off, k_0, k_1, k_2, k_3)
-                                if spec != Int32(0):
-                                    if first_cta:
-                                        rk_addr = (
-                                            Int64(replay_ptr.toint())
-                                            + Int64(layout["k"])
-                                            + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + r64)
-                                               * Int64(GDP_K_DIM) + k0)
-                                            * Int64(4)
-                                        )
-                                        st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
+                                if cutlass.const_expr(self.enable_spec):
+                                    if spec != Int32(0):
+                                        if first_cta:
+                                            rk_addr = (
+                                                Int64(replay_ptr.toint())
+                                                + Int64(layout["k"])
+                                                + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + r64)
+                                                   * Int64(GDP_K_DIM) + k0)
+                                                * Int64(4)
+                                            )
+                                            st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
 
                             if lane == Int32(0):
                                 dec, b0, b1, b2 = self._compute_gates(decay_raw, beta_raw, p_row, head, rate, bias)
@@ -727,15 +766,16 @@ class NemoChonkGdpRecurrent:
                                 s_beta[warp_id, Int32(0)] = b0
                                 s_beta[warp_id, Int32(1)] = b1
                                 s_beta[warp_id, Int32(2)] = b2
-                                if spec != Int32(0):
-                                    if first_cta:
-                                        rg_addr = (
-                                            Int64(replay_ptr.toint())
-                                            + Int64(layout["gates"])
-                                            + ((p_row * Int64(self.heads) + head) * Int64(1 + GDP_HOUSEHOLDER))
-                                            * Int64(4)
-                                        )
-                                        st_global_v4_f32(rg_addr, dec, b0, b1, b2)
+                                if cutlass.const_expr(self.enable_spec):
+                                    if spec != Int32(0):
+                                        if first_cta:
+                                            rg_addr = (
+                                                Int64(replay_ptr.toint())
+                                                + Int64(layout["gates"])
+                                                + ((p_row * Int64(self.heads) + head) * Int64(1 + GDP_HOUSEHOLDER))
+                                                * Int64(4)
+                                            )
+                                            st_global_v4_f32(rg_addr, dec, b0, b1, b2)
 
                             if lane < Int32(self.v_block):
                                 v_idx = v_cta * Int64(self.v_block) + Int64(lane)
@@ -747,15 +787,16 @@ class NemoChonkGdpRecurrent:
                                 for r in cutlass.range_constexpr(GDP_HOUSEHOLDER):
                                     vr = Float32(qkv[p_row, v_base_col + Int64(r * GDP_V_DIM)])
                                     s_v[warp_id, Int32(r), lane] = vr
-                                    if spec != Int32(0):
-                                        rv_addr = (
-                                            Int64(replay_ptr.toint())
-                                            + Int64(layout["v"])
-                                            + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + Int64(r))
-                                               * Int64(GDP_V_DIM) + v_idx)
-                                            * Int64(4)
-                                        )
-                                        cute.make_ptr(Float32, rv_addr, cute.AddressSpace.gmem, assumed_align=4)[Int32(0)] = vr
+                                    if cutlass.const_expr(self.enable_spec):
+                                        if spec != Int32(0):
+                                            rv_addr = (
+                                                Int64(replay_ptr.toint())
+                                                + Int64(layout["v"])
+                                                + (((p_row * Int64(self.heads) + head) * Int64(GDP_HOUSEHOLDER) + Int64(r))
+                                                   * Int64(GDP_V_DIM) + v_idx)
+                                                * Int64(4)
+                                            )
+                                            cute.make_ptr(Float32, rv_addr, cute.AddressSpace.gmem, assumed_align=4)[Int32(0)] = vr
 
                     cute.arch.sync_threads()
 
@@ -795,7 +836,10 @@ class NemoChonkGdpRecurrent:
                         cute.arch.griddepcontrol_launch_dependents()
 
                 if slot >= Int64(0):
-                    if spec == Int32(0):
+                    if cutlass.const_expr(self.enable_spec):
+                        if spec == Int32(0):
+                            st_global_v4_f32(state_addr, s0, s1, s2, s3)
+                    else:
                         st_global_v4_f32(state_addr, s0, s1, s2, s3)
 
                 if row_start + gz < live:
@@ -900,12 +944,27 @@ class NemoChonkGdpCommit:
     Uses the exact thread mapping and ``_gdp_householder_update`` arithmetic of
     ``NemoChonkGdpRecurrent``, so committed state is bit-identical to serial
     decode over the accepted rows. All pool offsets are ``Int64``.
+
+    Commit table contract (``tables`` is contiguous ``int32 [3, sequences]``,
+    row stride = ``sequences``):
+    - ``tables[0, seq] = slot_idx``: physical pool slot (``0 <= slot_idx < slots``,
+      or ``< 0`` to skip as a null slot). Active sequences (``slot_idx >= 0`` and
+      ``keep_count > 0``) must reference distinct ``slot_idx`` values.
+    - ``tables[1, seq] = first``: starting row index of ``seq`` in ``replay``
+      (``first >= 0``).
+    - ``tables[2, seq] = keep_count``: accepted prefix length (``0 <= keep_count
+      <= window``; ``0`` is a no-op).
+    - Bounds invariant (assumed, not clamped inside the kernel): for every active
+      sequence, ``first + keep_count <= replay_rows``.
+    - Pairing invariant: ``replay_rows`` must exactly match the producing decode
+      program's ``geometry["replay_rows"]`` (all section offsets in
+      ``gdp_replay_layout`` scale with ``replay_rows``).
     """
 
     threads = 256
     v_block = 8
 
-    def __init__(self, *, heads: int, channels: int, replay_rows: int = REPLAY_ROWS):
+    def __init__(self, *, heads: int, channels: int, replay_rows: int):
         self.heads = int(heads)
         self.channels = int(channels)
         self.replay_rows = int(replay_rows)
@@ -1006,11 +1065,17 @@ class NemoChonkGdpCommit:
 class NemoChonkGdpConvCommit:
     """Shifts each sequence's accepted pre-conv rows ``0..keep`` into committed
     ``conv_state`` across every GDP layer at once. All pool offsets are ``Int64``.
+
+    Shares the exact ``tables [3, sequences]`` contract and ``replay_rows``
+    pairing invariant documented on ``NemoChonkGdpCommit``:
+    ``tables[0, seq] = slot_idx`` (``< 0`` skipped; distinct across active seqs),
+    ``tables[1, seq] = first``, ``tables[2, seq] = keep_count``
+    (``0 <= keep_count <= window`` and ``first + keep_count <= replay_rows``).
     """
 
     threads = 256
 
-    def __init__(self, *, heads: int, channels: int, replay_rows: int = REPLAY_ROWS):
+    def __init__(self, *, heads: int, channels: int, replay_rows: int):
         self.heads = int(heads)
         self.channels = int(channels)
         self.replay_rows = int(replay_rows)
