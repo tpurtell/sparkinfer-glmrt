@@ -61,7 +61,9 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_had128_quad,
     _w4a8_trellis_lane_geom,
 )
+from b12x._lib.activation import clamped_relu2_value
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -461,6 +463,7 @@ class MoEMicroKernelBackend:
         del fast_math
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
+        self.is_clamped_relu2 = activation == CLAMPED_RELU2
         self.is_situ = activation == SITU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.share_input_across_experts = share_input_across_experts
@@ -5330,6 +5333,10 @@ class MoEMicroKernelBackend:
                                     + cute.math.exp(-sigmoid_arg, fastmath=False)
                                 )
                                 activated = sigmoid * gate_red * up_term
+                            elif cutlass.const_expr(self.is_clamped_relu2):
+                                activated = clamped_relu2_value(
+                                    gate_red, limit_value=self.swiglu_limit
+                                )
                             else:
                                 relu_val = fmax_f32(gate_red, Float32(0.0))
                                 activated = relu_val * relu_val

@@ -114,8 +114,9 @@ from b12x._lib.intrinsics import (
     scatter_add_bf16x2,
     scatter_add_v4_bf16x2,
 )
-from b12x._lib.activation import gated_activation_value
+from b12x._lib.activation import clamped_relu2_value, gated_activation_value
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -932,6 +933,7 @@ class MoEDynamicKernelBackend:
                 "V4.1 requires native unswapped W4A8 fused execution with per-route reduction"
             )
         self.is_gated = is_gated_moe_activation(activation)
+        self.is_clamped_relu2 = activation == CLAMPED_RELU2
         self.is_situ = activation == SITU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.has_swiglu_limit = swiglu_limit is not None
@@ -6546,6 +6548,17 @@ class MoEDynamicKernelBackend:
                                                         + Int32(v41_row) * Int32(4)
                                                     )
                                                     tRS_rD_slice[elem_idx] *= v41_weight
+                                        elif cutlass.const_expr(self.is_clamped_relu2):
+                                            for elem_idx in cutlass.range_constexpr(
+                                                cute.size(tRS_rD_slice)
+                                            ):
+                                                g = alpha_value * gate_slice[elem_idx]
+                                                tRS_rD_slice[elem_idx] = (
+                                                    clamped_relu2_value(
+                                                        g,
+                                                        limit_value=self.swiglu_limit,
+                                                    )
+                                                )
                                         else:
                                             for elem_idx in cutlass.range_constexpr(
                                                 cute.size(tRS_rD_slice)
@@ -7722,6 +7735,17 @@ class MoEDynamicKernelBackend:
                                                         + Int32(v41_row) * Int32(4)
                                                     )
                                                     tRS_rD_slice[elem_idx] *= v41_weight
+                                        elif cutlass.const_expr(self.is_clamped_relu2):
+                                            for elem_idx in cutlass.range_constexpr(
+                                                cute.size(tRS_rD_slice)
+                                            ):
+                                                g = alpha_value * gate_slice[elem_idx]
+                                                tRS_rD_slice[elem_idx] = (
+                                                    clamped_relu2_value(
+                                                        g,
+                                                        limit_value=self.swiglu_limit,
+                                                    )
+                                                )
                                         else:
                                             for elem_idx in cutlass.range_constexpr(
                                                 cute.size(tRS_rD_slice)

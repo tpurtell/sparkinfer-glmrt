@@ -13,12 +13,14 @@ SWIGLUOAI_UNINTERLEAVE = "swigluoai_uninterleave"
 # Step-5 SwiGLU: min(silu(gate), limit) * clamp(up, +-limit), multiplied in
 # FP32 and rounded once. The gate is clamped after SiLU, never before it.
 SILU_POST_CLAMP = "silu_post_clamp"
+CLAMPED_RELU2 = "clamped_relu2"
+CLAMPED_RELU2_DEFAULT_LIMIT = 16.0
 SWIGLUOAI_DEFAULT_LIMIT = 7.0
 SWIGLUOAI_DEFAULT_ALPHA = 1.702
 SWIGLUOAI_DEFAULT_BETA = 1.0
 
 SUPPORTED_MOE_ACTIVATIONS = frozenset(
-    {"silu", SILU_V41, SITU, "relu2", SWIGLUOAI_UNINTERLEAVE, SILU_POST_CLAMP}
+    {"silu", SILU_V41, SITU, "relu2", CLAMPED_RELU2, SWIGLUOAI_UNINTERLEAVE, SILU_POST_CLAMP}
 )
 GATED_MOE_ACTIVATIONS = frozenset(
     {"silu", SILU_V41, SITU, SWIGLUOAI_UNINTERLEAVE, SILU_POST_CLAMP}
@@ -56,6 +58,13 @@ def normalize_swiglu_limit_for_activation(
         if swiglu_limit is not None and float(swiglu_limit) != 10.0:
             raise ValueError("silu_v41 requires the trained SwiGLU limit 10")
         return 10.0
+    if activation == CLAMPED_RELU2:
+        if swiglu_limit is None:
+            return CLAMPED_RELU2_DEFAULT_LIMIT
+        limit = float(swiglu_limit)
+        if not math.isfinite(limit) or limit <= 0.0:
+            raise ValueError(f"swiglu_limit must be positive and finite, got {limit}")
+        return limit
     if swiglu_limit is None:
         if activation == SILU_POST_CLAMP:
             raise ValueError("silu_post_clamp requires a positive swiglu_limit")

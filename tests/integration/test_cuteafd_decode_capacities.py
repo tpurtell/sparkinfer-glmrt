@@ -42,6 +42,8 @@ CASES = {
     "nvfp4-dynamic": ("inkling2_nvfp4", 2, 16),
     "bf16-gemv": ("step5_bf16", 4, 16),
     "nvfp4-modelopt-dense": ("lfm3_dense_nvfp4", 1, 16),  # one expert, so every row is in its chunks
+    "mxfp4-clamped-relu2-nano": ("nemochonk_nano", 2, 32),
+    "mxfp4-clamped-relu2-flash": ("nemochonk_flash", 4, 32),
 }
 
 

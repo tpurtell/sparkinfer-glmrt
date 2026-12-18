@@ -1,10 +1,12 @@
-"""Shared scalar gated activation used by fused and pointer-ABI MoE kernels."""
+"""Shared scalar activations used by fused and pointer-ABI MoE kernels."""
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32
+from cutlass import Float32, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from b12x._lib.intrinsics import div_rn_f32, fmax_f32, pack_f32x2_to_bfloat2, u32_as_f32
 
 
 @cute.jit
@@ -78,4 +80,27 @@ def situ_vendor(gate: Float32, up: Float32, gamma: Float32, gate_cap: cutlass.Co
                                          up, Float32(up_cap))
     value = ((soft_gate * sigmoid) * soft_up) * gamma
     return value.to(cutlass.BFloat16).to(Float32)
+
+
+@cute.jit
+def _round_bf16_f32(value: Float32) -> Float32:
+    """Round FP32 to BF16 (RNE) via packing so the compiler cannot fold the cast."""
+    return u32_as_f32(pack_f32x2_to_bfloat2(value, value) << Uint32(16))
+
+
+@cute.jit
+def clamped_relu2_value(x: Float32, *, limit_value: cutlass.Constexpr = 16.0) -> Float32:
+    """Ungated tanh-clamped squared ReLU matching Mistral Large 5 routed experts:
+
+        x_bf16  = bf16(x)
+        clamped = bf16(limit * tanh(x_bf16 / limit))
+        return max(clamped, 0)^2   (caller rounds to BF16)
+    """
+    x_bf16 = _round_bf16_f32(x)
+    limit = Float32(limit_value)
+    clamped = _round_bf16_f32(
+        limit * cute.math.tanh(div_rn_f32(x_bf16, limit), fastmath=False)
+    )
+    pos = fmax_f32(clamped, Float32(0.0))
+    return pos * pos
 

@@ -128,3 +128,8 @@ SLOT_SUM = {"accumulators": 1, "order": "route slots", "round": "bf16"}
 def mxfp8_sum(k: int) -> dict:
     """One FP32 accumulator over ascending K, one block-scaled product per 32 (``m16n8k32.e4m3``)."""
     return {"operands": "mxfp8 x mxfp8", "k": k, "k_step": 32, "accumulators": 1, "order": "ascending", "round": "bf16"}
+
+
+def mxfp4_a8_sum(k: int) -> dict:
+    """One FP32 accumulator over ascending K, one block-scaled product per 32 (``m16n8k32.e4m3.e2m1``)."""
+    return {"operands": "mxfp8 x mxfp4", "k": k, "k_step": 32, "accumulators": 1, "order": "ascending", "round": "bf16"}

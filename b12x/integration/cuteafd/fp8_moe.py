@@ -90,6 +90,11 @@ from ._fp8_moe_stream import STREAM_TILE_M, StreamFp8Down, StreamFp8GateUp, stre
 from ._mxfp4_moe_kernels import GroupedMxfp4Gemv
 from ._mxfp4_moe_stream import StreamMxfp4Down, StreamMxfp4GateUp
 from ._mxfp4_moe_a8 import StreamMxfp4DownA8
+from ._mxfp4_moe_clamped_relu2 import (
+    StreamMxfp4DownA8Tiled,
+    StreamMxfp4UpClampedRelu2A8,
+    _WireRowsQuantLaunch,
+)
 from ._mxfp8_moe_stream import GroupedGamma, StreamMxfp8Down, StreamMxfp8GateUp
 from ._mxfp4_down_a8_plan import mxfp8_down_row_bytes, mxfp4_scale_row_bytes
 from ._nvfp4_moe_kernels import nvfp4_alpha_offset
@@ -233,6 +238,10 @@ def _mxfp4_down_a8(wire: bool, weights: str, prefill: str, explicit: "bool | Non
     default unless ``prefill="w8a16"`` (the former BF16 down), or ``explicit``."""
     if prefill not in PREFILL_FORMS:
         raise ValueError(f"prefill is one of {PREFILL_FORMS}")
+    if weights == "mxfp4a8":
+        if explicit is False:
+            raise ValueError("MXFP4 W4A8 experts always run the A8 down projection")
+        return True
     if explicit is not None:
         if explicit and (weights != "mxfp4" or not wire):
             raise ValueError("MXFP4 A8 down requires MXFP4 weights and wire input")
@@ -245,7 +254,7 @@ def _streams(wire: bool, weights: str = "fp8", prefill: str = "auto") -> bool:
     or native BF16 input; their only large route), NVFP4 (original BF16 input), W8A8 FP8
     programs (``_w8a8``), and W8A16 FP8 wire input on GB10 (weight-bandwidth
     bound); otherwise the grouped GEMM SM120 was measured with."""
-    if weights in ("mxfp4", "mxfp8"):
+    if weights in ("mxfp4", "mxfp4a8", "mxfp8"):
         return True
     if weights in ("nvfp4", "nvfp4a4", "nvfp4dyn"):
         return True
@@ -273,8 +282,8 @@ def _bf16_fp8_prefill_rows(g: "Fp8MoeGeometry | None") -> int:
 def auto_large_rows(wire: bool, weights: str = "fp8", prefill: str = "auto", *,
                     geometry: "Fp8MoeGeometry | None" = None) -> int:
     """Live-row threshold of ``auto``'s large route (``stream`` or ``prefill``)."""
-    if weights in ("nvfp4", "nvfp4a4", "nvfp4dyn", "mxfp8"):
-        return 0  # Declared W4A4 / MXFP8 W8A8 arithmetic is independent of the live-row count.
+    if weights in ("nvfp4", "nvfp4a4", "nvfp4dyn", "mxfp8", "mxfp4a8"):
+        return 0  # Declared W4A4 / MXFP8 W8A8 / MXFP4 W4A8 arithmetic is independent of the live-row count.
     if weights == "mxfp4":
         return AUTO_MXFP4_STREAM_ROWS_SM121 if _sm121() else AUTO_MXFP4_STREAM_ROWS
     if _w8a8(wire, weights, prefill):
@@ -331,7 +340,8 @@ class Fp8MoeGeometry:
     def __post_init__(self) -> None:
         import math
 
-        if self.activation not in ("silu_bf16_product", "silu_post_clamp_fp32_product", "swigluoai", "situ", SILU_FP32_ONCE):
+        if self.activation not in ("silu_bf16_product", "silu_post_clamp_fp32_product", "swigluoai", "situ",
+                                   "clamped_relu2", SILU_FP32_ONCE):
             raise ValueError("unknown expert activation contract")
         # SiTU (route weight before FC2) is the Inkling contract: MXFP8 W8A8 experts always carry it,
         # and NVFP4 carries it only as the dynamic-amax W4A4 route.
@@ -357,10 +367,15 @@ class Fp8MoeGeometry:
             raise ValueError("expert projections must round to BF16 before activation/route sum")
         if not math.isfinite(self.swiglu_limit) or self.swiglu_limit < 0:
             raise ValueError("SwiGLU limit must be finite and nonnegative")
-        if self.weights == "mxfp4" and self.activation != "silu_bf16_product":
-            raise ValueError("MXFP4 supports only the pre-SiLU BF16 product contract")
-        if self.activations not in ("a16", "a4") or (self.activations == "a4" and self.weights != "nvfp4"):
-            raise ValueError("activations is 'a16', or 'a4' with NVFP4 weights")
+        if self.weights == "mxfp4" and self.activation not in ("silu_bf16_product", "clamped_relu2"):
+            raise ValueError("MXFP4 supports only silu_bf16_product or clamped_relu2")
+        if self.activation == "clamped_relu2" and (self.weights != "mxfp4" or self.activations != "a8"
+                                                   or self.swiglu_limit <= 0):
+            raise ValueError("clamped_relu2 requires MXFP4 W4A8 experts and a positive clamp scale")
+        if self.activations not in ("a16", "a8", "a4") or (self.activations == "a4" and self.weights != "nvfp4"):
+            raise ValueError("activations is 'a16', 'a8' with MXFP4 clamped_relu2, or 'a4' with NVFP4 weights")
+        if self.activations == "a8" and (self.weights != "mxfp4" or self.activation != "clamped_relu2"):
+            raise ValueError("activations='a8' requires MXFP4 weights with clamped_relu2")
         if self.weights == "nvfp4" and self.activations != "a4":
             raise ValueError("declared NVFP4 experts require W4A4; W4A16 is not a serving mode")
         if self.weights not in ("fp8", "mxfp4", "mxfp8", "nvfp4", "bf16"):
@@ -412,10 +427,17 @@ class Fp8MoeGeometry:
         return self.weights == "nvfp4" and self.activation == "situ"
 
     @property
+    def mxfp4_a8(self) -> bool:
+        """Ungated MXFP4 W4A8 routed experts (NemoChonk / Mistral Large 5 clamped_relu2)."""
+        return self.weights == "mxfp4" and self.activations == "a8"
+
+    @property
     def kind(self) -> str:
         """The weight format, ``nvfp4a4`` for NVFP4 with the W4A4 stream route (``nvfp4dyn``: dynamic amax)."""
         if self.dynamic_nvfp4:
             return "nvfp4dyn"
+        if self.mxfp4_a8:
+            return "mxfp4a8"
         return "nvfp4a4" if self.activations == "a4" else self.weights
 
     def with_tp(self, tp: int) -> "Fp8MoeGeometry":
@@ -492,6 +514,14 @@ GEOMETRIES = {
                                    swiglu_limit=10.0, weights="nvfp4", activations="a4"),
     "qwen4_nvfp4a4": Fp8MoeGeometry("qwen4_nvfp4a4", hidden=2560, experts=512, top_k=10, intermediate=640,
                                     weights="nvfp4", activations="a4"),
+    # NemoChonk (Mistral Large 5) Nano-95B and Flash-422B: ungated MXFP4 W4A8
+    # routed experts in compressed latent space with tanh-clamped ReLU^2 (scale 16.0).
+    "nemochonk_nano": Fp8MoeGeometry("nemochonk_nano", hidden=768, experts=512, top_k=10,
+                                     intermediate=4096, swiglu_limit=16.0, weights="mxfp4",
+                                     activations="a8", activation="clamped_relu2"),
+    "nemochonk_flash": Fp8MoeGeometry("nemochonk_flash", hidden=1536, experts=512, top_k=10,
+                                      intermediate=7168, swiglu_limit=16.0, weights="mxfp4",
+                                      activations="a8", activation="clamped_relu2"),
 }
 
 
@@ -507,11 +537,14 @@ def _grouped_rows(g: Fp8MoeGeometry, route: str, rows: int) -> int:
 
 
 def _a4_tile_rows(g: Fp8MoeGeometry, route: str, live_rows: bool) -> int:
-    """Chunk rows of a stream route: 16 for the live calibrated W4A4 route, else 128."""
+    """Chunk rows of a stream route: 16 for live calibrated W4A4 / MXFP4 W4A8 routes, else 128."""
     if not live_rows:
         return STREAM_TILE_M
-    if route != "stream" or g.activations != "a4" or g.dynamic_nvfp4:
-        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 stream programs")
+    if route != "stream" or not (
+        (g.activations == "a4" and not g.dynamic_nvfp4)
+        or (g.weights == "mxfp4" and g.activations == "a8")
+    ):
+        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 and MXFP4 W4A8 stream programs")
     return A4_LIVE_TILE_ROWS
 
 
@@ -553,6 +586,16 @@ def _regions(g: Fp8MoeGeometry, route: str, rows: int, wire: bool = True,
             padded * g.slice // 16,                    # their scales
             pairs * g.hidden * 2,                      # down output
         ]
+    if route == "stream" and g.weights == "mxfp4" and g.activations == "a8":
+        pairs = rows * g.top_k
+        act_bytes = mxfp8_down_row_bytes(g.slice)
+        return [
+            meta_words(g.experts, stream_max_tiles(g.experts, pairs, tile_rows)) * 4,
+            pairs * 4,                                 # pair_row
+            pairs * 4,                                 # pair_pos
+            stream_max_tiles(g.experts, pairs, tile_rows) * tile_rows * act_bytes,  # MXFP8 clamped_relu2 rows
+            pairs * g.hidden * 2,                      # down output (index 4)
+        ] + ([] if wire else [rows * (g.hidden + g.hidden // 32)])
     if route == "stream":
         pairs = rows * g.top_k
         act_bytes = mxfp8_down_row_bytes(g.slice) if (mxfp4_down_a8 or g.weights == "mxfp8") else 2 * g.slice
@@ -654,6 +697,10 @@ def _resolve(route: str, max_rows: int, wire: bool = True, weights: str = "fp8",
     if weights == "bf16":
         if wire or route == "stream":
             raise ValueError("native BF16 experts require BF16 input and decode/prefill/auto route")
+    if weights == "mxfp4a8":
+        if route in ("prefill", "decode"):
+            raise ValueError("MXFP4 W4A8 experts have only the stream route")
+        return "stream"
     if weights == "mxfp4":
         if route == "prefill":
             raise ValueError("MXFP4 experts have no prefill route (use stream)")
@@ -686,7 +733,7 @@ def fp8_moe_scratch_bytes(g: Fp8MoeGeometry, route: str, rows: int, wire: bool =
         planned = max(int(rows), 1)
     route = _resolve(route, planned, wire, g.kind, prefill, geometry=g, input_kind=kind)
     if route == "auto" and live_rows:
-        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 stream programs")
+        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 and MXFP4 W4A8 stream programs")
     if route == "auto":
         return max(fp8_moe_scratch_bytes(g, "decode", rows, wire, prefill, mxfp4_down_a8,
                                          input_kind=kind, max_rows=max_rows),
@@ -1299,6 +1346,166 @@ class _StreamNvfp4DynRoute:
                 self.combine(y, pair_pos, weights, out, rows, stream)
 
 
+class _StreamMxfp4ClampedRelu2Route(_StreamRoute):
+    """Ungated MXFP4 W4A8 ``stream`` route with ``clamped_relu2`` (NemoChonk / Mistral Large 5).
+
+    Consumes FP8 K32 wire rows directly (``wire=True``) or quantizes BF16 rows in scratch
+    with ``amax_floor=0.0`` (``wire=False``, bit-identical to Spark ingress), executes
+    sparse (``tile_m=16``, ``live <= 16``) and wide (``tile_m=128``, ``live >= 17``) W4A8
+    MXFP4 FC1+``clamped_relu2``+MXFP8 and FC2 kernels over ``(w3, s3, w2, s2)`` without ever
+    touching ``(w1, s1)``, and reduces routes via ``MoeCombine``.
+
+    ``live_rows=True`` cuts chunks into 16 rows and runs only the sparse ``tile_m=16``
+    specializations behind ``*d_live_rows``.
+    """
+
+    def __init__(self, g: Fp8MoeGeometry, max_rows: int, wire: bool, *,
+                 row_addresses: bool = False, live_rows: bool = False):
+        self.g = g
+        self.wire = bool(wire)
+        self.row_addresses = bool(row_addresses)
+        self.live_rows = bool(live_rows)
+        if self.live_rows and self.row_addresses:
+            raise ValueError("live_rows is not supported with row_addresses")
+        if self.row_addresses and not self.wire:
+            raise ValueError("MXFP4 W4A8 row addresses require FP8 K32 wire input")
+        h, i, e, k = g.hidden, g.slice, g.experts, g.top_k
+        self.tile_rows = _a4_tile_rows(g, "stream", self.live_rows)
+        self.max_tiles = stream_max_tiles(e, int(max_rows) * k, self.tile_rows)
+        self.act_bytes = mxfp8_down_row_bytes(i)
+        self.prep = MoePrep(experts=e, top_k=k, pad=1, max_tiles=self.max_tiles,
+                            tile_rows=self.tile_rows, chunked=True)
+        self.quant = None if self.wire else _WireRowsQuantLaunch(
+            h, BFloat16, _WARP_SUBGROUP_WIDTH, _QUANT_THREADS, 32, False, 0.0, wire_rows=True)
+        small_up_ns = (32, 64) if i % 64 == 0 else (32,)
+        self.small_up = tuple(
+            StreamMxfp4UpClampedRelu2A8(
+                inter=i, hidden=h, experts=e, limit=g.swiglu_limit, tile_m=16, tile_n=n,
+                live_min=1, live_max=16, stages=SMALL_GATE_STAGES, chunk_rows=self.tile_rows,
+                row_addresses=self.row_addresses)
+            for n in small_up_ns)
+        self.small_down = tuple(
+            StreamMxfp4DownA8Tiled(
+                hidden=h, inter=i, experts=e, tile_m=16, tile_n=n,
+                live_min=1, live_max=16, stages=SMALL_GATE_STAGES, chunk_rows=self.tile_rows)
+            for n in (32, 64, 128))
+        if self.live_rows:
+            self.wide_up = None
+            self.wide_down = None
+        else:
+            wide_up_n = 64 if i % 64 == 0 else 32
+            self.wide_up = StreamMxfp4UpClampedRelu2A8(
+                inter=i, hidden=h, experts=e, limit=g.swiglu_limit, tile_m=STREAM_TILE_M,
+                tile_n=wide_up_n, live_min=17, live_max=STREAM_TILE_M, stages=2,
+                chunk_rows=STREAM_TILE_M, row_addresses=self.row_addresses)
+            self.wide_down = StreamMxfp4DownA8Tiled(
+                hidden=h, inter=i, experts=e, tile_m=STREAM_TILE_M, tile_n=64,
+                live_min=17, live_max=STREAM_TILE_M, stages=2, chunk_rows=STREAM_TILE_M)
+        self.core_only = False
+        self.combine = MoeCombine(hidden=h, top_k=k, row_addresses=self.row_addresses)
+
+    def key(self) -> tuple:
+        part = lambda p: None if p is None else p.key()  # noqa: E731
+        return (
+            "stream_mxfp4_clamped_relu2_a8", self.max_tiles, self.wire, self.tile_rows,
+            part(self.quant),
+            tuple(p.key() for p in self.small_up), part(self.wide_up),
+            tuple(p.key() for p in self.small_down), part(self.wide_down),
+            self.combine.key(),
+        ) + (("row_addresses",) if self.row_addresses else ()) + (("live_rows",) if self.live_rows else ())
+
+    def decode_recipes(self) -> list:
+        fused = ("gate_up", "activation", "down_input")
+        ups = [up for up in (*self.small_up, self.wide_up) if up is not None]
+        downs = [down for down in (*self.small_down, self.wide_down) if down is not None]
+        return route_recipes(self, (
+            (self.prep, ("placement",)),
+            *(((self.quant, ("input",)),) if self.quant is not None else ()),
+            *((up, fused) for up in ups),
+            *((down, ("down",)) for down in downs),
+            (self.combine, ("combine",)),
+        ))
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if rows > Int32(0):
+                self._launch_body(x, ids, weights, w3, s3, w2, s2, out, scratch, rows, stream,
+                                  live_rows_ptr=live_rows_ptr)
+        else:
+            self._launch_body(x, ids, weights, w3, s3, w2, s2, out, scratch, rows, stream)
+
+    @cute.jit
+    def _launch_body(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer,
+                     w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                     out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                     live_rows_ptr: cute.Pointer | None = None):
+        g = self.g
+        pairs = rows * Int32(g.top_k)
+        groups = pairs
+        if groups > Int32(g.experts):
+            groups = Int32(g.experts)
+        max_tiles = (pairs + Int32(self.tile_rows - 1)) // Int32(self.tile_rows) + groups
+        base = Int64(scratch.toint())
+        pair_row_at = base + _al(Int64(4 * meta_words(g.experts, self.max_tiles)))
+        pair_pos_at = pair_row_at + _al(Int64(pairs) * Int64(4))
+        act_at = pair_pos_at + _al(Int64(pairs) * Int64(4))
+        y_at = act_at + _al(Int64(max_tiles) * Int64(self.tile_rows * self.act_bytes))
+        ptr = lambda dtype, at: cute.make_ptr(dtype, at, cute.AddressSpace.gmem, assumed_align=16)  # noqa: E731
+        rows_x = x
+        if cutlass.const_expr(self.quant is not None):
+            wire_at = y_at + _al(Int64(pairs) * Int64(g.hidden * 2))
+            tasks = rows * Int32((g.hidden // 32 + 7) // 8)
+            grid = (tasks + Int32(_QUANT_THREADS // 32 - 1)) // Int32(_QUANT_THREADS // 32)
+            if grid > Int32(_QUANT_MAX_CTAS):
+                grid = Int32(_QUANT_MAX_CTAS)
+            self.quant(
+                cute.make_ptr(cutlass.BFloat16, Int64(x.toint()), cute.AddressSpace.gmem, assumed_align=16),
+                ptr(cutlass.Uint32, wire_at), ptr(cutlass.Uint8, wire_at + Int64(g.hidden)),
+                ptr(cutlass.Uint8, wire_at), rows, Int32(g.hidden), grid, stream,
+                live_rows_ptr=live_rows_ptr)
+            rows_x = ptr(cutlass.Uint8, wire_at)
+        meta = ptr(cutlass.Int32, base)
+        pair_row = ptr(cutlass.Int32, pair_row_at)
+        pair_pos = ptr(cutlass.Int32, pair_pos_at)
+        act = ptr(cutlass.Uint8, act_at)
+        y = ptr(cutlass.BFloat16, y_at)
+        ids_i = cute.make_ptr(cutlass.Int32, Int64(ids.toint()), cute.AddressSpace.gmem, assumed_align=4)
+        self.prep._launch(ids_i, meta, pair_row, pair_pos, rows, pairs, stream, live_rows_ptr=live_rows_ptr)
+        sms = runtime_num_sm()
+        target = sms * Int32(SMALL_GATE_CTAS_PER_SM)
+        if cutlass.const_expr(len(self.small_up) == 2):
+            if Int32(g.top_k * (g.slice // 64)) >= target:
+                self.small_up[1](rows_x, pair_row, meta, w3, s3, act, max_tiles, stream)
+            else:
+                self.small_up[0](rows_x, pair_row, meta, w3, s3, act, max_tiles, stream)
+        else:
+            self.small_up[0](rows_x, pair_row, meta, w3, s3, act, max_tiles, stream)
+        if cutlass.const_expr(not self.live_rows):
+            if pairs > Int32(16):
+                self.wide_up(rows_x, pair_row, meta, w3, s3, act, max_tiles, stream)
+        if Int32(g.top_k * (g.hidden // 128)) >= sms * Int32(2):
+            self.small_down[2](act, meta, w2, s2, y, max_tiles, stream)
+        elif Int32(g.top_k * (g.hidden // 64)) >= sms * Int32(2):
+            self.small_down[1](act, meta, w2, s2, y, max_tiles, stream)
+        else:
+            self.small_down[0](act, meta, w2, s2, y, max_tiles, stream)
+        if cutlass.const_expr(not self.live_rows):
+            if pairs > Int32(16):
+                self.wide_down(act, meta, w2, s2, y, max_tiles, stream)
+        if cutlass.const_expr(not self.core_only):
+            self.combine._launch(y, pair_pos, weights, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                 s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream)
+
+
 def _segmented_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, prefill: str = "auto",
                      mxfp4_down_a8: bool = False, input_kind: str | None = None):
     """The ``stream`` route reading retained per-row input addresses and storing
@@ -1310,6 +1517,10 @@ def _segmented_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, p
         if wire:
             raise ValueError("NVFP4 A4 row addresses take original BF16 rows")
         return _StreamNvfp4A4Route(g, max_rows, wire, input_kind, row_addresses=True)
+    if g.mxfp4_a8:
+        if not wire:
+            raise ValueError("MXFP4 W4A8 row addresses require FP8 K32 wire input")
+        return _StreamMxfp4ClampedRelu2Route(g, max_rows, wire, row_addresses=True)
     if not wire or g.weights not in ("fp8", "mxfp4", "mxfp8"):
         raise ValueError("row addresses require an FP8/MXFP4/MXFP8 wire stream or NVFP4 A4 BF16 rows")
     return _StreamRoute(g, max_rows, wire, prefill, mxfp4_down_a8, row_addresses=True)
@@ -1321,6 +1532,8 @@ def _make_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, prefil
         return _StreamNvfp4DynRoute(g, max_rows, wire, input_kind)
     if route == "stream" and g.activations == "a4":
         return _StreamNvfp4A4Route(g, max_rows, wire, input_kind, live_rows=live_rows)
+    if route == "stream" and g.mxfp4_a8:
+        return _StreamMxfp4ClampedRelu2Route(g, max_rows, wire, live_rows=live_rows)
     if route == "stream":
         return _StreamRoute(g, max_rows, wire, prefill, mxfp4_down_a8)
     return _Route(g, route, max_rows, wire)
@@ -1420,9 +1633,9 @@ class _Fp8Moe:
 
 
 class _Fp8MoeLive:
-    def __init__(self, inner: _StreamNvfp4A4Route):
+    def __init__(self, inner: "_StreamNvfp4A4Route | _StreamMxfp4ClampedRelu2Route"):
         if not inner.live_rows:
-            raise ValueError("_Fp8MoeLive requires a live_rows-configured _StreamNvfp4A4Route")
+            raise ValueError("_Fp8MoeLive requires a live_rows-configured stream route")
         self.inner = inner
 
     @cute.jit
@@ -1466,15 +1679,18 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
         launch = _segmented_route(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind)
     else:
         launch = _Fp8Moe(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind, live_rows=live_rows)
-    if live_rows and (launch.route != "stream" or not isinstance(launch.prefill, _StreamNvfp4A4Route)):
-        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 stream programs")
+    if live_rows and (launch.route != "stream"
+                      or not isinstance(launch.prefill, (_StreamNvfp4A4Route, _StreamMxfp4ClampedRelu2Route))):
+        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 and MXFP4 W4A8 stream programs")
     if core_only:
         parts = (launch,) if row_addresses else (launch.decode, launch.prefill)
         for part in parts:
             if part is not None:
                 part.core_only = True
     h, i, e, k = g.hidden, g.slice, g.experts, g.top_k
-    x = (Operand("x", torch.uint8, f"[rows,{h + h // 32}]", note="FP8 K32 wire rows") if wire
+    wire_row_bytes = h + h // 32
+    wire_align = 16 if wire_row_bytes % 16 == 0 else 8 if wire_row_bytes % 8 == 0 else 4
+    x = (Operand("x", torch.uint8, f"[rows,{wire_row_bytes}]", align=wire_align, note="FP8 K32 wire rows") if wire
          else Operand("x", torch.bfloat16, f"[rows,{h}]"))
     if kind == "nvfp4":
         x = Operand("x", torch.uint8, f"[rows,{h // 2 + h // 16 + 16}]", note="packed E2M1, E4M3 K16, F32 amax, 12 zero bytes")
@@ -1523,6 +1739,17 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
             Operand("w2", torch.bfloat16, f"[{e},{h},{i}]"),
             Operand("s2", torch.uint8, "[0]", note="unused; zero scale storage"),
         )
+    elif g.weights == "mxfp4" and g.activation == "clamped_relu2":
+        weights = (
+            Operand("w1", torch.uint8, "[0]", note="unused; ungated clamped_relu2 reads Up from w3 (may be NULL)"),
+            Operand("s1", torch.uint8, "[0]", note="unused; ungated clamped_relu2 reads Up scales from s3 (may be NULL)"),
+            Operand("w3", torch.uint8, f"[{e},{i},{h // 2}]", note="packed E2M1 Up/FC1 (even element low)"),
+            Operand("s3", torch.uint8, f"[{e},{i},{mxfp4_scale_row_bytes(h)}]", align=4,
+                    note="UE8M0 per 32 for Up/FC1, each row padded to four bytes"),
+            Operand("w2", torch.uint8, f"[{e},{h},{i // 2}]", note="packed E2M1 Down/FC2 (even element low)"),
+            Operand("s2", torch.uint8, f"[{e},{h},{mxfp4_scale_row_bytes(i)}]", align=4,
+                    note="UE8M0 per 32 for Down/FC2, each row padded to four bytes"),
+        )
     elif g.weights == "mxfp4":
         weights = (
             Operand("w1", torch.uint8, f"[{e},{i},{h // 2}]", note="packed E2M1 (even element low)"),
@@ -1567,6 +1794,7 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
                      if g.activation == "swigluoai" else {}),
                   **({"situ_gate_cap": g.situ_gate_cap, "situ_up_cap": g.situ_up_cap,
                       "route_weight_before_fc2": True} if g.activation == "situ" else {}),
+                  **({"ungated": True} if g.activation == "clamped_relu2" else {}),
                   **({"activation_scale": "per_token_amax_fouroversix", "weight_scale": "amax_denominator"}
                      if g.dynamic_nvfp4 else {}),
                   "prefill": prefill, "mxfp4_down_a8": bool(mxfp4_down_a8),

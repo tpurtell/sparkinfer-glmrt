@@ -42,7 +42,9 @@ from b12x.moe._shared.routing import (
     _validate_score_options,
 )
 from b12x.moe._shared.kernels.relu2 import (
+    MoEDynamicKernelClampedRelu2,
     MoEDynamicKernelRelu2,
+    MoEMicroKernelClampedRelu2,
     MoEMicroKernelRelu2,
 )
 from b12x.moe._shared.kernels.silu import (
@@ -57,6 +59,7 @@ from b12x.moe._shared.kernels.situ import (
     MoEMicroKernelSitu,
 )
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SITU,
     SWIGLUOAI_UNINTERLEAVE,
     is_gated_moe_activation,
@@ -1398,6 +1401,8 @@ class _ActivationKernelSpec:
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
+        elif self.activation == CLAMPED_RELU2:
+            kernel_kwargs.update(swiglu_limit=swiglu_limit)
         if self.micro_kernel_cls is None:
             raise NotImplementedError(
                 f"{self.activation} requires the dynamic native FP4/FP8 kernel"
@@ -1418,6 +1423,8 @@ class _ActivationKernelSpec:
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
+        elif self.activation == CLAMPED_RELU2:
+            kernel_kwargs.update(swiglu_limit=swiglu_limit)
         # Only the native V4.1 transport backend consumes packed wire rows.
         if not kernel_kwargs.get("prequantized_input", False):
             kernel_kwargs.pop("prequantized_input", None)
@@ -1455,6 +1462,12 @@ _ACTIVATION_KERNEL_SPECS = {
         is_gated=False,
         micro_kernel_cls=MoEMicroKernelRelu2,
         dynamic_kernel_cls=MoEDynamicKernelRelu2,
+    ),
+    CLAMPED_RELU2: _ActivationKernelSpec(
+        activation=CLAMPED_RELU2,
+        is_gated=False,
+        micro_kernel_cls=MoEMicroKernelClampedRelu2,
+        dynamic_kernel_cls=MoEDynamicKernelClampedRelu2,
     ),
 }
 
@@ -1862,7 +1875,7 @@ def _select_dynamic_tile_mn(
         return (16, _LEVEL_TILE_N)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     activation = activation_spec.activation
-    if activation == "relu2":
+    if activation in ("relu2", CLAMPED_RELU2):
         return (_LEVEL_TILE_M, _LEVEL_TILE_N)
     # Gated NVFP4 supports the full M16/M32/M64/M128 ladder.  DSV4 TP2/TP4
     # boundary probes put M16->M32 between 14 and 15 routed rows/expert

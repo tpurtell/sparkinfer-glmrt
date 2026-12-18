@@ -8,6 +8,7 @@ import torch
 # reference_flashinfer.py, kept separate so this module stays pure-torch.
 from b12x._lib.intrinsics import fp4_quantize_values_torch
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SILU_POST_CLAMP,
     SITU,
     SITU_DEFAULT_BETA,
@@ -176,6 +177,20 @@ def _apply_gated_activation(
         )
         return situ_gate * situ_up
     return gate * torch.sigmoid(gate) * up
+
+
+def _apply_ungated_activation(
+    fc1_out: torch.Tensor,
+    *,
+    activation: str,
+    swiglu_limit: float | None,
+) -> torch.Tensor:
+    if activation == CLAMPED_RELU2:
+        limit = float(swiglu_limit)
+        x_bf16 = fc1_out.to(torch.bfloat16)
+        clamped = (limit * torch.tanh(x_bf16.float() / limit)).to(torch.bfloat16)
+        return torch.square(torch.relu(clamped)).float()
+    return torch.square(torch.relu(fc1_out))
 
 
 def _make_fp4_lut(device: torch.device) -> torch.Tensor:
@@ -394,7 +409,9 @@ def _trace_nvfp4_route(
             block_size=block_size,
         )
         fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out)).to(torch.bfloat16).float()
+        intermediate = _apply_ungated_activation(
+            fc1_out, activation=activation, swiglu_limit=swiglu_limit
+        ).to(torch.bfloat16).float()
 
     int_dequant = _quantize_vec_to_fp4_dequant(
         intermediate,
@@ -674,7 +691,9 @@ def moe_reference_f32(
                     K,
                 )
                 fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out, activation=activation, swiglu_limit=swiglu_limit
+                )
 
             int_dequant = quantize_vec_to_fp4_dequant(intermediate, gs_fc2)
             down_dequant = apply_block_scales(
@@ -776,7 +795,9 @@ def moe_reference_w4a16_f32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out, activation=activation, swiglu_limit=swiglu_limit
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -906,7 +927,9 @@ def moe_reference_w4a16_fp4_e8m0_k32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out, activation=activation, swiglu_limit=swiglu_limit
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -1253,7 +1276,9 @@ def moe_reference_w4a8_mx(
             )
         else:
             fc1_out = (xs @ w13_eff.T) * alpha_fc1
-            intermediate = torch.square(torch.relu(fc1_out))
+            intermediate = _apply_ungated_activation(
+                fc1_out, activation=activation, swiglu_limit=swiglu_limit
+            )
         int_qd = _quant_dequant_mxfp8_rows(intermediate)
         down_out = (int_qd @ w2_eff.T) * alpha_fc2
         route_weight = (topk_weights.float() * route_mask.float()).sum(dim=1)[
@@ -1352,7 +1377,9 @@ def trace_moe_reference_w4a8_route(
         )
     else:
         fc1_out = (w13_eff @ x_qd) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out))
+        intermediate = _apply_ungated_activation(
+            fc1_out, activation=activation, swiglu_limit=swiglu_limit
+        )
     int_qd = _quant_dequant_mxfp8_rows(intermediate.unsqueeze(0))[0]
     down_out = (w2_eff @ int_qd) * alpha_fc2
     routed_out = router_weight * down_out

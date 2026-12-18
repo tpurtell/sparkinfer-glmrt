@@ -1,6 +1,11 @@
 from .dynamic import MoEDynamicKernelBackend
 from .micro import MoEMicroKernelBackend
-from .relu2 import MoEDynamicKernelRelu2, MoEMicroKernelRelu2
+from .relu2 import (
+    MoEDynamicKernelClampedRelu2,
+    MoEDynamicKernelRelu2,
+    MoEMicroKernelClampedRelu2,
+    MoEMicroKernelRelu2,
+)
 from .silu import MoEDynamicKernelSilu, MoEMicroKernelSilu
 from .reference import (
     MoERouteTrace,
@@ -17,10 +22,12 @@ MoEMicroKernel = MoEMicroKernelSilu
 __all__ = [
     "MoEDynamicKernelBackend",
     "MoEDynamicKernel",
+    "MoEDynamicKernelClampedRelu2",
     "MoEDynamicKernelRelu2",
     "MoEDynamicKernelSilu",
     "MoEMicroKernelBackend",
     "MoEMicroKernel",
+    "MoEMicroKernelClampedRelu2",
     "MoEMicroKernelRelu2",
     "MoEMicroKernelSilu",
     "MoERouteTrace",
