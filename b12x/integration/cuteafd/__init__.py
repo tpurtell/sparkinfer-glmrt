@@ -35,6 +35,15 @@ GLM 5.x (``glm_moe_dsa``, geometry :data:`GLM53`), programs named ``glm_*``:
                        ``compile_glm_ffn_aot`` (SwiGLU), ``compile_glm_router_scores_aot``,
                        ``compile_glm_expert_input_quant_aot``
 
+NemoChonk (Mistral Large 5, ``nemochonk_*``):
+
+* ``nemochonk_gdp``    ``compile_nemochonk_gdp{,_core,_commit}_aot`` (rank-3 GDP)
+* ``nemochonk_router`` ``compile_nemochonk_{router,latent_rmsnorm,expert_input_quant}_aot``
+* ``nemochonk_attn``   ``compile_nemochonk_wide_residual_{read_norm,write,write_read_norm}_aot``,
+                       ``compile_nemochonk_add_rmsnorm_aot``,
+                       ``compile_nemochonk_{layernorm_bf16,index_q_quant,index_k_write,index_topk}_aot``,
+                       ``compile_nemochonk_{kv_cache_write,sparse_mqa,clamped_relu2}_aot``
+
 GLM programs take BF16 weights (FP8 blocks x FP32 scales, dequantized at
 load); tests: ``tests/integration/test_cuteafd_glm_*.py`` against the
 transformers ``modeling_glm_moe_dsa`` modules and golden layer outputs.
@@ -84,3 +93,32 @@ from ._common import (  # noqa: F401
     exportable_compilation,
     validate_exported_header,
 )
+
+_NEMOCHONK_ATTN_EXPORTS = frozenset(
+    {
+        "NEMOCHONK_FLASH_ATTN",
+        "NEMOCHONK_NANO_ATTN",
+        "NemoChonkAttnGeometry",
+        "compile_nemochonk_add_rmsnorm_aot",
+        "compile_nemochonk_clamped_relu2_aot",
+        "compile_nemochonk_index_k_write_aot",
+        "compile_nemochonk_index_q_quant_aot",
+        "compile_nemochonk_index_topk_aot",
+        "compile_nemochonk_kv_cache_write_aot",
+        "compile_nemochonk_layernorm_bf16_aot",
+        "compile_nemochonk_sparse_mqa_aot",
+        "compile_nemochonk_wide_residual_read_norm_aot",
+        "compile_nemochonk_wide_residual_write_aot",
+        "compile_nemochonk_wide_residual_write_read_norm_aot",
+        "nemochonk_index_topk_scratch_bytes",
+        "nemochonk_sparse_mqa_scratch_bytes",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _NEMOCHONK_ATTN_EXPORTS:
+        from . import nemochonk_attn
+
+        return getattr(nemochonk_attn, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
