@@ -24,6 +24,7 @@ Conventions shared by all programs:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -58,6 +59,9 @@ __all__ = [
     "MIMO_V26_FLASH",
     "MIMO_V26_PRO",
     "MiMoGeometry",
+    "NEMOCHONK_FLASH",
+    "NEMOCHONK_NANO",
+    "NemoChonkGeometry",
     "Operand",
     "PRO",
     "Scalar",
@@ -681,6 +685,95 @@ QWEN38_27B = QwenDenseGeometry(name="qwen38_27b", hidden=5120, intermediate=1740
 
 QWEN38_FLASH_NEXT = Qwen4Geometry()
 QWEN4_MOE = Qwen4MoeGeometry()
+
+
+@dataclass(frozen=True)
+class NemoChonkGeometry:
+    """Static Mistral 5 NemoChonk geometry baked into the ``nemochonk_*`` programs.
+
+    Rank-3 Householder Gated Delta Product (GDP) linear attention:
+    ``gdp_heads`` equal Q/K/V heads with unpadded ``gdp_k_dim=128``,
+    ``gdp_v_dim=64``, ``gdp_householder=3`` Householder updates per token,
+    width-4 causal depthwise conv1d + FP32 SiLU over ``[q | k | v]``
+    (``gdp_conv_width = gdp_heads * 704``), FP32 log-decay with optional
+    ``decay_lower_bound`` (``None`` Nano, ``-20.0`` Flash), FP32 beta sigmoid,
+    and per-head ``RMSNormGated(group_size=64, norm_before_gate=False, silu)``.
+    """
+
+    name: str = "nemochonk_nano"
+    hidden: int = 3072
+    gdp_heads: int = 24
+    gdp_k_dim: int = 128
+    gdp_v_dim: int = 64
+    gdp_householder: int = 3
+    conv_kernel: int = 4
+    decay_lower_bound: float | None = None
+    norm_eps: float = 1.0e-5
+    l2_eps: float = 1.0e-6
+
+    def __post_init__(self) -> None:
+        if (self.gdp_k_dim, self.gdp_v_dim, self.gdp_householder, self.conv_kernel) != (128, 64, 3, 4):
+            raise ValueError("NemoChonk GDP requires dk=128, dv=64, householder=3, conv_kernel=4")
+        if self.hidden <= 0 or self.gdp_heads <= 0:
+            raise ValueError("NemoChonk hidden and gdp_heads must be positive")
+        if self.hidden % 64:
+            raise ValueError("NemoChonk hidden must be divisible by 64")
+        if self.decay_lower_bound is not None and not math.isfinite(self.decay_lower_bound):
+            raise ValueError("decay_lower_bound must be finite when set")
+
+    @property
+    def gdp_q_width(self) -> int:
+        return self.gdp_heads * self.gdp_k_dim
+
+    @property
+    def gdp_k_width(self) -> int:
+        return self.gdp_heads * self.gdp_householder * self.gdp_k_dim
+
+    @property
+    def gdp_v_width(self) -> int:
+        return self.gdp_heads * self.gdp_householder * self.gdp_v_dim
+
+    @property
+    def gdp_conv_width(self) -> int:
+        """Short-conv channels ``[q; k; v]`` = ``gdp_heads * 704``."""
+        return self.gdp_q_width + self.gdp_k_width + self.gdp_v_width
+
+    @property
+    def gdp_value_width(self) -> int:
+        """Output/gate width ``gdp_heads * 64``."""
+        return self.gdp_heads * self.gdp_v_dim
+
+    @property
+    def gdp_decay_width(self) -> int:
+        return self.gdp_heads
+
+    @property
+    def gdp_beta_width(self) -> int:
+        return self.gdp_heads * self.gdp_householder
+
+    @property
+    def gdp_in_width(self) -> int:
+        """Fused ``[wq; wk; wv; wo_gate; w_decay; w_beta]`` output width = ``gdp_heads * 772``."""
+        return self.gdp_conv_width + self.gdp_value_width + self.gdp_decay_width + self.gdp_beta_width
+
+    @property
+    def gdp_state_bytes(self) -> int:
+        """FP32 recurrent state of one sequence in one layer: ``H * 64 * 128 * 4``."""
+        return self.gdp_heads * self.gdp_v_dim * self.gdp_k_dim * 4
+
+    @property
+    def gdp_conv_state_bytes(self) -> int:
+        """BF16 short-conv state of one sequence in one layer: ``3 * (H * 704) * 2``."""
+        return (self.conv_kernel - 1) * self.gdp_conv_width * 2
+
+
+NEMOCHONK_NANO = NemoChonkGeometry()
+NEMOCHONK_FLASH = NemoChonkGeometry(
+    name="nemochonk_flash",
+    hidden=5632,
+    gdp_heads=40,
+    decay_lower_bound=-20.0,
+)
 
 # Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]
 # (``RowTiledBf16Projection`` entries). Every entry retiles ``prefill_config``'s K16 MMA
