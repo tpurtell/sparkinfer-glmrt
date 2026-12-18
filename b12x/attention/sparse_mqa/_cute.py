@@ -35,10 +35,8 @@ from b12x._lib.intrinsics import (
     fmax_f32,
     fp8x4_e4m3_to_bfloat2x2_native_sm120,
     ld_global_nc_v2_u32,
-    ld_global_nc_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_u32,
-    ld_shared_f32,
     ld_shared_u32,
     ld_shared_v2_u32,
     ldmatrix_m8n8x4_b16,
@@ -50,7 +48,6 @@ from b12x._lib.intrinsics import (
     st_global_v2_u32,
     st_global_v4_u32,
     st_shared_u32,
-    st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.live_rows import exit_thread, load_live_rows
@@ -1913,68 +1910,6 @@ class _SparseMqaForwardKernel:
         cute.arch.cp_async_wait_group(0)
 
     @cute.jit
-    def _load_fp8_half_pair_widen(
-        self,
-        kv_base_addr: Int64,
-        shared_bases: cute.Tensor,
-        dst0: cute.Tensor,
-        dst1: cute.Tensor,
-        src_offset0: cutlass.Constexpr,
-        src_offset1: cutlass.Constexpr,
-        worker_tid: Int32,
-        worker_threads: cutlass.Constexpr,
-    ) -> None:
-        """Load 16B E4M3 chunks and widen losslessly to BF16 into swizzled SMEM."""
-        vecs_per_half: cutlass.Constexpr = HALF_DIM // 16  # 8 vectors of 16 FP8 bytes
-        total_vecs: cutlass.Constexpr = self.tile_n * vecs_per_half
-        iters: cutlass.Constexpr = (total_vecs + worker_threads - 1) // worker_threads
-        for it in cutlass.range_constexpr(iters):
-            lin = worker_tid + Int32(it * worker_threads)
-            if const_expr(total_vecs % worker_threads == 0) or (lin < Int32(total_vecs)):
-                tok = lin // Int32(vecs_per_half)
-                vec = lin - tok * Int32(vecs_per_half)
-                dim = vec * Int32(16)
-                dim_bytes = vec.to(Int64) * Int64(16)
-                row_off = Int64(shared_bases[tok])
-                valid = row_off >= Int64(0)
-
-                x0, x1, x2, x3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                if valid:
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(
-                        kv_base_addr + row_off + Int64(src_offset0) + dim_bytes
-                    )
-                y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
-                y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
-                y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
-                y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
-                d0_a = shared_ptr_to_u32(
-                    dst0.iterator + cute.crd2idx((tok, dim), dst0.layout)
-                )
-                d0_b = shared_ptr_to_u32(
-                    dst0.iterator + cute.crd2idx((tok, dim + Int32(8)), dst0.layout)
-                )
-                st_shared_v4_u32(d0_a, y00, y01, y10, y11)
-                st_shared_v4_u32(d0_b, y20, y21, y30, y31)
-
-                z0, z1, z2, z3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                if valid:
-                    z0, z1, z2, z3 = ld_global_nc_v4_u32(
-                        kv_base_addr + row_off + Int64(src_offset1) + dim_bytes
-                    )
-                v00, v01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(z0)
-                v10, v11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(z1)
-                v20, v21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(z2)
-                v30, v31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(z3)
-                d1_a = shared_ptr_to_u32(
-                    dst1.iterator + cute.crd2idx((tok, dim), dst1.layout)
-                )
-                d1_b = shared_ptr_to_u32(
-                    dst1.iterator + cute.crd2idx((tok, dim + Int32(8)), dst1.layout)
-                )
-                st_shared_v4_u32(d1_a, v00, v01, v10, v11)
-                st_shared_v4_u32(d1_b, v20, v21, v30, v31)
-
-    @cute.jit
     def __call__(
         self,
         query_ptr: cute.Pointer,
@@ -2126,22 +2061,6 @@ class _SparseMqaForwardKernel:
         shared_prob0 = allocator.allocate_tensor(
             element_type=BFloat16, layout=prob_layout, byte_alignment=1024
         )
-        if const_expr(self.is_fp8):
-            shared_prob1 = allocator.allocate_tensor(
-                element_type=BFloat16, layout=prob_layout, byte_alignment=1024
-            )
-            shared_scales = allocator.allocate_tensor(
-                element_type=Float32,
-                layout=cute.make_layout((self.tile_n, 4), stride=(4, 1)),
-                byte_alignment=16,
-            )
-        else:
-            shared_prob1 = shared_prob0
-            shared_scales = allocator.allocate_tensor(
-                element_type=Float32,
-                layout=cute.make_layout((1, 4), stride=(4, 1)),
-                byte_alignment=16,
-            )
         shared_row_scale = allocator.allocate_tensor(
             element_type=Float32,
             layout=cute.make_layout((self.tile_m,), stride=(1,)),
@@ -2225,7 +2144,6 @@ class _SparseMqaForwardKernel:
         src_k0 = copy_k.partition_S(shared_k0)
         src_k1 = copy_k.partition_S(shared_k1)
         src_p0 = copy_p.partition_S(shared_prob0)
-        src_p1 = copy_p.partition_S(shared_prob1)
         src_v0 = copy_v.partition_S(shared_v0_t)
         src_v1 = copy_v.partition_S(shared_v1_t)
 
@@ -2328,44 +2246,17 @@ class _SparseMqaForwardKernel:
             cute.arch.sync_threads()
 
             if shared_tile_valid[0] != Int32(0):
-                # Stage K0 and K1 (plus FP8 scales) across all CTA threads.
-                if const_expr(self.is_fp8):
-                    self._load_fp8_half_pair_widen(
-                        kv_base_addr,
-                        shared_bases,
-                        shared_k0,
-                        shared_k1,
-                        0,
-                        128,
-                        tid,
-                        self.threads,
-                    )
-                    if tid < Int32(self.tile_n):
-                        boff = Int64(shared_bases[tid])
-                        if boff >= Int64(0):
-                            s0, s1, s2, s3 = ld_global_nc_v4_u32(
-                                kv_base_addr + boff + Int64(512)
-                            )
-                            shared_scales[tid, 0] = u32_as_f32(s0)
-                            shared_scales[tid, 1] = u32_as_f32(s1)
-                            shared_scales[tid, 2] = u32_as_f32(s2)
-                            shared_scales[tid, 3] = u32_as_f32(s3)
-                        else:
-                            shared_scales[tid, 0] = Float32(0.0)
-                            shared_scales[tid, 1] = Float32(0.0)
-                            shared_scales[tid, 2] = Float32(0.0)
-                            shared_scales[tid, 3] = Float32(0.0)
-                else:
-                    self._load_bf16_half_pair_async(
-                        kv_base_addr,
-                        shared_bases,
-                        shared_k0,
-                        shared_k1,
-                        0,
-                        256,
-                        tid,
-                        self.threads,
-                    )
+                # Stage K0 and K1 across all CTA threads.
+                self._load_bf16_half_pair_async(
+                    kv_base_addr,
+                    shared_bases,
+                    shared_k0,
+                    shared_k1,
+                    0,
+                    256,
+                    tid,
+                    self.threads,
+                )
                 cute.arch.sync_threads()
 
                 # Overlap QK+Softmax on qk_warps with V0+V1 loading on remaining warps.
@@ -2386,115 +2277,55 @@ class _SparseMqaForwardKernel:
                         copy_k,
                         A_in_regs=True,
                     )
-                    if const_expr(self.is_fp8):
-                        acc_s1 = cute.make_rmem_tensor(
-                            thr_mma_qk.partition_shape_C((self.tile_m, self.tile_n)),
-                            Float32,
+                    warp_mma_gemm(
+                        tiled_mma_qk,
+                        acc_s0,
+                        reg_q1,
+                        reg_k1,
+                        src_q1,
+                        src_k1,
+                        copy_q,
+                        copy_k,
+                        A_in_regs=True,
+                    )
+                    s0_mn = layout_utils.reshape_acc_to_mn(acc_s0)
+                    s_coords = layout_utils.reshape_acc_to_mn(
+                        thr_mma_qk.partition_C(
+                            cute.make_identity_tensor((self.tile_m, self.tile_n))
                         )
-                        acc_s1.fill(0.0)
-                        warp_mma_gemm(
-                            tiled_mma_qk,
-                            acc_s1,
-                            reg_q1,
-                            reg_k1,
-                            src_q1,
-                            src_k1,
-                            copy_q,
-                            copy_k,
-                            A_in_regs=True,
-                        )
-                        s0_mn = layout_utils.reshape_acc_to_mn(acc_s0)
-                        s1_mn = layout_utils.reshape_acc_to_mn(acc_s1)
-                        s_coords = layout_utils.reshape_acc_to_mn(
-                            thr_mma_qk.partition_C(
-                                cute.make_identity_tensor((self.tile_m, self.tile_n))
-                            )
-                        )
-                        for n in cutlass.range_constexpr(cute.size(s0_mn.shape[1])):
-                            tok_n = s_coords[0, n][1]
-                            sk0 = Float32(shared_scales[tok_n, 0])
-                            sk1 = Float32(shared_scales[tok_n, 1])
-                            tok_invalid = Int64(shared_bases[tok_n]) < Int64(0)
-                            for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
-                                coord = s_coords[m, n]
-                                val = s0_mn[m, n] * sk0 + s1_mn[m, n] * sk1
-                                if tok_invalid | (
-                                    first_head + coord[0] >= Int32(self.num_q_heads)
-                                ):
-                                    val = -Float32.inf
-                                s0_mn[m, n] = val
-                    else:
-                        warp_mma_gemm(
-                            tiled_mma_qk,
-                            acc_s0,
-                            reg_q1,
-                            reg_k1,
-                            src_q1,
-                            src_k1,
-                            copy_q,
-                            copy_k,
-                            A_in_regs=True,
-                        )
-                        s0_mn = layout_utils.reshape_acc_to_mn(acc_s0)
-                        s_coords = layout_utils.reshape_acc_to_mn(
-                            thr_mma_qk.partition_C(
-                                cute.make_identity_tensor((self.tile_m, self.tile_n))
-                            )
-                        )
-                        for n in cutlass.range_constexpr(cute.size(s0_mn.shape[1])):
-                            tok_n = s_coords[0, n][1]
-                            tok_invalid = Int64(shared_bases[tok_n]) < Int64(0)
-                            for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
-                                coord = s_coords[m, n]
-                                if tok_invalid | (
-                                    first_head + coord[0] >= Int32(self.num_q_heads)
-                                ):
-                                    s0_mn[m, n] = -Float32.inf
+                    )
+                    for n in cutlass.range_constexpr(cute.size(s0_mn.shape[1])):
+                        tok_n = s_coords[0, n][1]
+                        tok_invalid = Int64(shared_bases[tok_n]) < Int64(0)
+                        for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
+                            coord = s_coords[m, n]
+                            if tok_invalid | (
+                                first_head + coord[0] >= Int32(self.num_q_heads)
+                            ):
+                                s0_mn[m, n] = -Float32.inf
 
                     row_scale = softmax.online_softmax(
                         acc_s0, is_first=False, check_inf=True
                     )
                     for n in cutlass.range_constexpr(cute.size(s0_mn.shape[1])):
-                        tok_n = s_coords[0, n][1]
-                        if const_expr(self.is_fp8):
-                            sv0 = Float32(shared_scales[tok_n, 2])
-                            sv1 = Float32(shared_scales[tok_n, 3])
-                            for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
-                                coord = s_coords[m, n]
-                                p_val = s0_mn[m, n]
-                                shared_prob0[coord[0], coord[1]] = BFloat16(p_val * sv0)
-                                shared_prob1[coord[0], coord[1]] = BFloat16(p_val * sv1)
-                        else:
-                            for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
-                                coord = s_coords[m, n]
-                                shared_prob0[coord[0], coord[1]] = BFloat16(s0_mn[m, n])
+                        for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
+                            coord = s_coords[m, n]
+                            shared_prob0[coord[0], coord[1]] = BFloat16(s0_mn[m, n])
                     for m in cutlass.range_constexpr(cute.size(s0_mn.shape[0])):
                         if s_coords[m, 0][1] == Int32(0):
                             shared_row_scale[s_coords[m, 0][0]] = row_scale[m]
                 else:
                     v_tid = tid - Int32(self.qk_warps * 32)
-                    if const_expr(self.is_fp8):
-                        self._load_fp8_half_pair_widen(
-                            kv_base_addr,
-                            shared_bases,
-                            shared_v0,
-                            shared_v1,
-                            256,
-                            384,
-                            v_tid,
-                            v_worker_threads,
-                        )
-                    else:
-                        self._load_bf16_half_pair_async(
-                            kv_base_addr,
-                            shared_bases,
-                            shared_v0,
-                            shared_v1,
-                            512,
-                            768,
-                            v_tid,
-                            v_worker_threads,
-                        )
+                    self._load_bf16_half_pair_async(
+                        kv_base_addr,
+                        shared_bases,
+                        shared_v0,
+                        shared_v1,
+                        512,
+                        768,
+                        v_tid,
+                        v_worker_threads,
+                    )
                 cute.arch.sync_threads()
 
                 # PV MMA across all warps (half 0 owns D[0:128], half 1 owns D[128:256]).
@@ -2520,28 +2351,16 @@ class _SparseMqaForwardKernel:
                         copy_v,
                     )
                 else:
-                    if const_expr(self.is_fp8):
-                        warp_mma_gemm(
-                            tiled_mma_pv_half,
-                            acc_out,
-                            reg_p,
-                            reg_v,
-                            src_p1,
-                            src_v1,
-                            copy_p,
-                            copy_v,
-                        )
-                    else:
-                        warp_mma_gemm(
-                            tiled_mma_pv_half,
-                            acc_out,
-                            reg_p,
-                            reg_v,
-                            src_p0,
-                            src_v1,
-                            copy_p,
-                            copy_v,
-                        )
+                    warp_mma_gemm(
+                        tiled_mma_pv_half,
+                        acc_out,
+                        reg_p,
+                        reg_v,
+                        src_p0,
+                        src_v1,
+                        copy_p,
+                        copy_v,
+                    )
                 cute.arch.sync_threads()
 
         # Finalize softmax and emit output / partials.
@@ -2988,6 +2807,28 @@ def compile_merge(
             return compiled
 
 
+def _require_aligned(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    align_bytes: int,
+    stride_dims: tuple[int, ...] = (),
+) -> None:
+    esize = tensor.element_size()
+    if tensor.data_ptr() % align_bytes != 0:
+        raise ValueError(
+            f"{name} requires {align_bytes}-byte aligned data_ptr, "
+            f"got ptr={tensor.data_ptr():#x}"
+        )
+    for dim in stride_dims:
+        stride_bytes = int(tensor.stride(dim)) * esize
+        if stride_bytes % align_bytes != 0:
+            raise ValueError(
+                f"{name} requires {align_bytes}-byte aligned stride({dim}), "
+                f"got stride={tensor.stride()}, elem_bytes={esize}"
+            )
+
+
 def run_write_bf16_kv(
     *,
     key: torch.Tensor,
@@ -2996,6 +2837,9 @@ def run_write_bf16_kv(
     slot_mapping: torch.Tensor,
     compiled: Callable[..., None] | None = None,
 ) -> None:
+    _require_aligned(key, name="key", align_bytes=16, stride_dims=(0,))
+    _require_aligned(value, name="value", align_bytes=16, stride_dims=(0,))
+    _require_aligned(kv_cache, name="kv_cache", align_bytes=16, stride_dims=(0, 1))
     num_tokens = int(slot_mapping.shape[0])
     if num_tokens == 0:
         return
@@ -3033,6 +2877,9 @@ def run_write_fp8_kv(
     scale_floor: float = 0.0,
     compiled: Callable[..., None] | None = None,
 ) -> None:
+    _require_aligned(key, name="key", align_bytes=8, stride_dims=(0,))
+    _require_aligned(value, name="value", align_bytes=8, stride_dims=(0,))
+    _require_aligned(kv_cache, name="kv_cache", align_bytes=16, stride_dims=(0, 1))
     num_tokens = int(slot_mapping.shape[0])
     if num_tokens == 0:
         return
@@ -3079,6 +2926,32 @@ def run_forward_and_merge(
     num_splits: int,
     live_rows: torch.Tensor | None = None,
 ) -> None:
+    _require_aligned(query, name="query", align_bytes=16, stride_dims=(0,))
+    _require_aligned(output, name="output", align_bytes=8, stride_dims=(0,))
+    _require_aligned(kv_cache, name="kv_cache", align_bytes=16, stride_dims=(0, 1))
+    if lse_out is not None:
+        _require_aligned(lse_out, name="lse_out", align_bytes=4)
+    if live_rows is not None:
+        _require_aligned(live_rows, name="live_rows", align_bytes=4)
+    if partial_output is not None:
+        if not partial_output.is_contiguous():
+            raise ValueError(
+                f"partial_output must be contiguous, got stride={partial_output.stride()}"
+            )
+        _require_aligned(partial_output, name="partial_output", align_bytes=16)
+    if partial_lse is not None:
+        if not partial_lse.is_contiguous():
+            raise ValueError(
+                f"partial_lse must be contiguous, got stride={partial_lse.stride()}"
+            )
+        _require_aligned(partial_lse, name="partial_lse", align_bytes=4)
+    if int(num_splits) > 1:
+        if merge_compiled is None:
+            raise ValueError("merge_compiled is required when num_splits > 1")
+        if partial_output is None or partial_lse is None:
+            raise ValueError(
+                "partial_output and partial_lse are required when num_splits > 1"
+            )
     rows = int(query.shape[0])
     if rows == 0:
         return

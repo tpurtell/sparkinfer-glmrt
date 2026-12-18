@@ -131,6 +131,11 @@ class _SparseMqaState:
             specs=self.scratch_layout.specs,
             owner="attention.sparse_mqa",
         )
+        if buf.data_ptr() % 16 != 0:
+            raise ValueError(
+                "attention.sparse_mqa.scratch requires 16-byte aligned data_ptr for "
+                f"partial_output, got ptr={buf.data_ptr():#x}"
+            )
         pout, _ = materialize_scratch_view(
             buf,
             offset_bytes=self.scratch_layout.partial_out_offset,

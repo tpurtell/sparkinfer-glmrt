@@ -662,6 +662,203 @@ def test_sparse_mqa_alignment_guards_and_warm_kv_writers_frozen():
 
 @requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
+@torch.inference_mode()
+def test_sparse_mqa_scratch_alignment_offset8_rejected_and_offset16_oracle(kv_format: str):
+    """Review #3362: reject offset-+8 uint8 scratch / FP32 partial_output before launch; verify +16 offset oracle."""
+    from b12x.attention.sparse_mqa import _cute
+    from b12x.preparation.types import require_prepared
+
+    seq_lens = [128, 320]
+    kv_cache, block_table, _, _ = _populate_paged_kv(
+        num_reqs=2, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=1234
+    )
+    gen = torch.Generator(device="cuda").manual_seed(5678)
+    rows, num_q_heads, topk, num_splits = 2, 16, 256, 8
+    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
+    request_ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    topk_indices = torch.full((rows, topk), -1, dtype=torch.int32, device="cuda")
+    topk_indices[0, :128] = torch.arange(128, dtype=torch.int32, device="cuda")
+    topk_indices[1] = torch.randperm(320, generator=gen, device="cuda", dtype=torch.int32)[:topk]
+
+    caps = sparse_mqa.Caps(
+        device="cuda",
+        num_q_heads=num_q_heads,
+        max_q_rows=rows,
+        kv_format=kv_format,
+        mode="decode",
+        selection_mode="sparse",
+        topk=topk,
+        num_splits=num_splits,
+        store_lse=True,
+    )
+    plan = sparse_mqa.plan(caps)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan.request(name="sc_aln", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+        spec = sparse_mqa.scratch_specs(plan, device=q.device)[0]
+        nbytes = spec.nbytes
+        sc_base = torch.empty((nbytes + 32,), dtype=torch.uint8, device="cuda")
+        assert sc_base.data_ptr() % 16 == 0
+
+        out_sentinel = torch.full((rows, num_q_heads, 256), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lse_sentinel = torch.full((rows, num_q_heads), float("nan"), dtype=torch.float32, device="cuda")
+
+        # 1. bind() rejects contiguous uint8 scratch at byte offset +8 (plus +4, +1, mapping, sequence) before launch.
+        for bad_off in (8, 4, 1):
+            sc_bad = sc_base[bad_off : bad_off + nbytes]
+            assert sc_bad.is_contiguous()
+            assert sc_bad.numel() == nbytes
+            assert sc_bad.data_ptr() % 16 == bad_off
+            with pytest.raises(ValueError, match="16-byte aligned"):
+                sparse_mqa.bind(
+                    plan,
+                    q=q,
+                    kv_cache=kv_cache,
+                    block_table=block_table,
+                    request_ids=request_ids,
+                    topk_indices=topk_indices,
+                    cache_seqlens=cache_seqlens,
+                    scratch=sc_bad,
+                    output=out_sentinel,
+                    lse_out=lse_sentinel,
+                )
+
+        sc_off8 = sc_base[8 : 8 + nbytes]
+        for bad_container in ({spec.name: sc_off8}, [sc_off8]):
+            with pytest.raises(ValueError, match="16-byte aligned"):
+                sparse_mqa.bind(
+                    plan,
+                    q=q,
+                    kv_cache=kv_cache,
+                    block_table=block_table,
+                    request_ids=request_ids,
+                    topk_indices=topk_indices,
+                    cache_seqlens=cache_seqlens,
+                    scratch=bad_container,
+                    output=out_sentinel,
+                    lse_out=lse_sentinel,
+                )
+
+        # 2. Direct run() / _cute.run_forward_and_merge() also reject an offset-+8 FP32 partial_output before launch.
+        state = require_prepared(plan, "attention.sparse_mqa", q.device)
+        pout_nbytes = rows * num_splits * num_q_heads * 256 * 4
+        pout_off8 = sc_base[8 : 8 + pout_nbytes].view(torch.float32).view(rows, num_splits, num_q_heads, 256)
+        plse_ok = torch.empty((rows, num_splits, num_q_heads), dtype=torch.float32, device="cuda")
+        assert pout_off8.is_contiguous()
+        assert pout_off8.data_ptr() % 16 == 8
+
+        bad_binding = sparse_mqa.Binding(
+            plan=plan,
+            query=q,
+            kv_cache=kv_cache,
+            block_table=block_table,
+            request_ids=request_ids,
+            topk_indices=topk_indices,
+            cache_seqlens=cache_seqlens,
+            partial_output=pout_off8,
+            partial_lse=plse_ok,
+            output=out_sentinel,
+            lse_out=lse_sentinel,
+            sm_scale=1.0 / 16.0,
+        )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            sparse_mqa.run(bad_binding)
+
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            _cute.run_forward_and_merge(
+                forward_compiled=state.forward_compiled,
+                merge_compiled=state.merge_compiled,
+                query=q,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                request_ids=request_ids,
+                topk_indices=topk_indices,
+                cache_seqlens=cache_seqlens,
+                partial_output=pout_off8,
+                partial_lse=plse_ok,
+                output=out_sentinel,
+                lse_out=lse_sentinel,
+                sm_scale=1.0 / 16.0,
+                num_splits=num_splits,
+            )
+
+        torch.cuda.synchronize()
+        assert torch.isnan(out_sentinel).all()
+        assert torch.isnan(lse_sentinel).all()
+
+        # 3. Positive control: 16-byte aligned non-zero offset (+16) succeeds, matches oracle & base-aligned bitwise.
+        sc_base[:16].fill_(0xA5)
+        sc_base[16 + nbytes :].fill_(0xA5)
+        sc_off16 = sc_base[16 : 16 + nbytes]
+        assert sc_off16.is_contiguous()
+        assert sc_off16.data_ptr() % 16 == 0
+        assert sc_off16.data_ptr() != sc_base.data_ptr()
+
+        out_off16 = torch.full_like(out_sentinel, float("nan"))
+        lse_off16 = torch.full_like(lse_sentinel, float("nan"))
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan,
+                q=q,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                request_ids=request_ids,
+                topk_indices=topk_indices,
+                cache_seqlens=cache_seqlens,
+                scratch=sc_off16,
+                output=out_off16,
+                lse_out=lse_off16,
+                sm_scale=1.0 / 16.0,
+            )
+        )
+
+        out_base = torch.full_like(out_sentinel, float("nan"))
+        lse_base = torch.full_like(lse_sentinel, float("nan"))
+        sc_aligned0 = torch.empty((nbytes,), dtype=torch.uint8, device="cuda")
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan,
+                q=q,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                request_ids=request_ids,
+                topk_indices=topk_indices,
+                cache_seqlens=cache_seqlens,
+                scratch=sc_aligned0,
+                output=out_base,
+                lse_out=lse_base,
+                sm_scale=1.0 / 16.0,
+            )
+        )
+        torch.cuda.synchronize()
+
+    assert (sc_base[:16] == 0xA5).all()
+    assert (sc_base[16 + nbytes :] == 0xA5).all()
+    assert torch.equal(out_off16, out_base)
+    assert torch.equal(lse_off16, lse_base)
+
+    ref = reference.paged_sparse_mqa_reference(
+        q=q,
+        kv_cache=kv_cache,
+        block_table=block_table,
+        request_ids=request_ids,
+        topk_indices=topk_indices,
+        cache_seqlens=cache_seqlens,
+        kv_format=kv_format,
+        selection_mode="sparse",
+        sm_scale=1.0 / 16.0,
+    )
+    _assert_mqa_row_parity(
+        out_off16,
+        ref,
+        min_cos=0.9999,
+        max_rel_l2=1.5e-2,
+        label=f"offset16_scratch_{kv_format}",
+    )
+
+
+@requires_cuda
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_q_heads", [8, 16, 32])
 @torch.inference_mode()
 def test_sparse_mqa_m64_equals_m128_bitwise_invariance_and_cuda_graph(
