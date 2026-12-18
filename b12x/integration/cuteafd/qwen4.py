@@ -74,6 +74,7 @@ from ._qwen4_kernels import (
     Qwen4SharedGate,
     Qwen4SwiGLU,
 )
+from ._qwen4_tp2 import Fp32SharedGate, fp32_output
 
 __all__ = [
     "compile_qwen4_add_aot",
@@ -633,7 +634,9 @@ def compile_qwen4_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, liv
 
 
 def _shared_rows(g: Qwen4Geometry) -> int:
-    return 2 * g.shared_inter + 1 if isinstance(g, Qwen4MoeGeometry) else SHARED_ROWS
+    if isinstance(g, Qwen4MoeGeometry):
+        return 2 * g.shared_inter + 1
+    return -(-(2 * g.shared_inter + 1) // 16) * 16  # SHARED_ROWS for the whole inner axis
 
 
 def _shared_splits(g: Qwen4Geometry) -> tuple[int, int]:
@@ -647,11 +650,14 @@ def _shared_splits(g: Qwen4Geometry) -> tuple[int, int]:
     return gate_up, down
 
 
-def shared_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
+def shared_scratch_bytes(g: Qwen4Geometry, rows: int, fp32_out: bool = False) -> int:
     """gate|up|gate-logit [rows,1296], hidden [rows,I], down [rows,H] (BF16), then (split) the BF16
-    shared-gate logit [rows] and one FP32 partial plane reused by both projections."""
+    shared-gate logit [rows] and one FP32 partial plane reused by both projections. ``fp32_out`` (one
+    GPU's FP32 partial) gates the down projection in ``out`` and needs no BF16 down plane."""
     rows = max(int(rows), 1)
-    base = _align(rows * _shared_rows(g) * 2) + _align(rows * g.shared_inter * 2) + _align(rows * g.hidden * 2)
+    base = _align(rows * _shared_rows(g) * 2) + _align(rows * g.shared_inter * 2)
+    if not fp32_out:
+        base += _align(rows * g.hidden * 2)
     gate_up, down = _shared_splits(g)
     if gate_up == 1:
         return base
@@ -661,8 +667,8 @@ def shared_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 
 class _Shared:
-    def __init__(self, g: Qwen4Geometry):
-        self.g = g
+    def __init__(self, g: Qwen4Geometry, fp32_out: bool = False):
+        self.g, self.fp32_out = g, bool(fp32_out)
         i = g.shared_inter
         self.rows = _shared_rows(g)
         if self.rows < 2 * i + 1:
@@ -682,11 +688,11 @@ class _Shared:
         else:
             self.gate_up = _projection(self.rows, g.hidden, geometry=g)
             self.swiglu = Qwen4SwiGLU(i, self.rows)
-            self.down = _projection(g.hidden, i, geometry=g)
-            self.scale = Qwen4SharedGate(g.hidden, self.rows, 2 * i)
+            self.down = _projection(g.hidden, i, cutlass.Float32 if fp32_out else cutlass.BFloat16, geometry=g)
+            self.scale = (Fp32SharedGate if fp32_out else Qwen4SharedGate)(g.hidden, self.rows, 2 * i)
 
     def key(self) -> tuple:
-        return (self.g, _key(self.gate_up), _key(self.down))
+        return (self.g, _key(self.gate_up), _key(self.down)) + (("fp32_out",) if self.fp32_out else ())
 
     @cute.jit
     def body(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer, out: cute.Pointer,
@@ -714,8 +720,12 @@ class _Shared:
         else:
             self.gate_up(x, w_gate_up, _ptr(bf16, base), rows, stream, live_rows_ptr=live_rows_ptr)
             self.swiglu._launch(_ptr(bf16, base), _ptr(bf16, hid), rows, stream, live_rows_ptr=live_rows_ptr)
-            self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
-            self.scale._launch(_ptr(bf16, base), _ptr(bf16, down), out, rows, stream, live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(self.fp32_out):  # the FP32 down partial, gated in place
+                self.down(_ptr(bf16, hid), w_down, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(_ptr(bf16, base), out, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(_ptr(bf16, base), _ptr(bf16, down), out, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer, out: cute.Pointer,
@@ -733,9 +743,12 @@ class _SharedLive:
         self.inner.body(x, w_gate_up, w_down, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_qwen4_shared_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False) -> AotProgram:
-    """Shared expert times its sigmoid gate (see the module docstring)."""
-    launch = _Shared(g)
+def compile_qwen4_shared_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False,
+                             output_dtype: str = "bfloat16") -> AotProgram:
+    """Shared expert times its sigmoid gate (see the module docstring). ``output_dtype="float32"``:
+    one GPU's unrounded partial of a split inner axis (``qwen4_tp2_half``)."""
+    fp32_out = fp32_output(g, output_dtype)
+    launch = _Shared(g, fp32_out)
     program_launch = _SharedLive(launch) if live_rows else launch
     h, i = g.hidden, g.shared_inter
     operands = with_live_rows((
@@ -745,14 +758,15 @@ def compile_qwen4_shared_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows:
                       if isinstance(g, Qwen4MoeGeometry) else
                       "cat(shared_expert.gate_proj, shared_expert.up_proj, shared_expert_gate, zeros)")),
         Operand("w_down", torch.bfloat16, f"[{h},{i}]"),
-        Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+        Operand("out", torch.float32 if fp32_out else torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[shared_scratch_bytes]", "scratch"),
     ), live_rows)
     return compile_program(program_launch, name=qwen_core_name(g, "shared"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key() + (("live_rows",) if live_rows else ()),
                            geometry={"hidden": h, "inter": i, "rows": launch.rows,
-                                     **({"live_rows": True} if live_rows else {})},
-                           scratch={"scratch": lambda rows: shared_scratch_bytes(g, rows)}, doc=__doc__)
+                                     **({"live_rows": True} if live_rows else {}),
+                                     **({"output_dtype": output_dtype} if fp32_out else {})},
+                           scratch={"scratch": lambda rows: shared_scratch_bytes(g, rows, fp32_out)}, doc=__doc__)
 
 
 def compile_qwen4_expert_input_quant_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False) -> AotProgram:

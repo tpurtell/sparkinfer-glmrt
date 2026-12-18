@@ -80,6 +80,7 @@ from ._qwen4_gdn_kernels import (
     Qwen4GdnRecurrent,
     gdn_replay_layout,
 )
+from ._qwen4_tp2 import Fp32Projection, fp32_output
 from .glmf import _SequenceMeta
 
 __all__ = ["CHUNKED_MIN_ROWS", "compile_qwen4_gdn_aot", "compile_qwen4_gdn_commit_aot", "gdn_replay_layout",
@@ -211,7 +212,7 @@ def gdn_scratch_bytes(g: QwenHybridGeometry, rows: int, chunked: int = 0) -> int
 
 class _Gdn:
     def __init__(self, g: QwenHybridGeometry, max_rows: int = 64, fp8: bool = False, w8: str | None = None,
-                 activation: str = "sigmoid", decode: bool | None = None):
+                 activation: str = "sigmoid", decode: bool | None = None, fp32_out: bool = False):
         self.g = g
         self.activation = activation
         prefill = w8 is not None and check_w8_mode(w8) == "prefill"
@@ -229,8 +230,9 @@ class _Gdn:
         if w8 is None:
             self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,
                                       fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
-            self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed,
-                                     fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
+            self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(
+                g.hidden, v, self.fp8, fixed_bf16=fixed,
+                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
@@ -512,7 +514,7 @@ def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
 def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows: int, fp8: bool = False,
                           fp8_only: str | None = None, activation: str = "sigmoid",
                           norm_dtype: torch.dtype = torch.bfloat16, decode: bool | None = None,
-                          live_rows: bool = False) -> AotProgram:
+                          live_rows: bool = False, output_dtype: str = "bfloat16") -> AotProgram:
     """One GDN layer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds ``w_in_fp8``/``w_in_scale`` and ``w_out_fp8``/``w_out_scale`` (E4M3 with
     FP32 128x128 block scales) after each BF16 weight for rows up to the program's
@@ -520,7 +522,10 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
     (``"decode"`` for speculative decode programs, ``"prefill"`` for chunked prefill
     capacities > 64) takes those E4M3 weights and scales in place of the BF16 ones
     (no BF16 weight operand). ``decode=True`` keeps the decode structures (token-sequential
-    recurrence and ``max_rows``-row replay record) for wide verify capacities > 64."""
+    recurrence and ``max_rows``-row replay record) for wide verify capacities > 64.
+    ``output_dtype="float32"`` keeps the out projection's FP32 accumulators: one GPU's partial
+    of a head split (``qwen4_tp2_half``), rounded once after the sum."""
+    fp32_out = fp32_output(g, output_dtype, fp8 or fp8_only is not None)
     if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None or activation != "sigmoid"):
         raise ValueError("Qwen4 MoE GDN requires checkpoint BF16 projections and sigmoid gating")
     if activation not in ("sigmoid", "silu"):
@@ -539,7 +544,8 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
     spec = (True if fp8 else max_rows <= CHUNKED_MIN_ROWS) if decode is None else bool(decode)
     if live_rows and not spec:
         raise ValueError("live_rows is supported only for decode qwen4_gdn programs")
-    launch = (_GdnFp8 if fp8 else _GdnSpec if spec else _Gdn)(g, max_rows, activation=activation, decode=spec)
+    launch = (_GdnFp8 if fp8 else _GdnSpec if spec else _Gdn)(g, max_rows, activation=activation, decode=spec,
+                                                              **({"fp32_out": True} if fp32_out else {}))
     program_launch = (_GdnFp8Live(launch) if fp8 else _GdnSpecLive(launch)) if live_rows else launch
     chunked = 0 if launch.chunked is None else launch.chunked.nbytes
     record = launch.replay["bytes"]
@@ -559,7 +565,7 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
         Operand("state", torch.float32, f"[slots,{heads},128,128]", "inout"),
         Operand("slots", torch.int32, "[rows]", align=4),
         Operand("seq_first", torch.int32, "[rows]", align=4),
-        Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+        Operand("out", torch.float32 if fp32_out else torch.bfloat16, f"[rows,{h}]", "out"),
         *((Operand("replay", torch.float32, f"[{record // 4}]", "out",
                    note="speculative replay record (gdn_replay_layout)"),) if spec else ()),
         Operand("scratch", torch.uint8, "[qwen4_gdn_scratch_bytes]", "scratch"),
@@ -573,7 +579,7 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
                   "max_rows": max_rows, "in_width": p, "eps": g.norm_eps, "fp8_weights": fp8,
                   "chunked_min_rows": CHUNKED_MIN_ROWS if chunked else None,
                   "replay_rows": launch.replay_rows if spec else None, "replay_bytes": record if spec else None,
-                  **({"live_rows": True} if live_rows else {})},
+                  **({"live_rows": True} if live_rows else {}), **({"output_dtype": output_dtype} if fp32_out else {})},
         scratch={"scratch": lambda rows: gdn_scratch_bytes(g, rows, chunked)},
         doc=__doc__,
     )

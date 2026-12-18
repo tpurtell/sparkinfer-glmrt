@@ -137,6 +137,8 @@ class Qwen4AttnPost:
         self.g = g
         self.kv_format = kv_format
         self.record_bytes = g.kv_record_bytes(kv_format)
+        # FP8 records past the heads' bytes and scales (one KV head only): zeroed by the writer.
+        self.fp8_pad_words = (self.record_bytes - 2 * g.kv_heads * (g.head_dim + 4)) // 4 if kv_format == "fp8" else 0
         self.is_bms = kv_format in GQA_BMS_FORMATS
         self.int_layout = (integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
                            if kv_format in GQA_ALL_INT_FORMATS else None)
@@ -496,6 +498,15 @@ class Qwen4AttnPost:
                                       position, lane, record + kh * Int64(self.d), scales + kh * Int64(4), True)
                         self._store_fp8_head(record + Int64(self.kv_heads * self.d) + kh * Int64(self.d),
                                              scales + Int64(self.kv_heads * 4) + kh * Int64(4), lane, v)
+                        if cutlass.const_expr(self.fp8_pad_words > 0):
+                            # One KV head's record (520 bytes) is padded to 528: zero the pad, so every
+                            # byte of a record is defined (prefix snapshots and checks compare bytes).
+                            if kh == Int64(0) and lane < Int32(self.fp8_pad_words):
+                                pad = cute.make_tensor(
+                                    cute.make_ptr(Uint32, record + Int64(self.record_bytes - 4 * self.fp8_pad_words),
+                                                  cute.AddressSpace.gmem, assumed_align=4),
+                                    cute.make_layout((self.fp8_pad_words,)))
+                                pad[lane] = Uint32(0)
                     else:
                         self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm, position, lane,
                                       record + kh * Int64(self.d * 2))
@@ -872,12 +883,12 @@ class Qwen4RowTables:
 class Qwen4GateMul:
     """``out = bf16(attn * bf16(sigmoid(gate)))`` over BF16 ``[rows, width]``."""
 
-    threads = 256
-
     def __init__(self, width: int):
         self.width = int(width)
+        # Half of a 24-head attention is 3072 wide: 128 threads of three vectors instead of 256.
+        self.threads = 256 if self.width % 2048 == 0 else 128
         if self.width % (8 * self.threads):
-            raise ValueError("width must be a multiple of 2048")
+            raise ValueError("width must be a multiple of 1024")
         self.vectors = self.width // (8 * self.threads)
 
     @cute.jit

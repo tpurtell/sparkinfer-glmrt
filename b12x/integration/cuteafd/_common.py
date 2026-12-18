@@ -29,7 +29,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cutlass
@@ -505,7 +505,8 @@ class QwenHybridGeometry:
         if kv_format == "bf16":
             return self.record_bytes
         if kv_format == "fp8":
-            return 2 * self.kv_heads * (self.head_dim + 4)
+            # The kernels load and store records 16 bytes at a time: one KV head (520 bytes) is padded to 528.
+            return -(-2 * self.kv_heads * (self.head_dim + 4) // 16) * 16
         raise ValueError(f"unsupported Qwen KV format: {kv_format}")
 
     def kv_page_stride_bytes(self, kv_format: str = "bf16") -> int:
@@ -774,6 +775,22 @@ NEMOCHONK_FLASH = NemoChonkGeometry(
     gdp_heads=40,
     decay_lower_bound=-20.0,
 )
+
+
+def qwen4_tp2_half(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> Qwen4Geometry:
+    """One GPU of a two-GPU split of Flash Next's attention heads, GDN heads and shared-expert inner axis.
+
+    Each GPU holds one KV head with its query heads, half of the GDN key heads with their value
+    heads, and half of the shared inner axis. The residual, the hyper-connections and the indexer
+    (one key head) stay whole on both; the output projections and the shared down give partial
+    sums. Two KV heads allow two GPUs, no more."""
+    if isinstance(g, Qwen4MoeGeometry):
+        raise ValueError("the two-GPU split serves Qwen 3.8 Flash Next; Qwen4 MoE has no half programs")
+    if g.kv_heads != 2 or g.gdn_key_heads % 2 or g.shared_inter % 2:
+        raise ValueError("the two-GPU split needs two KV heads, even GDN key heads and an even shared inner axis")
+    return replace(g, name=f"{g.name}_tp2", heads=g.heads // 2, kv_heads=1, gdn_key_heads=g.gdn_key_heads // 2,
+                   gdn_value_heads=g.gdn_value_heads // 2, shared_inter=g.shared_inter // 2)
+
 
 # Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]
 # (``RowTiledBf16Projection`` entries). Every entry retiles ``prefill_config``'s K16 MMA

@@ -1,6 +1,7 @@
 """Qwen4's compact index cache (``qwen4_attn_post_c``, ``qwen4_index_commit``) against the per-token
 raw keys of ``qwen4_attn_post``: every output and cache byte, over prefill chunks, decode steps of
-several sequences, speculative steps kept in part, padded rows and the drafter's copied tails.
+several sequences, speculative steps kept in part, padded rows and the drafter's copied tails. Also for one
+GPU of Flash Next's two-GPU head split (``qwen4_tp2_half``: one KV head, the whole indexer).
 """
 from __future__ import annotations
 
@@ -12,13 +13,16 @@ from types import SimpleNamespace
 import pytest
 
 from b12x.integration.cuteafd import qwen4_attention, qwen4_index_tail, qwen4_rht128, qwen4moe_core
-from b12x.integration.cuteafd._common import QWEN4_MOE, QWEN38_FLASH_NEXT
+from b12x.integration.cuteafd._common import QWEN4_MOE, QWEN38_FLASH_NEXT, qwen4_tp2_half
 
 from ..conftest import require_b12x
 
 KPOOL, PAGE, TAIL_BYTES = 4, 64, 784
 BMS = ("i8:i4m", "i4m", "i4mr")
-FORMATS = [(g, fmt) for g in (QWEN38_FLASH_NEXT, QWEN4_MOE) for fmt in ("bf16", "fp8", "i8", "i8:i4", "i4", *BMS)]
+HALF = qwen4_tp2_half()
+# The head split serves BF16 and FP8 K/V only.
+FORMATS = [(g, fmt) for g in (QWEN38_FLASH_NEXT, QWEN4_MOE) for fmt in ("bf16", "fp8", "i8", "i8:i4", "i4", *BMS)] + [
+    (HALF, fmt) for fmt in ("bf16", "fp8")]
 
 
 def _old(g, fmt, **kw):
@@ -60,6 +64,24 @@ def test_commit_abi_and_tail_size(monkeypatch):
             assert [o.name for o in p.operands] == ["tails", "replay", "tables"]
             assert p.geometry == {"tail_bytes": TAIL_BYTES, "replay_rows": rows}
             assert p.launch.tail.tail_bytes == TAIL_BYTES
+
+
+def test_the_head_split_commits_its_tails_with_the_whole_program(monkeypatch):
+    """A half keeps the whole indexer, so its tails are the whole model's: each GPU runs ``qwen4_index_commit``."""
+    monkeypatch.setattr(qwen4_index_tail, "compile_program", lambda launch, **kw: SimpleNamespace(launch=launch, **kw))
+    assert qwen4_index_tail.index_tail_bytes(HALF) == TAIL_BYTES
+    for rows in (64, 128):
+        whole, half = (qwen4_index_tail.compile_qwen4_index_commit_aot(g, replay_rows=rows) for g in (QWEN38_FLASH_NEXT, HALF))
+        assert (half.key, half.geometry, half.operands, half.scalars) == (whole.key, whole.geometry, whole.operands, whole.scalars)
+    # The writer keeps one KV head's records and the whole indexer's outputs.
+    post = qwen4_index_tail.compile_qwen4_attn_post_c_aot(HALF, max_rows=4096, kv_format="fp8")
+    shapes = {o.name: o.shape for o in post.operands}
+    assert (post.geometry["kv_heads"], post.geometry["heads"], shapes["query"], shapes["index_q"]) == (
+        1, 12, "[rows,12,256]", "[rows,4,128]")
+    # One head's FP8 record is 520 bytes padded to 528; the writer zeroes the 8 pad bytes. Two heads have no pad.
+    whole = qwen4_index_tail.compile_qwen4_attn_post_c_aot(QWEN38_FLASH_NEXT, max_rows=4096, kv_format="fp8")
+    assert (post.geometry["record_bytes"], post.launch.post.fp8_pad_words) == (528, 2)
+    assert (whole.geometry["record_bytes"], whole.launch.post.fp8_pad_words) == (1040, 0)
 
 
 def test_inventory_swaps_every_exported_writer():
@@ -197,6 +219,13 @@ class World:
         for name in outs[0]:
             assert same(*(o[name] for o in outs)), name
         assert same(*self.kv), "K/V records"
+        written = sorted({r for _, r, _, _, _ in rows[:live] if r >= 0})
+        size = g.kv_record_bytes(self.base)
+        if self.fmt == "fp8" and written and size > 2 * g.kv_heads * (g.head_dim + 4):
+            # One KV head's padded FP8 record: the writer zeroes the pad over the dirty cache.
+            pad = self.kv[1].view(-1)[: len(self.kv[1].view(-1)) // size * size].view(-1, size)
+            pad = pad[torch.tensor(written, device="cuda"), 2 * g.kv_heads * (g.head_dim + 4):]
+            assert not pad.any(), "FP8 record pad"
         assert same(*self.index), "block keys"
         if self.channels:
             assert same(*self.staging) and same(*self.launch_rows), "BMS staging"
