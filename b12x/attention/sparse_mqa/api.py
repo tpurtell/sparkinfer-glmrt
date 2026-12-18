@@ -266,6 +266,8 @@ def bind(
     if caps.store_lse:
         if lse_out is None or lse_out.device != caps.device or lse_out.dtype != torch.float32 or tuple(lse_out.shape) != (rows, h_q) or not lse_out.is_contiguous():
             raise ValueError(f"lse_out must be contiguous float32 {(rows, h_q)}")
+        if lse_out.data_ptr() % 4 != 0:
+            raise ValueError(f"lse_out must be 4-byte aligned, got ptr={lse_out.data_ptr():#x}")
     elif lse_out is not None:
         raise ValueError("lse_out provided for plan with store_lse=False")
 
@@ -278,6 +280,17 @@ def bind(
         raise ValueError("live_rows provided for plan with has_live_rows=False")
 
     pout, plse = state.slice_scratch(scratch, rows=rows)
+    if caps.num_splits > 1:
+        if pout is None or not pout.is_contiguous() or pout.data_ptr() % 16 != 0:
+            raise ValueError(
+                "partial_output requires 16-byte aligned contiguous storage, "
+                f"got ptr={0 if pout is None else pout.data_ptr():#x}"
+            )
+        if plse is None or not plse.is_contiguous() or plse.data_ptr() % 4 != 0:
+            raise ValueError(
+                "partial_lse requires 4-byte aligned contiguous storage, "
+                f"got ptr={0 if plse is None else plse.data_ptr():#x}"
+            )
     scale = (HEAD_DIM ** -0.5) if sm_scale is None else float(sm_scale)
     return Binding(
         plan=plan,
