@@ -89,12 +89,13 @@ def _round_bf16_f32(value: Float32) -> Float32:
 
 
 @cute.jit
-def clamped_relu2_value(x: Float32, *, limit_value: cutlass.Constexpr = 16.0) -> Float32:
-    """Ungated tanh-clamped squared ReLU matching Mistral Large 5 routed experts:
+def clamped_relu_bf16_value(x: Float32, *, limit_value: cutlass.Constexpr = 16.0) -> Float32:
+    """Return ``relu(bf16(limit * tanh(bf16(x) / limit)))`` as an exact BF16 value in FP32.
 
-        x_bf16  = bf16(x)
-        clamped = bf16(limit * tanh(x_bf16 / limit))
-        return max(clamped, 0)^2   (caller rounds to BF16)
+    Propagates NaN identically to ``torch.relu``. Because the output is already BF16-exact,
+    kernels may stage it through BF16 shared memory losslessly and square it in FP32
+    (``v * v``) directly before MXFP8 activation quantization without double BF16 rounding
+    (matching Mistral vLLM ``humming/activation.py:101-105`` and M0-GPU ``ops.py:350-354``).
     """
     x_bf16 = _round_bf16_f32(x)
     limit = Float32(limit_value)
@@ -102,5 +103,19 @@ def clamped_relu2_value(x: Float32, *, limit_value: cutlass.Constexpr = 16.0) ->
         limit * cute.math.tanh(div_rn_f32(x_bf16, limit), fastmath=False)
     )
     pos = fmax_f32(clamped, Float32(0.0))
+    if clamped != clamped:
+        pos = clamped
+    return pos
+
+
+@cute.jit
+def clamped_relu2_value(x: Float32, *, limit_value: cutlass.Constexpr = 16.0) -> Float32:
+    """Ungated tanh-clamped squared ReLU matching Mistral Large 5 routed experts:
+
+        x_bf16  = bf16(x)
+        clamped = bf16(limit * tanh(x_bf16 / limit))
+        return max(clamped, 0)^2   (in FP32, propagating NaN like torch.relu)
+    """
+    pos = clamped_relu_bf16_value(x, limit_value=limit_value)
     return pos * pos
 

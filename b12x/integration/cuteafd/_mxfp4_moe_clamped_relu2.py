@@ -6,10 +6,25 @@ official Blackwell vLLM W4A8 serving path:
     inputs = mxfp8_k32(x)                           (wire rows consumed directly; BF16 quantized
                                                      with amax_floor=0.0 so wire == local bit-exact)
     up     = bf16(inputs . dequant(w3_e)^T)         (m16n8k32 E4M3 x E2M1, ascending K32, FP32 acc)
-    act    = bf16(relu(bf16(L * tanh(up / L)))^2)   (clamped_relu2, L = 16.0)
+    act    = f32(relu(bf16(L * tanh(up / L)))^2)    (clamped_relu2, L = 16.0, f32 square -> MXFP8)
     act_q  = mxfp8_k32(act)                         (UE8M0 pow2_ceil(amax / 448), E4M3 RN satfinite)
     y      = bf16(act_q . dequant(w2_e)^T)          (m16n8k32 E4M3 x E2M1, ascending K32, FP32 acc)
     out[r] = bf16(sum_k w[r, k] * y[pair_pos[r,k]]) (MoeCombine FP32 sum in slot order)
+
+MXFP8 scale notes:
+* ``pow2_ceil_ue8m0`` follows FlashInfer's ``fp8_quant.cuh`` (rounds any nonzero mantissa up),
+  differing from ``ops.py:225``'s subnormal flush only for extreme subnormal blocks with
+  ``amax <= 448 * 2^-127`` (~2.63e-36).
+* For an all-zero block, ``_MXFP8RowsQuantLaunch`` writes UE8M0 scale byte ``127`` (``2^0 = 1.0``)
+  with zero E4M3 payload whereas ``ops.quantize_activations_mxfp8`` writes byte ``0``; decoded
+  values are identically ``0.0`` and wire vs local BF16 ingress remain bit-identical.
+
+Design note vs RFC §4.1: ``b12x/moe/_shared/kernels/relu2.py`` extends the online
+``b12x.moe.fused_moe`` NVFP4 micro/dynamic kernels, whereas CuteAFD AOT serving requires the
+raw-pointer ``stream`` ABI (``wire=True/False``, ``row_addresses=True``, ``core_only=True``,
+``live_rows=True``, null-safe ungated ``w3/s3/w2/s2``, non-128-aligned exact K32 TP slices
+``672``/``1184``/``2400``, and strict ``m1 == m128`` bitwise decode invariance). Both paths
+share the single scalar intrinsic ``b12x._lib.activation.clamped_relu2_value``.
 
 Ungated ABI contract: ``w1`` and ``s1`` are never read (and may be NULL at runtime);
 FC1 reads packed MXFP4 E2M1 ``w3 [E, I, H/2]`` and UE8M0 ``s3 [E, I, round_up(H/32, 4)]``,
@@ -32,7 +47,7 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
 
-from b12x._lib.activation import clamped_relu2_value
+from b12x._lib.activation import clamped_relu_bf16_value
 from b12x._lib.intrinsics import (
     cp_async4_shared_global,
     cp_async4_shared_global_pred,
@@ -205,6 +220,20 @@ class StreamMxfp4UpClampedRelu2A8:
         self.act_row_bytes = mxfp8_down_row_bytes(self.inter)
         self.a_rows_per_iter = self.threads // 8
         self.a_iters = self.tile_m // self.a_rows_per_iter
+        self.w_vecs = self.tile_n * 4
+        self.w_iters = _ceil(self.w_vecs, self.threads)
+        if (
+            self.threads % 8 != 0
+            or self.tile_m % self.a_rows_per_iter != 0
+            or self.a_iters < 1
+            or self.w_iters < 1
+            or self.w_iters * self.threads < self.w_vecs
+            or self.tile_m > self.threads
+            or self.tile_n > self.threads
+        ):
+            raise ValueError(
+                f"invalid FC1 tile/thread geometry: tile_m={self.tile_m}, tile_n={self.tile_n}, threads={self.threads}"
+            )
         self.a_bytes = self.tile_m * self.k_block
         self.w_bytes = self.tile_n * (self.k_block // 2)
         self.sa_bytes = (self.tile_m * 4 + 15) // 16 * 16
@@ -218,7 +247,7 @@ class StreamMxfp4UpClampedRelu2A8:
     def key(self) -> tuple:
         return (
             "stream_up_mxfp4_clamped_relu2_a8",
-            1,
+            2,
             self.inter,
             self.hidden,
             self.experts,
@@ -239,7 +268,7 @@ class StreamMxfp4UpClampedRelu2A8:
             stages,
             {
                 "gate_up": mxfp4_a8_sum(a.hidden),
-                "activation": {"function": "clamped_relu2", "limit": a.limit, "round": "bf16"},
+                "activation": {"function": "clamped_relu2", "limit": a.limit, "round": "bf16_pre_relu_f32_square"},
                 "down_input": {"format": "mxfp8", "block": 32},
             },
             schedule=(
@@ -266,6 +295,8 @@ class StreamMxfp4UpClampedRelu2A8:
                 "act_row_bytes",
                 "a_rows_per_iter",
                 "a_iters",
+                "w_vecs",
+                "w_iters",
                 "a_bytes",
                 "w_bytes",
                 "sa_bytes",
@@ -346,15 +377,16 @@ class StreamMxfp4UpClampedRelu2A8:
                 st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
 
         w_off = Int64(block) * Int64(self.k_block // 2)
-        for q in cutlass.range_constexpr((self.tile_n * 4) // self.threads):
+        for q in cutlass.range_constexpr(self.w_iters):
             c = tidx + Int32(q * self.threads)
-            row = c // Int32(4)
-            piece = c % Int32(4)
-            dst = sw + row * Int32(64) + ((piece ^ ((row >> Int32(1)) & Int32(3))) * Int32(16))
-            cp_async4_shared_global(
-                dst,
-                w_rows + Int64(row) * Int64(self.hidden // 2) + w_off + Int64(piece) * Int64(16),
-            )
+            if const_expr(self.w_vecs % self.threads == 0) or c < Int32(self.w_vecs):
+                row = c // Int32(4)
+                piece = c % Int32(4)
+                dst = sw + row * Int32(64) + ((piece ^ ((row >> Int32(1)) & Int32(3))) * Int32(16))
+                cp_async4_shared_global(
+                    dst,
+                    w_rows + Int64(row) * Int64(self.hidden // 2) + w_off + Int64(piece) * Int64(16),
+                )
 
         if tidx < Int32(self.tile_m):
             if s_src >= Int64(0):
@@ -510,7 +542,9 @@ class StreamMxfp4UpClampedRelu2A8:
                         )
                     cute.arch.sync_threads()
 
-                # Epilogue: clamped_relu2(bf16(acc)) -> BF16 in drained ring -> K32 MXFP8 global store.
+                # Epilogue: stage BF16-exact relu(bf16(L*tanh(bf16(acc)/L))) losslessly in drained
+                # ring, then square in FP32 directly into K32 MXFP8 quant (matching M0-GPU ops.py
+                # out_dtype=torch.float32 and vLLM humming/activation.py:101-105 without double BF16 round).
                 if active:
                     for mt in cutlass.range_constexpr(self.m_tiles):
                         for half in cutlass.range_constexpr(2):
@@ -519,8 +553,8 @@ class StreamMxfp4UpClampedRelu2A8:
                                 for nt in cutlass.range_constexpr(self.n_tiles):
                                     f = 4 * (self.n_tiles * mt + nt) + 2 * half
                                     col = warp_n * Int32(self.warp_cols) + Int32(8 * nt) + Int32(2) * j
-                                    v0 = clamped_relu2_value(acc[f], limit_value=self.limit)
-                                    v1 = clamped_relu2_value(acc[f + 1], limit_value=self.limit)
+                                    v0 = clamped_relu_bf16_value(acc[f], limit_value=self.limit)
+                                    v1 = clamped_relu_bf16_value(acc[f + 1], limit_value=self.limit)
                                     st_shared_u32(
                                         ring + row * Int32(self.act_stride) + col * Int32(2),
                                         pack_f32x2_to_bfloat2(v0, v1),
@@ -541,8 +575,10 @@ class StreamMxfp4UpClampedRelu2A8:
                                     ring + row * Int32(self.act_stride) + kb * Int32(64) + Int32(16 * q)
                                 )
                                 for word in cutlass.range_constexpr(4):
-                                    values[8 * q + 2 * word] = _bf16_lo(words[word])
-                                    values[8 * q + 2 * word + 1] = _bf16_hi(words[word])
+                                    lo = _bf16_lo(words[word])
+                                    hi = _bf16_hi(words[word])
+                                    values[8 * q + 2 * word] = lo * lo
+                                    values[8 * q + 2 * word + 1] = hi * hi
                             payload, scale = quantize_block_fp8_mx(values, max_abs_32(values))
                             at = Int64(act.toint()) + (
                                 Int64(tile) * Int64(self.chunk_rows) + Int64(row)
@@ -621,6 +657,26 @@ class StreamMxfp4DownA8Tiled:
         self.blocks = (self.inter + self.k_block - 1) // self.k_block
         self.row_bytes = mxfp8_down_row_bytes(self.inter)
         self.scale_row_bytes = mxfp4_scale_row_bytes(self.inter)
+        self.a_vecs = self.tile_m * 8
+        self.a_iters = _ceil(self.a_vecs, self.threads)
+        self.w_vecs = self.tile_n * 4
+        self.w_iters = _ceil(self.w_vecs, self.threads)
+        self.out_segs = self.tile_n // 8
+        self.out_vecs = self.tile_m * self.out_segs
+        self.out_iters = _ceil(self.out_vecs, self.threads)
+        if (
+            self.a_iters < 1
+            or self.w_iters < 1
+            or self.out_iters < 1
+            or self.a_iters * self.threads < self.a_vecs
+            or self.w_iters * self.threads < self.w_vecs
+            or self.out_iters * self.threads < self.out_vecs
+            or self.tile_m > self.threads
+            or self.tile_n > self.threads
+        ):
+            raise ValueError(
+                f"invalid FC2 tile/thread geometry: tile_m={self.tile_m}, tile_n={self.tile_n}, threads={self.threads}"
+            )
         self.a_bytes = self.tile_m * self.k_block
         self.w_bytes = self.tile_n * (self.k_block // 2)
         self.sa_bytes = (self.tile_m * 4 + 15) // 16 * 16
@@ -634,7 +690,7 @@ class StreamMxfp4DownA8Tiled:
     def key(self) -> tuple:
         return (
             "stream_down_mxfp4_a8_tiled",
-            1,
+            2,
             self.hidden,
             self.inter,
             self.experts,
@@ -671,6 +727,13 @@ class StreamMxfp4DownA8Tiled:
                 "blocks",
                 "row_bytes",
                 "scale_row_bytes",
+                "a_vecs",
+                "a_iters",
+                "w_vecs",
+                "w_iters",
+                "out_segs",
+                "out_vecs",
+                "out_iters",
                 "a_bytes",
                 "w_bytes",
                 "sa_bytes",
@@ -726,33 +789,35 @@ class StreamMxfp4DownA8Tiled:
         ssb = ssa + Int32(self.sa_bytes)
 
         k_off = Int64(block) * Int64(self.k_block)
-        for q in cutlass.range_constexpr((self.tile_m * 8) // self.threads):
+        for q in cutlass.range_constexpr(self.a_iters):
             c = tidx + Int32(q * self.threads)
-            row = c // Int32(8)
-            piece = c % Int32(8)
-            dst = sa + row * Int32(self.k_block) + ((piece ^ (row & Int32(7))) * Int32(16))
-            if row < live:
-                src = a_rows + Int64(row) * Int64(self.row_bytes) + k_off + Int64(piece) * Int64(16)
+            if const_expr(self.a_vecs % self.threads == 0) or c < Int32(self.a_vecs):
+                row = c // Int32(8)
+                piece = c % Int32(8)
+                dst = sa + row * Int32(self.k_block) + ((piece ^ (row & Int32(7))) * Int32(16))
+                if row < live:
+                    src = a_rows + Int64(row) * Int64(self.row_bytes) + k_off + Int64(piece) * Int64(16)
+                    if const_expr(self.inter % self.k_block):
+                        in_k = (block * Int32(self.k_block) + piece * Int32(16) < Int32(self.inter)).to(Int32)
+                        cp_async4_shared_global_pred(dst, src, in_k)
+                    else:
+                        cp_async4_shared_global(dst, src)
+                else:
+                    st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+
+        w_off = Int64(block) * Int64(self.k_block // 2)
+        for q in cutlass.range_constexpr(self.w_iters):
+            c = tidx + Int32(q * self.threads)
+            if const_expr(self.w_vecs % self.threads == 0) or c < Int32(self.w_vecs):
+                row = c // Int32(4)
+                piece = c % Int32(4)
+                dst = sw + row * Int32(64) + ((piece ^ ((row >> Int32(1)) & Int32(3))) * Int32(16))
+                src = w_rows + Int64(row) * Int64(self.inter // 2) + w_off + Int64(piece) * Int64(16)
                 if const_expr(self.inter % self.k_block):
-                    in_k = (block * Int32(self.k_block) + piece * Int32(16) < Int32(self.inter)).to(Int32)
+                    in_k = (block * Int32(self.k_block) + piece * Int32(32) < Int32(self.inter)).to(Int32)
                     cp_async4_shared_global_pred(dst, src, in_k)
                 else:
                     cp_async4_shared_global(dst, src)
-            else:
-                st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-
-        w_off = Int64(block) * Int64(self.k_block // 2)
-        for q in cutlass.range_constexpr((self.tile_n * 4) // self.threads):
-            c = tidx + Int32(q * self.threads)
-            row = c // Int32(4)
-            piece = c % Int32(4)
-            dst = sw + row * Int32(64) + ((piece ^ ((row >> Int32(1)) & Int32(3))) * Int32(16))
-            src = w_rows + Int64(row) * Int64(self.inter // 2) + w_off + Int64(piece) * Int64(16)
-            if const_expr(self.inter % self.k_block):
-                in_k = (block * Int32(self.k_block) + piece * Int32(32) < Int32(self.inter)).to(Int32)
-                cp_async4_shared_global_pred(dst, src, in_k)
-            else:
-                cp_async4_shared_global(dst, src)
 
         if tidx < Int32(self.tile_m):
             if tidx < live:
@@ -924,19 +989,21 @@ class StreamMxfp4DownA8Tiled:
                                     )
                 cute.arch.sync_threads()
 
-                segments = self.tile_n // 8
-                for q in cutlass.range_constexpr((self.tile_m * segments) // self.threads):
+                for q in cutlass.range_constexpr(self.out_iters):
                     c = tidx + Int32(self.threads * q)
-                    row = c // Int32(segments)
-                    seg = c % Int32(segments)
-                    if row < live:
-                        v0, v1, v2, v3 = ld_shared_v4_u32(ring + row * Int32(self.out_stride) + seg * Int32(16))
-                        st_global_v4_u32(
-                            Int64(y.toint())
-                            + ((Int64(first) + Int64(row)) * Int64(self.hidden) + Int64(n0)) * Int64(2)
-                            + Int64(seg) * Int64(16),
-                            v0,
-                            v1,
-                            v2,
-                            v3,
-                        )
+                    if const_expr(self.out_vecs % self.threads == 0) or c < Int32(self.out_vecs):
+                        row = c // Int32(self.out_segs)
+                        seg = c % Int32(self.out_segs)
+                        if row < live:
+                            v0, v1, v2, v3 = ld_shared_v4_u32(
+                                ring + row * Int32(self.out_stride) + seg * Int32(16)
+                            )
+                            st_global_v4_u32(
+                                Int64(y.toint())
+                                + ((Int64(first) + Int64(row)) * Int64(self.hidden) + Int64(n0)) * Int64(2)
+                                + Int64(seg) * Int64(16),
+                                v0,
+                                v1,
+                                v2,
+                                v3,
+                            )

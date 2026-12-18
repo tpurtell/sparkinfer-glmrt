@@ -7461,6 +7461,8 @@ class W4A16FusedMoeKernel:
             if (weight_layout == "modelopt" and w13_layout == "w13" and is_gated)
             else 0
         )
+        if not is_gated and activation != "relu2":
+            raise ValueError(f"W4A16 MoE does not support ungated activation {activation!r}")
         self.fc1 = W4A16GemmKernel(
             size_m=size_m,
             size_n=fc1_cols,

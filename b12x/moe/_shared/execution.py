@@ -903,6 +903,10 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a16":
+            if spec.activation == "clamped_relu2":
+                raise ValueError(
+                    f"W4A16 MoE does not support activation {spec.activation!r}"
+                )
             if source_format in _TRELLIS_SOURCE_FORMATS:
                 if spec.activation not in {"silu", "situ", "silu_post_clamp"}:
                     raise ValueError(

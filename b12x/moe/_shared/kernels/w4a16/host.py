@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SUPPORTED_MOE_ACTIVATIONS,
     is_gated_moe_activation,
     normalize_moe_activation,
@@ -15,7 +16,7 @@ from b12x.moe._shared.kernels.activations import (
 
 _W4A16_ALLOWED_ROUTED_SIZES = (8, 16, 32, 48, 64)
 _ROUTED_SIZE_TARGET_FILL = 0.9
-_SUPPORTED_ACTIVATIONS = SUPPORTED_MOE_ACTIVATIONS
+_SUPPORTED_ACTIVATIONS = SUPPORTED_MOE_ACTIVATIONS - {CLAMPED_RELU2}
 # Expert-mapped BF16 decode keeps direct top-k routing through this token count.
 # Scratch owners use the same bound to remain allocation-free under graph capture.
 W4A16_MAPPED_DIRECT_MAX_TOKENS = 8
@@ -62,6 +63,8 @@ class W4A16BufferPlan:
 
 def validate_activation(activation: str) -> bool:
     activation = normalize_moe_activation(activation)
+    if activation not in _SUPPORTED_ACTIVATIONS:
+        raise ValueError(f"W4A16 MoE does not support activation {activation!r}")
     return is_gated_moe_activation(activation)
 
 

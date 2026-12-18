@@ -3,20 +3,26 @@
 Validates:
 - Exact Torch oracle parity against ``families.nemochonk.ops`` (``routed_act_quant="mxfp8"``)
   for both Nano-95B (H=768, I=4096, E=512, top_k=10, score-space router bias) and
-  Flash-422B (H=1536, I=7168, E=512, top_k=10, logit-space router bias).
-- Padded and exact non-128-aligned K32 TP slices (Nano 672/704, Flash 1184/1216/2368/2400).
+  Flash-422B (H=1536, I=7168, E=512, top_k=10, logit-space router bias), with BF16 ULP +
+  relative-L2 + cosine gates.
+- Padded and exact non-128-aligned K32 TP slices (Nano 672/704, Flash 1184/1216/2368/2400),
+  including wide ``tile_m=128, tile_n=32`` hot-expert (``>= 17`` rows and multi-chunk ``> 128``
+  rows) and same-route ``m1 == m128`` bitwise checks on every ``I % 64 != 0`` slice.
+- Exhaustive all-65,536 BF16 bit-exact check of ``clamped_relu2_value`` vs ``ops.clamped_relu2``.
 - Bit-identical outputs between ``wire=False`` (BF16) and ``wire=True`` (FP8 K32 ingress).
+- Unchanged 16-byte wire alignment for existing families (``inkling2_mini_mxfp8``).
+- Fail-closed rejection of ``clamped_relu2`` on W4A16 (host, kernel, execution planner) and W4A8-MX.
 - Null-safe ungated ABI (``w1``/``s1`` never read).
-- Boundary saturation (``x < 0``, ``x == 0``, ``|x| ~ 16``, ``|x| >> 16``), empty experts,
-  invalid routes (``id=-1``), and multi-chunk single-expert skew (``> 128`` rows on 1 expert).
+- Exact ``torch.equal`` boundary saturation (``x < 0``, ``x == 0``, ``|x| ~ 16``, ``|x| >> 16``)
+  and both BF16 rounding points (pre-tanh and post-clamp), empty experts, invalid routes
+  (``id=-1``), and multi-chunk single-expert skew (``> 128`` rows on 1 expert).
 - Strict bitwise invariance across ``m1 .. m128`` (``m64 == m128`` on ``1..=64``, ``live_rows=True``).
 - Frozen callable reuse (``kernel_resolution_guard``), CUDA graph capture/replay, zero replay alloc.
 - Merged Spark waves (``row_addresses=True``) and ``core_only=True`` (``fp8_moe_reply_layout``).
 - Mandatory 64-bit ``Int64`` big-offset (> 2 GiB) addressing test for MoE, router, and RMSNorm.
-- Standalone ``b12x.moe.fused_moe`` W4A8 MXFP4 ``clamped_relu2`` dispatch parity.
+- Standalone ``b12x.moe.fused_moe`` NVFP4 ``clamped_relu2`` micro/dynamic dispatch parity, plus
+  fail-closed rejection on W4A8-MX and W4A16.
 """
-
-from __future__ import annotations
 
 from dataclasses import dataclass, fields
 import math
@@ -87,10 +93,19 @@ def ref_dequantize_mxfp4(packed: torch.Tensor, scale: torch.Tensor, k: int) -> t
     return table[codes] * sf
 
 
-def ref_clamped_relu2(x: torch.Tensor, clamp_scale: float = 16.0) -> torch.Tensor:
-    """Exact replica of ``families.nemochonk.ops.clamped_relu2(..., round_before_relu=True)``."""
-    clamped = (clamp_scale * torch.tanh(x.float() / clamp_scale)).to(x.dtype)
-    return torch.relu(clamped).square()
+def ref_clamped_relu2(
+    x: torch.Tensor,
+    clamp_scale: float = 16.0,
+    *,
+    round_before_relu: bool = True,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Exact replica of M0-GPU verified ``families.nemochonk.ops.clamped_relu2``."""
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    clamped = clamp_scale * torch.tanh(x.float() / clamp_scale)
+    if round_before_relu:
+        clamped = clamped.to(x.dtype).float()
+    return torch.relu(clamped).square().to(target_dtype)
 
 
 def ref_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -100,6 +115,34 @@ def ref_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> to
     return (xf * torch.rsqrt(var + eps) * weight.float()).to(weight.dtype)
 
 
+def _bf16_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Exact IEEE-754 BF16 ULP distance between finite BF16 tensors (+0.0 == -0.0)."""
+    assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    a_bits = a.contiguous().view(torch.int16).to(torch.int32)
+    b_bits = b.contiguous().view(torch.int16).to(torch.int32)
+    a_bits = torch.where(a_bits == -32768, torch.zeros_like(a_bits), a_bits)
+    b_bits = torch.where(b_bits == -32768, torch.zeros_like(b_bits), b_bits)
+    a_ord = torch.where(a_bits < 0, -(a_bits & 0x7FFF), a_bits)
+    b_ord = torch.where(b_bits < 0, -(b_bits & 0x7FFF), b_bits)
+    return (a_ord - b_ord).abs()
+
+
+def _bf16_error_metrics(got: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
+    """Compute exact BF16 ULP and FP32 relative-L2 / cosine metrics."""
+    ulp = _bf16_ulp_distance(got, expected)
+    a, b = got.float(), expected.float()
+    rel_l2 = float((a - b).norm() / max(float(b.norm()), 1e-12))
+    cos = float((a * b).sum() / max(float(a.norm() * b.norm()), 1e-12))
+    return {
+        "max_ulp": int(ulp.max().item()) if ulp.numel() else 0,
+        "exact_frac": float((ulp == 0).float().mean().item()) if ulp.numel() else 1.0,
+        "le_1ulp_frac": float((ulp <= 1).float().mean().item()) if ulp.numel() else 1.0,
+        "mismatch_frac": float((ulp > 0).float().mean().item()) if ulp.numel() else 0.0,
+        "rel_l2": rel_l2,
+        "cos": cos,
+    }
+
+
 def ref_sigmoid_bias_routing(
     router_logits: torch.Tensor,
     router_biases: torch.Tensor,
@@ -107,7 +150,12 @@ def ref_sigmoid_bias_routing(
     routed_scale: float,
     bias_space: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact replica of ``families.nemochonk.ops.sigmoid_bias_routing``."""
+    """Reference for ``compile_nemochonk_router_aot`` matching ``families.nemochonk.ops.sigmoid_bias_routing``.
+
+    Intentional divergence from ``ops.py`` / vLLM ``moe.py:96``: guards ``denom > 0`` to return
+    ``0.0`` weights rather than ``NaN`` if all selected sigmoid scores underflow to zero,
+    mirroring the serving-safety guard in ``compile_nemochonk_router_aot``.
+    """
     logits = router_logits.float()
     scores = torch.sigmoid(logits)
     bias = router_biases.float()
@@ -151,7 +199,7 @@ def ref_nemochonk_moe_w4a8(
             w_up = ref_dequantize_mxfp4(w3[eid], s3[eid], hidden)
             w_down = ref_dequantize_mxfp4(w2[eid], s2[eid], inter)
             h = (x_eff[rows] @ w_up.T).bfloat16()
-            h = ref_clamped_relu2(h, clamp_scale)
+            h = ref_clamped_relu2(h, clamp_scale, round_before_relu=True, out_dtype=torch.float32)
             h_eff = ref_dequantize_mxfp8_activations(h)
             y = (h_eff @ w_down.T).bfloat16().float()
             out[rows] += y * weights[rows, slot].unsqueeze(-1)
@@ -220,16 +268,22 @@ def _get_program(g, *, capacity: int, wire: bool, route: str = "auto", row_addre
 
 
 def test_cpu_nemochonk_geometries_and_contracts():
+    from b12x.integration.cuteafd._mxfp4_moe_clamped_relu2 import (
+        StreamMxfp4DownA8Tiled,
+        StreamMxfp4UpClampedRelu2A8,
+    )
     from b12x.integration.cuteafd.fp8_moe import (
         GEOMETRIES,
         Fp8MoeGeometry,
         _resolve,
+        _wire_operand_align,
         auto_large_rows,
         fp8_moe_reply_layout,
         fp8_moe_scratch_bytes,
         fp8_moe_segment_scratch_bytes,
         prefill_forms,
     )
+    from b12x.integration.cuteafd.nemochonk_router import compile_nemochonk_router_aot
     from b12x.moe._shared.kernels.activations import (
         CLAMPED_RELU2,
         CLAMPED_RELU2_DEFAULT_LIMIT,
@@ -237,6 +291,8 @@ def test_cpu_nemochonk_geometries_and_contracts():
         moe_activation_w1_rows,
         normalize_swiglu_limit_for_activation,
     )
+    from b12x.moe._shared.kernels.w4a16.host import validate_activation as w4a16_validate_activation
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
 
     assert not is_gated_moe_activation(CLAMPED_RELU2)
     assert moe_activation_w1_rows(CLAMPED_RELU2, 4096) == 4096
@@ -247,6 +303,51 @@ def test_cpu_nemochonk_geometries_and_contracts():
         normalize_swiglu_limit_for_activation("relu2", 16.0)
     with pytest.raises(ValueError):
         normalize_swiglu_limit_for_activation(CLAMPED_RELU2, 0.0)
+
+    # B1: verify every supported (tile_m, tile_n) geometry has >= 1 weight-load iteration
+    # and covers all tile_n * 4 vectors (specifically wide tile_m=128, tile_n=32!).
+    for tile_m in (16, 128):
+        for tile_n in (32, 64, 128):
+            up = StreamMxfp4UpClampedRelu2A8(
+                inter=672 if tile_n == 32 else 512,
+                hidden=768,
+                experts=512,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                live_min=1 if tile_m == 16 else 17,
+                live_max=tile_m,
+                stages=3 if tile_m == 16 else 2,
+                chunk_rows=128,
+            )
+            assert up.w_iters >= 1 and up.w_iters * up.threads >= tile_n * 4
+            down = StreamMxfp4DownA8Tiled(
+                hidden=768,
+                inter=672,
+                experts=512,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                live_min=1 if tile_m == 16 else 17,
+                live_max=tile_m,
+                stages=3 if tile_m == 16 else 2,
+                chunk_rows=128,
+            )
+            assert down.a_iters >= 1 and down.w_iters >= 1 and down.out_iters >= 1
+            assert down.w_iters * down.threads >= tile_n * 4
+
+    # I1: Inkling2-mini (2376-byte wire rows) and ALL non-mxfp4_a8 geometries keep 16-byte alignment.
+    for name, geom in GEOMETRIES.items():
+        if geom.mxfp4_a8:
+            expected_align = 8 if geom.hidden == 768 else 16
+            assert _wire_operand_align(geom) == expected_align, name
+        else:
+            assert _wire_operand_align(geom) == 16, f"{name} wire alignment must stay 16"
+    assert _wire_operand_align(GEOMETRIES["inkling2_mini_mxfp8"]) == 16
+
+    # N2: compile_nemochonk_router_aot requires explicit routed_scale and bias_space.
+    with pytest.raises(TypeError):
+        compile_nemochonk_router_aot(experts=512, topk=10, bias_space="score")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        compile_nemochonk_router_aot(experts=512, topk=10, routed_scale=3.16)  # type: ignore[call-arg]
 
     nano = GEOMETRIES["nemochonk_nano"]
     flash = GEOMETRIES["nemochonk_flash"]
@@ -279,8 +380,30 @@ def test_cpu_nemochonk_geometries_and_contracts():
     with pytest.raises(ValueError):
         Fp8MoeGeometry("bad3", 768, 512, 10, 4096, swiglu_limit=16.0, weights="fp8", activations="a8", activation="clamped_relu2")
 
-    # Standalone fused_moe W4A8-MX fails closed for ungated activations (matching
-    # relu2); production MXFP4 W4A8 clamped_relu2 routes through CuteAFD AOT.
+    # I2: W4A16 must fail closed on clamped_relu2 (host validator, kernel constructor, and planner).
+    with pytest.raises(ValueError, match="W4A16 MoE does not support activation"):
+        w4a16_validate_activation(CLAMPED_RELU2)
+    with pytest.raises(ValueError, match="W4A16 MoE does not support activation"):
+        W4A16FusedMoeKernel(
+            size_m=1,
+            hidden_size=768,
+            intermediate_size=512,
+            num_experts=16,
+            top_k=2,
+            activation=CLAMPED_RELU2,
+            apply_router_weight_on_input=False,
+            zero_fc2_output=True,
+            fc1_tile_n=64,
+            fc1_tile_k=64,
+            fc2_tile_n=64,
+            fc2_tile_k=64,
+            moe_block_size=16,
+            max_m_blocks=16,
+            swiglu_limit=16.0,
+        )
+
+    # Standalone fused_moe W4A8-MX and W4A16 both fail closed on clamped_relu2;
+    # production MXFP4 W4A8 clamped_relu2 routes through CuteAFD AOT.
     from b12x.moe import fused_moe
 
     with pytest.raises(ValueError, match="W4A8-MX preparation requires"):
@@ -297,6 +420,120 @@ def test_cpu_nemochonk_geometries_and_contracts():
             ),
             geometry=fused_moe.MoEGeometry(num_experts=16, hidden_size=768, intermediate_size=512),
         )
+    with pytest.raises(ValueError, match="W4A16 MoE does not support activation"):
+        fused_moe.plan_weights(
+            source=fused_moe.PackedSource(
+                format=fused_moe.PackedSourceFormat.MXFP4_E8M0_K32,
+                w13_layout=fused_moe.W13Layout.W13,
+            ),
+            activation=fused_moe.ActivationSpec(
+                mode=fused_moe.ActivationMode.A16,
+                nonlinearity="clamped_relu2",
+                io_dtype=torch.bfloat16,
+                swiglu_limit=16.0,
+            ),
+            geometry=fused_moe.MoEGeometry(num_experts=16, hidden_size=768, intermediate_size=512),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Exhaustive All-65,536 BF16 Bit-Exact clamped_relu2_value Test (I3)
+# ---------------------------------------------------------------------------
+
+
+def test_gpu_clamped_relu2_exhaustive_all_65536_bf16():
+    """Verify CuTe ``clamped_relu2_value`` is 100% bit-exact over all 65,536 BF16 bit patterns
+    in BOTH FP32 (M0-GPU routed MoE -> MXFP8 quant) and BF16 output contracts."""
+    require_b12x()
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64
+
+    from b12x._lib.activation import clamped_relu2_value
+    from b12x._lib.intrinsics import pack_f32x2_to_bfloat2
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+
+    class _SweepClampedRelu2:
+        @cute.jit
+        def __call__(self, x: cute.Pointer, out_f32: cute.Pointer, out_bf16: cute.Pointer, n: Int32, stream: cuda.CUstream):
+            self.kernel(x, out_f32, out_bf16, n).launch(
+                grid=((n // Int32(2) + Int32(255)) // Int32(256), 1, 1), block=(256, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(self, x: cute.Pointer, out_f32: cute.Pointer, out_bf16: cute.Pointer, n: Int32):
+            pair = Int32(cute.arch.block_idx()[0]) * Int32(256) + Int32(cute.arch.thread_idx()[0])
+            idx = pair * Int32(2)
+            if idx < n:
+                v0 = clamped_relu2_value(Float32(x[Int64(idx)]), limit_value=16.0)
+                v1 = clamped_relu2_value(Float32(x[Int64(idx + Int32(1))]), limit_value=16.0)
+                out_f32[Int64(idx)] = v0
+                out_f32[Int64(idx + Int32(1))] = v1
+                out_u32 = cute.make_ptr(cutlass.Uint32, Int64(out_bf16.toint()), cute.AddressSpace.gmem, assumed_align=4)
+                out_u32[Int64(pair)] = pack_f32x2_to_bfloat2(v0, v1)
+
+    prog = compile_program(
+        _SweepClampedRelu2(),
+        name="test_clamped_relu2_sweep_bf16",
+        operands=(
+            Operand("x", torch.bfloat16, "[n]"),
+            Operand("out_f32", torch.float32, "[n]", "out"),
+            Operand("out_bf16", torch.bfloat16, "[n]", "out"),
+        ),
+        scalars=(Scalar("n"),),
+        key=("test_clamped_relu2_sweep_bf16", 2, 16.0),
+    )
+
+    all_u16 = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.uint16)
+    x = all_u16.view(torch.bfloat16).contiguous()
+    got_f32 = torch.empty(65536, device="cuda", dtype=torch.float32)
+    got_bf16 = torch.empty_like(x)
+    prog.launch(x, got_f32, got_bf16, scalars=(65536,))
+    torch.cuda.synchronize()
+
+    exp_f32 = ref_clamped_relu2(x, clamp_scale=16.0, round_before_relu=True, out_dtype=torch.float32)
+    exp_bf16 = ref_clamped_relu2(x, clamp_scale=16.0, round_before_relu=True, out_dtype=torch.bfloat16)
+    is_nan = torch.isnan(x)
+    assert int(is_nan.sum().item()) == 254
+
+    # All 254 NaN inputs propagate NaN identically to torch.relu(clamped).square().
+    assert torch.isnan(exp_f32[is_nan]).all() and torch.isnan(got_f32[is_nan]).all()
+    assert torch.isnan(exp_bf16[is_nan]).all() and torch.isnan(got_bf16[is_nan]).all()
+
+    # All 65,282 non-NaN inputs (normals, subnormals, ±0, ±16 boundaries, ±inf): 100% bit-exact!
+    non_nan = ~is_nan
+    mismatches_f32 = int((got_f32[non_nan].view(torch.uint32) != exp_f32[non_nan].view(torch.uint32)).sum().item())
+    mismatches_bf16 = int((got_bf16[non_nan].view(torch.uint16) != exp_bf16[non_nan].view(torch.uint16)).sum().item())
+    assert mismatches_f32 == 0 and torch.equal(got_f32[non_nan], exp_f32[non_nan]), (
+        f"clamped_relu2_value FP32 had {mismatches_f32} bit mismatches across 65,282 non-NaN BF16 inputs"
+    )
+    assert mismatches_bf16 == 0 and torch.equal(got_bf16[non_nan], exp_bf16[non_nan]), (
+        f"clamped_relu2_value BF16 had {mismatches_bf16} bit mismatches across 65,282 non-NaN BF16 inputs"
+    )
+
+    # Explicit landmark checks.
+    assert int(got_bf16[0x0000].view(torch.uint16).item()) == 0x0000  # +0.0 -> +0.0
+    assert int(got_bf16[0x8000].view(torch.uint16).item()) == 0x0000  # -0.0 -> +0.0
+    assert float(got_f32[0x7F80].item()) == 256.0                     # +inf -> 256.0
+    assert float(got_f32[0xFF80].item()) == 0.0                       # -inf -> 0.0
+    assert float(got_f32[0x4180].item()) == 12.1875 * 12.1875         # +16.0 -> 148.53515625 exact in FP32
+    assert float(got_bf16[0x4180].float().item()) == 149.0            # +16.0 -> 149.0 in BF16
+    assert float(got_f32[0xC180].item()) == 0.0                       # -16.0 -> 0.0
+
+    # Negative control: omitting post-clamp BF16 rounding produces real bit mismatches.
+    no_round = ref_clamped_relu2(x[non_nan], clamp_scale=16.0, round_before_relu=False, out_dtype=torch.bfloat16)
+    assert int((no_round.view(torch.uint16) != exp_bf16[non_nan].view(torch.uint16)).sum().item()) > 100
+
+
+def test_gpu_inkling2_mini_wire_alignment_unchanged():
+    """I1: verify Inkling2-mini wire program retains 16-byte alignment untouched."""
+    require_b12x()
+    from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot
+
+    g = GEOMETRIES["inkling2_mini_mxfp8"]
+    prog = compile_fp8_moe_aot(g, route="stream", max_rows=16, wire=True)
+    assert prog.operands[0].name == "x" and prog.operands[0].align == 16
 
 
 # ---------------------------------------------------------------------------
@@ -315,15 +552,21 @@ def test_cpu_nemochonk_geometries_and_contracts():
         ("nemochonk_nano", 2, None, 256, 200, True, 1),   # single hot expert > 128 rows (multi-chunk!)
         ("nemochonk_nano", 4, None, 128, 33, False, 0),
         ("nemochonk_nano", 6, 704, 128, 41, True, 2),     # exact K32 non-128-aligned slice (22*32)
-        ("nemochonk_nano", 6, 672, 128, 25, False, 0),    # exact K32 non-128-aligned slice (21*32)
+        ("nemochonk_nano", 6, 672, 128, 25, False, 0),    # exact K32 non-64-aligned slice (21*32, sparse)
+        ("nemochonk_nano", 6, 672, 128, 40, False, 1),    # B1: wide tile_n=32 (>=17 rows on hot expert)
+        ("nemochonk_nano", 6, 672, 256, 160, True, 1),    # B1: wide tile_n=32 multi-chunk (>128 rows!)
         # Flash-422B (H=1536 -> 1584-byte 16B-aligned wire rows, 48-byte scale rows)
         ("nemochonk_flash", 1, None, 1, 1, True, 0),
         ("nemochonk_flash", 1, None, 64, 17, False, 0),
         ("nemochonk_flash", 2, None, 128, 128, True, 2),
-        ("nemochonk_flash", 3, 2400, 128, 35, True, 0),   # exact K32 non-128-aligned slice (75*32)
+        ("nemochonk_flash", 3, 2400, 128, 35, True, 0),   # exact K32 non-64-aligned slice (75*32, sparse)
+        ("nemochonk_flash", 3, 2400, 128, 40, True, 1),   # B1: wide tile_n=32 (>=17 rows on hot expert)
+        ("nemochonk_flash", 3, 2400, 256, 160, False, 1), # B1: wide tile_n=32 multi-chunk (>128 rows!)
         ("nemochonk_flash", 4, None, 256, 192, False, 1), # multi-chunk skew on Flash
         ("nemochonk_flash", 6, 1216, 128, 29, True, 2),   # exact K32 non-128-aligned slice (38*32)
-        ("nemochonk_flash", 6, 1184, 128, 19, False, 0),  # exact K32 non-128-aligned slice (37*32)
+        ("nemochonk_flash", 6, 1184, 128, 19, False, 0),  # exact K32 non-64-aligned slice (37*32, sparse)
+        ("nemochonk_flash", 6, 1184, 128, 40, False, 1),  # B1: wide tile_n=32 (>=17 rows on hot expert)
+        ("nemochonk_flash", 6, 1184, 256, 160, True, 1),  # B1: wide tile_n=32 multi-chunk (>128 rows!)
     ],
 )
 def test_gpu_nemochonk_moe_oracle(family, tp, exact_slice, capacity, rows, wire, hot):
@@ -371,13 +614,82 @@ def test_gpu_nemochonk_moe_oracle(family, tp, exact_slice, capacity, rows, wire,
     assert torch.isfinite(out).all()
     if rows >= 4:
         assert torch.count_nonzero(out[-1]) == 0
-        a, b = out[:-1].float(), expected[:-1].float()
+        got_live, exp_live = out[:-1], expected[:-1]
     else:
-        a, b = out.float(), expected.float()
+        got_live, exp_live = out, expected
+    a, b = got_live.float(), exp_live.float()
     assert a.count_nonzero() > 0
-    cos = float((a * b).sum() / (a.norm() * b.norm()))
+    metrics = _bf16_error_metrics(got_live, exp_live)
     worst = float(torch.nn.functional.cosine_similarity(a, b, dim=1).min())
-    assert cos >= COS_BAR and worst >= ROW_COS_BAR, f"{family} tp{tp} slice={g.slice} rows={rows}: cos={cos:.6f} worst={worst:.6f}"
+    print(
+        f"[oracle] {family} tp{tp} slice={g.slice} rows={rows} wire={wire} hot={hot}: "
+        f"cos={metrics['cos']:.6f} worst_row_cos={worst:.6f} rel_l2={metrics['rel_l2']:.4e} "
+        f"max_ulp={metrics['max_ulp']} le1_ulp={metrics['le_1ulp_frac']:.5f} "
+        f"mismatch={metrics['mismatch_frac']:.5f} exact={metrics['exact_frac']:.5f}"
+    )
+    assert metrics["cos"] >= 0.99999 and worst >= 0.9999, (
+        f"{family} tp{tp} slice={g.slice} rows={rows}: {metrics} worst={worst:.6f}"
+    )
+    assert metrics["rel_l2"] <= 1e-3 and metrics["le_1ulp_frac"] >= 0.995, (
+        f"ULP/rel_l2 breach on {family} tp{tp} slice={g.slice} rows={rows}: {metrics}"
+    )
+
+
+@pytest.mark.parametrize(
+    "family,tp,exact_slice,wire",
+    [
+        ("nemochonk_nano", 6, 672, True),
+        ("nemochonk_flash", 6, 1184, False),
+        ("nemochonk_flash", 3, 2400, True),
+    ],
+)
+def test_gpu_exact_slice_wide_same_route_and_m1_m128_bitwise(family, tp, exact_slice, wire):
+    """B1: all rows take the same 10 routes on I%64!=0 slices -> every expert hits wide tile_n=32;
+    assert Torch oracle parity AND bit-exact m1 == m128 decode invariance."""
+    require_b12x()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, fp8_moe_scratch_bytes
+
+    g = _with_slice(GEOMETRIES[family].with_tp(tp), exact_slice)
+    w3, s3, w2, s2 = _make_mxfp4_weights(g, seed=19)
+    unused = torch.empty(0, device="cuda", dtype=torch.uint8)
+    rows = 40
+    gen = torch.Generator(device="cuda").manual_seed(619 + exact_slice)
+    x_bf16 = (torch.randn(rows, g.hidden, device="cuda", generator=gen) * 0.5).bfloat16()
+    src, x_eff = _make_wire_rows(x_bf16) if wire else (x_bf16, ref_dequantize_mxfp8_activations(x_bf16))
+
+    # Every row selects the exact same 10 experts -> each active expert has 40 rows (> 16, wide tile_n=32).
+    same_ids = torch.arange(g.top_k, device="cuda", dtype=torch.int32).unsqueeze(0).expand(rows, g.top_k).contiguous()
+    route_w = torch.rand(rows, g.top_k, device="cuda", generator=gen) + 0.1
+    route_w = (route_w / route_w.sum(dim=-1, keepdim=True) * 3.16).float().contiguous()
+
+    prog1 = _get_program(g, capacity=1, wire=wire)
+    prog128 = _get_program(g, capacity=128, wire=wire)
+    sc1 = torch.empty(fp8_moe_scratch_bytes(g, "auto", 1, wire, max_rows=1), device="cuda", dtype=torch.uint8)
+    sc128 = torch.empty(fp8_moe_scratch_bytes(g, "auto", 128, wire, max_rows=128), device="cuda", dtype=torch.uint8)
+
+    alone = torch.empty((rows, g.hidden), device="cuda", dtype=torch.bfloat16)
+    row_out = torch.empty((1, g.hidden), device="cuda", dtype=torch.bfloat16)
+    for r in range(rows):
+        sc1.fill_(0x5A)
+        prog1.launch(
+            src[r : r + 1].contiguous(), same_ids[r : r + 1].contiguous(), route_w[r : r + 1].contiguous(),
+            unused, unused, w3, s3, w2, s2, row_out, sc1, scalars=(1,),
+        )
+        alone[r] = row_out[0]
+
+    out128 = torch.full((rows, g.hidden), float("nan"), device="cuda", dtype=torch.bfloat16)
+    sc128.fill_(0xFF)
+    prog128.launch(src, same_ids, route_w, unused, unused, w3, s3, w2, s2, out128, sc128, scalars=(rows,))
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out128).all() and out128.count_nonzero() > 0
+    assert torch.equal(out128, alone), f"m1 vs m128 mismatch on exact slice {exact_slice}"
+    expected = ref_nemochonk_moe_w4a8(x_eff, same_ids, route_w, w3, s3, w2, s2, clamp_scale=16.0)
+    metrics = _bf16_error_metrics(out128, expected)
+    assert metrics["cos"] >= COS_BAR and metrics["rel_l2"] <= 5e-3 and metrics["le_1ulp_frac"] >= 0.995, (
+        f"wide exact slice {exact_slice} oracle mismatch: {metrics}"
+    )
 
 
 @pytest.mark.parametrize("family,tp", [("nemochonk_nano", 2), ("nemochonk_flash", 4)])
@@ -446,32 +758,43 @@ def test_gpu_clamped_relu2_boundaries_and_saturation(family):
     s2 = torch.full((e, h, (i // 32 + 3) // 4 * 4), 127, device="cuda", dtype=torch.uint8)
     w2[0, :, :64] = 0x22  # reads FC1 cols 0..127 with weight +1.0
 
-    # Four rows driving FC1 dot products: -100 (<0), 0 (=0), ~16 (tanh bend), +500 (saturated -> 16^2=256)
-    x = torch.zeros((4, h), device="cuda", dtype=torch.bfloat16)
-    x[0, :64] = -2.0   # dot on rows 0..63 = -128 -> relu2=0; on rows 64..127 = +128 -> sat 256
-    x[1, :] = 0.0      # dot = 0 -> output 0
-    x[2, :16] = 1.0    # dot = +16 -> 16*tanh(1) = 12.1875 -> 12.1875^2 -> bf16 149.0
-    x[3, :256] = 2.0   # dot = +512 -> 16*tanh(32) = 16.0 -> 256.0
-    ids = torch.full((4, g.top_k), -1, device="cuda", dtype=torch.int32)
+    # Seven rows driving exact FP32 dot products to test boundaries + ALL THREE rounding contracts:
+    # row 0: dot = -128 on rows 0..63 (relu2=0) and +128 on rows 64..127 (sat 256)
+    # row 1: dot = 0 -> output 0
+    # row 2: dot = +16 -> 16*tanh(1) = 12.1875 -> f32 148.535 -> MXFP8 144.0
+    # row 3: dot = +512 -> 16*tanh(32) = 16.0 -> 256.0
+    # row 4: dot = +38 -> post-clamp BF16 rounding discriminator (248.06->256 vs no-round 247.29->240!)
+    # row 5: dot = +8.28125 (=8 + 9/32) -> pre-tanh BF16 rounding discriminator (bf16=8.25->56 vs f32->60!)
+    # row 6: dot = +20 -> M0-GPU Fix #3 FP32 square discriminator (f32 183.94->176 vs double-bf16 184->192!)
+    x = torch.zeros((7, h), device="cuda", dtype=torch.bfloat16)
+    x[0, :64] = -2.0
+    x[1, :] = 0.0
+    x[2, :16] = 1.0
+    x[3, :256] = 2.0
+    x[4, :38] = 1.0
+    x[5, :8] = 1.0
+    x[5, 8:17] = 0.03125
+    x[6, :20] = 1.0
+    ids = torch.full((7, g.top_k), -1, device="cuda", dtype=torch.int32)
     ids[:, 0] = 0
-    weights = torch.zeros((4, g.top_k), device="cuda", dtype=torch.float32)
+    weights = torch.zeros((7, g.top_k), device="cuda", dtype=torch.float32)
     weights[:, 0] = 1.0
     unused = torch.empty(0, device="cuda", dtype=torch.uint8)
 
     prog = _get_program(g, capacity=16, wire=False)
     out = torch.empty_like(x)
     scratch = torch.empty(fp8_moe_scratch_bytes(g, "auto", 16, False, max_rows=16), device="cuda", dtype=torch.uint8)
-    prog.launch(x, ids, weights, unused, unused, w3, s3, w2, s2, out, scratch, scalars=(4,))
+    prog.launch(x, ids, weights, unused, unused, w3, s3, w2, s2, out, scratch, scalars=(7,))
     torch.cuda.synchronize()
 
     expected = ref_nemochonk_moe_w4a8(ref_dequantize_mxfp8_activations(x), ids, weights, w3, s3, w2, s2, clamp_scale=16.0)
     assert torch.count_nonzero(out[1]) == 0
-    # Saturated row 3: 64 active cols * 256.0 = 16384.0 exact!
-    assert float(out[3, 0].float()) == pytest.approx(64.0 * 256.0, rel=1e-2)
-    # Row 0: negative half zeroed, flipped-sign half saturated to 64 * 256.0!
-    assert float(out[0, 0].float()) == pytest.approx(64.0 * 256.0, rel=1e-2)
-    # Row 2: tanh(1) bend matches reference tightly!
-    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1.0)
+    assert float(out[3, 0].float()) == 64.0 * 256.0
+    assert float(out[0, 0].float()) == 64.0 * 256.0
+    assert float(out[4, 0].float()) == 64.0 * 256.0  # would be 64*240=15360 without post-clamp BF16 round!
+    assert float(out[5, 0].float()) == 64.0 * 56.0   # would be 64*60=3840 without pre-tanh BF16 round!
+    assert float(out[6, 0].float()) == 64.0 * 176.0  # would be 64*192=12288 with double BF16 round before MXFP8!
+    assert torch.equal(out, expected), f"boundary test not bit-exact: max|d|={(out.float() - expected.float()).abs().max()}"
 
 
 # ---------------------------------------------------------------------------
@@ -730,7 +1053,10 @@ def test_gpu_int64_big_offset_addressing_past_2gib():
     norm_prog.launch(big_x, norm_w, big_out, scalars=(big_rows, 1e-5))
     torch.cuda.synchronize()
     expected_tail = ref_rms_norm(tail_x, norm_w, 1e-5)
-    torch.testing.assert_close(big_out[-4:], expected_tail, rtol=1e-2, atol=2e-2)
+    norm_metrics = _bf16_error_metrics(big_out[-4:], expected_tail)
+    assert norm_metrics["max_ulp"] <= 1 and norm_metrics["le_1ulp_frac"] == 1.0 and norm_metrics["rel_l2"] <= 2e-3, (
+        f"big-offset RMSNorm ULP breach: {norm_metrics}"
+    )
     del big_x, big_out
     torch.cuda.empty_cache()
 
@@ -781,6 +1107,16 @@ def test_gpu_nemochonk_router_oracle_ties_and_graph(bias_space, live_rows):
     # Row 2: NaN keys sort as +inf (lower expert ID wins, matching ops.py:977)
     logits[2, 17] = float("nan")
     logits[2, 3] = float("nan")
+    # Row 3 (N3+N4): all -inf logits -> must pick 10 DISTINCT IDs with finite 0.0 weights (no duplicate pick!)
+    logits[3].fill_(float("-inf"))
+    # Row 4 (N3): only 3 finite logits, rest -inf -> 3 finite first, then lowest 7 -inf IDs with no duplicates!
+    logits[4].fill_(float("-inf"))
+    logits[4, 400] = 0.2
+    logits[4, 200] = 0.5
+    logits[4, 100] = -1.0
+    # Row 5 (N3): mix of -0.0 and +0.0 logits (with zero bias in logit space, +0.0 beats -0.0!)
+    logits[5].fill_(-0.0)
+    logits[5, [50, 12, 300, 7, 99]] = 0.0
 
     ids = torch.full((max_rows, topk), -99, device="cuda", dtype=torch.int32)
     weights = torch.full((max_rows, topk), float("nan"), device="cuda", dtype=torch.float32)
@@ -792,6 +1128,8 @@ def test_gpu_nemochonk_router_oracle_ties_and_graph(bias_space, live_rows):
         exp_w, exp_ids = ref_sigmoid_bias_routing(logits[:19], bias, topk, scale, bias_space)
         assert torch.equal(ids[:19], exp_ids)
         torch.testing.assert_close(weights[:19], exp_w, rtol=1e-5, atol=1e-5)
+        assert len(set(ids[3].tolist())) == topk and torch.isfinite(weights[3]).all()
+        assert len(set(ids[4].tolist())) == topk
         assert bool((ids[19:] == -1).all()) and bool((weights[19:] == 0.0).all())
 
         # Graph capture + replay with zero live rows and non-zero live rows.
@@ -814,12 +1152,29 @@ def test_gpu_nemochonk_router_oracle_ties_and_graph(bias_space, live_rows):
         exp_w, exp_ids = ref_sigmoid_bias_routing(logits, bias, topk, scale, bias_space)
         assert torch.equal(ids, exp_ids)
         torch.testing.assert_close(weights, exp_w, rtol=1e-5, atol=1e-5)
+        assert len(set(ids[3].tolist())) == topk and torch.equal(weights[3], torch.zeros(topk, device="cuda"))
+        assert len(set(ids[4].tolist())) == topk
 
-        # Explicit exact-tie test with zero bias: row 0 must pick [0, 1, 2, ..., 9]!
-        prog.launch(logits[:1], bias_zero, ids[:1], weights[:1], scalars=(1,))
+        # Explicit exact-tie, all--inf, and +0.0 vs -0.0 tests with zero bias.
+        prog.launch(logits[:6], bias_zero, ids[:6], weights[:6], scalars=(6,))
         torch.cuda.synchronize()
         assert ids[0].tolist() == list(range(topk))
         torch.testing.assert_close(weights[0], torch.full((topk,), scale / topk, device="cuda"), rtol=1e-5, atol=1e-5)
+        assert ids[3].tolist() == list(range(topk))
+        assert torch.equal(weights[3], torch.zeros(topk, device="cuda"))
+        if bias_space == "logit":
+            assert ids[4].tolist() == [200, 400, 100, 0, 1, 2, 3, 4, 5, 6]
+            # Use bias=-0.0 so IEEE-754 (-0.0)+(-0.0) stays -0.0 while (+0.0)+(-0.0) is +0.0!
+            bias_neg_zero = torch.full_like(bias, -0.0)
+            logits_nz = logits[5:6].contiguous()
+            ids_nz = torch.empty((1, topk), device="cuda", dtype=torch.int32)
+            weights_nz = torch.empty((1, topk), device="cuda", dtype=torch.float32)
+            prog.launch(logits_nz, bias_neg_zero, ids_nz, weights_nz, scalars=(1,))
+            torch.cuda.synchronize()
+            exp_w_nz, exp_ids_nz = ref_sigmoid_bias_routing(logits_nz, bias_neg_zero, topk, scale, bias_space)
+            assert torch.equal(ids_nz, exp_ids_nz)
+            assert ids_nz[0, :5].tolist() == [7, 12, 50, 99, 300]
+            assert ids_nz[0, 5:].tolist() == [0, 1, 2, 3, 4]
 
 
 @pytest.mark.parametrize("hidden", [768, 1536])
@@ -841,7 +1196,8 @@ def test_gpu_nemochonk_latent_rmsnorm(hidden, live_rows):
         live_ptr = torch.tensor([31], device="cuda", dtype=torch.int32)
         prog.launch(x, weight, out, live_ptr, scalars=(rows, 1e-5))
         torch.cuda.synchronize()
-        torch.testing.assert_close(out[:31], expected[:31], rtol=1e-2, atol=2e-2)
+        m31 = _bf16_error_metrics(out[:31], expected[:31])
+        assert m31["max_ulp"] <= 1 and m31["le_1ulp_frac"] == 1.0 and m31["rel_l2"] <= 2e-3, f"rmsnorm live=31: {m31}"
         assert bool((out[31:] == 5.0).all())
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -850,12 +1206,18 @@ def test_gpu_nemochonk_latent_rmsnorm(hidden, live_rows):
         live_ptr.fill_(64)
         graph.replay()
         torch.cuda.synchronize()
-        torch.testing.assert_close(out[:64], expected[:64], rtol=1e-2, atol=2e-2)
+        m64 = _bf16_error_metrics(out[:64], expected[:64])
+        assert m64["max_ulp"] <= 1 and m64["le_1ulp_frac"] == 1.0 and m64["rel_l2"] <= 2e-3, f"rmsnorm live=64: {m64}"
         assert bool((out[64:] == 5.0).all())
     else:
         prog.launch(x, weight, out, scalars=(rows, 1e-5))
         torch.cuda.synchronize()
-        torch.testing.assert_close(out, expected, rtol=1e-2, atol=2e-2)
+        m = _bf16_error_metrics(out, expected)
+        print(
+            f"[rmsnorm] h={hidden}: max_ulp={m['max_ulp']} le1_ulp={m['le_1ulp_frac']:.5f} "
+            f"exact={m['exact_frac']:.5f} rel_l2={m['rel_l2']:.4e}"
+        )
+        assert m["max_ulp"] <= 1 and m["le_1ulp_frac"] == 1.0 and m["rel_l2"] <= 2e-3, f"rmsnorm h={hidden}: {m}"
         assert torch.count_nonzero(out[0]) == 0
         # Bitwise batch-width invariance: row r alone == row r in 128-row batch.
         one = torch.empty((1, hidden), device="cuda", dtype=torch.bfloat16)
@@ -866,7 +1228,7 @@ def test_gpu_nemochonk_latent_rmsnorm(hidden, live_rows):
 
 
 # ---------------------------------------------------------------------------
-# Standalone b12x.moe.fused_moe W4A8 MXFP4 clamped_relu2 test
+# Standalone b12x.moe.fused_moe NVFP4 clamped_relu2 test
 # ---------------------------------------------------------------------------
 
 

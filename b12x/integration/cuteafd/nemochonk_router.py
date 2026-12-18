@@ -2,15 +2,25 @@
 
 * ``compile_nemochonk_router_aot``: ``NORMALIZED_SIGMOID`` top-k router over FP32 logits and
   FP32 load-balancing biases in either ``"score"`` space (Nano-95B: ``sigmoid(logits) + bias``)
-  or ``"logit"`` space (Flash-422B: ``logits + bias``). Ties break deterministically to the
-  lower expert ID (matching ``families.nemochonk.ops.sigmoid_bias_routing`` and Mistral vLLM
-  ``moe.py:sigmoid_bias_topk``). Selected weights are unbiased ``sigmoid(logits)``, normalized
-  by their sum and multiplied by ``routed_scale`` (default ``3.16``).
+  or ``"logit"`` space (Flash-422B: ``logits + bias``). Both ``routed_scale`` and ``bias_space``
+  are required keyword arguments (no silent cross-variant defaults). Keys are bit-ordered via
+  IEEE-754 order-preserving signed ``int32`` (matching ``families.nemochonk.ops.sigmoid_bias_routing``
+  and Mistral vLLM ``moe.py:sigmoid_bias_topk``): NaN keys sort as ``+inf``, ``+0.0`` beats
+  ``-0.0``, ties break deterministically to the lower expert ID, and chosen slots are masked
+  with ``INT32_MIN`` so even all-``-inf`` rows select distinct expert IDs. Selected weights
+  are unbiased ``sigmoid(logits)``, normalized by their sum and multiplied by ``routed_scale``.
+  Intentional serving-safety divergence from ``ops.py`` / vLLM ``moe.py:96``: when all selected
+  sigmoid scores underflow so ``denom == 0.0``, output weights are guarded to ``0.0`` rather
+  than ``NaN``.
 * ``compile_nemochonk_latent_rmsnorm_aot``: single-pass 128-bit vectorized BF16 RMSNorm in
   FP32 with a single final BF16 cast: ``(x.f32 * rsqrt(mean(x.f32^2) + eps) * weight.f32).bf16``
   (matching ``families.nemochonk.ops.rms_norm`` for Nano latent 768 and Flash latent 1536).
 * ``compile_nemochonk_expert_input_quant_aot``: BF16 latent rows -> FP8 K32 wire rows
-  (``amax_floor=0.0`` matching ``ops.quantize_activations_mxfp8`` and coordinator W4A8).
+  (``amax_floor=0.0``, bit-identical to coordinator ``wire=False`` W4A8). Uses FlashInfer's
+  ``pow2_ceil_ue8m0`` scale rounding (differs from ``ops.py:225``'s subnormal flush only when
+  ``amax <= 448 * 2^-127`` ~2.63e-36); for an all-zero block, ``_MXFP8RowsQuantLaunch`` writes
+  UE8M0 byte ``127`` (``1.0``) with zero payload rather than ``ops.py``'s byte ``0`` (decoded
+  values are identically ``0.0``).
 
 All kernels use 64-bit ``Int64`` row addressing, zero scratch/allocation at launch, support
 ``live_rows=True`` for CUDA-graphed decode/verify buckets, and are bitwise row-invariant.
@@ -25,6 +35,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 
 from b12x._lib.intrinsics import (
@@ -47,11 +59,49 @@ __all__ = [
 ]
 
 
+_KEY_EMPTY = -2147483648  # INT32_MIN: strictly below ordered(-inf) == -2139095041
+
+
+@dsl_user_op
+def _f32_as_ordered_i32(value: Float32, *, loc=None, ip=None) -> Int32:
+    """Map any non-NaN IEEE-754 float32 to a strictly order-preserving signed int32.
+
+    Matches vLLM ``moe.py:76-77`` and ``families.nemochonk.ops.sigmoid_bias_routing``:
+    ``bits < 0 ? (bits ^ 0x7FFFFFFF) : bits``. Satisfies:
+    ``INT32_MIN (-2147483648) < -inf (-2139095041) < ... < -0.0 (-1) < +0.0 (0) < ... < +inf (+2139095040)``.
+    """
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 bits;
+                .reg .s32 sbits, flipped;
+                .reg .pred p_neg;
+                mov.b32 bits, $1;
+                mov.b32 sbits, bits;
+                setp.lt.s32 p_neg, sbits, 0;
+                xor.b32 flipped, bits, 2147483647;
+                selp.s32 $0, flipped, sbits, p_neg;
+            }
+            """,
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _router_storage(warps: int):
     class Storage:
         pass
 
     Storage.__annotations__ = {
+        "keys": cute.struct.Align[cute.struct.MemRange[Int32, warps], 16],
         "vals": cute.struct.Align[cute.struct.MemRange[Float32, warps], 16],
         "ids": cute.struct.Align[cute.struct.MemRange[Int32, warps], 16],
     }
@@ -119,18 +169,19 @@ class _NemoChonkRouter:
             raw_live = issue_live_rows(rows, live_rows_ptr)
 
         slots = (self.experts + self.threads - 1) // self.threads
-        keys = cute.make_rmem_tensor((slots,), Float32)
+        keys = cute.make_rmem_tensor((slots,), Int32)
         sigs = cute.make_rmem_tensor((slots,), Float32)
         selected = cute.make_rmem_tensor((self.topk,), Float32)
 
         warps = self.threads // 32
         storage = utils.SmemAllocator().allocate(_router_storage(warps))
+        sm_keys = storage.keys.get_tensor(cute.make_layout((warps,)))
         sm_vals = storage.vals.get_tensor(cute.make_layout((warps,)))
         sm_ids = storage.ids.get_tensor(cute.make_layout((warps,)))
 
         for j in cutlass.range_constexpr(slots):
             expert = tid + Int32(j * self.threads)
-            key = Float32(-float("inf"))
+            ordered_key = Int32(_KEY_EMPTY)
             sig = Float32(0.0)
             if expert < Int32(self.experts):
                 if const_expr(live_rows_ptr is None):
@@ -144,10 +195,11 @@ class _NemoChonkRouter:
                     key = value + b
                 else:
                     key = sig + b
-                # Match ops.py:977 / moe.py:76-78: NaN keys sort as +inf so lower expert ID wins.
+                # Match ops.py:977 / moe.py:75-78: NaN keys sort as +inf, +0.0 > -0.0, lower ID wins ties.
                 if key != key:
                     key = Float32(float("inf"))
-            keys[j] = key
+                ordered_key = _f32_as_ordered_i32(key)
+            keys[j] = ordered_key
             sigs[j] = sig
 
         if const_expr(live_rows_ptr is not None):
@@ -158,41 +210,41 @@ class _NemoChonkRouter:
                 exit_thread()
 
         for choice in cutlass.range_constexpr(self.topk):
-            best = Float32(-float("inf"))
+            best = Int32(_KEY_EMPTY)
             index = Int32(2147483647)
             for j in cutlass.range_constexpr(slots):
                 candidate = tid + Int32(j * self.threads)
-                if candidate < Int32(self.experts):
+                if candidate < Int32(self.experts) and keys[j] != Int32(_KEY_EMPTY):
                     if keys[j] > best or (keys[j] == best and candidate < index):
                         best = keys[j]
                         index = candidate
             for shift in cutlass.range_constexpr(5):
-                other = Float32(cute.arch.shuffle_sync_bfly(best, offset=1 << shift))
+                other = Int32(cute.arch.shuffle_sync_bfly(best, offset=1 << shift))
                 other_id = Int32(cute.arch.shuffle_sync_bfly(index, offset=1 << shift))
                 if other > best or (other == best and other_id < index):
                     best = other
                     index = other_id
             if lane == Int32(0):
-                sm_vals[warp_id] = best
+                sm_keys[warp_id] = best
                 sm_ids[warp_id] = index
             cute.arch.sync_threads()
 
-            best = sm_vals[0]
+            best = sm_keys[0]
             index = sm_ids[0]
             for w in cutlass.range_constexpr(1, warps):
-                other = sm_vals[w]
+                other = sm_keys[w]
                 other_id = sm_ids[w]
                 if other > best or (other == best and other_id < index):
                     best = other
                     index = other_id
             cute.arch.sync_threads()
 
-            # Exactly one thread owns `index`; broadcast its unbiased sigmoid score.
+            # Exactly one thread owns `index`; mask it with INT32_MIN and broadcast its sigmoid score.
             chosen_sig = Float32(0.0)
             for j in cutlass.range_constexpr(slots):
                 if tid + Int32(j * self.threads) == index:
                     chosen_sig = sigs[j]
-                    keys[j] = Float32(-float("inf"))
+                    keys[j] = Int32(_KEY_EMPTY)
             for shift in cutlass.range_constexpr(5):
                 chosen_sig = chosen_sig + Float32(cute.arch.shuffle_sync_bfly(chosen_sig, offset=1 << shift))
             if lane == Int32(0):
@@ -213,6 +265,8 @@ class _NemoChonkRouter:
             for choice in cutlass.range_constexpr(self.topk):
                 denom = denom + selected[choice]
             for choice in cutlass.range_constexpr(self.topk):
+                # Intentional serving-safety guard (differs from ops.py / vLLM moe.py:96,
+                # which divide directly and return NaN if all top-k sigmoid scores underflow to 0).
                 w_out = Float32(0.0)
                 if denom > Float32(0.0):
                     w_out = div_rn_f32(selected[choice], denom) * Float32(self.routed_scale)
@@ -371,12 +425,17 @@ def compile_nemochonk_router_aot(
     *,
     experts: int = 512,
     topk: int = 10,
-    routed_scale: float = 3.16,
-    bias_space: str = "score",
+    routed_scale: float,
+    bias_space: str,
     max_rows: int = 4096,
     live_rows: bool = False,
 ) -> AotProgram:
-    """NemoChonk ``NORMALIZED_SIGMOID`` top-k router (``bias_space`` in ``'score'``, ``'logit'``)."""
+    """NemoChonk ``NORMALIZED_SIGMOID`` top-k router (``routed_scale`` & ``bias_space`` required).
+
+    ``bias_space`` must be ``'score'`` (Nano-95B) or ``'logit'`` (Flash-422B).
+    Zero-denominator guard outputs ``0.0`` weights rather than ``NaN`` when all
+    selected sigmoid scores underflow to zero.
+    """
     _check_live(live_rows)
     if (
         type(experts) is not int
@@ -404,7 +463,7 @@ def compile_nemochonk_router_aot(
             live_rows,
         ),
         scalars=(Scalar("rows"),),
-        key=("nemochonk_router", 1, experts, topk, float(routed_scale), bias_space, max_rows)
+        key=("nemochonk_router", 2, experts, topk, float(routed_scale), bias_space, max_rows)
         + (("live_rows",) if live_rows else ()),
         geometry=dict(
             experts=experts,
@@ -489,5 +548,8 @@ def compile_nemochonk_expert_input_quant_aot(
             exact_row_cap=2**31 - 1,
             **({"live_rows": True} if live_rows else {}),
         ),
-        doc="BF16 latent rows -> FP8 K32 wire rows matching ops.quantize_activations_mxfp8.",
+        doc=(
+            "BF16 latent rows -> FP8 K32 wire rows (amax_floor=0.0, bit-identical to coordinator "
+            "wire=False; FlashInfer pow2_ceil_ue8m0 and byte-127 scale on all-zero blocks)."
+        ),
     )

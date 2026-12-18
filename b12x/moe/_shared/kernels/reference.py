@@ -188,8 +188,8 @@ def _apply_ungated_activation(
     if activation == CLAMPED_RELU2:
         limit = float(swiglu_limit)
         x_bf16 = fc1_out.to(torch.bfloat16)
-        clamped = (limit * torch.tanh(x_bf16.float() / limit)).to(torch.bfloat16)
-        return torch.square(torch.relu(clamped)).float()
+        clamped = (limit * torch.tanh(x_bf16.float() / limit)).to(torch.bfloat16).float()
+        return torch.square(torch.relu(clamped))
     return torch.square(torch.relu(fc1_out))
 
 

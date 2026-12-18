@@ -1647,6 +1647,20 @@ class _Fp8MoeLive:
                            live_rows_ptr=live_rows_ptr)
 
 
+def _wire_operand_align(g: Fp8MoeGeometry) -> int:
+    """Pointer alignment assumed for FP8 K32 wire operand ``x``.
+
+    Existing families (including Inkling 2 Mini, 2376-byte rows) keep the
+    historical 16-byte ``Operand`` default so their compiled AOT programs and
+    ABI metadata stay unchanged. Only MXFP4 W4A8 (NemoChonk) relaxes to 8/4-byte
+    alignment when ``H + H/32`` is not 16-byte aligned (e.g. Nano 792 B).
+    """
+    if not g.mxfp4_a8:
+        return 16
+    row_bytes = g.hidden + g.hidden // 32
+    return 16 if row_bytes % 16 == 0 else 8 if row_bytes % 8 == 0 else 4
+
+
 def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: bool = True,
                         prefill: str = "auto", mxfp4_down_a8: "bool | None" = None,
                         row_addresses: bool = False, core_only: bool = False,
@@ -1689,7 +1703,7 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
                 part.core_only = True
     h, i, e, k = g.hidden, g.slice, g.experts, g.top_k
     wire_row_bytes = h + h // 32
-    wire_align = 16 if wire_row_bytes % 16 == 0 else 8 if wire_row_bytes % 8 == 0 else 4
+    wire_align = _wire_operand_align(g)
     x = (Operand("x", torch.uint8, f"[rows,{wire_row_bytes}]", align=wire_align, note="FP8 K32 wire rows") if wire
          else Operand("x", torch.bfloat16, f"[rows,{h}]"))
     if kind == "nvfp4":
