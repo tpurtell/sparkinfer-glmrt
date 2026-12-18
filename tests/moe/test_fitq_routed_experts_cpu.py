@@ -1653,11 +1653,18 @@ def test_flat_q_launch_geometry_and_claim_workspace(monkeypatch, activations):
 
 
 @pytest.mark.parametrize("target", ["sm120", "sm121"])
-@pytest.mark.parametrize("capacity,hidden,width", [(256, 2048, 512), (1024, 2048, 512), (4096, 4096, 1024)])
-def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hidden, width):
+@pytest.mark.parametrize("capacity,hidden,width,hoist_sm120", [
+    (256, 2048, 512, True), (1024, 2048, 512, True),
+    (2047, 2048, 512, True), (2048, 2048, 512, False), (2048, 2048, 256, True),
+    (2048, 4096, 2048, True), (2752, 4096, 2048, True), (4096, 4096, 2048, True),
+    (4096, 4096, 1024, False),
+])
+def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hidden, width, hoist_sm120):
     from b12x._lib import aot_target
 
     dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    # Mirror the exporter target so WS policy sees the emulated device.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     stages = set()
     for key, words in ((1032, 16), (10325, 20), (1033, 24), (10235, 28), (4, 32), (10345, 36), (1035, 40)):
         kernel, _ = dispatch(
@@ -1668,6 +1675,7 @@ def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hi
         assert launch.ws_side_claim == (1344 if target == "sm120" else 0)
         assert kernel.ws_max_tile_bytes == 4 * words
         assert not kernel.ws_fused_fc1_act
+        assert kernel.ws_prerotate == (target == "sm120" and hoist_sm120)
         stages.add((kernel.ws_prerotate, kernel.ws_tiles, kernel.ws_syav_fc1_32x512))
     assert len(stages) == 1
 
