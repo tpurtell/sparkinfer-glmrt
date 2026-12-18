@@ -298,6 +298,181 @@ def test_fused_indexer_warmup_rows_narrow_head_single_callable(monkeypatch):
         ) == (1,)
 
 
+def test_narrow_head_fused_kernel_init_and_launcher_contract_validation():
+    """Unit checks for Review #3359: kernel init stride guards and retained launcher mismatch checks."""
+    from b12x.attention.dsa_indexer._narrow_fused import (
+        DSANarrowHeadFusedIndexerKernel,
+        _NarrowHeadFusedLauncher,
+    )
+
+    with pytest.raises(ValueError, match="16-byte aligned k_quant_page_stride"):
+        DSANarrowHeadFusedIndexerKernel(
+            num_heads_static=4,
+            topk=2048,
+            k_quant_page_stride=8452,
+            k_scales_row_stride=2113,
+            vectorized_q_load=True,
+            q_row_stride_bytes=512,
+        )
+    with pytest.raises(ValueError, match="k_scales_row_stride"):
+        DSANarrowHeadFusedIndexerKernel(
+            num_heads_static=4,
+            topk=2048,
+            k_quant_page_stride=8448,
+            k_scales_row_stride=0,
+            vectorized_q_load=True,
+            q_row_stride_bytes=512,
+        )
+    with pytest.raises(ValueError, match="4-byte aligned q_row_stride_bytes"):
+        DSANarrowHeadFusedIndexerKernel(
+            num_heads_static=4,
+            topk=2048,
+            k_quant_page_stride=8448,
+            k_scales_row_stride=2112,
+            vectorized_q_load=True,
+            q_row_stride_bytes=0,
+        )
+
+    # Retained launcher write_values & stride mismatch must reject before launch (even on CPU tensors).
+    q = torch.zeros((2, 4, 128), dtype=torch.uint8)
+    w = torch.zeros((2, 4), dtype=torch.float32)
+    kq = torch.zeros((4, 64, 128), dtype=torch.uint8)
+    ks = torch.zeros((4, 64), dtype=torch.float32)
+    pt = torch.zeros((2, 4), dtype=torch.int32)
+    sl = torch.zeros((2,), dtype=torch.int32)
+    oi = torch.zeros((2, 2048), dtype=torch.int32)
+    ov = torch.zeros((2, 2048), dtype=torch.float32)
+
+    writer_only = _NarrowHeadFusedLauncher(
+        executable=object(),
+        num_heads=4,
+        topk=2048,
+        output_physical_slots=False,
+        write_values=True,
+        k_quant_page_stride=int(kq.stride(0)),
+        k_scales_row_stride=int(ks.stride(0)),
+        vectorized_q_load=True,
+        q_row_stride_bytes=int(q.stride(0)),
+    )
+    nowriter_only = _NarrowHeadFusedLauncher(
+        executable=object(),
+        num_heads=4,
+        topk=2048,
+        output_physical_slots=False,
+        write_values=False,
+        k_quant_page_stride=int(kq.stride(0)),
+        k_scales_row_stride=int(ks.stride(0)),
+        vectorized_q_load=True,
+        q_row_stride_bytes=int(q.stride(0)),
+    )
+    with pytest.raises(ValueError, match="write_values=True.*write_values=False"):
+        run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=None,
+            return_values=False,
+            launcher=writer_only,
+        )
+    with pytest.raises(ValueError, match="write_values=False.*write_values=True"):
+        run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=ov,
+            return_values=True,
+            launcher=nowriter_only,
+        )
+    with pytest.raises(ValueError, match="missing write_values=True"):
+        run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=ov,
+            return_values=True,
+            launcher={False: nowriter_only},
+        )
+    with pytest.raises(TypeError, match="_NarrowHeadFusedLauncher"):
+        run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=None,
+            return_values=False,
+            launcher=object(),
+        )
+    # Stride mismatch on retained launcher must also fail closed before launch.
+    wrong_k_stride = _NarrowHeadFusedLauncher(
+        executable=object(),
+        num_heads=4,
+        topk=2048,
+        output_physical_slots=False,
+        write_values=False,
+        k_quant_page_stride=8448,
+        k_scales_row_stride=2112,
+        vectorized_q_load=True,
+        q_row_stride_bytes=int(q.stride(0)),
+    )
+    with pytest.raises(ValueError, match="page stride.*retained launcher stride"):
+        run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=None,
+            return_values=False,
+            launcher=wrong_k_stride,
+        )
+    # Contiguous +1B Q view on CPU must also fail closed against vectorized_q_load=True launcher.
+    q_buf = torch.zeros((q.numel() + 16,), dtype=torch.uint8)
+    q_off1 = q_buf[1 : 1 + q.numel()].view(2, 4, 128)
+    assert q_off1.is_contiguous() and q_off1.data_ptr() % 4 == 1
+    with pytest.raises(ValueError, match="4-byte aligned q_fp8"):
+        run_fused_paged_indexer(
+            q_bytes=q_off1,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=4,
+            topk=2048,
+            out_indices=oi,
+            out_values=None,
+            return_values=False,
+            launcher=nowriter_only,
+        )
+
+
 def _build_case(rows, heads, seqlen, topk, *, seed, device):
     g = torch.Generator(device="cpu").manual_seed(seed)
     pr = (seqlen + _PS - 1) // _PS

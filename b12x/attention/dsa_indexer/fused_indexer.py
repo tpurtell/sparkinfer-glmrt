@@ -62,6 +62,7 @@ from b12x.attention.dsa_indexer._narrow_fused import (
     _NARROW_HEAD_FUSED_MAX_HEADS,
     _NARROW_HEAD_FUSED_MAX_ROWS,
     _NARROW_STATE_WORDS,
+    _NarrowHeadFusedLauncher,
     _ZeroNarrowMergeState,
     _build_narrow_head_fused_indexer_kernel,
     _to_narrow_kernel_tensor,
@@ -3054,6 +3055,40 @@ def _narrow_fused_tensor_key(name: str, tensor: torch.Tensor) -> tuple[object, .
     return tensor_compile_fact(name, tensor)
 
 
+def _effective_tensor_alignment(
+    tensor: torch.Tensor,
+    name: str,
+    declared_alignments: Mapping[str, int] | None = None,
+) -> int:
+    if hasattr(tensor, "fake_mode") or tensor.device.type == "meta":
+        if declared_alignments is not None and name in declared_alignments:
+            return int(declared_alignments[name])
+        return 16
+    ptr = int(tensor.data_ptr())
+    return min(16, ptr & -ptr) if ptr else 16
+
+
+def _require_narrow_tensor_alignment(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    align_bytes: int,
+    declared_alignments: Mapping[str, int] | None = None,
+    declared_key: str | None = None,
+) -> int:
+    actual_align = _effective_tensor_alignment(
+        tensor,
+        name if declared_key is None else declared_key,
+        declared_alignments,
+    )
+    if actual_align % align_bytes != 0:
+        raise ValueError(
+            f"narrow-head fused indexer requires {align_bytes}-byte aligned "
+            f"{name} data_ptr, got align={actual_align}"
+        )
+    return actual_align
+
+
 def _run_narrow_head_fused_paged_indexer(
     *,
     q_bytes: torch.Tensor,
@@ -3074,14 +3109,161 @@ def _run_narrow_head_fused_paged_indexer(
     output_physical_slots: bool,
     return_values: bool,
     launcher,
+    launcher_sink: dict[object, object] | None = None,
+    declared_alignments: Mapping[str, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if (
+        q_bytes.ndim != 3
+        or q_bytes.dtype != torch.uint8
+        or int(q_bytes.shape[1]) != int(num_heads)
+        or int(q_bytes.shape[2]) != _INDEX_HEAD_DIM
+        or int(q_bytes.stride(2)) != 1
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires uint8 q_bytes with shape "
+            f"(rows, {int(num_heads)}, {_INDEX_HEAD_DIM}) and unit inner stride, "
+            f"got shape={tuple(q_bytes.shape)} stride={tuple(q_bytes.stride())} "
+            f"dtype={q_bytes.dtype}"
+        )
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device
+
+    if (
+        weights.ndim != 2
+        or weights.dtype != torch.float32
+        or tuple(weights.shape) != (rows, int(num_heads))
+        or int(weights.stride(1)) != 1
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires float32 weights with shape "
+            f"{(rows, int(num_heads))} and unit inner stride, got "
+            f"shape={tuple(weights.shape)} stride={tuple(weights.stride())} "
+            f"dtype={weights.dtype}"
+        )
+    _require_narrow_tensor_alignment(
+        weights,
+        name="weights",
+        align_bytes=4,
+        declared_alignments=declared_alignments,
+        declared_key="query_weights",
+    )
+
+    if (
+        k_quant_bytes.ndim != 3
+        or k_quant_bytes.dtype != torch.uint8
+        or int(k_quant_bytes.shape[1]) != _PAGE_SIZE
+        or int(k_quant_bytes.shape[2]) != _INDEX_HEAD_DIM
+        or int(k_quant_bytes.stride(2)) != 1
+        or int(k_quant_bytes.stride(1)) != _INDEX_HEAD_DIM
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires uint8 k_quant_bytes with shape "
+            f"(pages, {_PAGE_SIZE}, {_INDEX_HEAD_DIM}) and inner strides "
+            f"({_INDEX_HEAD_DIM}, 1), got shape={tuple(k_quant_bytes.shape)} "
+            f"stride={tuple(k_quant_bytes.stride())} dtype={k_quant_bytes.dtype}"
+        )
+    k_quant_page_stride = int(k_quant_bytes.stride(0))
+    if k_quant_page_stride <= 0 or k_quant_page_stride % 16 != 0:
+        raise ValueError(
+            "narrow-head fused indexer requires 16-byte aligned k_quant_bytes "
+            f"page stride for 128-bit loads, got stride={tuple(k_quant_bytes.stride())}"
+        )
+    _require_narrow_tensor_alignment(
+        k_quant_bytes,
+        name="k_quant_bytes",
+        align_bytes=16,
+        declared_alignments=declared_alignments,
+        declared_key="index_k_cache",
+    )
+
+    if (
+        k_scales.ndim != 2
+        or k_scales.dtype != torch.float32
+        or tuple(k_scales.shape) != (int(k_quant_bytes.shape[0]), _PAGE_SIZE)
+        or int(k_scales.stride(1)) != 1
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires float32 k_scales with shape "
+            f"{(int(k_quant_bytes.shape[0]), _PAGE_SIZE)} and unit inner stride, "
+            f"got shape={tuple(k_scales.shape)} stride={tuple(k_scales.stride())} "
+            f"dtype={k_scales.dtype}"
+        )
+    k_scales_row_stride = int(k_scales.stride(0))
+    if k_scales_row_stride <= 0:
+        raise ValueError(
+            "narrow-head fused indexer requires positive k_scales page stride, "
+            f"got stride={tuple(k_scales.stride())}"
+        )
+    _require_narrow_tensor_alignment(
+        k_scales,
+        name="k_scales",
+        align_bytes=4,
+        declared_alignments=declared_alignments,
+        declared_key="index_k_cache",
+    )
+
+    if (
+        real_page_table.ndim != 2
+        or real_page_table.dtype != torch.int32
+        or int(real_page_table.shape[0]) != rows
+        or int(real_page_table.stride(1)) != 1
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires int32 real_page_table with "
+            f"{rows} rows and unit inner stride, got shape={tuple(real_page_table.shape)} "
+            f"stride={tuple(real_page_table.stride())} dtype={real_page_table.dtype}"
+        )
+    _require_narrow_tensor_alignment(
+        real_page_table,
+        name="real_page_table",
+        align_bytes=4,
+        declared_alignments=declared_alignments,
+        declared_key="page_table",
+    )
+
+    if (
+        seqlens.ndim != 1
+        or seqlens.dtype != torch.int32
+        or tuple(seqlens.shape) != (rows,)
+        or int(seqlens.stride(0)) != 1
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires contiguous int32 seqlens with "
+            f"shape {(rows,)}, got shape={tuple(seqlens.shape)} "
+            f"stride={tuple(seqlens.stride())} dtype={seqlens.dtype}"
+        )
+    _require_narrow_tensor_alignment(
+        seqlens,
+        name="seqlens",
+        align_bytes=4,
+        declared_alignments=declared_alignments,
+        declared_key="cache_lengths",
+    )
+
     out_i = (
         torch.empty((rows, topk), dtype=torch.int32, device=dev)
         if out_indices is None
         else out_indices
     )
+    if (
+        out_i.ndim != 2
+        or out_i.dtype != torch.int32
+        or tuple(out_i.shape) != (rows, int(topk))
+        or not out_i.is_contiguous()
+    ):
+        raise ValueError(
+            "narrow-head fused indexer requires contiguous int32 out_indices "
+            f"with shape {(rows, int(topk))}, got shape={tuple(out_i.shape)} "
+            f"stride={tuple(out_i.stride())} dtype={out_i.dtype}"
+        )
+    _require_narrow_tensor_alignment(
+        out_i,
+        name="out_indices",
+        align_bytes=4,
+        declared_alignments=declared_alignments,
+        declared_key="output_indices",
+    )
+
     write_values = bool(out_values is not None or return_values)
     out_v: torch.Tensor | None
     if out_values is not None:
@@ -3090,16 +3272,149 @@ def _run_narrow_head_fused_paged_indexer(
         out_v = torch.empty((rows, topk), dtype=torch.float32, device=dev)
     else:
         out_v = None
+    if write_values:
+        if (
+            out_v is None
+            or out_v.ndim != 2
+            or out_v.dtype != torch.float32
+            or tuple(out_v.shape) != (rows, int(topk))
+            or not out_v.is_contiguous()
+        ):
+            raise ValueError(
+                "narrow-head fused indexer requires contiguous float32 out_values "
+                f"with shape {(rows, int(topk))}"
+            )
+        _require_narrow_tensor_alignment(
+            out_v,
+            name="out_values",
+            align_bytes=4,
+            declared_alignments=declared_alignments,
+            declared_key="output_scores",
+        )
 
-    if rows == 0:
-        return out_i, out_v
-
-    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
     have_caller_scratch = (
         pack_values is not None
         and pack_indices is not None
         and merge_state is not None
     )
+    if have_caller_scratch:
+        if (
+            pack_values.ndim != 1
+            or pack_values.dtype != torch.float32
+            or int(pack_values.stride(0)) != 1
+        ):
+            raise ValueError(
+                "narrow-head fused indexer pack_values must be contiguous 1-D float32"
+            )
+        if (
+            pack_indices.ndim != 1
+            or pack_indices.dtype != torch.int32
+            or int(pack_indices.stride(0)) != 1
+        ):
+            raise ValueError(
+                "narrow-head fused indexer pack_indices must be contiguous 1-D int32"
+            )
+        if (
+            merge_state.ndim != 1
+            or merge_state.dtype != torch.int32
+            or int(merge_state.stride(0)) != 1
+        ):
+            raise ValueError(
+                "narrow-head fused indexer merge_state must be contiguous 1-D int32"
+            )
+        _require_narrow_tensor_alignment(pack_values, name="pack_values", align_bytes=4)
+        _require_narrow_tensor_alignment(pack_indices, name="pack_indices", align_bytes=4)
+        _require_narrow_tensor_alignment(merge_state, name="merge_state", align_bytes=8)
+
+    selected_launcher: _NarrowHeadFusedLauncher | None = None
+    if launcher is not None:
+        if isinstance(launcher, Mapping):
+            if write_values not in launcher:
+                raise ValueError(
+                    "narrow-head fused indexer retained launchers missing "
+                    f"write_values={write_values}"
+                )
+            candidate = launcher[write_values]
+        else:
+            candidate = launcher
+        if not isinstance(candidate, _NarrowHeadFusedLauncher):
+            raise TypeError(
+                "narrow-head fused indexer requires _NarrowHeadFusedLauncher or "
+                f"Mapping[bool, _NarrowHeadFusedLauncher], got {type(candidate).__name__}"
+            )
+        selected_launcher = candidate
+        if selected_launcher.num_heads != int(num_heads):
+            raise ValueError(
+                f"narrow-head fused indexer retained launcher num_heads="
+                f"{selected_launcher.num_heads} does not match runtime {int(num_heads)}"
+            )
+        if selected_launcher.topk != int(topk):
+            raise ValueError(
+                f"narrow-head fused indexer retained launcher topk="
+                f"{selected_launcher.topk} does not match runtime {int(topk)}"
+            )
+        if selected_launcher.output_physical_slots != bool(output_physical_slots):
+            raise ValueError(
+                "narrow-head fused indexer retained launcher output_physical_slots="
+                f"{selected_launcher.output_physical_slots} does not match runtime "
+                f"{bool(output_physical_slots)}"
+            )
+        if selected_launcher.write_values != bool(write_values):
+            raise ValueError(
+                f"narrow-head fused indexer retained launcher write_values="
+                f"{selected_launcher.write_values} does not match runtime "
+                f"write_values={bool(write_values)}"
+            )
+        if k_quant_page_stride != selected_launcher.k_quant_page_stride:
+            raise ValueError(
+                f"narrow-head fused indexer k_quant_bytes page stride "
+                f"{k_quant_page_stride} does not match retained launcher stride "
+                f"{selected_launcher.k_quant_page_stride}"
+            )
+        if k_scales_row_stride != selected_launcher.k_scales_row_stride:
+            raise ValueError(
+                f"narrow-head fused indexer k_scales page stride "
+                f"{k_scales_row_stride} does not match retained launcher stride "
+                f"{selected_launcher.k_scales_row_stride}"
+            )
+
+    q_align = _effective_tensor_alignment(q_bytes, "q_fp8", declared_alignments)
+    if selected_launcher is not None:
+        vectorized_q_load = bool(selected_launcher.vectorized_q_load)
+        q_row_stride_bytes = int(selected_launcher.q_row_stride_bytes)
+        if vectorized_q_load:
+            if q_align % 4 != 0:
+                raise ValueError(
+                    "narrow-head fused indexer retained vectorized Q launcher "
+                    f"requires 4-byte aligned q_fp8 data_ptr, got align={q_align}"
+                )
+            if int(q_bytes.stride(1)) != _INDEX_HEAD_DIM:
+                raise ValueError(
+                    "narrow-head fused indexer retained vectorized Q launcher "
+                    f"requires q_fp8 head stride {_INDEX_HEAD_DIM}, got "
+                    f"{tuple(q_bytes.stride())}"
+                )
+            if int(q_bytes.stride(0)) != q_row_stride_bytes and not (
+                rows <= 1 and int(q_bytes.stride(0)) == 0
+            ):
+                raise ValueError(
+                    f"narrow-head fused indexer q_fp8 row stride {int(q_bytes.stride(0))} "
+                    f"does not match retained launcher stride {q_row_stride_bytes}"
+                )
+    else:
+        vectorized_q_load = (
+            q_align % 4 == 0
+            and int(q_bytes.stride(2)) == 1
+            and int(q_bytes.stride(1)) == _INDEX_HEAD_DIM
+            and int(q_bytes.stride(0)) > 0
+            and int(q_bytes.stride(0)) % 4 == 0
+        )
+        q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
+
+    if rows == 0:
+        return out_i, out_v
+
+    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
     if have_caller_scratch:
         pack_cap_ctas = min(pack_values.numel(), pack_indices.numel()) // int(topk)
         if ctas_per_group is None:
@@ -3143,29 +3458,15 @@ def _run_narrow_head_fused_paged_indexer(
             pack_i = torch.empty((cap,), dtype=torch.int32, device=dev)
             state = torch.zeros((rows * _NARROW_STATE_WORDS,), dtype=torch.int32, device=dev)
 
-    out_v_arg = out_v if out_v is not None else pack_v.narrow(0, 0, 1).view(1, 1)
+    # write_values is validated to match selected_launcher.write_values (or the
+    # compiled kernel's constexpr self.write_values). When write_values is False,
+    # out_values is constexpr-dead and never touched by the kernel.
+    out_v_arg = out_v if write_values else pack_v.narrow(0, 0, 1).view(1, 1)
 
-    k_quant_page_stride = int(k_quant_bytes.stride(0))
-    k_scales_row_stride = int(k_scales.stride(0))
-    vectorized_q_load = (
-        (hasattr(q_bytes, "fake_mode") or int(q_bytes.data_ptr()) % 16 == 0)
-        and int(q_bytes.stride(2)) == 1
-        and int(q_bytes.stride(1)) == _INDEX_HEAD_DIM
-        and int(q_bytes.stride(0)) % 16 == 0
-    )
-    q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
-    kernel = _build_narrow_head_fused_indexer_kernel(
-        int(num_heads),
-        int(topk),
-        bool(output_physical_slots),
-        write_values=write_values,
-        k_quant_page_stride=k_quant_page_stride,
-        k_scales_row_stride=k_scales_row_stride,
-        vectorized_q_load=vectorized_q_load,
-        q_row_stride_bytes=q_row_stride_bytes,
-    )
     cute_args = (
-        _to_narrow_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
+        _to_narrow_kernel_tensor(
+            q_bytes, cutlass.Uint8, assumed_align=4 if vectorized_q_load else 1
+        ),
         _to_narrow_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
         _to_narrow_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
         _to_narrow_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
@@ -3179,12 +3480,22 @@ def _run_narrow_head_fused_paged_indexer(
         Int32(grid_ctas),
         current_cuda_stream(),
     )
-    if launcher is not None:
+    if selected_launcher is not None:
         from b12x._lib.compiler import run_compiled
 
-        run_compiled(launcher, cute_args)
+        run_compiled(selected_launcher.executable, cute_args)
         return out_i, out_v
 
+    kernel = _build_narrow_head_fused_indexer_kernel(
+        int(num_heads),
+        int(topk),
+        bool(output_physical_slots),
+        write_values=write_values,
+        k_quant_page_stride=k_quant_page_stride,
+        k_scales_row_stride=k_scales_row_stride,
+        vectorized_q_load=vectorized_q_load,
+        q_row_stride_bytes=q_row_stride_bytes,
+    )
     key_tensors = [
         ("q", q_bytes),
         ("w", weights),
@@ -3216,12 +3527,24 @@ def _run_narrow_head_fused_paged_indexer(
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.narrow_head_fused_indexer", 1, cache_key, labels=labels
     )
-    b12x_launch(
+    resolved = b12x_launch(
         kernel,
         compile_spec=compile_spec,
         compile_args=cute_args,
         runtime_args=cute_args,
     )
+    if launcher_sink is not None:
+        launcher_sink[("narrow_fused", bool(write_values))] = _NarrowHeadFusedLauncher(
+            executable=resolved,
+            num_heads=int(num_heads),
+            topk=int(topk),
+            output_physical_slots=bool(output_physical_slots),
+            write_values=bool(write_values),
+            k_quant_page_stride=k_quant_page_stride,
+            k_scales_row_stride=k_scales_row_stride,
+            vectorized_q_load=bool(vectorized_q_load),
+            q_row_stride_bytes=q_row_stride_bytes,
+        )
     return out_i, out_v
 
 
@@ -3246,6 +3569,8 @@ def run_fused_paged_indexer(
     output_physical_slots: bool = False,
     return_values: bool = True,
     launcher=None,
+    launcher_sink: dict[object, object] | None = None,
+    declared_alignments: Mapping[str, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Paged fused indexer. ctas_per_group>1 splits the row's K across cooperating CTAs.
     Returns (indices, values).
@@ -3285,6 +3610,8 @@ def run_fused_paged_indexer(
             output_physical_slots=output_physical_slots,
             return_values=return_values,
             launcher=launcher,
+            launcher_sink=launcher_sink,
+            declared_alignments=declared_alignments,
         )
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device

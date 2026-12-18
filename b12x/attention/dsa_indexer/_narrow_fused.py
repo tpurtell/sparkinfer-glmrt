@@ -25,6 +25,7 @@ contexts up to 1M+ tokens without dropping out of the fused path:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 import cutlass
@@ -775,9 +776,26 @@ class DSANarrowHeadFusedIndexerKernel:
         self.paged_output = bool(paged_output)
         self.write_values = bool(write_values)
         self.k_quant_page_stride = int(k_quant_page_stride)
+        if self.k_quant_page_stride <= 0 or self.k_quant_page_stride % 16 != 0:
+            raise ValueError(
+                "narrow-head fused indexer requires positive 16-byte aligned "
+                f"k_quant_page_stride, got {self.k_quant_page_stride}"
+            )
         self.k_scales_row_stride = int(k_scales_row_stride)
+        if self.k_scales_row_stride <= 0:
+            raise ValueError(
+                "narrow-head fused indexer requires positive k_scales_row_stride, "
+                f"got {self.k_scales_row_stride}"
+            )
         self.vectorized_q_load = bool(vectorized_q_load)
         self.q_row_stride_bytes = int(q_row_stride_bytes)
+        if self.vectorized_q_load and (
+            self.q_row_stride_bytes <= 0 or self.q_row_stride_bytes % 4 != 0
+        ):
+            raise ValueError(
+                "narrow-head fused indexer vectorized_q_load requires positive "
+                f"4-byte aligned q_row_stride_bytes, got {self.q_row_stride_bytes}"
+            )
         self.carry_cap = self.topk + _NARROW_CARRY_SLACK
         self.cands = _NARROW_SMEM_CANDS
 
@@ -1512,6 +1530,31 @@ class DSANarrowHeadFusedIndexerKernel:
                     merge_state[
                         group_id * Int32(_NARROW_STATE_WORDS) + tx
                     ] = Int32(0)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _NarrowHeadFusedLauncher:
+    """Retained narrow-head fused executable paired with its frozen ABI contract."""
+
+    executable: object
+    num_heads: int
+    topk: int
+    output_physical_slots: bool
+    write_values: bool
+    k_quant_page_stride: int
+    k_scales_row_stride: int
+    vectorized_q_load: bool
+    q_row_stride_bytes: int
+
+    @property
+    def __b12x_dependencies__(self) -> tuple[object, ...]:
+        return (self.executable,)
+
+    @property
+    def __b12x_programs__(self):
+        from b12x._lib.compile_plan import program_keys
+
+        return program_keys(self.executable)
 
 
 @lru_cache(maxsize=64)

@@ -153,6 +153,11 @@ def compile_indexer(query_payload, config_payload, ordinal):
         return materialize_mxfp4(caps, device_index=ordinal, score_kind=config.mxfp4_score_kind)
 
     descriptors = query.operands
+    declared_alignments = {
+        name: int(desc["alignment"])
+        for name, desc in descriptors.items()
+        if desc is not None and "alignment" in desc
+    }
     gathered: dict[object, object] = {}
     with FakeTensorMode(), compile_only_launches(), observe_launchers() as resolved:
         values = {name: _fake(descriptors[name], device) for name in _OPERANDS}
@@ -172,15 +177,50 @@ def compile_indexer(query_payload, config_payload, ordinal):
             output_physical_slots=query.output_physical_slots,
             _initialize=False,
         )
-        index_topk_fp8(
-            q_fp8=values["q_fp8"], weights=values["query_weights"],
-            index_k_cache=values["index_k_cache"], binding=binding,
-            page_size=query.page_size, topk=query.top_k,
-            expected_num_q_heads=query.num_q_heads,
-            out_indices=values["output_indices"],
-            out_scores=values["output_scores"],
-            allow_transient_fold_buffers=False, launcher_sink=gathered,
+        from .fused_indexer import is_narrow_head_fused_indexer
+
+        narrow_fused = (
+            binding.route == "paged_fused"
+            and is_narrow_head_fused_indexer(
+                num_heads=query.num_q_heads,
+                topk=query.top_k,
+            )
         )
+        if narrow_fused:
+            # Retain both write_values=False and write_values=True specializations
+            # so api.bind(..., output_scores=None | tensor) works safely in both
+            # directions under frozen kernel resolution without ever aliasing a
+            # 1x1 dummy into a writer or silently dropping requested scores.
+            out_scores_fake = (
+                values["output_scores"]
+                if values["output_scores"] is not None
+                else torch.empty(
+                    (int(values["q_fp8"].shape[0]), int(query.top_k)),
+                    dtype=torch.float32,
+                    device=device,
+                )
+            )
+            for out_scores_arg in (None, out_scores_fake):
+                index_topk_fp8(
+                    q_fp8=values["q_fp8"], weights=values["query_weights"],
+                    index_k_cache=values["index_k_cache"], binding=binding,
+                    page_size=query.page_size, topk=query.top_k,
+                    expected_num_q_heads=query.num_q_heads,
+                    out_indices=values["output_indices"],
+                    out_scores=out_scores_arg,
+                    allow_transient_fold_buffers=False, launcher_sink=gathered,
+                    declared_alignments=declared_alignments,
+                )
+        else:
+            index_topk_fp8(
+                q_fp8=values["q_fp8"], weights=values["query_weights"],
+                index_k_cache=values["index_k_cache"], binding=binding,
+                page_size=query.page_size, topk=query.top_k,
+                expected_num_q_heads=query.num_q_heads,
+                out_indices=values["output_indices"],
+                out_scores=values["output_scores"],
+                allow_transient_fold_buffers=False, launcher_sink=gathered,
+            )
         if binding.route != "paged_fused":
             # The two-stage fold is a declared native family even when this
             # serving state uses its fixed-scratch carry path. Compile its
@@ -206,6 +246,18 @@ def compile_indexer(query_payload, config_payload, ordinal):
         if isinstance(key, tuple) and key[0] in ("tiled", "row")
     }
     if route == "paged_fused":
+        if narrow_fused:
+            narrow_launchers = {
+                wv: gathered[("narrow_fused", wv)]
+                for wv in (False, True)
+                if ("narrow_fused", wv) in gathered
+            }
+            if len(narrow_launchers) != 2:
+                raise RuntimeError(
+                    "prepared narrow-head fused DSA route did not resolve both "
+                    "write_values launchers"
+                )
+            return {"fused": MappingProxyType(narrow_launchers)}
         if len(resolved) != 1:
             raise RuntimeError("prepared fused DSA route did not resolve one launcher")
         return {"fused": resolved[0]}

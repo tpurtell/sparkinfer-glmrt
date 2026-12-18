@@ -6,6 +6,7 @@ paged index-cache layout.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from dataclasses import dataclass
 
@@ -778,6 +779,7 @@ def index_topk_fp8(
     allow_transient_fold_buffers: bool = True,
     launchers: dict[str, object] | None = None,
     launcher_sink: dict[object, object] | None = None,
+    declared_alignments: Mapping[str, int] | None = None,
 ) -> torch.Tensor:
     """Indexer top-k selection over the paged FP8 index cache.
 
@@ -874,11 +876,46 @@ def index_topk_fp8(
                 "fused paged indexer route cannot consume a shared page table"
             )
         cache = scratch.get_fused_indexer_scratch(topk=topk)
-        quant, scales = _split_index_k_cache_runtime_views(index_k_cache)
         narrow_fused = is_narrow_head_fused_indexer(
             num_heads=indexer_heads,
             topk=topk,
         )
+        if narrow_fused:
+            expected_cache_width = PAGED_INDEX_PAGE_SIZE * (INDEX_HEAD_DIM + 4)
+            if (
+                index_k_cache.ndim != 2
+                or index_k_cache.dtype != torch.uint8
+                or int(index_k_cache.shape[1]) != expected_cache_width
+                or int(index_k_cache.stride(1)) != 1
+            ):
+                raise ValueError(
+                    "narrow-head fused indexer requires uint8 index_k_cache with "
+                    f"shape (num_pages, {expected_cache_width}) and unit inner stride, "
+                    f"got shape={tuple(index_k_cache.shape)} "
+                    f"stride={tuple(index_k_cache.stride())} dtype={index_k_cache.dtype}"
+                )
+            if int(index_k_cache.stride(0)) <= 0 or int(index_k_cache.stride(0)) % 16 != 0:
+                raise ValueError(
+                    "narrow-head fused indexer requires 16-byte aligned index_k_cache "
+                    f"page stride for 128-bit loads, got stride={tuple(index_k_cache.stride())}"
+                )
+            if not (hasattr(index_k_cache, "fake_mode") or index_k_cache.device.type == "meta"):
+                if int(index_k_cache.data_ptr()) % 16 != 0:
+                    raise ValueError(
+                        "narrow-head fused indexer requires 16-byte aligned "
+                        f"index_k_cache data_ptr, got ptr={int(index_k_cache.data_ptr()):#x}"
+                    )
+            elif (
+                declared_alignments is not None
+                and "index_k_cache" in declared_alignments
+                and int(declared_alignments["index_k_cache"]) % 16 != 0
+            ):
+                raise ValueError(
+                    "narrow-head fused indexer requires 16-byte aligned "
+                    "index_k_cache data_ptr, got declared align="
+                    f"{int(declared_alignments['index_k_cache'])}"
+                )
+        quant, scales = _split_index_k_cache_runtime_views(index_k_cache)
         idx, _ = run_fused_paged_indexer(
             q_bytes=q_fp8.view(torch.uint8),
             weights=weights,
@@ -901,6 +938,8 @@ def index_topk_fp8(
             output_physical_slots=output_physical_slots,
             return_values=out_scores is not None,
             launcher=None if launchers is None else launchers["fused"],
+            launcher_sink=launcher_sink,
+            declared_alignments=declared_alignments,
         )
         return idx
 

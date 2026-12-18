@@ -1008,3 +1008,570 @@ def test_dsa_indexer_nemochonk_auto_frozen_callable_reuse_c1_to_c128(num_heads: 
                     assert torch.equal(out_aot[:C], out128[:C]), (
                         f"AOT vs dsa_indexer auto mismatch H={num_heads} pages={pages} C={C}"
                     )
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_heads", [4, 8])
+@pytest.mark.parametrize("output_index_space", ["logical", "physical"])
+@torch.inference_mode()
+def test_dsa_indexer_nemochonk_output_scores_toggle_both_directions(
+    num_heads: int, output_index_space: str
+):
+    """Review #3359 BLOCKER regression: toggling output_scores between prepare and bind works
+    cleanly in BOTH directions under frozen resolution with zero scratch corruption and exact
+    bit-for-bit scores/indices (covering seq_len=0, <topk, single-CTA, and multi-CTA rows)."""
+    ref_ops = _load_nemochonk_ops()
+    gen = torch.Generator(device="cuda").manual_seed(1100 + num_heads + (1 if output_index_space == "physical" else 0))
+    topk = 2048
+    seq_lens = [0, 129, 320, 6000]
+    rows = len(seq_lens)
+    max_width_pages = (max(seq_lens) + PAGE_SIZE - 1) // PAGE_SIZE
+    total_pages = sum((s + PAGE_SIZE - 1) // PAGE_SIZE for s in seq_lens) + 8
+    perm = torch.randperm(total_pages, generator=gen, device="cuda", dtype=torch.int32)
+    page_table = torch.full((rows, max_width_pages), -1, dtype=torch.int32, device="cuda")
+    cache = torch.zeros((total_pages, PAGE_BYTES), dtype=torch.uint8, device="cuda")
+
+    kn_w = torch.ones((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    kn_b = torch.zeros((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    cur = 0
+    for r, sl in enumerate(seq_lens):
+        if sl == 0:
+            continue
+        npages = (sl + PAGE_SIZE - 1) // PAGE_SIZE
+        rpages = perm[cur : cur + npages]
+        cur += npages
+        page_table[r, :npages] = rpages
+        k_raw = torch.randn((sl, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(sl, device="cuda", dtype=torch.int64)
+        slots = rpages[pos // PAGE_SIZE].to(torch.int64) * PAGE_SIZE + (pos % PAGE_SIZE)
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, eps=1e-6
+        )
+
+    q_raw = torch.randn((rows, num_heads, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16)
+    w_raw = torch.randn((rows, num_heads), generator=gen, device="cuda", dtype=torch.bfloat16)
+    q_fp8, q_weights = dsa_indexer.quantize_nope_q_fp8(q_raw, w_raw)
+    cache_lengths = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    active_width = torch.tensor([max_width_pages * PAGE_SIZE], dtype=torch.int32, device="cuda")
+
+    logits_ref = paged_decode_logits_reference(
+        q_fp8=q_fp8,
+        weights=q_weights,
+        index_k_cache=cache,
+        real_page_table=page_table,
+        query_row_to_batch=torch.arange(rows, dtype=torch.int32, device="cuda"),
+        seqlens_per_query=cache_lengths,
+        page_size=PAGE_SIZE,
+    )
+    expected_logical = ref_ops.stable_topk_indices(logits_ref, topk)
+
+    def _assert_indices_and_scores(out_i: torch.Tensor, out_s: torch.Tensor | None):
+        for r in range(rows):
+            exp_valid = expected_logical[r][expected_logical[r] >= 0]
+            exp_sorted = torch.sort(exp_valid).values.to(torch.int32)
+            if output_index_space == "physical":
+                p_col = exp_sorted >> 6
+                p_off = exp_sorted & 63
+                exp_idx = page_table[r, p_col.long()] * PAGE_SIZE + p_off
+            else:
+                exp_idx = exp_sorted
+            full_exp = torch.full((topk,), -1, dtype=torch.int32, device="cuda")
+            full_exp[: exp_idx.numel()] = exp_idx
+            assert torch.equal(out_i[r], full_exp), f"row {r} ({output_index_space}): indices mismatch"
+            if out_s is not None:
+                assert not torch.isnan(out_s[r]).any(), f"row {r}: NaN sentinel left in output_scores"
+                assert not (out_s[r] == -999.0).any(), f"row {r}: -999 sentinel left in output_scores"
+                if exp_sorted.numel() > 0:
+                    exp_scores = logits_ref[r, exp_sorted.long()]
+                    torch.testing.assert_close(
+                        out_s[r, : exp_sorted.numel()], exp_scores, atol=1e-5, rtol=1e-5
+                    )
+                if exp_sorted.numel() < topk:
+                    assert torch.isneginf(out_s[r, exp_sorted.numel() :]).all(), (
+                        f"row {r}: padding scores not -inf"
+                    )
+
+    caps = dsa_indexer.Caps(
+        device="cuda",
+        num_q_heads=num_heads,
+        max_q_rows=rows,
+        max_page_table_width=max_width_pages,
+        topk=topk,
+        mode="decode",
+        output_index_space=output_index_space,
+        route="auto",
+    )
+    out_i_decl = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+    out_s_decl = torch.empty((rows, topk), dtype=torch.float32, device="cuda")
+
+    # Plan A: prepared WITH output_scores; Plan B: prepared WITHOUT output_scores.
+    inv_with_scores = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=q_weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i_decl,
+        output_scores=out_s_decl,
+    )
+    inv_without_scores = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=q_weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i_decl,
+    )
+    plan_with = dsa_indexer.plan(caps, invocation=inv_with_scores)
+    plan_without = dsa_indexer.plan(caps, invocation=inv_without_scores)
+    noop = lambda _state: PreparedCall(run=lambda: None)
+
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare(
+            (
+                plan_with.request(name="with_scores", prepare_call=noop),
+                plan_without.request(name="without_scores", prepare_call=noop),
+            )
+        )
+        sc_with = torch.empty(
+            dsa_indexer.scratch_specs(plan_with, device=q_fp8.device)[0].shape,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        sc_without = torch.empty(
+            dsa_indexer.scratch_specs(plan_without, device=q_fp8.device)[0].shape,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+
+        with kernel_resolution_guard("frozen"):
+            # Direction 1: prepared WITH output_scores, bound WITHOUT output_scores.
+            # First run single-CTA row 2 (seq_len=320 <= 512) with sentinel-filled scratch
+            # to prove pack_values is NEVER overwritten through the 1x1 dummy alias!
+            sc_with.fill_(0x5A)
+            out_i_1 = torch.full((1, topk), -77, dtype=torch.int32, device="cuda")
+            b_single = dsa_indexer.bind(
+                plan_with,
+                scratch=sc_with,
+                q_fp8=q_fp8[2:3],
+                query_weights=q_weights[2:3],
+                index_k_cache=cache,
+                page_table=page_table[2:3].contiguous(),
+                cache_lengths=cache_lengths[2:3],
+                active_width=active_width,
+                output_indices=out_i_1,
+                output_scores=None,
+            )
+            assert b_single.runtime.route == "paged_fused"
+            pack_v_before = b_single.runtime.scratch.get_fused_indexer_scratch(topk=topk)[0].clone()
+            dsa_indexer.run(b_single)
+            torch.cuda.synchronize()
+            pack_v_after = b_single.runtime.scratch.get_fused_indexer_scratch(topk=topk)[0]
+            assert torch.equal(pack_v_after, pack_v_before), (
+                "pack_values scratch was corrupted when prepared with output_scores and bound without!"
+            )
+
+            # Full 4-row batch (empty, <topk, single-CTA, multi-CTA) with output_scores=None.
+            out_i_a = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    plan_with,
+                    scratch=sc_with,
+                    q_fp8=q_fp8,
+                    query_weights=q_weights,
+                    index_k_cache=cache,
+                    page_table=page_table,
+                    cache_lengths=cache_lengths,
+                    active_width=active_width,
+                    output_indices=out_i_a,
+                    output_scores=None,
+                )
+            )
+            torch.cuda.synchronize()
+            _assert_indices_and_scores(out_i_a, None)
+
+            # Same plan_with bound WITH poisoned output_scores -> must still write exact scores.
+            out_i_a2 = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            out_s_a2 = torch.full((rows, topk), float("nan"), dtype=torch.float32, device="cuda")
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    plan_with,
+                    scratch=sc_with,
+                    q_fp8=q_fp8,
+                    query_weights=q_weights,
+                    index_k_cache=cache,
+                    page_table=page_table,
+                    cache_lengths=cache_lengths,
+                    active_width=active_width,
+                    output_indices=out_i_a2,
+                    output_scores=out_s_a2,
+                )
+            )
+            torch.cuda.synchronize()
+            _assert_indices_and_scores(out_i_a2, out_s_a2)
+
+            # Direction 2: prepared WITHOUT output_scores, bound WITH poisoned output_scores!
+            out_i_b = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            out_s_b = torch.full((rows, topk), -999.0, dtype=torch.float32, device="cuda")
+            out_s_b[:, ::2] = float("nan")
+            b_rev = dsa_indexer.bind(
+                plan_without,
+                scratch=sc_without,
+                q_fp8=q_fp8,
+                query_weights=q_weights,
+                index_k_cache=cache,
+                page_table=page_table,
+                cache_lengths=cache_lengths,
+                active_width=active_width,
+                output_indices=out_i_b,
+                output_scores=out_s_b,
+            )
+            assert b_rev.runtime.route == "paged_fused"
+            dsa_indexer.run(b_rev)
+            torch.cuda.synchronize()
+            _assert_indices_and_scores(out_i_b, out_s_b)
+
+            # Same plan_without bound WITHOUT output_scores -> must still match exact indices.
+            out_i_b2 = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    plan_without,
+                    scratch=sc_without,
+                    q_fp8=q_fp8,
+                    query_weights=q_weights,
+                    index_k_cache=cache,
+                    page_table=page_table,
+                    cache_lengths=cache_lengths,
+                    active_width=active_width,
+                    output_indices=out_i_b2,
+                    output_scores=None,
+                )
+            )
+            torch.cuda.synchronize()
+            _assert_indices_and_scores(out_i_b2, None)
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_heads", [4, 8])
+@pytest.mark.parametrize("route", ["auto", "paged_fused"])
+@torch.inference_mode()
+def test_dsa_indexer_nemochonk_offset_views_and_stride_validation(num_heads: int, route: str):
+    """Review #3359 IMPORTANT regression: validate runtime pointers and page strides against
+    frozen launcher assumptions (+1B Q, +4B K cache, non-16B page stride, mismatched stride),
+    and verify scalar-Q (+1B) works cleanly when declared at plan time or called directly."""
+    from b12x.attention.dsa_indexer.fused_indexer import run_fused_paged_indexer
+    from b12x.attention.dsa_indexer.kernel import _split_index_k_cache_runtime_views
+
+    ref_ops = _load_nemochonk_ops()
+    gen = torch.Generator(device="cuda").manual_seed(1200 + num_heads)
+    rows = 3
+    topk = 2048
+    seq_lens = [300, 2600, 4096]
+    max_width_pages = 64
+    total_pages = max_width_pages + 4
+
+    cache = torch.zeros((total_pages, PAGE_BYTES), dtype=torch.uint8, device="cuda")
+    kn_w = torch.ones((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    kn_b = torch.zeros((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    k_raw = torch.randn((max_width_pages * PAGE_SIZE, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16)
+    dsa_indexer.layernorm_quantize_write_index_k_fp8(
+        k_raw,
+        kn_w,
+        kn_b,
+        index_k_cache=cache,
+        slot_mapping=torch.arange(max_width_pages * PAGE_SIZE, dtype=torch.int32, device="cuda"),
+        eps=1e-6,
+    )
+
+    q_raw = torch.randn((rows, num_heads, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16)
+    w_raw = torch.randn((rows, num_heads), generator=gen, device="cuda", dtype=torch.bfloat16)
+    q_fp8, q_weights = dsa_indexer.quantize_nope_q_fp8(q_raw, w_raw)
+    page_table = (
+        torch.arange(max_width_pages, dtype=torch.int32, device="cuda")
+        .unsqueeze(0)
+        .repeat(rows, 1)
+        .contiguous()
+    )
+    cache_lengths = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    active_width = torch.tensor([max_width_pages * PAGE_SIZE], dtype=torch.int32, device="cuda")
+    out_indices = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+    out_scores = torch.empty((rows, topk), dtype=torch.float32, device="cuda")
+
+    logits_ref = paged_decode_logits_reference(
+        q_fp8=q_fp8,
+        weights=q_weights,
+        index_k_cache=cache,
+        real_page_table=page_table,
+        query_row_to_batch=torch.arange(rows, dtype=torch.int32, device="cuda"),
+        seqlens_per_query=cache_lengths,
+        page_size=PAGE_SIZE,
+    )
+
+    # Build contiguous offset views (separate backing buffers!): +1B Q, +4B Q, +4B K cache,
+    # non-16B K stride (8452), and 16B-aligned but mismatched K stride (8464).
+    q_nbytes = q_fp8.numel()
+    q_backing_1 = torch.zeros((q_nbytes + 32,), dtype=torch.uint8, device="cuda")
+    q_off1 = q_backing_1[1 : 1 + q_nbytes].view(rows, num_heads, HEAD_DIM)
+    q_off1.copy_(q_fp8.view(torch.uint8))
+    q_off1_fp8 = q_off1.view(torch.float8_e4m3fn)
+    assert q_off1_fp8.is_contiguous() and q_off1_fp8.data_ptr() % 4 == 1
+
+    q_backing_4 = torch.zeros((q_nbytes + 32,), dtype=torch.uint8, device="cuda")
+    q_off4 = q_backing_4[4 : 4 + q_nbytes].view(rows, num_heads, HEAD_DIM)
+    q_off4.copy_(q_fp8.view(torch.uint8))
+    q_off4_fp8 = q_off4.view(torch.float8_e4m3fn)
+    assert q_off4_fp8.is_contiguous() and q_off4_fp8.data_ptr() % 16 == 4
+
+    k_nbytes = cache.numel()
+    k_backing = torch.zeros((k_nbytes + 32,), dtype=torch.uint8, device="cuda")
+    k_off4 = k_backing[4 : 4 + k_nbytes].view(total_pages, PAGE_BYTES)
+    k_off4.copy_(cache)
+    assert k_off4.is_contiguous() and k_off4.data_ptr() % 16 == 4
+
+    k_pad4 = torch.zeros((total_pages, PAGE_BYTES + 4), dtype=torch.uint8, device="cuda")
+    k_pad4[:, :PAGE_BYTES].copy_(cache)
+    k_stride_8452 = k_pad4[:, :PAGE_BYTES]
+    assert k_stride_8452.data_ptr() % 16 == 0 and k_stride_8452.stride(0) == PAGE_BYTES + 4
+
+    k_pad16 = torch.zeros((total_pages, PAGE_BYTES + 16), dtype=torch.uint8, device="cuda")
+    k_pad16[:, :PAGE_BYTES].copy_(cache)
+    k_stride_8464 = k_pad16[:, :PAGE_BYTES]
+    assert k_stride_8464.data_ptr() % 16 == 0 and k_stride_8464.stride(0) == PAGE_BYTES + 16
+
+    caps = dsa_indexer.Caps(
+        device="cuda",
+        num_q_heads=num_heads,
+        max_q_rows=rows,
+        max_page_table_width=max_width_pages,
+        topk=topk,
+        mode="decode",
+        route=route,
+    )
+    noop = lambda _state: PreparedCall(run=lambda: None)
+
+    # 1. Prepared with aligned tensors: must reject +1B Q, +4B K, non-16B K stride, and
+    #    mismatched K stride BEFORE launch, while accepting +4B Q (valid 4B u32 alignment).
+    inv_aligned = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=q_weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_indices,
+    )
+    plan_aligned = dsa_indexer.plan(caps, invocation=inv_aligned)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan_aligned.request(name="aligned", prepare_call=noop),))
+        sc = torch.empty(
+            dsa_indexer.scratch_specs(plan_aligned, device=q_fp8.device)[0].shape,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        with kernel_resolution_guard("frozen"):
+            with pytest.raises(ValueError, match="4-byte aligned q_fp8"):
+                dsa_indexer.run(
+                    dsa_indexer.bind(
+                        plan_aligned,
+                        scratch=sc,
+                        q_fp8=q_off1_fp8,
+                        query_weights=q_weights,
+                        index_k_cache=cache,
+                        page_table=page_table,
+                        cache_lengths=cache_lengths,
+                        active_width=active_width,
+                        output_indices=out_indices,
+                    )
+                )
+            with pytest.raises(ValueError, match="16-byte aligned"):
+                dsa_indexer.run(
+                    dsa_indexer.bind(
+                        plan_aligned,
+                        scratch=sc,
+                        q_fp8=q_fp8,
+                        query_weights=q_weights,
+                        index_k_cache=k_off4,
+                        page_table=page_table,
+                        cache_lengths=cache_lengths,
+                        active_width=active_width,
+                        output_indices=out_indices,
+                    )
+                )
+            with pytest.raises(ValueError, match="16-byte aligned.*stride"):
+                dsa_indexer.run(
+                    dsa_indexer.bind(
+                        plan_aligned,
+                        scratch=sc,
+                        q_fp8=q_fp8,
+                        query_weights=q_weights,
+                        index_k_cache=k_stride_8452,
+                        page_table=page_table,
+                        cache_lengths=cache_lengths,
+                        active_width=active_width,
+                        output_indices=out_indices,
+                    )
+                )
+            with pytest.raises(ValueError, match="page stride.*retained launcher stride"):
+                dsa_indexer.run(
+                    dsa_indexer.bind(
+                        plan_aligned,
+                        scratch=sc,
+                        q_fp8=q_fp8,
+                        query_weights=q_weights,
+                        index_k_cache=k_stride_8464,
+                        page_table=page_table,
+                        cache_lengths=cache_lengths,
+                        active_width=active_width,
+                        output_indices=out_indices,
+                    )
+                )
+
+            # +4B Q satisfies 4-byte ld.global.nc.u32 alignment -> must succeed cleanly!
+            out_i_q4 = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    plan_aligned,
+                    scratch=sc,
+                    q_fp8=q_off4_fp8,
+                    query_weights=q_weights,
+                    index_k_cache=cache,
+                    page_table=page_table,
+                    cache_lengths=cache_lengths,
+                    active_width=active_width,
+                    output_indices=out_i_q4,
+                )
+            )
+            torch.cuda.synchronize()
+            _assert_topk_matches_oracle(out_i_q4, logits_ref, topk, ref_ops=ref_ops, exact_tie_break=True)
+
+    # 2. Prepared WITH +1B Q declared in invocation_from_tensors -> compiles scalar-Q
+    #    (vectorized_q_load=False, assumed_align=1) and matches oracle bit-for-bit!
+    inv_q_off1 = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_off1_fp8,
+        query_weights=q_weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_indices,
+    )
+    assert inv_q_off1["operands"]["q_fp8"]["alignment"] == 1
+    plan_q_off1 = dsa_indexer.plan(caps, invocation=inv_q_off1)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan_q_off1.request(name="q_off1", prepare_call=noop),))
+        sc_q1 = torch.empty(
+            dsa_indexer.scratch_specs(plan_q_off1, device=q_fp8.device)[0].shape,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        with kernel_resolution_guard("frozen"):
+            out_i_q1 = torch.full((rows, topk), -77, dtype=torch.int32, device="cuda")
+            out_s_q1 = torch.full((rows, topk), float("nan"), dtype=torch.float32, device="cuda")
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    plan_q_off1,
+                    scratch=sc_q1,
+                    q_fp8=q_off1_fp8,
+                    query_weights=q_weights,
+                    index_k_cache=cache,
+                    page_table=page_table,
+                    cache_lengths=cache_lengths,
+                    active_width=active_width,
+                    output_indices=out_i_q1,
+                    output_scores=out_s_q1,
+                )
+            )
+            torch.cuda.synchronize()
+            _assert_topk_matches_oracle(out_i_q1, logits_ref, topk, ref_ops=ref_ops, exact_tie_break=True)
+            assert not torch.isnan(out_s_q1).any()
+
+    # 3. Prepared WITH +4B K cache or non-16B K stride -> fails closed at prepare time!
+    for bad_cache in (k_off4, k_stride_8452):
+        inv_bad_k = dsa_indexer.invocation_from_tensors(
+            caps,
+            q_fp8=q_fp8,
+            query_weights=q_weights,
+            index_k_cache=bad_cache,
+            page_table=page_table,
+            cache_lengths=cache_lengths,
+            active_width=active_width,
+            output_indices=out_indices,
+        )
+        plan_bad_k = dsa_indexer.plan(caps, invocation=inv_bad_k)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            with PreparationSession(device="cuda", autotune=False) as session:
+                session.prepare((plan_bad_k.request(name="bad_k", prepare_call=noop),))
+
+    # 4. Direct run_fused_paged_indexer (unprepared): +1B Q succeeds; +4B K, non-16B K stride,
+    #    and +4B (non-8B) merge_state all fail closed with ValueError before launch!
+    k_quant_ok, k_scales_ok = _split_index_k_cache_runtime_views(cache)
+    idx_direct, val_direct = run_fused_paged_indexer(
+        q_bytes=q_off1,
+        weights=q_weights,
+        k_quant_bytes=k_quant_ok,
+        k_scales=k_scales_ok,
+        real_page_table=page_table,
+        seqlens=cache_lengths,
+        num_heads=num_heads,
+        topk=topk,
+        return_values=True,
+    )
+    torch.cuda.synchronize()
+    _assert_topk_matches_oracle(idx_direct, logits_ref, topk, ref_ops=ref_ops, exact_tie_break=True)
+    assert val_direct is not None and not torch.isnan(val_direct).any()
+
+    k_q_off4, k_s_off4 = _split_index_k_cache_runtime_views(k_off4)
+    with pytest.raises(ValueError, match="16-byte aligned k_quant_bytes data_ptr"):
+        run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=q_weights,
+            k_quant_bytes=k_q_off4,
+            k_scales=k_s_off4,
+            real_page_table=page_table,
+            seqlens=cache_lengths,
+            num_heads=num_heads,
+            topk=topk,
+            return_values=False,
+        )
+
+    k_q_8452, k_s_8452 = _split_index_k_cache_runtime_views(k_stride_8452)
+    with pytest.raises(ValueError, match="16-byte aligned k_quant_bytes page stride"):
+        run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=q_weights,
+            k_quant_bytes=k_q_8452,
+            k_scales=k_s_8452,
+            real_page_table=page_table,
+            seqlens=cache_lengths,
+            num_heads=num_heads,
+            topk=topk,
+            return_values=False,
+        )
+
+    bad_state_backing = torch.zeros((rows * 8 + 4,), dtype=torch.int32, device="cuda")
+    bad_state = bad_state_backing[1 : 1 + rows * 8]
+    assert bad_state.data_ptr() % 8 == 4
+    pack_v_ok = torch.empty((256 * topk,), dtype=torch.float32, device="cuda")
+    pack_i_ok = torch.empty((256 * topk,), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="8-byte aligned merge_state"):
+        run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=q_weights,
+            k_quant_bytes=k_quant_ok,
+            k_scales=k_scales_ok,
+            real_page_table=page_table,
+            seqlens=cache_lengths,
+            num_heads=num_heads,
+            topk=topk,
+            pack_values=pack_v_ok,
+            pack_indices=pack_i_ok,
+            merge_state=bad_state,
+            return_values=False,
+        )
+    torch.cuda.synchronize()
