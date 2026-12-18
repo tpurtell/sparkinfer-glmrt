@@ -1665,6 +1665,7 @@ def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hi
     dispatch, mt, _ = _aot_dispatcher(monkeypatch)
     # Mirror the exporter target so WS policy sees the emulated device.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: aot_target.TARGETS[target])
     stages = set()
     for key, words in ((1032, 16), (10325, 20), (1033, 24), (10235, 28), (4, 32), (10345, 36), (1035, 40)):
         kernel, _ = dispatch(
