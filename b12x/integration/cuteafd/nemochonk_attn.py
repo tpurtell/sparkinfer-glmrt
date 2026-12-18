@@ -4666,7 +4666,7 @@ def compile_nemochonk_sparse_mqa_aot(
         scalars=scalars,
         key=(
             "nemochonk_sparse_mqa",
-            1,
+            2,
             num_q_heads,
             max_rows,
             kv_format,

@@ -222,11 +222,13 @@ def bind(
         raise ValueError(f"q rows {rows} exceeds planned max_q_rows {caps.max_q_rows}")
     if int(q.stride(2)) != 1 or int(q.stride(1)) != HEAD_DIM:
         raise ValueError("q must have contiguous [num_q_heads, 256] rows")
+    _require_aligned_2d(q, name="q", align_bytes=16)
 
     if output.device != caps.device or output.dtype != torch.bfloat16 or tuple(output.shape) != (rows, h_q, HEAD_DIM):
         raise ValueError(f"output must be bfloat16 {(rows, h_q, HEAD_DIM)} on {caps.device}")
     if int(output.stride(2)) != 1 or int(output.stride(1)) != HEAD_DIM:
         raise ValueError("output must have contiguous [num_q_heads, 256] rows")
+    _require_aligned_2d(output, name="output", align_bytes=8)
 
     if kv_cache.device != caps.device or kv_cache.ndim != 3 or int(kv_cache.stride(2)) != 1:
         raise ValueError("kv_cache must be rank-3 on plan device with unit inner stride")

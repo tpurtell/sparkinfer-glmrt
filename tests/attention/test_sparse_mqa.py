@@ -501,18 +501,18 @@ def test_sparse_mqa_non_multiple_of_64_topk_and_zero_rows(kv_format: str, topk: 
 
 @requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
-@pytest.mark.parametrize("num_q_heads", [16, 32])
+@pytest.mark.parametrize("num_q_heads", [8, 16, 32])
 @torch.inference_mode()
 def test_sparse_mqa_dense_fallback_sharing_off(kv_format: str, num_q_heads: int):
     ref_ops = _load_nemochonk_ops()
-    seq_lens = [19, 130, 513]
+    seq_lens = [19, 130, 513, 2048]
     kv_cache, block_table, raw_ks, raw_vs = _populate_paged_kv(
-        num_reqs=3, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=303
+        num_reqs=4, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=303
     )
-    rows = 3
+    rows = 4
     gen = torch.Generator(device="cuda").manual_seed(404)
     q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
-    request_ids = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    request_ids = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device="cuda")
     cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     out = torch.empty_like(q)
 
@@ -633,6 +633,23 @@ def test_sparse_mqa_alignment_guards_and_warm_kv_writers_frozen():
                     p, q=q, kv_cache=bad_cache_stride, block_table=bt, request_ids=rids,
                     topk_indices=tk, cache_seqlens=sl, scratch=sc, output=out,
                 )
+            good_cache = bf16_cache_ok if kv_fmt == "bf16" else fp8_cache_ok
+            q_mis = torch.zeros((2, 16 * 256 + 1), dtype=torch.bfloat16, device="cuda")[:, : 16 * 256].as_strided(
+                (2, 16, 256), (16 * 256 + 1, 256, 1)
+            )
+            with pytest.raises(ValueError, match="aligned"):
+                sparse_mqa.bind(
+                    p, q=q_mis, kv_cache=good_cache, block_table=bt, request_ids=rids,
+                    topk_indices=tk, cache_seqlens=sl, scratch=sc, output=out,
+                )
+            out_mis = torch.zeros((2, 16 * 256 + 1), dtype=torch.bfloat16, device="cuda")[:, : 16 * 256].as_strided(
+                (2, 16, 256), (16 * 256 + 1, 256, 1)
+            )
+            with pytest.raises(ValueError, match="aligned"):
+                sparse_mqa.bind(
+                    p, q=q, kv_cache=good_cache, block_table=bt, request_ids=rids,
+                    topk_indices=tk, cache_seqlens=sl, scratch=sc, output=out_mis,
+                )
 
     # 3. A-N6: warm_kv_writers allows writer execution inside frozen kernel resolution!
     sparse_mqa.clear_caches()
@@ -645,7 +662,7 @@ def test_sparse_mqa_alignment_guards_and_warm_kv_writers_frozen():
 
 @requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
-@pytest.mark.parametrize("num_q_heads", [16, 32])
+@pytest.mark.parametrize("num_q_heads", [8, 16, 32])
 @torch.inference_mode()
 def test_sparse_mqa_m64_equals_m128_bitwise_invariance_and_cuda_graph(
     kv_format: str, num_q_heads: int
@@ -705,6 +722,26 @@ def test_sparse_mqa_m64_equals_m128_bitwise_invariance_and_cuda_graph(
                     scratch=s128,
                     output=out128,
                 )
+            )
+            torch.cuda.synchronize()
+            probe_rows = [0, 3, 15, 63, 127]
+            ref_probe = reference.paged_sparse_mqa_reference(
+                q=q_all[probe_rows],
+                kv_cache=kv_cache,
+                block_table=block_table,
+                request_ids=request_ids_all[probe_rows],
+                topk_indices=topk_all[probe_rows],
+                cache_seqlens=cache_seqlens_all[probe_rows],
+                kv_format=kv_format,
+                selection_mode="sparse",
+                sm_scale=1.0 / 16.0,
+            )
+            _assert_mqa_row_parity(
+                out128[probe_rows],
+                ref_probe,
+                min_cos=0.9999,
+                max_rel_l2=1.5e-2,
+                label=f"c128_oracle_{kv_format}_H{num_q_heads}",
             )
             for live in (1, 4, 16, 64):
                 out_m64 = torch.empty((live, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
