@@ -73,6 +73,7 @@ def compile_wide_residual(query_payload, ordinal: int):
             logit_dtype=logit_dtype,
             has_extra_update=query.has_extra_update,
             device=ordinal,
+            has_live_rows=query.has_live_rows,
         )
     if query.operation in ("read_norm", "write_read_norm"):
         return native.compile_fused(
@@ -91,6 +92,7 @@ def compile_wide_residual(query_payload, ordinal: int):
             store_scale_rows2=query.store_scale_rows2,
             store_scale_mma2=query.store_scale_mma2,
             device=ordinal,
+            has_live_rows=query.has_live_rows,
         )
     raise ValueError(f"Unknown wide_residual operation {query.operation!r}")
 
@@ -114,6 +116,7 @@ _ALLOWED_INVOCATION_FIELDS = frozenset(
         "quantize2",
         "store_scale_rows2",
         "store_scale_mma2",
+        "has_live_rows",
     }
 )
 
@@ -147,9 +150,10 @@ def plan_wide_residual(
     quantize2 = bool(opts.get("quantize2", False)) if dual_read else False
     store_scale_rows2 = bool(opts.get("store_scale_rows2", quantize2)) if quantize2 else False
     store_scale_mma2 = bool(opts.get("store_scale_mma2", False)) if quantize2 else False
+    has_live_rows = bool(opts.get("has_live_rows", False))
 
-    if (quantize or quantize2) and (caps.hidden_size % 32 != 0):
-        raise ValueError("MXFP8 quantization requires hidden_size divisible by 32")
+    if (quantize or quantize2) and (caps.hidden_size % 128 != 0):
+        raise ValueError("MXFP8 activation quantization requires hidden_size divisible by 128")
 
     query = WideResidualQuery(
         operation=op,
@@ -167,6 +171,7 @@ def plan_wide_residual(
         quantize2=quantize2,
         store_scale_rows2=store_scale_rows2,
         store_scale_mma2=store_scale_mma2,
+        has_live_rows=has_live_rows,
     )
     return Plan(
         contract=TUNING,

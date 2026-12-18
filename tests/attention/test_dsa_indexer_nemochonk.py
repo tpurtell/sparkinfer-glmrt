@@ -1,21 +1,26 @@
-"""NemoChonk NoPE DSA FP8 Indexer tests (H=4 Nano & H=8 Flash, m64==m128, big-pid Int64)."""
+"""NemoChonk NoPE DSA FP8 Indexer tests (H=4 Nano & H=8 Flash, tie-break, alignment, m64==m128, big-pid Int64)."""
 
 from __future__ import annotations
 
-import math
+import importlib
+import os
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 
-import b12x
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer.reference import paged_decode_logits_reference
 from b12x.preparation import PreparationSession, PreparedCall
 
-pytestmark = pytest.mark.skipif(
+ROOT = Path(__file__).resolve().parents[2]
+_LOGGED_REF_PATH: str | None = None
+
+requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or not dsa_indexer.is_supported(),
-    reason="requires CUDA and b12x dsa_indexer support",
+    reason="requires SM120/SM121 CUDA and b12x dsa_indexer support",
 )
 
 PAGE_SIZE = dsa_indexer.PAGED_INDEX_PAGE_SIZE  # 64
@@ -23,47 +28,107 @@ HEAD_DIM = dsa_indexer.INDEX_HEAD_DIM  # 128
 PAGE_BYTES = PAGE_SIZE * (HEAD_DIM + 4)  # 8448 B
 
 
-def _ue8m0_pow2_scale_up_ref(amax: torch.Tensor, amax_floor: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
-    clamped = torch.clamp(amax.float(), min=float(amax_floor))
-    scale = clamped / 448.0
-    bits = scale.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    rounded = ((bits + 0x7FFFFF) & 0x7F800000).to(torch.int32)
-    s_pow2 = rounded.view(torch.float32)
-    inv_s = torch.where(s_pow2 == 0.0, torch.zeros_like(s_pow2), 1.0 / s_pow2)
-    return s_pow2, inv_s
+def _candidate_ref_dirs() -> list[Path]:
+    cands: list[Path] = []
+    for env_key in ("NEMOCHONK_REF_ROOT", "CUTEAFD_PYTHON_PATH"):
+        raw = os.environ.get(env_key)
+        if raw:
+            for item in raw.split(os.pathsep):
+                if not item:
+                    continue
+                p = Path(item)
+                cands.append(p)
+                cands.append(p / "reference")
+    if not os.environ.get("NEMOCHONK_REF_ROOT"):
+        cands.extend(
+            [
+                Path("/workspace/cuteafd/python/reference"),
+                ROOT.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent / "main" / "python" / "reference",
+                ROOT.parent / "nemochonk-m0gpu-963" / "python" / "reference",
+                ROOT.parent / "nemochonk-ref-963" / "python" / "reference",
+            ]
+        )
+    return cands
 
 
-def _layer_norm_ref(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    xf = x.float()
-    mean = xf.mean(dim=-1, keepdim=True)
-    var = (xf - mean).pow(2).mean(dim=-1, keepdim=True)
-    return ((xf - mean) * torch.rsqrt(var + eps) * w.float() + b.float()).to(x.dtype)
+def _load_nemochonk_ops():
+    global _LOGGED_REF_PATH
+    explicit_root = os.environ.get("NEMOCHONK_REF_ROOT")
+    if explicit_root:
+        matched = None
+        for item in explicit_root.split(os.pathsep):
+            if not item:
+                continue
+            for cand in (Path(item), Path(item) / "reference"):
+                if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                    matched = cand.resolve()
+                    break
+            if matched is not None:
+                break
+        if matched is None:
+            raise ImportError(
+                f"NEMOCHONK_REF_ROOT={explicit_root!r} does not contain families/nemochonk/ops.py "
+                "(failing closed; inline fallback is forbidden)"
+            )
+        if str(matched) not in sys.path:
+            sys.path.insert(0, str(matched))
+    else:
+        for cand in _candidate_ref_dirs():
+            if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                resolved = str(cand.resolve())
+                if resolved not in sys.path:
+                    sys.path.insert(0, resolved)
+                break
+    try:
+        ref_ops = importlib.import_module("families.nemochonk.ops")
+    except ImportError as exc:
+        raise ImportError(
+            "Authoritative families.nemochonk.ops could not be imported. "
+            "Set NEMOCHONK_REF_ROOT or CUTEAFD_PYTHON_PATH to a directory containing "
+            "families/nemochonk/ops.py. Failing closed."
+        ) from exc
+    ref_file = getattr(ref_ops, "__file__", "<unknown>")
+    if _LOGGED_REF_PATH != ref_file:
+        print(f"\n[dsa-indexer-oracle] authoritative reference loaded: {ref_file}")
+        _LOGGED_REF_PATH = ref_file
+    return ref_ops
 
 
-def _stable_topk_ref(scores: torch.Tensor, topk: int) -> torch.Tensor:
-    t_q, t_k = scores.shape
-    out = torch.full((t_q, topk), -1, dtype=torch.int32, device=scores.device)
-    k_take = min(topk, t_k)
-    sf = scores.float()
-    finite = torch.isfinite(sf)
-    safe = torch.where(finite, sf + 0.0, torch.zeros_like(sf))
-    bits = safe.view(torch.int32)
-    ordered = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(torch.int64)
-    key_ids = torch.arange(t_k, dtype=torch.int64, device=scores.device)[None, :]
-    packed = (ordered << 32) | (t_k - 1 - key_ids)
-    i64_min = torch.iinfo(torch.int64).min
-    packed = torch.where(finite, packed, torch.full_like(packed, i64_min))
-    top_packed = torch.topk(packed, k=k_take, dim=-1).values
-    top_ids = (t_k - 1 - (top_packed & 0xFFFFFFFF)).to(torch.int32)
-    out[:, :k_take] = torch.where(top_packed != i64_min, top_ids, torch.full_like(top_ids, -1))
-    return out
+def _bf16_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+    ua = a.view(torch.int16).to(torch.int32) & 0xFFFF
+    ub = b.view(torch.int16).to(torch.int32) & 0xFFFF
+    ma = ua & 0x7FFF
+    mb = ub & 0x7FFF
+    oa = torch.where((ua & 0x8000) != 0, -ma, ma)
+    ob = torch.where((ub & 0x8000) != 0, -mb, mb)
+    return (oa - ob).abs()
 
 
-def _assert_topk_set_matches_oracle(
-    actual: torch.Tensor, logits: torch.Tensor, topk: int
+def _e4m3_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    assert a.dtype == torch.float8_e4m3fn and b.dtype == torch.float8_e4m3fn
+    ua = a.view(torch.uint8).to(torch.int32)
+    ub = b.view(torch.uint8).to(torch.int32)
+    ma = ua & 0x7F
+    mb = ub & 0x7F
+    oa = torch.where((ua & 0x80) != 0, -ma, ma)
+    ob = torch.where((ub & 0x80) != 0, -mb, mb)
+    return (oa - ob).abs()
+
+
+def _assert_topk_matches_oracle(
+    actual: torch.Tensor,
+    logits: torch.Tensor,
+    topk: int,
+    *,
+    ref_ops,
+    exact_tie_break: bool = True,
 ) -> None:
-    """Verify actual top-k matches exact oracle set (including exact -1 padding & tie scores)."""
-    expected = _stable_topk_ref(logits, topk)
+    """Verify actual top-k matches exact (score, -id) oracle with zero floating-point slop."""
+    expected = ref_ops.stable_topk_indices(logits, topk)
     rows = int(actual.shape[0])
     for r in range(rows):
         act_row = actual[r]
@@ -78,81 +143,209 @@ def _assert_topk_set_matches_oracle(
         assert torch.unique(act_valid).numel() == act_valid.numel(), f"row {r}: duplicate indices"
         act_set = set(act_valid.tolist())
         exp_set = set(exp_valid.tolist())
-        if act_set != exp_set:
-            # Allow only boundary score ties (within 0 ULP of kth score)
+        if exact_tie_break:
+            assert act_set == exp_set, (
+                f"row {r}: exact (score, -id) top-k mismatch: "
+                f"extra={sorted(act_set - exp_set)[:8]}, missing={sorted(exp_set - act_set)[:8]}"
+            )
+        elif act_set != exp_set:
+            # Non-tie-breaking route (paged_fused): allow ONLY exact bit-equal boundary ties (0.0 diff).
             row_logits = logits[r]
             kth_score = row_logits[exp_valid[-1]].item()
-            only_act = act_set - exp_set
-            only_exp = exp_set - act_set
-            for idx in only_act:
-                assert row_logits[idx].item() >= kth_score - 1e-5, (
-                    f"row {r}: picked idx {idx} score {row_logits[idx].item()} < kth {kth_score}"
+            for idx in act_set - exp_set:
+                assert row_logits[idx].item() == kth_score, (
+                    f"row {r}: picked idx {idx} score {row_logits[idx].item()} != exact kth {kth_score}"
                 )
-            for idx in only_exp:
-                assert row_logits[idx].item() <= kth_score + 1e-5
+            for idx in exp_set - act_set:
+                assert row_logits[idx].item() == kth_score, (
+                    f"row {r}: dropped idx {idx} score {row_logits[idx].item()} != exact kth {kth_score}"
+                )
 
 
-@pytest.mark.parametrize("dim", [3072, 5632])
+def test_dsa_indexer_reference_loader_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("NEMOCHONK_REF_ROOT", str(tmp_path / "does_not_exist"))
+    with pytest.raises(ImportError, match="NEMOCHONK_REF_ROOT"):
+        _load_nemochonk_ops()
+
+
+@requires_cuda
+@pytest.mark.parametrize("dim", [133, 3072, 3075, 5632])
 @torch.inference_mode()
-def test_nope_layernorm_bf16_oracle(dim: int):
-    gen = torch.Generator(device="cuda").manual_seed(11)
+def test_nope_layernorm_bf16_oracle_packed_and_scalar(dim: int):
+    """A-N5: test BOTH packed (dim % 8 == 0) AND scalar (dim % 8 != 0) LayerNorm within <= 1 BF16 ULP."""
+    ref_ops = _load_nemochonk_ops()
+    gen = torch.Generator(device="cuda").manual_seed(11 + dim)
     x = torch.randn((17, dim), generator=gen, device="cuda", dtype=torch.bfloat16) * 1.5
     w = torch.randn((dim,), generator=gen, device="cuda", dtype=torch.bfloat16) + 1.0
     b = torch.randn((dim,), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.2
     out = dsa_indexer.layernorm_bf16(x, w, b, eps=1e-6)
-    ref = _layer_norm_ref(x, w, b, eps=1e-6)
-    torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    ref = ref_ops.layer_norm(x, w, b, eps=1e-6)
+    ulp = _bf16_ulp_distance(out, ref)
+    assert int(ulp.max().item()) <= 1, f"dim={dim}: max BF16 ULP diff {int(ulp.max().item())} > 1"
+    mismatch_frac = float((ulp > 0).float().mean().item())
+    assert mismatch_frac <= 0.02, f"dim={dim}: ULP mismatch frac {mismatch_frac:.4f} > 0.02"
 
 
+@requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
 @torch.inference_mode()
-def test_nope_q_quant_and_k_cache_write_oracle(num_heads: int):
+def test_nope_q_quant_and_k_cache_write_oracle_and_amax_floor(num_heads: int):
+    """A-N3 & A-N5: exact FP8 Q/K quant + default 1e-10 amax_floor parity against families.nemochonk.ops."""
+    ref_ops = _load_nemochonk_ops()
     gen = torch.Generator(device="cuda").manual_seed(22 + num_heads)
     rows = 135
     q = torch.randn((rows, num_heads, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16) * 1.2
     w = torch.randn((rows, num_heads), generator=gen, device="cuda", dtype=torch.bfloat16)
     q[3, 0].zero_()
+    q[4, 0].fill_(1e-12)
 
-    q_fp8, w_out = dsa_indexer.quantize_nope_q_fp8(q, w, amax_floor=0.0)
-    q_s, q_inv = _ue8m0_pow2_scale_up_ref(q.float().abs().amax(dim=-1), 0.0)
-    ref_q_fp8 = (q.float() * q_inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    ref_w_out = w.float() * q_s * ((HEAD_DIM * num_heads) ** -0.5)
-    assert torch.equal(q_fp8.view(torch.uint8), ref_q_fp8.view(torch.uint8))
-    torch.testing.assert_close(w_out, ref_w_out, atol=1e-6, rtol=1e-6)
+    # Default amax_floor = 1e-10 (vLLM DEFAULT_DSA_FP8_INDEXER_Q_AMAX_FLOOR) AND explicit 0.0!
+    for af, kwargs in ((1e-10, {}), (0.0, {"amax_floor": 0.0})):
+        q_fp8, w_out = dsa_indexer.quantize_nope_q_fp8(q, w, **kwargs)
+        q_s, q_inv = ref_ops.ue8m0_pow2_scale_up(q.float().abs().amax(dim=-1), amax_floor=af)
+        ref_q_fp8 = (q.float() * q_inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        ref_w_out = w.float() * q_s * ((HEAD_DIM * num_heads) ** -0.5)
+        assert torch.equal(q_fp8.view(torch.uint8), ref_q_fp8.view(torch.uint8))
+        torch.testing.assert_close(w_out, ref_w_out, atol=1e-6, rtol=1e-6)
 
-    # K LayerNorm + FP8 quant + paged planar cache write
+    # K LayerNorm + FP8 quant + paged planar cache write (both default 1e-10 and 0.0 floor).
     k_raw = torch.randn((rows, HEAD_DIM), generator=gen, device="cuda", dtype=torch.bfloat16)
+    # Row 5: exact zero-mean +/-1 vector so LN reduction order is exact -> proves K FP8 bytes bit-exact!
+    k_raw[5] = torch.tensor([1.0, -1.0] * (HEAD_DIM // 2), dtype=torch.bfloat16, device="cuda")
+    # Row 6: all-zero vector -> tests k_amax_floor=1e-10 scale behavior!
+    k_raw[6].zero_()
     kn_w = torch.randn((HEAD_DIM,), generator=gen, device="cuda", dtype=torch.bfloat16) + 1.0
     kn_b = torch.randn((HEAD_DIM,), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.1
     slots = torch.arange(rows, device="cuda", dtype=torch.int32)
     slots[9] = -1
-    cache = torch.full((4, PAGE_BYTES), 0xEE, dtype=torch.uint8, device="cuda")
+
+    for af, kwargs in ((1e-10, {}), (0.0, {"amax_floor": 0.0})):
+        cache = torch.full((4, PAGE_BYTES), 0xEE, dtype=torch.uint8, device="cuda")
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, eps=1e-6, **kwargs
+        )
+        k_normed = ref_ops.layer_norm(k_raw, kn_w, kn_b, eps=1e-6)
+        k_s, k_inv = ref_ops.ue8m0_pow2_scale_up(k_normed.float().abs().amax(dim=-1), amax_floor=af)
+        ref_k_fp8 = (k_normed.float() * k_inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+        total_elems = 0
+        diff_elems = 0
+        for t in range(rows):
+            s = int(slots[t].item())
+            if s < 0:
+                continue
+            p, o = divmod(s, PAGE_SIZE)
+            got_k = cache[p, o * HEAD_DIM : (o + 1) * HEAD_DIM].view(torch.float8_e4m3fn)
+            got_s = cache[p, PAGE_SIZE * HEAD_DIM + o * 4 : PAGE_SIZE * HEAD_DIM + (o + 1) * 4].view(
+                torch.float32
+            )[0]
+            assert torch.equal(got_s, k_s[t]), f"row {t}: scale mismatch {got_s.item()} != {k_s[t].item()}"
+            if t in (5, 6):
+                # Exact rows must be 100% bit-exact in FP8 bytes!
+                assert torch.equal(got_k.view(torch.uint8), ref_k_fp8[t].view(torch.uint8)), (
+                    f"exact row {t} (af={af}): FP8 bytes not bit-exact"
+                )
+            else:
+                ulp = _e4m3_ulp_distance(got_k, ref_k_fp8[t])
+                assert int(ulp.max().item()) <= 1, f"row {t}: max E4M3 ULP diff {int(ulp.max().item())} > 1"
+                total_elems += int(ulp.numel())
+                diff_elems += int((ulp > 0).sum().item())
+        assert diff_elems / max(total_elems, 1) < 0.02, f"E4M3 diff frac too high: {diff_elems}/{total_elems}"
+        assert (cache[0, 9 * HEAD_DIM : 10 * HEAD_DIM] == 0xEE).all()
+
+    # Invalid amax_floor fails closed.
+    for bad_af in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="amax_floor"):
+            dsa_indexer.quantize_nope_q_fp8(q, w, amax_floor=bad_af)
+        with pytest.raises(ValueError, match="amax_floor"):
+            dsa_indexer.layernorm_quantize_write_index_k_fp8(
+                k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, amax_floor=bad_af
+            )
+
+
+@requires_cuda
+@torch.inference_mode()
+def test_nope_prep_alignment_guards_zero_rows_and_warm_frozen():
+    """A-I3, A-N6, A-N7: misaligned views raise ValueError; rows=0 is a no-op; warm_nope_prep unlocks frozen calls."""
+    # 1. Alignment guards
+    x_pad = torch.zeros((4, 130), dtype=torch.bfloat16, device="cuda")
+    w_pad = torch.ones((130,), dtype=torch.bfloat16, device="cuda")
+    b_pad = torch.zeros((130,), dtype=torch.bfloat16, device="cuda")
+    x_ok = torch.zeros((4, 128), dtype=torch.bfloat16, device="cuda")
+    w_ok = torch.ones((128,), dtype=torch.bfloat16, device="cuda")
+    b_ok = torch.zeros((128,), dtype=torch.bfloat16, device="cuda")
+
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_bf16(x_pad[:, 1:129], w_ok, b_ok)
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_bf16(x_pad[:, :128], w_ok, b_ok)
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_bf16(x_ok, w_pad[1:129], b_ok)
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_bf16(x_ok, w_ok, b_pad[1:129])
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_bf16(x_ok, w_ok, b_ok, out=x_pad[:, 1:129])
+
+    q_pad = torch.zeros((4, 4, 130), dtype=torch.bfloat16, device="cuda")
+    q_ok = torch.zeros((4, 4, 128), dtype=torch.bfloat16, device="cuda")
+    qw_ok = torch.ones((4, 4), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.quantize_nope_q_fp8(q_pad[:, :, 1:129], qw_ok)
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.quantize_nope_q_fp8(q_pad[:, :, :128], qw_ok)
+
+    slots_ok = torch.arange(4, dtype=torch.int32, device="cuda")
+    cache_ok = torch.zeros((2, PAGE_BYTES), dtype=torch.uint8, device="cuda")
+    cache_pad = torch.zeros((2, PAGE_BYTES + 2), dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_pad[:, 1:129], w_ok, b_ok, index_k_cache=cache_ok, slot_mapping=slots_ok
+        )
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_pad[:, :128], w_ok, b_ok, index_k_cache=cache_ok, slot_mapping=slots_ok
+        )
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_ok, w_pad[1:129], b_ok, index_k_cache=cache_ok, slot_mapping=slots_ok
+        )
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_ok, w_ok, b_ok, index_k_cache=cache_pad[:, 1 : PAGE_BYTES + 1], slot_mapping=slots_ok
+        )
+    with pytest.raises(ValueError, match="align"):
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_ok, w_ok, b_ok, index_k_cache=cache_pad[:, :PAGE_BYTES], slot_mapping=slots_ok
+        )
+
+    # 2. Zero rows (A-N7)
+    assert dsa_indexer.layernorm_bf16(x_ok[:0], w_ok, b_ok).shape == (0, 128)
+    qf0, wo0 = dsa_indexer.quantize_nope_q_fp8(q_ok[:0], qw_ok[:0])
+    assert qf0.shape == (0, 4, 128) and wo0.shape == (0, 4)
     dsa_indexer.layernorm_quantize_write_index_k_fp8(
-        k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, eps=1e-6, amax_floor=0.0
+        x_ok[:0], w_ok, b_ok, index_k_cache=cache_ok, slot_mapping=slots_ok[:0]
     )
 
-    k_normed = _layer_norm_ref(k_raw, kn_w, kn_b, eps=1e-6)
-    k_s, k_inv = _ue8m0_pow2_scale_up_ref(k_normed.float().abs().amax(dim=-1), 0.0)
-    ref_k_fp8 = (k_normed.float() * k_inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    for t in range(rows):
-        s = int(slots[t].item())
-        if s < 0:
-            continue
-        p, o = divmod(s, PAGE_SIZE)
-        got_k = cache[p, o * HEAD_DIM : (o + 1) * HEAD_DIM].view(torch.float8_e4m3fn)
-        got_s = cache[p, PAGE_SIZE * HEAD_DIM + o * 4 : PAGE_SIZE * HEAD_DIM + (o + 1) * 4].view(
-            torch.float32
-        )[0]
-        torch.testing.assert_close(got_k.float(), ref_k_fp8[t].float(), atol=0.125, rtol=0.0625)
-        torch.testing.assert_close(got_s, k_s[t], atol=0.0, rtol=0.0)
-    # Skipped slot untouched
-    assert (cache[0, 9 * HEAD_DIM : 10 * HEAD_DIM] == 0xEE).all()
+    # 3. A-N6: warm_nope_prep allows all 3 helpers to run cleanly under frozen kernel resolution!
+    dsa_indexer.clear_caches()
+    dsa_indexer.warm_nope_prep(
+        hidden_size=128, num_heads=4, weights_dtype=torch.bfloat16, page_size=PAGE_SIZE, slot_dtype=torch.int32, device="cuda"
+    )
+    with kernel_resolution_guard("frozen"):
+        dsa_indexer.layernorm_bf16(x_ok, w_ok, b_ok)
+        dsa_indexer.quantize_nope_q_fp8(q_ok, qw_ok)
+        dsa_indexer.layernorm_quantize_write_index_k_fp8(
+            x_ok, w_ok, b_ok, index_k_cache=cache_ok, slot_mapping=slots_ok
+        )
+    torch.cuda.synchronize()
 
 
+@requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
 @pytest.mark.parametrize("route", ["paged_fused", "paged_tiled"])
 @torch.inference_mode()
 def test_dsa_indexer_nemochonk_decode_oracle(num_heads: int, route: str):
+    ref_ops = _load_nemochonk_ops()
     gen = torch.Generator(device="cuda").manual_seed(300 + num_heads)
     rows = 4
     seq_lens = [129, 1024, 2500, 4096]
@@ -231,12 +424,124 @@ def test_dsa_indexer_nemochonk_decode_oracle(num_heads: int, route: str):
         seqlens_per_query=cache_lengths,
         page_size=PAGE_SIZE,
     )
-    _assert_topk_set_matches_oracle(out_indices, logits_ref, 2048)
+    _assert_topk_matches_oracle(
+        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=(route == "paged_tiled")
+    )
 
 
+@requires_cuda
+@pytest.mark.parametrize("num_heads", [4, 8])
+@torch.inference_mode()
+def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int):
+    """A-I1 & A-N4: exact equal scores must break ties deterministically to lower logical key ID."""
+    ref_ops = _load_nemochonk_ops()
+    seq_len = 3000  # > topk=2048 so tie-breaking actively decides the boundary!
+    topk = 2048
+    width_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+    cache = torch.zeros((width_pages, PAGE_BYTES), dtype=torch.uint8, device="cuda")
+
+    # Build keys with two exact score tiers:
+    # - Row 0: ALL 3000 keys have identical positive vector -> all 3000 scores are bit-equal!
+    #   Deterministic lower-key-id tie-break MUST select exact {0, 1, ..., 2047}!
+    # - Row 1: Keys [2500..2999] (500 keys) align strongly with Q1 (+2x), while keys [0..2499]
+    #   are identical lower-score ties -> MUST select {2500..2999} U {0..1547}!
+    k_pattern_lo = torch.tensor([1.0, -1.0] * (HEAD_DIM // 2), dtype=torch.bfloat16, device="cuda")
+    k_pattern_hi = torch.tensor([1.0, 1.0, -1.0, -1.0] * (HEAD_DIM // 4), dtype=torch.bfloat16, device="cuda")
+    k_raw = k_pattern_lo.unsqueeze(0).repeat(seq_len, 1).contiguous()
+    k_raw[2500:] = k_pattern_hi
+
+    kn_w = torch.ones((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    kn_b = torch.zeros((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
+    slots = torch.arange(seq_len, dtype=torch.int32, device="cuda")
+    dsa_indexer.layernorm_quantize_write_index_k_fp8(
+        k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, eps=1e-6
+    )
+
+    # Row 0 query: orthogonal to k_pattern_hi - k_pattern_lo difference -> wait: make row 0 dot equal for BOTH patterns!
+    # Notice k_pattern_lo = [1, -1, 1, -1, ...] and k_pattern_hi = [1, 1, -1, -1, ...].
+    # q0 = [1, 0, 0, -1, 1, 0, 0, -1, ...] has dot(q0, k_lo) = 32*(1+1)=64 AND dot(q0, k_hi) = 32*(1+1)=64!
+    # q1 = [1, 1, -1, -1, ...] has dot(q1, k_lo) = 0 (relu=0) AND dot(q1, k_hi) = 128 > 0!
+    q0_vec = torch.tensor([1.0, 0.0, 0.0, -1.0] * (HEAD_DIM // 4), dtype=torch.bfloat16, device="cuda")
+    q1_vec = k_pattern_hi.clone()
+    q_raw = torch.stack(
+        [
+            q0_vec.unsqueeze(0).repeat(num_heads, 1),
+            q1_vec.unsqueeze(0).repeat(num_heads, 1),
+        ],
+        dim=0,
+    ).contiguous()
+    w_raw = torch.ones((2, num_heads), dtype=torch.bfloat16, device="cuda")
+    q_fp8, q_weights = dsa_indexer.quantize_nope_q_fp8(q_raw, w_raw)
+
+    page_table = torch.arange(width_pages, dtype=torch.int32, device="cuda").unsqueeze(0).repeat(2, 1).contiguous()
+    cache_lengths = torch.tensor([seq_len, seq_len], dtype=torch.int32, device="cuda")
+    active_width = torch.tensor([width_pages * PAGE_SIZE], dtype=torch.int32, device="cuda")
+    out_indices = torch.full((2, topk), -99, dtype=torch.int32, device="cuda")
+
+    caps = dsa_indexer.Caps(
+        device="cuda",
+        num_q_heads=num_heads,
+        max_q_rows=2,
+        max_page_table_width=width_pages,
+        topk=topk,
+        mode="decode",
+        route="paged_tiled",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=q_weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_indices,
+    )
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan.request(name="tie", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+        specs = dsa_indexer.scratch_specs(plan, device=q_fp8.device)
+        scratch = torch.empty(specs[0].shape, dtype=specs[0].dtype, device="cuda")
+        dsa_indexer.run(
+            dsa_indexer.bind(
+                plan,
+                scratch=scratch,
+                q_fp8=q_fp8,
+                query_weights=q_weights,
+                index_k_cache=cache,
+                page_table=page_table,
+                cache_lengths=cache_lengths,
+                active_width=active_width,
+                output_indices=out_indices,
+            )
+        )
+        torch.cuda.synchronize()
+
+    logits_ref = paged_decode_logits_reference(
+        q_fp8=q_fp8,
+        weights=q_weights,
+        index_k_cache=cache,
+        real_page_table=page_table,
+        query_row_to_batch=torch.arange(2, dtype=torch.int32, device="cuda"),
+        seqlens_per_query=cache_lengths,
+        page_size=PAGE_SIZE,
+    )
+    # Confirm our test actually created exact bit-equal ties across all 3000 (row 0) and 2500 (row 1) keys!
+    assert (logits_ref[0, :seq_len] == logits_ref[0, 0]).all()
+    assert (logits_ref[1, :2500] == logits_ref[1, 0]).all()
+    assert (logits_ref[1, 2500:seq_len] > logits_ref[1, 0]).all()
+
+    # Exact deterministic lower-key-id assertions!
+    assert set(out_indices[0].tolist()) == set(range(topk))
+    assert set(out_indices[1].tolist()) == (set(range(2500, 3000)) | set(range(topk - 500)))
+    _assert_topk_matches_oracle(out_indices, logits_ref, topk, ref_ops=ref_ops, exact_tie_break=True)
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
 @torch.inference_mode()
 def test_dsa_indexer_nemochonk_prefill_oracle(num_heads: int):
+    ref_ops = _load_nemochonk_ops()
     gen = torch.Generator(device="cuda").manual_seed(400 + num_heads)
     rows = 32
     seq_len = 2500
@@ -308,9 +613,10 @@ def test_dsa_indexer_nemochonk_prefill_oracle(num_heads: int):
         seqlens_per_query=cache_lengths,
         page_size=PAGE_SIZE,
     )
-    _assert_topk_set_matches_oracle(out_indices, logits_ref, 2048)
+    _assert_topk_matches_oracle(out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=True)
 
 
+@requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
 @torch.inference_mode()
 def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
@@ -387,73 +693,77 @@ def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
                 p128.request(name="m128", prepare_call=noop),
             )
         )
-        if True:
-            s64 = torch.empty(dsa_indexer.scratch_specs(p64, device=q_fp8_128.device)[0].shape, dtype=torch.uint8, device="cuda")
-            s128 = torch.empty(dsa_indexer.scratch_specs(p128, device=q_fp8_128.device)[0].shape, dtype=torch.uint8, device="cuda")
+        s64 = torch.empty(dsa_indexer.scratch_specs(p64, device=q_fp8_128.device)[0].shape, dtype=torch.uint8, device="cuda")
+        s128 = torch.empty(dsa_indexer.scratch_specs(p128, device=q_fp8_128.device)[0].shape, dtype=torch.uint8, device="cuda")
 
-            with kernel_resolution_guard("frozen"):
+        with kernel_resolution_guard("frozen"):
+            dsa_indexer.run(
+                dsa_indexer.bind(
+                    p128,
+                    scratch=s128,
+                    q_fp8=q_fp8_128,
+                    query_weights=w_128,
+                    index_k_cache=cache,
+                    page_table=page_table_128,
+                    cache_lengths=cache_lengths_128,
+                    active_width=active_width,
+                    output_indices=out_128_cap,
+                )
+            )
+            for live in (1, 4, 16, 64):
+                out_sub = torch.empty((live, 2048), dtype=torch.int32, device="cuda")
                 dsa_indexer.run(
                     dsa_indexer.bind(
-                        p128,
-                        scratch=s128,
-                        q_fp8=q_fp8_128,
-                        query_weights=w_128,
+                        p64,
+                        scratch=s64,
+                        q_fp8=q_fp8_128[:live],
+                        query_weights=w_128[:live],
                         index_k_cache=cache,
-                        page_table=page_table_128,
-                        cache_lengths=cache_lengths_128,
+                        page_table=page_table_128[:live],
+                        cache_lengths=cache_lengths_128[:live],
                         active_width=active_width,
-                        output_indices=out_128_cap,
+                        output_indices=out_sub,
                     )
                 )
-                for live in (1, 4, 16, 64):
-                    out_sub = torch.empty((live, 2048), dtype=torch.int32, device="cuda")
-                    dsa_indexer.run(
-                        dsa_indexer.bind(
-                            p64,
-                            scratch=s64,
-                            q_fp8=q_fp8_128[:live],
-                            query_weights=w_128[:live],
-                            index_k_cache=cache,
-                            page_table=page_table_128[:live],
-                            cache_lengths=cache_lengths_128[:live],
-                            active_width=active_width,
-                            output_indices=out_sub,
-                        )
-                    )
-                    assert torch.equal(out_sub, out_128_cap[:live]), (
-                        f"DSA indexer m64({live}) != m128[:{live}] for H={num_heads}"
-                    )
-
-                # CUDA graph replay check with zero replay allocation.
-                g_out = torch.empty((16, 2048), dtype=torch.int32, device="cuda")
-                g_bind = dsa_indexer.bind(
-                    p64,
-                    scratch=s64,
-                    q_fp8=q_fp8_128[:16],
-                    query_weights=w_128[:16],
-                    index_k_cache=cache,
-                    page_table=page_table_128[:16],
-                    cache_lengths=cache_lengths_128[:16],
-                    active_width=active_width,
-                    output_indices=g_out,
+                assert torch.equal(out_sub, out_128_cap[:live]), (
+                    f"DSA indexer m64({live}) != m128[:{live}] for H={num_heads}"
                 )
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    dsa_indexer.run(g_bind)
-                torch.cuda.synchronize()
-                alloc_before = torch.cuda.memory_allocated()
-                g_out.fill_(-99)
-                graph.replay()
-                torch.cuda.synchronize()
-                assert torch.cuda.memory_allocated() == alloc_before
-                assert torch.equal(g_out, out_128_cap[:16])
-                del graph
+
+            # CUDA graph replay check with zero replay allocation.
+            g_out = torch.empty((16, 2048), dtype=torch.int32, device="cuda")
+            g_bind = dsa_indexer.bind(
+                p64,
+                scratch=s64,
+                q_fp8=q_fp8_128[:16],
+                query_weights=w_128[:16],
+                index_k_cache=cache,
+                page_table=page_table_128[:16],
+                cache_lengths=cache_lengths_128[:16],
+                active_width=active_width,
+                output_indices=g_out,
+            )
+            # Warm prepared graph executable eagerly before capture.
+            dsa_indexer.run(g_bind)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                dsa_indexer.run(g_bind)
+            torch.cuda.synchronize()
+            alloc_before = torch.cuda.memory_allocated()
+            g_out.fill_(-99)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == alloc_before
+            assert torch.equal(g_out, out_128_cap[:16])
+            del graph
 
 
+@requires_cuda
 @pytest.mark.parametrize("route", ["paged_fused", "paged_tiled"])
 @torch.inference_mode()
 def test_dsa_indexer_nemochonk_big_pid_int64_past_2gb(route: str):
     """Mandatory AGENTS.md big-pid test: live index pages parked past 2^31 / 8448."""
+    ref_ops = _load_nemochonk_ops()
     live_pages = 40  # 2560 tokens (> topk=2048 so selection actively runs!)
     high_pid = (torch.iinfo(torch.int32).max // PAGE_BYTES) + 29
     num_pages = high_pid + live_pages
@@ -520,7 +830,6 @@ def test_dsa_indexer_nemochonk_big_pid_int64_past_2gb(route: str):
         )
         torch.cuda.synchronize()
 
-    # Verify against exact reference on the live tail pages ONLY (avoid copying 2+ GB cache!).
     tail_cache = cache[high_pid:].contiguous()
     local_pt = torch.arange(live_pages, dtype=torch.int32, device="cuda").unsqueeze(0).repeat(rows, 1).contiguous()
     logits_ref = paged_decode_logits_reference(
@@ -532,5 +841,7 @@ def test_dsa_indexer_nemochonk_big_pid_int64_past_2gb(route: str):
         seqlens_per_query=cache_lengths,
         page_size=PAGE_SIZE,
     )
-    _assert_topk_set_matches_oracle(out_indices, logits_ref, 2048)
+    _assert_topk_matches_oracle(
+        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=(route == "paged_tiled")
+    )
     del cache

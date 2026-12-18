@@ -1,22 +1,121 @@
-"""Oracle, m64==m128 invariance, big-pid Int64, frozen-callable, and CUDA-graph tests for Sparse MQA."""
+"""Oracle, negative-control, alignment, m64==m128, big-pid Int64, frozen-callable, and CUDA-graph tests for Sparse MQA."""
 
 from __future__ import annotations
 
-import math
+import importlib
+import os
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 
-import b12x
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import sparse_mqa
 from b12x.attention.sparse_mqa import reference
 from b12x.preparation import PreparationSession, PreparedCall
 
-pytestmark = pytest.mark.skipif(
+ROOT = Path(__file__).resolve().parents[2]
+_LOGGED_REF_PATH: str | None = None
+
+requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or not sparse_mqa.is_supported(),
-    reason="requires CUDA and CuTe DSL",
+    reason="requires SM120/SM121 CUDA and CuTe DSL",
 )
+
+
+def _candidate_ref_dirs() -> list[Path]:
+    cands: list[Path] = []
+    for env_key in ("NEMOCHONK_REF_ROOT", "CUTEAFD_PYTHON_PATH"):
+        raw = os.environ.get(env_key)
+        if raw:
+            for item in raw.split(os.pathsep):
+                if not item:
+                    continue
+                p = Path(item)
+                cands.append(p)
+                cands.append(p / "reference")
+    if not os.environ.get("NEMOCHONK_REF_ROOT"):
+        cands.extend(
+            [
+                Path("/workspace/cuteafd/python/reference"),
+                ROOT.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent / "main" / "python" / "reference",
+                ROOT.parent / "nemochonk-m0gpu-963" / "python" / "reference",
+                ROOT.parent / "nemochonk-ref-963" / "python" / "reference",
+            ]
+        )
+    return cands
+
+
+def _load_nemochonk_ops():
+    global _LOGGED_REF_PATH
+    explicit_root = os.environ.get("NEMOCHONK_REF_ROOT")
+    if explicit_root:
+        matched = None
+        for item in explicit_root.split(os.pathsep):
+            if not item:
+                continue
+            for cand in (Path(item), Path(item) / "reference"):
+                if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                    matched = cand.resolve()
+                    break
+            if matched is not None:
+                break
+        if matched is None:
+            raise ImportError(
+                f"NEMOCHONK_REF_ROOT={explicit_root!r} does not contain families/nemochonk/ops.py "
+                "(failing closed; inline fallback is forbidden)"
+            )
+        if str(matched) not in sys.path:
+            sys.path.insert(0, str(matched))
+    else:
+        for cand in _candidate_ref_dirs():
+            if (cand / "families" / "nemochonk" / "ops.py").is_file():
+                resolved = str(cand.resolve())
+                if resolved not in sys.path:
+                    sys.path.insert(0, resolved)
+                break
+    try:
+        ref_ops = importlib.import_module("families.nemochonk.ops")
+    except ImportError as exc:
+        raise ImportError(
+            "Authoritative families.nemochonk.ops could not be imported. "
+            "Set NEMOCHONK_REF_ROOT or CUTEAFD_PYTHON_PATH to a directory containing "
+            "families/nemochonk/ops.py. Failing closed."
+        ) from exc
+    ref_file = getattr(ref_ops, "__file__", "<unknown>")
+    if _LOGGED_REF_PATH != ref_file:
+        print(f"\n[sparse-mqa-oracle] authoritative reference loaded: {ref_file}")
+        _LOGGED_REF_PATH = ref_file
+    return ref_ops
+
+
+def _assert_mqa_row_parity(
+    actual: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    min_cos: float = 0.9999,
+    max_rel_l2: float = 1.5e-2,
+    label: str = "",
+) -> None:
+    """Per-row cosine and relative-L2 gate so long rows cannot hide behind short rows."""
+    assert actual.shape == ref.shape
+    assert torch.isfinite(actual).all(), f"{label}: non-finite actual"
+    assert torch.isfinite(ref).all(), f"{label}: non-finite ref"
+    rows = int(actual.shape[0])
+    for r in range(rows):
+        a = actual[r].float().flatten()
+        b = ref[r].float().flatten()
+        b_norm = float(b.norm().item())
+        if b_norm == 0.0:
+            assert (a == 0.0).all(), f"{label} row {r}: expected exact zero output"
+            continue
+        cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
+        rel_l2 = float((a - b).norm().item() / b_norm)
+        assert cos >= min_cos, f"{label} row {r}: cosine {cos:.6f} < {min_cos} (rel_l2={rel_l2:.5f})"
+        assert rel_l2 <= max_rel_l2, f"{label} row {r}: rel_l2 {rel_l2:.5f} > {max_rel_l2} (cos={cos:.6f})"
 
 
 def _populate_paged_kv(
@@ -25,12 +124,12 @@ def _populate_paged_kv(
     seq_lens: list[int],
     kv_format: str,
     page_size: int = 64,
+    kv_std: float = 1.0,
     seed: int = 20261218,
 ):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     max_blocks = max((s + page_size - 1) // page_size for s in seq_lens)
     total_pages = sum((s + page_size - 1) // page_size for s in seq_lens) + 4
-    # Scatter logical pages across non-sequential physical pages.
     perm = torch.randperm(total_pages, generator=gen, device="cuda", dtype=torch.int32)
     block_table = torch.full((num_reqs, max_blocks), -1, dtype=torch.int32, device="cuda")
 
@@ -39,14 +138,18 @@ def _populate_paged_kv(
     else:
         kv_cache = torch.zeros((total_pages, page_size, 528), dtype=torch.uint8, device="cuda")
 
+    raw_ks: list[torch.Tensor] = []
+    raw_vs: list[torch.Tensor] = []
     page_cursor = 0
     for r, sl in enumerate(seq_lens):
         n_pages = (sl + page_size - 1) // page_size
         req_pages = perm[page_cursor : page_cursor + n_pages]
         page_cursor += n_pages
         block_table[r, :n_pages] = req_pages
-        k_req = torch.randn((sl, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
-        v_req = torch.randn((sl, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+        k_req = torch.randn((sl, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * kv_std
+        v_req = torch.randn((sl, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * kv_std
+        raw_ks.append(k_req)
+        raw_vs.append(v_req)
         tok_pos = torch.arange(sl, device="cuda", dtype=torch.int64)
         p_ids = req_pages[tok_pos // page_size].to(torch.int64)
         slots = p_ids * page_size + (tok_pos % page_size)
@@ -54,18 +157,24 @@ def _populate_paged_kv(
             sparse_mqa.write_bf16_kv_cache(k_req, v_req, kv_cache, slots)
         else:
             sparse_mqa.write_fp8_kv_cache(k_req, v_req, kv_cache, slots)
-    return kv_cache, block_table
+    return kv_cache, block_table, raw_ks, raw_vs
 
 
+def test_sparse_mqa_is_supported_rejects_cpu():
+    """A-N2: is_supported must inspect device capability rather than ignoring device."""
+    assert not sparse_mqa.is_supported("cpu")
+
+
+@requires_cuda
 @torch.inference_mode()
-def test_fp8_kv_writer_matches_reference_bit_exact():
+def test_fp8_kv_writer_matches_nemochonk_ops_bit_exact():
+    ref_ops = _load_nemochonk_ops()
     gen = torch.Generator(device="cuda").manual_seed(42)
     num_tokens = 195
     page_size = 64
     num_pages = 8
     k = torch.randn((num_tokens, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
     v = torch.randn((num_tokens, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 1.5
-    # Include an all-zero row and skipped (-1) slots.
     k[7].zero_()
     v[7].zero_()
     slot_mapping = torch.arange(num_tokens, device="cuda", dtype=torch.int32)
@@ -75,48 +184,71 @@ def test_fp8_kv_writer_matches_reference_bit_exact():
     kv_cache = torch.full((num_pages, page_size, 528), 0xCC, dtype=torch.uint8, device="cuda")
     sparse_mqa.write_fp8_kv_cache(k, v, kv_cache, slot_mapping, scale_floor=0.0)
 
-    ref_rows = reference.quantize_fp8_kv_rows_ref(k, v, scale_floor=0.0)
+    ref_rows = ref_ops.quantize_fp8_kv_rows(k, v, scale_floor=0.0)
+    assert torch.equal(ref_rows, reference.quantize_fp8_kv_rows_ref(k, v, scale_floor=0.0))
     for t in range(num_tokens):
         s = int(slot_mapping[t].item())
         if s < 0:
             continue
         p, o = divmod(s, page_size)
         assert torch.equal(kv_cache[p, o], ref_rows[t]), f"mismatch at token {t}"
-    # Verify skipped slots were untouched.
     assert (kv_cache[0, 11] == 0xCC).all()
     assert (kv_cache[0, 53] == 0xCC).all()
 
+    # Non-zero scale_floor matches ops.py bit-for-bit on all-zero row too.
+    kv_cache_sf = torch.full((num_pages, page_size, 528), 0xCC, dtype=torch.uint8, device="cuda")
+    sparse_mqa.write_fp8_kv_cache(k, v, kv_cache_sf, slot_mapping, scale_floor=1e-6)
+    ref_rows_sf = ref_ops.quantize_fp8_kv_rows(k, v, scale_floor=1e-6)
+    assert torch.equal(kv_cache_sf[0, 7], ref_rows_sf[7])
 
+    # A-N7: invalid scale_floor must fail closed.
+    for bad_sf in (-1e-5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="scale_floor"):
+            sparse_mqa.write_fp8_kv_cache(k, v, kv_cache, slot_mapping, scale_floor=bad_sf)
+
+
+@requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
-@pytest.mark.parametrize("num_q_heads", [8, 16, 32])
-@pytest.mark.parametrize("mode,num_splits", [("decode", 8), ("prefill", 1)])
+@pytest.mark.parametrize(
+    "num_q_heads,mode,num_splits,tile_n",
+    [
+        (4, "decode", 8, 64),
+        (8, "decode", 8, 64),
+        (8, "prefill", 1, 64),
+        (16, "decode", 8, 64),
+        (16, "prefill", 1, 64),
+        (16, "decode", 4, 32),
+        (24, "decode", 8, 64),
+        (32, "decode", 8, 64),
+        (32, "prefill", 1, 64),
+        (32, "decode", 4, 32),
+    ],
+)
 @torch.inference_mode()
-def test_sparse_mqa_oracle_padded_and_empty_rows(
-    kv_format: str, num_q_heads: int, mode: str, num_splits: int
+def test_sparse_mqa_oracle_high_signal_padded_and_empty_rows(
+    kv_format: str, num_q_heads: int, mode: str, num_splits: int, tile_n: int
 ):
+    """A-I1 & A-N7: high-signal QK logits (std ~ 2.5 nats), per-row cos>=0.9999 + rel_l2, tile_n=32/64, H=4/8/16/24/32."""
+    ref_ops = _load_nemochonk_ops()
     seq_lens = [37, 256, 2300, 4096]
-    kv_cache, block_table = _populate_paged_kv(
-        num_reqs=4, seq_lens=seq_lens, kv_format=kv_format, seed=101
+    kv_cache, block_table, raw_ks, raw_vs = _populate_paged_kv(
+        num_reqs=4, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=101
     )
     rows = 6
     topk = 2048
     gen = torch.Generator(device="cuda").manual_seed(202)
-    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    # Scale Q by 2.5 with K std=1.0 -> logit std = sqrt(256) * 2.5 * 1.0 / 16 = 2.5 nats (sharp non-uniform softmax!).
+    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
     request_ids = torch.tensor([0, 1, 2, 3, 2, 0], dtype=torch.int32, device="cuda")
     cache_seqlens = torch.tensor([37, 256, 2300, 4096, 1500, 37], dtype=torch.int32, device="cuda")
     topk_indices = torch.full((rows, topk), -1, dtype=torch.int32, device="cuda")
-    # Row 0: short seqlen (37) packed
     topk_indices[0, :37] = torch.arange(37, dtype=torch.int32, device="cuda")
-    # Row 1: scattered valid indices with -1 gaps across splits
     topk_indices[1, 0:64] = torch.arange(0, 64, dtype=torch.int32, device="cuda")
     topk_indices[1, 512:576] = torch.arange(64, 128, dtype=torch.int32, device="cuda")
     topk_indices[1, 1500:1564] = torch.arange(128, 192, dtype=torch.int32, device="cuda")
-    # Row 2 & 3: full 2048 sparse selections
     topk_indices[2] = torch.randperm(2300, generator=gen, device="cuda", dtype=torch.int32)[:topk]
     topk_indices[3] = torch.randperm(4096, generator=gen, device="cuda", dtype=torch.int32)[:topk]
-    # Row 4: includes out-of-seqlen indices that must be masked
     topk_indices[4, :100] = torch.arange(1450, 1550, dtype=torch.int32, device="cuda")
-    # Row 5: completely empty (-1 only) -> output must be exactly 0 and LSE +inf
     out = torch.full((rows, num_q_heads, 256), float("nan"), dtype=torch.bfloat16, device="cuda")
     lse = torch.full((rows, num_q_heads), float("nan"), dtype=torch.float32, device="cuda")
 
@@ -129,6 +261,7 @@ def test_sparse_mqa_oracle_padded_and_empty_rows(
         selection_mode="sparse",
         topk=topk,
         num_splits=num_splits,
+        tile_n=tile_n,
         store_lse=True,
     )
     plan = sparse_mqa.plan(caps)
@@ -173,24 +306,212 @@ def test_sparse_mqa_oracle_padded_and_empty_rows(
     assert (out[5] == 0).all()
     assert torch.isposinf(lse[5]).all()
     assert torch.isfinite(lse[:5]).all()
-    torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
-    cos = torch.nn.functional.cosine_similarity(
-        out[:5].float().flatten(), ref[:5].float().flatten(), dim=0
-    ).item()
-    assert cos > 0.9998, f"low cosine similarity {cos}"
+    _assert_mqa_row_parity(
+        out,
+        ref,
+        min_cos=0.9999,
+        max_rel_l2=1.5e-2,
+        label=f"sparse_{kv_format}_H{num_q_heads}_{mode}_tn{tile_n}",
+    )
+
+    # Cross-check row 3 (full N=2048) directly against authoritative families.nemochonk.ops.sparse_mqa_attention!
+    if kv_format == "bf16":
+        k_ops, v_ops = raw_ks[3], raw_vs[3]
+    else:
+        k_ops, v_ops = ref_ops.dequantize_fp8_kv_rows(
+            ref_ops.quantize_fp8_kv_rows(raw_ks[3], raw_vs[3]), out_dtype=torch.float32
+        )
+    ref_ops_row3 = ref_ops.sparse_mqa_attention(
+        q[3:4], k_ops, v_ops, topk_indices[3:4], sm_scale=1.0 / 16.0
+    )
+    _assert_mqa_row_parity(
+        out[3:4],
+        ref_ops_row3,
+        min_cos=0.9999,
+        max_rel_l2=1.5e-2,
+        label=f"sparse_{kv_format}_vs_ops_row3",
+    )
 
 
+@requires_cuda
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
+@torch.inference_mode()
+def test_sparse_mqa_negative_controls_at_production_topk_2048(kv_format: str):
+    """A-I1: prove our per-row oracle gate catches uniform-QK, 2x sm_scale, and dropped K1/sk1 bugs at N=2048."""
+    seq_lens = [4096]
+    kv_cache, block_table, raw_ks, _ = _populate_paged_kv(
+        num_reqs=1, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=515
+    )
+    gen = torch.Generator(device="cuda").manual_seed(616)
+    rows, num_q_heads, topk = 2, 16, 2048
+    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
+    request_ids = torch.zeros((rows,), dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
+    topk_indices = torch.stack(
+        [
+            torch.randperm(4096, generator=gen, device="cuda", dtype=torch.int32)[:topk],
+            torch.randperm(4096, generator=gen, device="cuda", dtype=torch.int32)[:topk],
+        ],
+        dim=0,
+    )
+
+    # Confirm genuinely sharp, non-flat softmax logits (std >= 2.0 nats).
+    sample_logits = torch.matmul(q[0].float(), raw_ks[0][topk_indices[0].long()].float().T) * (1.0 / 16.0)
+    assert float(sample_logits.std().item()) >= 2.0
+    assert float(torch.softmax(sample_logits, dim=-1).max(dim=-1).values.mean().item()) > 0.05
+
+    ref = reference.paged_sparse_mqa_reference(
+        q=q,
+        kv_cache=kv_cache,
+        block_table=block_table,
+        request_ids=request_ids,
+        topk_indices=topk_indices,
+        cache_seqlens=cache_seqlens,
+        kv_format=kv_format,
+        selection_mode="sparse",
+        sm_scale=1.0 / 16.0,
+    )
+
+    # Positive check: real kernel passes.
+    out_ok = torch.empty_like(q)
+    caps = sparse_mqa.Caps(
+        device="cuda", num_q_heads=num_q_heads, max_q_rows=rows, kv_format=kv_format, mode="decode", topk=topk
+    )
+    plan = sparse_mqa.plan(caps)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan.request(name="neg", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+        scratch = torch.empty(sparse_mqa.scratch_specs(plan)[0].shape, dtype=torch.uint8, device="cuda")
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q, kv_cache=kv_cache, block_table=block_table, request_ids=request_ids,
+                topk_indices=topk_indices, cache_seqlens=cache_seqlens, scratch=scratch, output=out_ok,
+                sm_scale=1.0 / 16.0,
+            )
+        )
+        _assert_mqa_row_parity(out_ok, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label=f"pos_{kv_format}")
+
+        # Negative control 1: uniform attention (sm_scale = 0.0 -> ignores QK completely) MUST FAIL!
+        out_unif = torch.empty_like(q)
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q, kv_cache=kv_cache, block_table=block_table, request_ids=request_ids,
+                topk_indices=topk_indices, cache_seqlens=cache_seqlens, scratch=scratch, output=out_unif,
+                sm_scale=0.0,
+            )
+        )
+        with pytest.raises(AssertionError):
+            _assert_mqa_row_parity(out_unif, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label="neg_uniform")
+
+        # Negative control 2: wrong sm_scale (2x scale) MUST FAIL!
+        out_2x = torch.empty_like(q)
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q, kv_cache=kv_cache, block_table=block_table, request_ids=request_ids,
+                topk_indices=topk_indices, cache_seqlens=cache_seqlens, scratch=scratch, output=out_2x,
+                sm_scale=2.0 / 16.0,
+            )
+        )
+        with pytest.raises(AssertionError):
+            _assert_mqa_row_parity(out_2x, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label="neg_2x_scale")
+
+        # Negative control 3: dropped second K-half (zeroed K1 / sk1=0) MUST FAIL!
+        kv_drop_k1 = kv_cache.clone()
+        if kv_format == "bf16":
+            kv_drop_k1[:, :, 128:256].zero_()
+        else:
+            # Zero sk1 (bytes 516..520) to simulate a broken second-half scale/offset path!
+            kv_drop_k1[:, :, 516:520].zero_()
+        out_drop_k1 = torch.empty_like(q)
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q, kv_cache=kv_drop_k1, block_table=block_table, request_ids=request_ids,
+                topk_indices=topk_indices, cache_seqlens=cache_seqlens, scratch=scratch, output=out_drop_k1,
+                sm_scale=1.0 / 16.0,
+            )
+        )
+        with pytest.raises(AssertionError):
+            _assert_mqa_row_parity(out_drop_k1, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label="neg_drop_k1")
+
+
+@requires_cuda
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
+@pytest.mark.parametrize("topk", [100, 333])
+@torch.inference_mode()
+def test_sparse_mqa_non_multiple_of_64_topk_and_zero_rows(kv_format: str, topk: int):
+    """A-N7: topk not divisible by 64 AND rows=0 early returns."""
+    kv_cache, block_table, _, _ = _populate_paged_kv(
+        num_reqs=2, seq_lens=[600, 600], kv_format=kv_format, kv_std=1.0, seed=717
+    )
+    gen = torch.Generator(device="cuda").manual_seed(818)
+    rows, num_q_heads = 2, 16
+    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
+    request_ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.tensor([600, 600], dtype=torch.int32, device="cuda")
+    topk_indices = torch.stack(
+        [
+            torch.randperm(600, generator=gen, device="cuda", dtype=torch.int32)[:topk],
+            torch.randperm(600, generator=gen, device="cuda", dtype=torch.int32)[:topk],
+        ],
+        dim=0,
+    )
+    out = torch.empty_like(q)
+
+    caps = sparse_mqa.Caps(
+        device="cuda", num_q_heads=num_q_heads, max_q_rows=8, kv_format=kv_format, mode="decode", topk=topk, num_splits=4
+    )
+    plan = sparse_mqa.plan(caps)
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan.request(name="odd_k", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+        scratch = torch.empty(sparse_mqa.scratch_specs(plan)[0].shape, dtype=torch.uint8, device="cuda")
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q, kv_cache=kv_cache, block_table=block_table, request_ids=request_ids,
+                topk_indices=topk_indices, cache_seqlens=cache_seqlens, scratch=scratch, output=out,
+            )
+        )
+        # Also test rows=0 bind + run cleanly returns without launching!
+        q0 = torch.empty((0, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
+        out0 = torch.empty_like(q0)
+        sparse_mqa.run(
+            sparse_mqa.bind(
+                plan, q=q0, kv_cache=kv_cache, block_table=block_table,
+                request_ids=torch.empty((0,), dtype=torch.int32, device="cuda"),
+                topk_indices=torch.empty((0, topk), dtype=torch.int32, device="cuda"),
+                cache_seqlens=torch.empty((0,), dtype=torch.int32, device="cuda"),
+                scratch=scratch, output=out0,
+            )
+        )
+        torch.cuda.synchronize()
+
+    ref = reference.paged_sparse_mqa_reference(
+        q=q, kv_cache=kv_cache, block_table=block_table, request_ids=request_ids,
+        topk_indices=topk_indices, cache_seqlens=cache_seqlens, kv_format=kv_format, selection_mode="sparse",
+    )
+    _assert_mqa_row_parity(out, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label=f"odd_topk_{kv_format}_{topk}")
+
+    # Zero-token KV writers
+    k0 = torch.empty((0, 256), dtype=torch.bfloat16, device="cuda")
+    v0 = torch.empty((0, 256), dtype=torch.bfloat16, device="cuda")
+    s0 = torch.empty((0,), dtype=torch.int32, device="cuda")
+    if kv_format == "bf16":
+        sparse_mqa.write_bf16_kv_cache(k0, v0, kv_cache, s0)
+    else:
+        sparse_mqa.write_fp8_kv_cache(k0, v0, kv_cache, s0)
+
+
+@requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_q_heads", [16, 32])
 @torch.inference_mode()
 def test_sparse_mqa_dense_fallback_sharing_off(kv_format: str, num_q_heads: int):
+    ref_ops = _load_nemochonk_ops()
     seq_lens = [19, 130, 513]
-    kv_cache, block_table = _populate_paged_kv(
-        num_reqs=3, seq_lens=seq_lens, kv_format=kv_format, seed=303
+    kv_cache, block_table, raw_ks, raw_vs = _populate_paged_kv(
+        num_reqs=3, seq_lens=seq_lens, kv_format=kv_format, kv_std=1.0, seed=303
     )
     rows = 3
     gen = torch.Generator(device="cuda").manual_seed(404)
-    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    q = torch.randn((rows, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
     request_ids = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
     cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     out = torch.empty_like(q)
@@ -233,21 +554,107 @@ def test_sparse_mqa_dense_fallback_sharing_off(kv_format: str, num_q_heads: int)
         selection_mode="dense",
         sm_scale=1.0 / 16.0,
     )
-    torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    _assert_mqa_row_parity(out, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label=f"dense_{kv_format}_H{num_q_heads}")
+
+    # Cross-check row 2 (N=513) against authoritative families.nemochonk.ops.dense_mqa_attention!
+    if kv_format == "bf16":
+        k_ops, v_ops = raw_ks[2], raw_vs[2]
+    else:
+        k_ops, v_ops = ref_ops.dequantize_fp8_kv_rows(
+            ref_ops.quantize_fp8_kv_rows(raw_ks[2], raw_vs[2]), out_dtype=torch.float32
+        )
+    ref_ops_row2 = ref_ops.dense_mqa_attention(q[2:3], k_ops, v_ops, sm_scale=1.0 / 16.0)
+    _assert_mqa_row_parity(
+        out[2:3], ref_ops_row2, min_cos=0.9999, max_rel_l2=1.5e-2, label=f"dense_{kv_format}_vs_ops"
+    )
 
 
+@requires_cuda
+@torch.inference_mode()
+def test_sparse_mqa_alignment_guards_and_warm_kv_writers_frozen():
+    """A-I3 & A-N6: misaligned K/V/kv_cache fail closed with ValueError; warm_kv_writers unlocks frozen calls."""
+    # 1. Alignment guards for writers
+    k_pad = torch.zeros((4, 258), dtype=torch.bfloat16, device="cuda")
+    v_pad = torch.zeros((4, 258), dtype=torch.bfloat16, device="cuda")
+    k_ok = torch.zeros((4, 256), dtype=torch.bfloat16, device="cuda")
+    v_ok = torch.zeros((4, 256), dtype=torch.bfloat16, device="cuda")
+    slots = torch.arange(4, dtype=torch.int32, device="cuda")
+
+    bf16_cache_ok = torch.zeros((2, 64, 512), dtype=torch.bfloat16, device="cuda")
+    bf16_cache_pad = torch.zeros((2, 64, 514), dtype=torch.bfloat16, device="cuda")
+    fp8_cache_ok = torch.zeros((2, 64, 528), dtype=torch.uint8, device="cuda")
+    fp8_cache_pad = torch.zeros((2, 64, 530), dtype=torch.uint8, device="cuda")
+
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_bf16_kv_cache(k_pad[:, 1:257], v_ok, bf16_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_bf16_kv_cache(k_pad[:, :256], v_ok, bf16_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_bf16_kv_cache(k_ok, v_pad[:, 1:257], bf16_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_bf16_kv_cache(k_ok, v_ok, bf16_cache_pad[:, :, 1:513], slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_bf16_kv_cache(k_ok, v_ok, bf16_cache_pad[:, :, :512], slots)
+
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_fp8_kv_cache(k_pad[:, 1:257], v_ok, fp8_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_fp8_kv_cache(k_pad[:, :256], v_ok, fp8_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_fp8_kv_cache(k_ok, v_pad[:, 1:257], fp8_cache_ok, slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_fp8_kv_cache(k_ok, v_ok, fp8_cache_pad[:, :, 1:529], slots)
+    with pytest.raises(ValueError, match="aligned"):
+        sparse_mqa.write_fp8_kv_cache(k_ok, v_ok, fp8_cache_pad[:, :, :528], slots)
+
+    # 2. Alignment guards in bind() for kv_cache (both BF16 and FP8)
+    for kv_fmt, bad_cache_ptr, bad_cache_stride in (
+        ("bf16", bf16_cache_pad[:, :, 1:513], bf16_cache_pad[:, :, :512]),
+        ("fp8", fp8_cache_pad[:, :, 1:529], fp8_cache_pad[:, :, :528]),
+    ):
+        caps = sparse_mqa.Caps(device="cuda", num_q_heads=16, max_q_rows=4, kv_format=kv_fmt, mode="decode")
+        p = sparse_mqa.plan(caps)
+        with PreparationSession(device="cuda", autotune=False) as session:
+            session.prepare((p.request(name="aln", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+            sc = torch.empty(sparse_mqa.scratch_specs(p)[0].shape, dtype=torch.uint8, device="cuda")
+            q = torch.zeros((2, 16, 256), dtype=torch.bfloat16, device="cuda")
+            bt = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+            rids = torch.zeros((2,), dtype=torch.int32, device="cuda")
+            tk = torch.zeros((2, 64), dtype=torch.int32, device="cuda")
+            sl = torch.full((2,), 64, dtype=torch.int32, device="cuda")
+            out = torch.empty_like(q)
+            with pytest.raises(ValueError, match="aligned"):
+                sparse_mqa.bind(
+                    p, q=q, kv_cache=bad_cache_ptr, block_table=bt, request_ids=rids,
+                    topk_indices=tk, cache_seqlens=sl, scratch=sc, output=out,
+                )
+            with pytest.raises(ValueError, match="aligned"):
+                sparse_mqa.bind(
+                    p, q=q, kv_cache=bad_cache_stride, block_table=bt, request_ids=rids,
+                    topk_indices=tk, cache_seqlens=sl, scratch=sc, output=out,
+                )
+
+    # 3. A-N6: warm_kv_writers allows writer execution inside frozen kernel resolution!
+    sparse_mqa.clear_caches()
+    sparse_mqa.warm_kv_writers(page_size=64, slot_dtype=torch.int32, device="cuda")
+    with kernel_resolution_guard("frozen"):
+        sparse_mqa.write_bf16_kv_cache(k_ok, v_ok, bf16_cache_ok, slots)
+        sparse_mqa.write_fp8_kv_cache(k_ok, v_ok, fp8_cache_ok, slots)
+    torch.cuda.synchronize()
+
+
+@requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_q_heads", [16, 32])
 @torch.inference_mode()
 def test_sparse_mqa_m64_equals_m128_bitwise_invariance_and_cuda_graph(
     kv_format: str, num_q_heads: int
 ):
-    seq_lens = [2500] * 128
-    kv_cache, block_table = _populate_paged_kv(
-        num_reqs=4, seq_lens=[2500, 2500, 2500, 2500], kv_format=kv_format, seed=505
+    kv_cache, block_table, _, _ = _populate_paged_kv(
+        num_reqs=4, seq_lens=[2500, 2500, 2500, 2500], kv_format=kv_format, kv_std=1.0, seed=505
     )
     gen = torch.Generator(device="cuda").manual_seed(606)
-    q_all = torch.randn((128, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    q_all = torch.randn((128, num_q_heads, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
     request_ids_all = (torch.arange(128, device="cuda", dtype=torch.int32) % 4).contiguous()
     cache_seqlens_all = torch.full((128,), 2500, dtype=torch.int32, device="cuda")
     topk_all = torch.randint(0, 2500, (128, 2048), generator=gen, device="cuda", dtype=torch.int32)
@@ -280,92 +687,98 @@ def test_sparse_mqa_m64_equals_m128_bitwise_invariance_and_cuda_graph(
                 p_graph.request(name="graph", prepare_call=noop),
             )
         )
-        if True:
-            s64 = torch.empty(sparse_mqa.scratch_specs(p64)[0].shape, dtype=torch.uint8, device="cuda")
-            s128 = torch.empty(sparse_mqa.scratch_specs(p128)[0].shape, dtype=torch.uint8, device="cuda")
-            s_graph = torch.empty(sparse_mqa.scratch_specs(p_graph)[0].shape, dtype=torch.uint8, device="cuda")
+        s64 = torch.empty(sparse_mqa.scratch_specs(p64)[0].shape, dtype=torch.uint8, device="cuda")
+        s128 = torch.empty(sparse_mqa.scratch_specs(p128)[0].shape, dtype=torch.uint8, device="cuda")
+        s_graph = torch.empty(sparse_mqa.scratch_specs(p_graph)[0].shape, dtype=torch.uint8, device="cuda")
 
-            with kernel_resolution_guard("frozen"):
-                out128 = torch.empty((128, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
-                sparse_mqa.run(
-                    sparse_mqa.bind(
-                        p128,
-                        q=q_all,
-                        kv_cache=kv_cache,
-                        block_table=block_table,
-                        request_ids=request_ids_all,
-                        topk_indices=topk_all,
-                        cache_seqlens=cache_seqlens_all,
-                        scratch=s128,
-                        output=out128,
-                    )
-                )
-                for live in (1, 4, 16, 64):
-                    out_m64 = torch.empty((live, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
-                    sparse_mqa.run(
-                        sparse_mqa.bind(
-                            p64,
-                            q=q_all[:live],
-                            kv_cache=kv_cache,
-                            block_table=block_table,
-                            request_ids=request_ids_all[:live],
-                            topk_indices=topk_all[:live],
-                            cache_seqlens=cache_seqlens_all[:live],
-                            scratch=s64,
-                            output=out_m64,
-                        )
-                    )
-                    assert torch.equal(out_m64, out128[:live]), (
-                        f"m64({live}) != m128[:{live}] for {kv_format} H={num_q_heads}"
-                    )
-
-                    out_m128_sub = torch.empty((live, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
-                    sparse_mqa.run(
-                        sparse_mqa.bind(
-                            p128,
-                            q=q_all[:live],
-                            kv_cache=kv_cache,
-                            block_table=block_table,
-                            request_ids=request_ids_all[:live],
-                            topk_indices=topk_all[:live],
-                            cache_seqlens=cache_seqlens_all[:live],
-                            scratch=s128,
-                            output=out_m128_sub,
-                        )
-                    )
-                    assert torch.equal(out_m128_sub, out128[:live])
-
-                # CUDA graph capture + replay with dynamic live_rows & zero replay allocation.
-                g_live = torch.tensor([16], dtype=torch.int32, device="cuda")
-                g_out = torch.empty((128, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
-                g_binding = sparse_mqa.bind(
-                    p_graph,
+        with kernel_resolution_guard("frozen"):
+            out128 = torch.empty((128, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
+            sparse_mqa.run(
+                sparse_mqa.bind(
+                    p128,
                     q=q_all,
                     kv_cache=kv_cache,
                     block_table=block_table,
                     request_ids=request_ids_all,
                     topk_indices=topk_all,
                     cache_seqlens=cache_seqlens_all,
-                    scratch=s_graph,
-                    output=g_out,
-                    live_rows=g_live,
+                    scratch=s128,
+                    output=out128,
                 )
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    sparse_mqa.run(g_binding)
+            )
+            for live in (1, 4, 16, 64):
+                out_m64 = torch.empty((live, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
+                sparse_mqa.run(
+                    sparse_mqa.bind(
+                        p64,
+                        q=q_all[:live],
+                        kv_cache=kv_cache,
+                        block_table=block_table,
+                        request_ids=request_ids_all[:live],
+                        topk_indices=topk_all[:live],
+                        cache_seqlens=cache_seqlens_all[:live],
+                        scratch=s64,
+                        output=out_m64,
+                    )
+                )
+                assert torch.equal(out_m64, out128[:live]), (
+                    f"m64({live}) != m128[:{live}] for {kv_format} H={num_q_heads}"
+                )
+
+                out_m128_sub = torch.empty((live, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
+                sparse_mqa.run(
+                    sparse_mqa.bind(
+                        p128,
+                        q=q_all[:live],
+                        kv_cache=kv_cache,
+                        block_table=block_table,
+                        request_ids=request_ids_all[:live],
+                        topk_indices=topk_all[:live],
+                        cache_seqlens=cache_seqlens_all[:live],
+                        scratch=s128,
+                        output=out_m128_sub,
+                    )
+                )
+                assert torch.equal(out_m128_sub, out128[:live])
+
+            # CUDA graph capture + replay with dynamic live_rows & zero replay allocation.
+            g_live = torch.tensor([16], dtype=torch.int32, device="cuda")
+            g_out = torch.empty((128, num_q_heads, 256), dtype=torch.bfloat16, device="cuda")
+            g_binding = sparse_mqa.bind(
+                p_graph,
+                q=q_all,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                request_ids=request_ids_all,
+                topk_indices=topk_all,
+                cache_seqlens=cache_seqlens_all,
+                scratch=s_graph,
+                output=g_out,
+                live_rows=g_live,
+            )
+            # Warm the prepared graph executable eagerly before capture (loads CUDA library outside stream capture).
+            sparse_mqa.run(g_binding)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                sparse_mqa.run(g_binding)
+            torch.cuda.synchronize()
+
+            alloc_before = torch.cuda.memory_allocated()
+            for replay_live in (0, 1, 16, 64, 128):
+                g_live.fill_(replay_live)
+                g_out.fill_(float("nan"))
+                graph.replay()
                 torch.cuda.synchronize()
-
-                alloc_before = torch.cuda.memory_allocated()
-                for replay_live in (1, 16, 64, 128):
-                    g_live.fill_(replay_live)
-                    g_out.fill_(float("nan"))
-                    graph.replay()
-                    torch.cuda.synchronize()
-                    assert torch.cuda.memory_allocated() == alloc_before
+                assert torch.cuda.memory_allocated() == alloc_before
+                if replay_live > 0:
                     assert torch.equal(g_out[:replay_live], out128[:replay_live])
-                del graph
+                if replay_live < 128:
+                    assert torch.isnan(g_out[replay_live:]).all()
+            del graph
 
 
+@requires_cuda
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 @torch.inference_mode()
 def test_sparse_mqa_big_pid_int64_past_2gb(kv_format: str):
@@ -383,15 +796,13 @@ def test_sparse_mqa_big_pid_int64_past_2gb(kv_format: str):
         kv_cache = torch.empty((num_pages, page_size, 528), dtype=torch.uint8, device="cuda")
     assert high_pid * kv_cache.stride(0) * kv_cache.element_size() > torch.iinfo(torch.int32).max
 
-    # Poison low pages so any 32-bit wrap-around produces blatantly wrong results.
     kv_cache[:live_pages].fill_(0)
 
     gen = torch.Generator(device="cuda").manual_seed(909)
     seq_len = live_pages * page_size - 7
-    k_live = torch.randn((seq_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
-    v_live = torch.randn((seq_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    k_live = torch.randn((seq_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 1.0
+    v_live = torch.randn((seq_len, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 1.0
 
-    # Exercise Int64 addressing in BOTH the KV writer AND the attention reader!
     slots = (high_pid * page_size) + torch.arange(seq_len, device="cuda", dtype=torch.int64)
     if kv_format == "bf16":
         sparse_mqa.write_bf16_kv_cache(k_live, v_live, kv_cache, slots)
@@ -399,7 +810,7 @@ def test_sparse_mqa_big_pid_int64_past_2gb(kv_format: str):
         sparse_mqa.write_fp8_kv_cache(k_live, v_live, kv_cache, slots)
 
     block_table = torch.arange(high_pid, num_pages, dtype=torch.int32, device="cuda").unsqueeze(0)
-    q = torch.randn((2, 16, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
+    q = torch.randn((2, 16, 256), generator=gen, device="cuda", dtype=torch.bfloat16) * 2.5
     request_ids = torch.zeros((2,), dtype=torch.int32, device="cuda")
     cache_seqlens = torch.tensor([seq_len, seq_len], dtype=torch.int32, device="cuda")
     topk_indices = torch.full((2, 2048), -1, dtype=torch.int32, device="cuda")
@@ -447,5 +858,5 @@ def test_sparse_mqa_big_pid_int64_past_2gb(kv_format: str):
     )
     assert torch.isfinite(out).all()
     assert torch.count_nonzero(out).item() > 0
-    torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    _assert_mqa_row_parity(out, ref, min_cos=0.9999, max_rel_l2=1.5e-2, label=f"big_pid_{kv_format}")
     del kv_cache

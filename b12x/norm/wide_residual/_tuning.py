@@ -24,6 +24,7 @@ class WideResidualQuery:
     quantize2: bool = False
     store_scale_rows2: bool = False
     store_scale_mma2: bool = False
+    has_live_rows: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

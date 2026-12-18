@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 
-from b12x._lib.gating import has_cutlass_dsl
+from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan
 from b12x.preparation.types import require_prepared
 
-from . import _cute, reference
+from . import META, _cute, reference
 from ._cute import FP8_KV_ROW_BYTES, HEAD_DIM
 from ._preparation import Caps
 from ._preparation import plan_sparse_mqa as plan
@@ -37,11 +38,72 @@ class Binding:
     live_rows: torch.Tensor | None = None
 
 
+def _as_kv_2d(tensor: torch.Tensor, *, name: str) -> torch.Tensor:
+    """Return a zero-copy `[T, 256]` view of `[T, 256]` or `[T, 1, 256]` K/V tensors."""
+    if tensor.ndim == 2 and int(tensor.shape[1]) == HEAD_DIM:
+        return tensor
+    if tensor.ndim == 3 and int(tensor.shape[1]) == 1 and int(tensor.shape[2]) == HEAD_DIM:
+        return tensor.squeeze(1)
+    raise ValueError(
+        f"{name} must have shape [T, {HEAD_DIM}] or [T, 1, {HEAD_DIM}], got {tuple(tensor.shape)}"
+    )
+
+
+def _require_aligned_2d(tensor: torch.Tensor, *, name: str, align_bytes: int) -> None:
+    esize = tensor.element_size()
+    row_stride_bytes = int(tensor.stride(0)) * esize
+    if tensor.data_ptr() % align_bytes != 0 or row_stride_bytes % align_bytes != 0:
+        raise ValueError(
+            f"{name} requires {align_bytes}-byte aligned data_ptr and row stride, "
+            f"got ptr={tensor.data_ptr():#x}, stride={tensor.stride()}, elem_bytes={esize}"
+        )
+
+
+def _require_aligned_kv_cache(kv_cache: torch.Tensor, *, align_bytes: int = 16) -> None:
+    esize = kv_cache.element_size()
+    page_stride_bytes = int(kv_cache.stride(0)) * esize
+    row_stride_bytes = int(kv_cache.stride(1)) * esize
+    if (
+        kv_cache.data_ptr() % align_bytes != 0
+        or page_stride_bytes % align_bytes != 0
+        or row_stride_bytes % align_bytes != 0
+    ):
+        raise ValueError(
+            f"kv_cache requires {align_bytes}-byte aligned data_ptr, page stride, and row stride, "
+            f"got ptr={kv_cache.data_ptr():#x}, stride={kv_cache.stride()}, elem_bytes={esize}"
+        )
+
+
 def scratch_specs(plan: Plan, *, device: torch.device | None = None):
     if not isinstance(plan, Plan):
         raise TypeError("scratch_specs requires a session-prepared Plan")
     state = require_prepared(plan, "attention.sparse_mqa", device)
     return state.scratch_layout.specs
+
+
+def warm_kv_writers(
+    *,
+    page_size: int = 64,
+    slot_dtype: torch.dtype = torch.int32,
+    kv_format: str | None = None,
+    device: torch.device | str | int | None = None,
+) -> None:
+    """Precompile paged KV writer kernel(s) before frozen kernel resolution / CUDA graph capture."""
+    if int(page_size) <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
+    if slot_dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"slot_dtype must be int32 or int64, got {slot_dtype}")
+    if kv_format not in (None, "bf16", "fp8"):
+        raise ValueError(f"kv_format must be None, 'bf16', or 'fp8', got {kv_format!r}")
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else (torch.device("cuda", device) if isinstance(device, int) else torch.device(device))
+    )
+    if kv_format in (None, "bf16"):
+        _cute.compile_write_bf16_kv(page_size=int(page_size), slot_dtype=slot_dtype, device=dev)
+    if kv_format in (None, "fp8"):
+        _cute.compile_write_fp8_kv(page_size=int(page_size), slot_dtype=slot_dtype, device=dev)
 
 
 def write_bf16_kv_cache(
@@ -50,16 +112,23 @@ def write_bf16_kv_cache(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    """Write `[T, 256]` BF16 K and V into paged `[num_pages, page_size, 512]` BF16 cache."""
+    """Write `[T, 256]` BF16 K and V into paged `[num_pages, page_size, 512]` BF16 cache.
+
+    Compiles lazily on first `(page_size, slot_dtype, device)` use; call
+    ``warm_kv_writers(...)`` ahead of ``kernel_resolution_guard("frozen")`` or
+    CUDA graph capture.
+    """
     if not key.is_cuda or not value.is_cuda or not kv_cache.is_cuda or not slot_mapping.is_cuda:
         raise ValueError("write_bf16_kv_cache requires CUDA tensors")
+    if key.device != kv_cache.device or value.device != kv_cache.device or slot_mapping.device != kv_cache.device:
+        raise ValueError("write_bf16_kv_cache requires all tensors on the same CUDA device")
     if key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16 or kv_cache.dtype != torch.bfloat16:
         raise TypeError("write_bf16_kv_cache requires torch.bfloat16 K, V, and kv_cache")
-    if slot_mapping.dtype not in (torch.int32, torch.int64) or not slot_mapping.is_contiguous():
-        raise TypeError("slot_mapping must be contiguous int32 or int64")
-    k2 = key.reshape(-1, HEAD_DIM)
-    v2 = value.reshape(-1, HEAD_DIM)
-    if k2.stride(-1) != 1 or v2.stride(-1) != 1:
+    if slot_mapping.dtype not in (torch.int32, torch.int64) or slot_mapping.ndim != 1 or not slot_mapping.is_contiguous():
+        raise TypeError("slot_mapping must be contiguous 1D int32 or int64")
+    k2 = _as_kv_2d(key, name="key")
+    v2 = _as_kv_2d(value, name="value")
+    if int(k2.stride(1)) != 1 or int(v2.stride(1)) != 1:
         raise ValueError("key and value must have unit inner stride")
     if int(k2.shape[0]) != int(slot_mapping.shape[0]) or int(v2.shape[0]) != int(slot_mapping.shape[0]):
         raise ValueError("key, value, and slot_mapping token counts must match")
@@ -67,6 +136,9 @@ def write_bf16_kv_cache(
         raise ValueError(
             f"kv_cache must be rank-3 [num_pages, page_size, 512] with unit inner stride, got {tuple(kv_cache.shape)}"
         )
+    _require_aligned_2d(k2, name="key", align_bytes=16)
+    _require_aligned_2d(v2, name="value", align_bytes=16)
+    _require_aligned_kv_cache(kv_cache, align_bytes=16)
     _cute.run_write_bf16_kv(key=k2, value=v2, kv_cache=kv_cache, slot_mapping=slot_mapping)
 
 
@@ -78,18 +150,28 @@ def write_fp8_kv_cache(
     *,
     scale_floor: float = 0.0,
 ) -> None:
-    """Pack `[T, 256]` BF16 K and V into paged `[num_pages, page_size, 528]` uint8 FP8 cache."""
+    """Pack `[T, 256]` BF16 K and V into paged `[num_pages, page_size, 528]` uint8 FP8 cache.
+
+    Compiles lazily on first `(page_size, slot_dtype, device)` use; call
+    ``warm_kv_writers(...)`` ahead of ``kernel_resolution_guard("frozen")`` or
+    CUDA graph capture.
+    """
+    sf = float(scale_floor)
+    if not math.isfinite(sf) or sf < 0.0:
+        raise ValueError(f"Expected finite non-negative scale_floor, got {scale_floor!r}")
     if not key.is_cuda or not value.is_cuda or not kv_cache.is_cuda or not slot_mapping.is_cuda:
         raise ValueError("write_fp8_kv_cache requires CUDA tensors")
+    if key.device != kv_cache.device or value.device != kv_cache.device or slot_mapping.device != kv_cache.device:
+        raise ValueError("write_fp8_kv_cache requires all tensors on the same CUDA device")
     if key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
         raise TypeError("write_fp8_kv_cache requires torch.bfloat16 K and V")
     if kv_cache.dtype != torch.uint8:
         raise TypeError(f"write_fp8_kv_cache requires torch.uint8 kv_cache, got {kv_cache.dtype}")
-    if slot_mapping.dtype not in (torch.int32, torch.int64) or not slot_mapping.is_contiguous():
-        raise TypeError("slot_mapping must be contiguous int32 or int64")
-    k2 = key.reshape(-1, HEAD_DIM)
-    v2 = value.reshape(-1, HEAD_DIM)
-    if k2.stride(-1) != 1 or v2.stride(-1) != 1:
+    if slot_mapping.dtype not in (torch.int32, torch.int64) or slot_mapping.ndim != 1 or not slot_mapping.is_contiguous():
+        raise TypeError("slot_mapping must be contiguous 1D int32 or int64")
+    k2 = _as_kv_2d(key, name="key")
+    v2 = _as_kv_2d(value, name="value")
+    if int(k2.stride(1)) != 1 or int(v2.stride(1)) != 1:
         raise ValueError("key and value must have unit inner stride")
     if int(k2.shape[0]) != int(slot_mapping.shape[0]) or int(v2.shape[0]) != int(slot_mapping.shape[0]):
         raise ValueError("key, value, and slot_mapping token counts must match")
@@ -98,12 +180,15 @@ def write_fp8_kv_cache(
             f"kv_cache must be rank-3 [num_pages, page_size, {FP8_KV_ROW_BYTES}] with unit inner stride, "
             f"got {tuple(kv_cache.shape)}"
         )
+    _require_aligned_2d(k2, name="key", align_bytes=8)
+    _require_aligned_2d(v2, name="value", align_bytes=8)
+    _require_aligned_kv_cache(kv_cache, align_bytes=16)
     _cute.run_write_fp8_kv(
         key=k2,
         value=v2,
         kv_cache=kv_cache,
         slot_mapping=slot_mapping,
-        scale_floor=float(scale_floor),
+        scale_floor=sf,
     )
 
 
@@ -153,6 +238,7 @@ def bind(
     else:
         if kv_cache.dtype != torch.uint8 or int(kv_cache.shape[2]) != FP8_KV_ROW_BYTES:
             raise ValueError(f"FP8 kv_cache must be uint8 [num_pages, page_size, {FP8_KV_ROW_BYTES}]")
+    _require_aligned_kv_cache(kv_cache, align_bytes=16)
 
     if block_table.device != caps.device or block_table.dtype != torch.int32 or block_table.ndim != 2 or not block_table.is_contiguous():
         raise ValueError("block_table must be contiguous int32 [num_reqs, max_blocks]")
@@ -184,6 +270,8 @@ def bind(
     if caps.has_live_rows:
         if live_rows is None or live_rows.device != caps.device or live_rows.dtype != torch.int32 or live_rows.numel() != 1 or not live_rows.is_contiguous():
             raise ValueError("live_rows must be contiguous 1-element int32 CUDA tensor")
+        if live_rows.data_ptr() % 4 != 0:
+            raise ValueError(f"live_rows must be 4-byte aligned, got ptr={live_rows.data_ptr():#x}")
     elif live_rows is not None:
         raise ValueError("live_rows provided for plan with has_live_rows=False")
 
@@ -232,8 +320,8 @@ def run(binding: Binding) -> torch.Tensor:
 
 
 def is_supported(device=None) -> bool:
-    del device
-    return has_cutlass_dsl()
+    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
+    return default_is_supported(device, requires=META.requires)
 
 
 def clear_caches() -> None:
@@ -252,6 +340,7 @@ __all__ = [
     "bind",
     "run",
     "scratch_specs",
+    "warm_kv_writers",
     "write_bf16_kv_cache",
     "write_fp8_kv_cache",
     "reference",

@@ -30,12 +30,13 @@ META = OpMeta(
         "scratch_specs",
         "write_bf16_kv_cache",
         "write_fp8_kv_cache",
+        "warm_kv_writers",
         "reference",
         "is_supported",
         "clear_caches",
     ),
     dtypes=("bf16", "fp8_e4m3fn"),
-    requires=("cutlass",),
+    requires=(),
     provenance=Provenance(
         repo="https://github.com/mistral/Mistral5-NemoChonk-Preview",
         commit="16916ca8d880553d3fa46e40715654c1b6d2f2c3",
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
         reference,
         run,
         scratch_specs,
+        warm_kv_writers,
         write_bf16_kv_cache,
         write_fp8_kv_cache,
     )

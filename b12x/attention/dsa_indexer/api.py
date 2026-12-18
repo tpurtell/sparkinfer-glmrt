@@ -16,15 +16,16 @@ from ._nope_prep import (
     layernorm_bf16,
     layernorm_quantize_write_index_k_fp8,
     quantize_nope_q_fp8,
+    warm_nope_prep,
 )
 from ._preparation import invocation_from_descriptors, invocation_from_tensors, plan
+from .mxfp4 import MXFP4_INDEX_PAGE_BYTES, MXFP4PreparedState, index_mxfp4_page_bytes
+from .paged import PAGED_INDEX_PAGE_SIZE
 
 
 def clear_caches() -> None:
     _clear_indexer_caches()
     _clear_nope_prep_caches()
-from .paged import PAGED_INDEX_PAGE_SIZE
-from .mxfp4 import MXFP4_INDEX_PAGE_BYTES, MXFP4PreparedState, index_mxfp4_page_bytes
 
 INDEX_HEAD_DIM = 128
 
@@ -243,4 +244,4 @@ def is_supported(device=None) -> bool:
     return default_is_supported(device, requires=META.requires)
 
 
-__all__ = ["Caps", "Plan", "Binding", "plan", "bind", "run", "score", "select", "scratch_specs", "invocation_from_descriptors", "invocation_from_tensors", "quantize_q_mxfp4", "quantize_write_index_k_mxfp4", "layernorm_bf16", "quantize_nope_q_fp8", "layernorm_quantize_write_index_k_fp8", "index_mxfp4_page_bytes", "MXFP4_INDEX_PAGE_BYTES", "INDEX_HEAD_DIM", "PAGED_INDEX_PAGE_SIZE", "is_supported", "clear_caches"]
+__all__ = ["Caps", "Plan", "Binding", "plan", "bind", "run", "score", "select", "scratch_specs", "invocation_from_descriptors", "invocation_from_tensors", "quantize_q_mxfp4", "quantize_write_index_k_mxfp4", "layernorm_bf16", "quantize_nope_q_fp8", "layernorm_quantize_write_index_k_fp8", "warm_nope_prep", "index_mxfp4_page_bytes", "MXFP4_INDEX_PAGE_BYTES", "INDEX_HEAD_DIM", "PAGED_INDEX_PAGE_SIZE", "is_supported", "clear_caches"]

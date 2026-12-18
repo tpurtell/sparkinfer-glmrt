@@ -3,6 +3,8 @@
 - ``hyperconnection``: learned low-rank multi-stream residual mixing.
 - ``mhc``: fused RMSNorm + hyper-connection residual mixing + projection
   (DeepSeek-style mHC), pre/post/post-pre phases.
+- ``wide_residual``: 3-stream (and general S-stream) wide residual read/write +
+  RMSNorm + optional dynamic 1x32 MXFP8 activation quantization.
 """
 
 from __future__ import annotations

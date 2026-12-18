@@ -1,4 +1,10 @@
-"""Pure CuTe DSL kernels for 3-stream Wide Residual read/write/RMSNorm + MXFP8 quant."""
+"""Pure CuTe DSL kernels for 3-stream Wide Residual read/write/RMSNorm + MXFP8 quant.
+
+Matches Mistral vLLM's ``wide_residual.py`` numerics: FP32 ``write``/``retention``
+coefficients, FP32 ``update + extra_update``, explicit IEEE ``fma.rn.f32`` for
+both write and read accumulation, IEEE RN (non-saturating) BF16 rounding,
+exact BF16 pre-RMSNorm rounding, and ``hidden_size % 128 == 0`` MXFP8 quant.
+"""
 
 from __future__ import annotations
 
@@ -20,10 +26,11 @@ from b12x._lib.intrinsics import (
     bfloat2_to_float2_scaled,
     block_reduce,
     cvt_f32x4_to_e4m3x4,
+    div_rn_f32,
     fabs_f32,
     fmax_f32,
     ld_global_v4_u32,
-    pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_rn,
     st_global_u8,
     st_global_v2_u32,
     st_global_v4_u32,
@@ -67,9 +74,33 @@ def _f32_as_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
     )
 
 
+@dsl_user_op
+def _fma_rn_f32(
+    a: Float32, b: Float32, c: Float32, *, loc=None, ip=None
+) -> Float32:
+    """Explicit IEEE round-to-nearest-even FMA ``fma.rn.f32(a, b, c)``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+                Float32(c).ir_value(loc=loc, ip=ip),
+            ],
+            "fma.rn.f32 $0, $1, $2, $3;",
+            "=f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _sigmoid_exact(value: Float32) -> Float32:
-    return Float32(1.0) / (Float32(1.0) + cute.math.exp(-value, fastmath=False))
+    return div_rn_f32(Float32(1.0), Float32(1.0) + cute.math.exp(-value, fastmath=False))
 
 
 @cute.jit
@@ -84,7 +115,7 @@ def _block_sum_f32(value: Float32, reduction: cute.Tensor) -> Float32:
 
 @cute.jit
 def _e8m0_from_amax_exact(amax: Float32) -> tuple[Uint32, Float32]:
-    """Bit-exact dynamic 1x32 MXFP8 E8M0 scale matching `ops.py` & `wide_residual.py`."""
+    """Bit-exact dynamic 1x32 MXFP8 E8M0 scale matching ``families.nemochonk.ops`` & vLLM ``wide_residual.py:88-95``."""
     amax_div = amax * Float32(1.0 / _FP8_MAX)
     bits = _f32_as_u32(amax_div)
     exponent = (bits >> Uint32(23)) & Uint32(0xFF)
@@ -207,10 +238,8 @@ class _WideResidualWriteKernel:
             for s in cutlass.range_constexpr(self.streams):
                 wl = Float32(write_logit_ptr[s])
                 rl = Float32(retention_logit_ptr[s])
-                write_s[s] = Float32(BFloat16(Float32(2.0) * _sigmoid_exact(wl)))
-                ret_s[s] = Float32(
-                    BFloat16(Float32(1.0) - max_forget * _sigmoid_exact(-rl))
-                )
+                write_s[s] = _sigmoid_exact(wl) * Float32(2.0)
+                ret_s[s] = _fma_rn_f32(_sigmoid_exact(-rl), -max_forget, Float32(1.0))
 
             if cutlass.const_expr(self.packed):
                 streams_base = Int64(streams_ptr.toint()) + row64 * streams_row_stride_elems * Int64(2)
@@ -230,11 +259,9 @@ class _WideResidualWriteKernel:
                             for w in cutlass.range_constexpr(4):
                                 u0, u1 = bfloat2_to_float2_scaled(u_words[w], Float32(1.0))
                                 e0, e1 = bfloat2_to_float2_scaled(e_words[w], Float32(1.0))
-                                # Round summed update to BF16 to match `ops.py` / `model.py`.
-                                sum_pair = pack_f32x2_to_bfloat2(u0 + e0, u1 + e1)
-                                su0, su1 = bfloat2_to_float2_scaled(sum_pair, Float32(1.0))
-                                u_vals[w * 2] = su0
-                                u_vals[w * 2 + 1] = su1
+                                # Keep update + extra_update in FP32 (vLLM wide_residual.py:165-173).
+                                u_vals[w * 2] = u0 + e0
+                                u_vals[w * 2 + 1] = u1 + e1
                         else:
                             for w in cutlass.range_constexpr(4):
                                 u0, u1 = bfloat2_to_float2_scaled(u_words[w], Float32(1.0))
@@ -249,9 +276,9 @@ class _WideResidualWriteKernel:
                             rs = ret_s[s]
                             for w in cutlass.range_constexpr(4):
                                 x0, x1 = bfloat2_to_float2_scaled(x_words[w], Float32(1.0))
-                                out_words[w] = pack_f32x2_to_bfloat2(
-                                    rs * x0 + ws * u_vals[w * 2],
-                                    rs * x1 + ws * u_vals[w * 2 + 1],
+                                out_words[w] = pack_f32x2_to_bfloat2_rn(
+                                    _fma_rn_f32(u_vals[w * 2], ws, x0 * rs),
+                                    _fma_rn_f32(u_vals[w * 2 + 1], ws, x1 * rs),
                                 )
                             st_global_v4_u32(
                                 new_streams_base + s_off,
@@ -271,14 +298,12 @@ class _WideResidualWriteKernel:
                         col64 = col.to(Int64)
                         upd = Float32(update_ptr[update_base_e + col64])
                         if cutlass.const_expr(self.has_extra_update):
-                            upd = Float32(
-                                BFloat16(upd + Float32(extra_update_ptr[extra_base_e + col64]))
-                            )
+                            upd = upd + Float32(extra_update_ptr[extra_base_e + col64])
                         for s in cutlass.range_constexpr(self.streams):
                             s_e = Int64(s * self.hidden_size) + col64
                             x = Float32(streams_ptr[streams_base_e + s_e])
                             new_streams_ptr[new_streams_base_e + s_e] = BFloat16(
-                                ret_s[s] * x + write_s[s] * upd
+                                _fma_rn_f32(upd, write_s[s], x * ret_s[s])
                             )
 
 
@@ -317,8 +342,8 @@ class _WideResidualFusedKernel:
         self.store_scale_mma2 = bool(dual_read and quantize2 and store_scale_mma2)
         self.needs_mma_pad = self.store_scale_mma or self.store_scale_mma2
         self.packed = (self.hidden_size % _PACK) == 0
-        if (self.quantize or self.quantize2) and (self.hidden_size % 32 != 0):
-            raise ValueError("MXFP8 activation quantization requires hidden_size % 32 == 0")
+        if (self.quantize or self.quantize2) and (self.hidden_size % 128 != 0):
+            raise ValueError("MXFP8 activation quantization requires hidden_size % 128 == 0")
         self.packs = self.hidden_size // _PACK if self.packed else self.hidden_size
         self.iters = (self.packs + _THREADS - 1) // _THREADS
         self.groups = self.hidden_size // 32
@@ -435,7 +460,7 @@ class _WideResidualFusedKernel:
                     w0, w1 = bfloat2_to_float2_scaled(w_words[w], Float32(1.0))
                     o0 = rounded[it, w * 2] * inv_rms * w0
                     o1 = rounded[it, w * 2 + 1] * inv_rms * w1
-                    pair = pack_f32x2_to_bfloat2(o0, o1)
+                    pair = pack_f32x2_to_bfloat2_rn(o0, o1)
                     out_words[w] = pair
                     if cutlass.const_expr(quantize):
                         q0, q1 = bfloat2_to_float2_scaled(pair, Float32(1.0))
@@ -565,10 +590,8 @@ class _WideResidualFusedKernel:
                 if cutlass.const_expr(self.do_write):
                     wl = Float32(write_logit_ptr[s])
                     rl = Float32(retention_logit_ptr[s])
-                    write_s[s] = Float32(BFloat16(Float32(2.0) * _sigmoid_exact(wl)))
-                    ret_s[s] = Float32(
-                        BFloat16(Float32(1.0) - max_forget * _sigmoid_exact(-rl))
-                    )
+                    write_s[s] = _sigmoid_exact(wl) * Float32(2.0)
+                    ret_s[s] = _fma_rn_f32(_sigmoid_exact(-rl), -max_forget, Float32(1.0))
 
             if cutlass.const_expr(self.packed):
                 streams_base = Int64(streams_ptr.toint()) + row64 * streams_row_stride_elems * Int64(2)
@@ -601,10 +624,9 @@ class _WideResidualFusedKernel:
                                 for w in cutlass.range_constexpr(4):
                                     u0, u1 = bfloat2_to_float2_scaled(u_words[w], Float32(1.0))
                                     e0, e1 = bfloat2_to_float2_scaled(e_words[w], Float32(1.0))
-                                    sp = pack_f32x2_to_bfloat2(u0 + e0, u1 + e1)
-                                    su0, su1 = bfloat2_to_float2_scaled(sp, Float32(1.0))
-                                    u_vals[w * 2] = su0
-                                    u_vals[w * 2 + 1] = su1
+                                    # Keep update + extra_update in FP32 (vLLM wide_residual.py:165-173).
+                                    u_vals[w * 2] = u0 + e0
+                                    u_vals[w * 2 + 1] = u1 + e1
                             else:
                                 for w in cutlass.range_constexpr(4):
                                     u0, u1 = bfloat2_to_float2_scaled(u_words[w], Float32(1.0))
@@ -629,17 +651,17 @@ class _WideResidualFusedKernel:
                                 rs = ret_s[s]
                                 for w in cutlass.range_constexpr(4):
                                     x0, x1 = bfloat2_to_float2_scaled(x_words[w], Float32(1.0))
-                                    nx_pair = pack_f32x2_to_bfloat2(
-                                        rs * x0 + ws * u_vals[w * 2],
-                                        rs * x1 + ws * u_vals[w * 2 + 1],
+                                    nx_pair = pack_f32x2_to_bfloat2_rn(
+                                        _fma_rn_f32(u_vals[w * 2], ws, x0 * rs),
+                                        _fma_rn_f32(u_vals[w * 2 + 1], ws, x1 * rs),
                                     )
                                     out_words[w] = nx_pair
                                     nx0, nx1 = bfloat2_to_float2_scaled(nx_pair, Float32(1.0))
-                                    mix1[w * 2] += f1 * nx0
-                                    mix1[w * 2 + 1] += f1 * nx1
+                                    mix1[w * 2] = _fma_rn_f32(f1, nx0, mix1[w * 2])
+                                    mix1[w * 2 + 1] = _fma_rn_f32(f1, nx1, mix1[w * 2 + 1])
                                     if cutlass.const_expr(self.dual_read):
-                                        mix2[w * 2] += f2 * nx0
-                                        mix2[w * 2 + 1] += f2 * nx1
+                                        mix2[w * 2] = _fma_rn_f32(f2, nx0, mix2[w * 2])
+                                        mix2[w * 2 + 1] = _fma_rn_f32(f2, nx1, mix2[w * 2 + 1])
                                 st_global_v4_u32(
                                     new_streams_base + s_off,
                                     out_words[0],
@@ -650,21 +672,21 @@ class _WideResidualFusedKernel:
                             else:
                                 for w in cutlass.range_constexpr(4):
                                     x0, x1 = bfloat2_to_float2_scaled(x_words[w], Float32(1.0))
-                                    mix1[w * 2] += f1 * x0
-                                    mix1[w * 2 + 1] += f1 * x1
+                                    mix1[w * 2] = _fma_rn_f32(f1, x0, mix1[w * 2])
+                                    mix1[w * 2 + 1] = _fma_rn_f32(f1, x1, mix1[w * 2 + 1])
                                     if cutlass.const_expr(self.dual_read):
-                                        mix2[w * 2] += f2 * x0
-                                        mix2[w * 2 + 1] += f2 * x1
+                                        mix2[w * 2] = _fma_rn_f32(f2, x0, mix2[w * 2])
+                                        mix2[w * 2 + 1] = _fma_rn_f32(f2, x1, mix2[w * 2 + 1])
 
                         # Mandatory BF16 rounding point BEFORE FP32 RMSNorm.
                         for w in cutlass.range_constexpr(4):
-                            p1 = pack_f32x2_to_bfloat2(mix1[w * 2], mix1[w * 2 + 1])
+                            p1 = pack_f32x2_to_bfloat2_rn(mix1[w * 2], mix1[w * 2 + 1])
                             r10, r11 = bfloat2_to_float2_scaled(p1, Float32(1.0))
                             rounded1[it, w * 2] = r10
                             rounded1[it, w * 2 + 1] = r11
                             sq_sum1 += r10 * r10 + r11 * r11
                             if cutlass.const_expr(self.dual_read):
-                                p2 = pack_f32x2_to_bfloat2(mix2[w * 2], mix2[w * 2 + 1])
+                                p2 = pack_f32x2_to_bfloat2_rn(mix2[w * 2], mix2[w * 2 + 1])
                                 r20, r21 = bfloat2_to_float2_scaled(p2, Float32(1.0))
                                 rounded2[it, w * 2] = r20
                                 rounded2[it, w * 2 + 1] = r21
@@ -676,11 +698,11 @@ class _WideResidualFusedKernel:
                     total2 = _block_sum_f32(sq_sum2, reduction2)
                 if tid == Int32(0):
                     inv_smem[0] = cute.math.rsqrt(
-                        total1 / Float32(self.hidden_size) + eps, fastmath=False
+                        div_rn_f32(total1, Float32(self.hidden_size)) + eps, fastmath=False
                     )
                     if cutlass.const_expr(self.dual_read):
                         inv_smem[1] = cute.math.rsqrt(
-                            total2 / Float32(self.hidden_size) + eps2, fastmath=False
+                            div_rn_f32(total2, Float32(self.hidden_size)) + eps2, fastmath=False
                         )
                 cute.arch.sync_threads()
                 inv1 = Float32(inv_smem[0])
@@ -741,23 +763,19 @@ class _WideResidualFusedKernel:
                         if cutlass.const_expr(self.do_write):
                             upd = Float32(update_ptr[update_base_e + col64])
                             if cutlass.const_expr(self.has_extra_update):
-                                upd = Float32(
-                                    BFloat16(
-                                        upd + Float32(extra_update_ptr[extra_base_e + col64])
-                                    )
-                                )
+                                upd = upd + Float32(extra_update_ptr[extra_base_e + col64])
                         m1 = Float32(0.0)
                         m2 = Float32(0.0)
                         for s in cutlass.range_constexpr(self.streams):
                             s_e = Int64(s * self.hidden_size) + col64
                             x = Float32(streams_ptr[streams_base_e + s_e])
                             if cutlass.const_expr(self.do_write):
-                                nx = BFloat16(ret_s[s] * x + write_s[s] * upd)
+                                nx = BFloat16(_fma_rn_f32(upd, write_s[s], x * ret_s[s]))
                                 new_streams_ptr[new_streams_base_e + s_e] = nx
                                 x = Float32(nx)
-                            m1 += factors1[s] * x
+                            m1 = _fma_rn_f32(factors1[s], x, m1)
                             if cutlass.const_expr(self.dual_read):
-                                m2 += factors2[s] * x
+                                m2 = _fma_rn_f32(factors2[s], x, m2)
                         r1 = Float32(BFloat16(m1))
                         if cutlass.const_expr(self.dual_read):
                             r2 = Float32(BFloat16(m2))
@@ -773,11 +791,11 @@ class _WideResidualFusedKernel:
                     total2 = _block_sum_f32(sq_sum2, reduction2)
                 if tid == Int32(0):
                     inv_smem[0] = cute.math.rsqrt(
-                        total1 / Float32(self.hidden_size) + eps, fastmath=False
+                        div_rn_f32(total1, Float32(self.hidden_size)) + eps, fastmath=False
                     )
                     if cutlass.const_expr(self.dual_read):
                         inv_smem[1] = cute.math.rsqrt(
-                            total2 / Float32(self.hidden_size) + eps2, fastmath=False
+                            div_rn_f32(total2, Float32(self.hidden_size)) + eps2, fastmath=False
                         )
                 cute.arch.sync_threads()
                 inv1 = Float32(inv_smem[0])
@@ -866,7 +884,7 @@ def compile_write(
             compiled = compile_cute(
                 entry,
                 *args,
-                compile_spec=KernelCompileSpec.from_key("norm.wide_residual.write", 1, key),
+                compile_spec=KernelCompileSpec.from_key("norm.wide_residual.write", 3, key),
             )
             _CACHE[key] = compiled
             return compiled
@@ -969,7 +987,7 @@ def compile_fused(
             compiled = compile_cute(
                 entry,
                 *args,
-                compile_spec=KernelCompileSpec.from_key("norm.wide_residual.fused", 1, key),
+                compile_spec=KernelCompileSpec.from_key("norm.wide_residual.fused", 3, key),
             )
             _CACHE[key] = compiled
             return compiled

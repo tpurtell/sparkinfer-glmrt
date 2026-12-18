@@ -101,19 +101,19 @@ def wide_residual_write_ref(
     *,
     extra_update: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Update wide residual streams keeping coefficients and update sum in FP32.
+
+    Matches Mistral vLLM's ``wide_residual.py:165-183`` and M0-GPU-verified
+    ``families.nemochonk.ops.wide_residual_write`` + ``model.py:1014-1017``.
+    """
     residuals = streams.unflatten(-1, (num_streams, -1))
-    upd = update.to(residuals.dtype)
+    upd = update.float()
     if extra_update is not None:
-        upd = (upd.float() + extra_update.float()).to(residuals.dtype)
-    write = (2.0 * torch.sigmoid(write_logit.float())).to(residuals.dtype).view(1, num_streams, 1)
-    retention = (
-        (1.0 - float(max_forget) * torch.sigmoid(-retention_logit.float()))
-        .to(residuals.dtype)
-        .view(1, num_streams, 1)
-    )
-    updated = (residuals.float() * retention.float() + upd.unsqueeze(-2).float() * write.float()).to(
-        residuals.dtype
-    )
+        upd = upd + extra_update.float()
+    shape = (1,) * (residuals.ndim - 2) + (num_streams, 1)
+    write = (2.0 * torch.sigmoid(write_logit.float())).view(shape)
+    retention = (1.0 - float(max_forget) * torch.sigmoid(-retention_logit.float())).view(shape)
+    updated = (residuals.float() * retention + upd.unsqueeze(-2) * write).to(residuals.dtype)
     return updated.flatten(-2)
 
 

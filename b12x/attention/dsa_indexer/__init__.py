@@ -44,6 +44,7 @@ META = OpMeta(
         "layernorm_bf16",
         "quantize_nope_q_fp8",
         "layernorm_quantize_write_index_k_fp8",
+        "warm_nope_prep",
         "scratch_specs",
         "invocation_from_descriptors",
         "invocation_from_tensors",

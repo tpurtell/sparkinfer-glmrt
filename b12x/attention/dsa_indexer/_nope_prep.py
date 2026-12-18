@@ -33,7 +33,7 @@ from b12x._lib.intrinsics import (
     fmax_f32,
     ld_global_v2_u32,
     ld_global_v4_u32,
-    pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_rn,
     st_global_f32,
     st_global_u32,
     st_global_v4_u32,
@@ -46,6 +46,8 @@ from b12x._lib.utils import current_cuda_stream, make_ptr
 
 _INDEX_HEAD_DIM = 128
 _FP8_E4M3_MAX = 448.0
+DEFAULT_NOPE_Q_AMAX_FLOOR = 1e-10
+DEFAULT_NOPE_K_AMAX_FLOOR = 1e-10
 _LN_THREADS = 256
 _LN_WARPS = _LN_THREADS // 32
 _LN_PACK = 8
@@ -208,7 +210,7 @@ class _LayerNormBf16Kernel:
                     for w in cutlass.range_constexpr(4):
                         w0, w1 = bfloat2_to_float2_scaled(ww[w], Float32(1.0))
                         b0, b1 = bfloat2_to_float2_scaled(bw[w], Float32(1.0))
-                        ow[w] = pack_f32x2_to_bfloat2(
+                        ow[w] = pack_f32x2_to_bfloat2_rn(
                             vals[it, w * 2] * rstd * w0 + b0,
                             vals[it, w * 2 + 1] * rstd * w1 + b1,
                         )
@@ -441,8 +443,8 @@ class _NopeLayerNormQuantizeWriteIndexKKernel:
             b2, b3 = bfloat2_to_float2_scaled(bw1, Float32(1.0))
 
             # Match `ops.py:322, 756` & `indexer.py:345`: round LayerNorm output to BF16 before FP8 quant.
-            n01 = pack_f32x2_to_bfloat2(d0 * rstd * w0 + b0, d1 * rstd * w1 + b1)
-            n23 = pack_f32x2_to_bfloat2(d2 * rstd * w2 + b2, d3 * rstd * w3 + b3)
+            n01 = pack_f32x2_to_bfloat2_rn(d0 * rstd * w0 + b0, d1 * rstd * w1 + b1)
+            n23 = pack_f32x2_to_bfloat2_rn(d2 * rstd * w2 + b2, d3 * rstd * w3 + b3)
             y0, y1 = bfloat2_to_float2_scaled(n01, Float32(1.0))
             y2, y3 = bfloat2_to_float2_scaled(n23, Float32(1.0))
 
@@ -525,7 +527,7 @@ def _compile_layernorm(hidden_size: int, device: torch.device) -> Callable[..., 
                 Int64(hidden_size),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.dsa_indexer.layernorm_bf16", 1, key
+                    "attention.dsa_indexer.layernorm_bf16", 2, key
                 ),
             )
             _CACHE[key] = compiled
@@ -593,11 +595,60 @@ def _compile_nope_k_write(
                 Int64(page_size * (_INDEX_HEAD_DIM + 4)),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.dsa_indexer.nope_k_fp8_write", 1, key
+                    "attention.dsa_indexer.nope_k_fp8_write", 2, key
                 ),
             )
             _CACHE[key] = compiled
             return compiled
+
+
+def _require_ptr_align(tensor: torch.Tensor, *, name: str, align_bytes: int) -> None:
+    if tensor.data_ptr() % align_bytes != 0:
+        raise ValueError(
+            f"{name} requires {align_bytes}-byte aligned data_ptr, got ptr={tensor.data_ptr():#x}"
+        )
+
+
+def _require_stride_align(tensor: torch.Tensor, dim: int, *, name: str, align_bytes: int) -> None:
+    stride_bytes = int(tensor.stride(dim)) * tensor.element_size()
+    if stride_bytes % align_bytes != 0:
+        raise ValueError(
+            f"{name} stride({dim}) requires {align_bytes}-byte alignment, "
+            f"got stride={tensor.stride()}, elem_bytes={tensor.element_size()}"
+        )
+
+
+def warm_nope_prep(
+    *,
+    hidden_size: int | None = None,
+    num_heads: int | None = None,
+    weights_dtype: torch.dtype = torch.bfloat16,
+    page_size: int | None = 64,
+    slot_dtype: torch.dtype = torch.int32,
+    device: torch.device | str | int | None = None,
+) -> None:
+    """Precompile NoPE DSA indexer prep kernels ahead of frozen kernel resolution / CUDA graph capture."""
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else (torch.device("cuda", device) if isinstance(device, int) else torch.device(device))
+    )
+    if hidden_size is not None:
+        if int(hidden_size) <= 0:
+            raise ValueError(f"hidden_size must be positive, got {hidden_size}")
+        _compile_layernorm(int(hidden_size), dev)
+    if num_heads is not None:
+        if int(num_heads) <= 0:
+            raise ValueError(f"num_heads must be positive, got {num_heads}")
+        if weights_dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(f"weights_dtype must be bfloat16 or float32, got {weights_dtype}")
+        _compile_nope_q(int(num_heads), weights_dtype, dev)
+    if page_size is not None:
+        if int(page_size) <= 0:
+            raise ValueError(f"page_size must be positive, got {page_size}")
+        if slot_dtype not in (torch.int32, torch.int64):
+            raise TypeError(f"slot_dtype must be int32 or int64, got {slot_dtype}")
+        _compile_nope_k_write(int(page_size), slot_dtype, dev)
 
 
 def layernorm_bf16(
@@ -608,18 +659,29 @@ def layernorm_bf16(
     out: torch.Tensor | None = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """CuTe DSL FP32 LayerNorm -> BF16 for `[T, D]` inputs."""
+    """CuTe DSL FP32 LayerNorm -> BF16 for `[T, D]` inputs.
+
+    Compiles lazily on first `(hidden_size, device)` use; call ``warm_nope_prep(hidden_size=...)``
+    ahead of ``kernel_resolution_guard("frozen")`` or CUDA graph capture.
+    """
     if not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim != 2 or int(x.stride(1)) != 1:
         raise ValueError("x must be CUDA bfloat16 [T, D] with unit inner stride")
     rows, dim = int(x.shape[0]), int(x.shape[1])
-    if weight.shape != (dim,) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
-        raise ValueError(f"weight must be contiguous bfloat16 ({dim},)")
-    if bias.shape != (dim,) or bias.dtype != torch.bfloat16 or not bias.is_contiguous():
-        raise ValueError(f"bias must be contiguous bfloat16 ({dim},)")
+    if weight.device != x.device or weight.shape != (dim,) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        raise ValueError(f"weight must be contiguous bfloat16 ({dim},) on {x.device}")
+    if bias.device != x.device or bias.shape != (dim,) or bias.dtype != torch.bfloat16 or not bias.is_contiguous():
+        raise ValueError(f"bias must be contiguous bfloat16 ({dim},) on {x.device}")
     if out is None:
         out = torch.empty_like(x)
-    if out.shape != (rows, dim) or out.dtype != torch.bfloat16 or int(out.stride(1)) != 1:
-        raise ValueError(f"out must be bfloat16 {(rows, dim)} with unit inner stride")
+    if out.device != x.device or out.shape != (rows, dim) or out.dtype != torch.bfloat16 or int(out.stride(1)) != 1:
+        raise ValueError(f"out must be bfloat16 {(rows, dim)} with unit inner stride on {x.device}")
+    if dim % _LN_PACK == 0:
+        _require_ptr_align(x, name="x", align_bytes=16)
+        _require_stride_align(x, 0, name="x", align_bytes=16)
+        _require_ptr_align(weight, name="weight", align_bytes=16)
+        _require_ptr_align(bias, name="bias", align_bytes=16)
+        _require_ptr_align(out, name="out", align_bytes=16)
+        _require_stride_align(out, 0, name="out", align_bytes=16)
     if rows == 0:
         return out
     compiled = _compile_layernorm(dim, x.device)
@@ -647,14 +709,26 @@ def quantize_nope_q_fp8(
     q_fp8: torch.Tensor | None = None,
     weights_out: torch.Tensor | None = None,
     weights_scale: float | None = None,
-    amax_floor: float = 0.0,
+    amax_floor: float = DEFAULT_NOPE_Q_AMAX_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize NoPE indexer Q `[T, H, 128]` BF16 -> E4M3 and fold `(128 * H)^-0.5 * q_scale` into weights."""
+    """Quantize NoPE indexer Q `[T, H, 128]` BF16 -> E4M3 and fold `(128 * H)^-0.5 * q_scale` into weights.
+
+    Defaults ``amax_floor`` to ``1e-10`` matching vLLM ``DEFAULT_DSA_FP8_INDEXER_Q_AMAX_FLOOR``
+    (``indexer.py:55``); integrations should pass ``dsa_fp8_indexer_q_amax_floor`` from model config.
+    Compiles lazily on first `(num_heads, weights_dtype, device)` use; call
+    ``warm_nope_prep(num_heads=..., weights_dtype=...)`` before frozen resolution / graph capture.
+    """
+    af = float(amax_floor)
+    if not math.isfinite(af) or af < 0.0:
+        raise ValueError(f"Expected finite non-negative amax_floor, got {amax_floor!r}")
     if not query.is_cuda or query.dtype != torch.bfloat16 or query.ndim != 3:
         raise ValueError("query must be CUDA bfloat16 [T, H, 128]")
     rows, num_heads, head_dim = map(int, query.shape)
     if head_dim != _INDEX_HEAD_DIM or int(query.stride(2)) != 1:
         raise ValueError(f"query must have head_dim={_INDEX_HEAD_DIM} with unit inner stride")
+    _require_ptr_align(query, name="query", align_bytes=8)
+    _require_stride_align(query, 0, name="query", align_bytes=8)
+    _require_stride_align(query, 1, name="query", align_bytes=8)
     if weights.device != query.device or weights.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("weights must be bfloat16 or float32 on query device")
     if weights.ndim != 2 or tuple(weights.shape) != (rows, num_heads) or int(weights.stride(1)) != 1:
@@ -663,10 +737,12 @@ def quantize_nope_q_fp8(
         q_fp8 = torch.empty((rows, num_heads, head_dim), dtype=torch.float8_e4m3fn, device=query.device)
     if weights_out is None:
         weights_out = torch.empty((rows, num_heads), dtype=torch.float32, device=query.device)
-    if tuple(q_fp8.shape) != (rows, num_heads, head_dim) or q_fp8.dtype != torch.float8_e4m3fn or not q_fp8.is_contiguous():
-        raise ValueError(f"q_fp8 must be contiguous float8_e4m3fn {(rows, num_heads, head_dim)}")
-    if tuple(weights_out.shape) != (rows, num_heads) or weights_out.dtype != torch.float32 or int(weights_out.stride(1)) != 1:
-        raise ValueError(f"weights_out must be float32 {(rows, num_heads)} with unit inner stride")
+    if q_fp8.device != query.device or tuple(q_fp8.shape) != (rows, num_heads, head_dim) or q_fp8.dtype != torch.float8_e4m3fn or not q_fp8.is_contiguous():
+        raise ValueError(f"q_fp8 must be contiguous float8_e4m3fn {(rows, num_heads, head_dim)} on {query.device}")
+    _require_ptr_align(q_fp8, name="q_fp8", align_bytes=4)
+    _require_stride_align(q_fp8, 0, name="q_fp8", align_bytes=4)
+    if weights_out.device != query.device or tuple(weights_out.shape) != (rows, num_heads) or weights_out.dtype != torch.float32 or int(weights_out.stride(1)) != 1:
+        raise ValueError(f"weights_out must be float32 {(rows, num_heads)} with unit inner stride on {query.device}")
     if rows == 0:
         return q_fp8, weights_out
 
@@ -684,7 +760,7 @@ def quantize_nope_q_fp8(
             _pointer(q_fp8, as_bytes=True),
             _pointer(weights_out),
             scale,
-            float(amax_floor),
+            af,
             rows,
             int(query.stride(0)) * query.element_size(),
             int(query.stride(1)) * query.element_size(),
@@ -706,18 +782,31 @@ def layernorm_quantize_write_index_k_fp8(
     slot_mapping: torch.Tensor,
     page_size: int = 64,
     eps: float = 1e-6,
-    amax_floor: float = 0.0,
+    amax_floor: float = DEFAULT_NOPE_K_AMAX_FLOOR,
 ) -> torch.Tensor:
-    """Fused K LayerNorm (`eps=1e-6`) + upward-pow2 E4M3 quant + planar paged 132B cache write."""
+    """Fused K LayerNorm (`eps=1e-6`) + upward-pow2 E4M3 quant + planar paged 132B cache write.
+
+    Defaults ``amax_floor`` to ``1e-10`` matching vLLM ``DEFAULT_DSA_FP8_INDEXER_K_AMAX_FLOOR``
+    (``indexer.py:56``); integrations should pass ``dsa_fp8_indexer_k_amax_floor`` from model config.
+    Compiles lazily on first `(page_size, slot_dtype, device)` use; call
+    ``warm_nope_prep(page_size=..., slot_dtype=...)`` before frozen resolution / graph capture.
+    """
+    af = float(amax_floor)
+    if not math.isfinite(af) or af < 0.0:
+        raise ValueError(f"Expected finite non-negative amax_floor, got {amax_floor!r}")
     if not keys.is_cuda or keys.dtype != torch.bfloat16 or keys.ndim != 2:
         raise ValueError("keys must be CUDA bfloat16 [T, 128]")
     rows, dim = int(keys.shape[0]), int(keys.shape[1])
     if dim != _INDEX_HEAD_DIM or int(keys.stride(1)) != 1:
         raise ValueError(f"keys must have dim={_INDEX_HEAD_DIM} with unit inner stride")
-    if norm_weight.shape != (dim,) or norm_weight.dtype != torch.bfloat16 or not norm_weight.is_contiguous():
-        raise ValueError(f"norm_weight must be contiguous bfloat16 ({dim},)")
-    if norm_bias.shape != (dim,) or norm_bias.dtype != torch.bfloat16 or not norm_bias.is_contiguous():
-        raise ValueError(f"norm_bias must be contiguous bfloat16 ({dim},)")
+    _require_ptr_align(keys, name="keys", align_bytes=8)
+    _require_stride_align(keys, 0, name="keys", align_bytes=8)
+    if norm_weight.device != keys.device or norm_weight.shape != (dim,) or norm_weight.dtype != torch.bfloat16 or not norm_weight.is_contiguous():
+        raise ValueError(f"norm_weight must be contiguous bfloat16 ({dim},) on {keys.device}")
+    if norm_bias.device != keys.device or norm_bias.shape != (dim,) or norm_bias.dtype != torch.bfloat16 or not norm_bias.is_contiguous():
+        raise ValueError(f"norm_bias must be contiguous bfloat16 ({dim},) on {keys.device}")
+    _require_ptr_align(norm_weight, name="norm_weight", align_bytes=8)
+    _require_ptr_align(norm_bias, name="norm_bias", align_bytes=8)
     expected_width = int(page_size) * (_INDEX_HEAD_DIM + 4)
     if (
         index_k_cache.device != keys.device
@@ -729,6 +818,8 @@ def layernorm_quantize_write_index_k_fp8(
         raise ValueError(
             f"index_k_cache must be uint8 [num_pages, {expected_width}] with unit inner stride"
         )
+    _require_ptr_align(index_k_cache, name="index_k_cache", align_bytes=4)
+    _require_stride_align(index_k_cache, 0, name="index_k_cache", align_bytes=4)
     if (
         slot_mapping.device != keys.device
         or slot_mapping.dtype not in (torch.int32, torch.int64)
@@ -749,7 +840,7 @@ def layernorm_quantize_write_index_k_fp8(
             _pointer(index_k_cache, as_bytes=True),
             _pointer(slot_mapping),
             float(eps),
-            float(amax_floor),
+            af,
             rows,
             int(keys.stride(0)) * keys.element_size(),
             int(index_k_cache.stride(0)),
@@ -766,8 +857,11 @@ def clear_nope_prep_caches() -> None:
 
 
 __all__ = [
+    "DEFAULT_NOPE_K_AMAX_FLOOR",
+    "DEFAULT_NOPE_Q_AMAX_FLOOR",
     "clear_nope_prep_caches",
     "layernorm_bf16",
     "layernorm_quantize_write_index_k_fp8",
     "quantize_nope_q_fp8",
+    "warm_nope_prep",
 ]
