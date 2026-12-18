@@ -1473,6 +1473,29 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
         plan(**qwen4, capacity=4096, broadcast_suh=True), plan(**qwen4, capacity=4096),
         plan(**qwen4, capacity=2048, broadcast_suh=True))] == [(True, True), (False, True), (False, False)]
 
+    # Q3+T4 uses the flat T4 program for either projection. Preserve its
+    # FP16 gate, K5 row sums and side counters when sharing weight decode.
+    for hidden, inter, experts in ((2048, 512, 256), (4096, 1024, 288), (4096, 2048, 288)):
+        flat = dict(hidden=hidden, inter=inter, experts=experts, bits=(4, 4), both_tiers_full=True)
+        for capacity in (2048, 2751, 2752, 4096):
+            k = plan(**flat, capacity=capacity, broadcast_suh=True)
+            on = capacity >= 2752
+            assert (k.ws_m128_fc1, k.ws_m128_fc2) == (on, on)
+            assert k.ws_flat_rotation and k.ws_store_fc2_row_sum
+            if on:
+                assert k._m128_fc1_layout["use_fp16_gate"] == k.ws_fp16_gate == 1
+                assert k._m128_fc2_layout["tile_n"] == 128
+        with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
+            baseline = plan(**flat, capacity=4096, broadcast_suh=True)
+        assert baseline.__cache_key__ != k.__cache_key__
+    for kw in (
+        dict(inter=256, broadcast_suh=True),
+        dict(inter=512, broadcast_suh=False),
+        dict(inter=512, broadcast_suh=True, experts=512),
+    ):
+        k = plan(bits=(4, 4), **kw)
+        assert (k.ws_m128_fc1, k.ws_m128_fc2) == (False, False)
+
     # Override toggles M=128 cleanly and distinguishes __cache_key__ (using real __cache_key__).
     k_def = plan(inter=1536, experts=64, topk=4, bits=(4, 6), capacity=4096)
     with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):

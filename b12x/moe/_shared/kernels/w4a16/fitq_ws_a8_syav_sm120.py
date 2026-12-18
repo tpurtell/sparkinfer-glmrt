@@ -243,6 +243,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         fc2_ring_slots: int | None = None,
         fc2_in_kernel_finalize: bool | None = None,
         fc2_ep_rows: int | None = None,
+        route_num_experts: int | None = None,
     ):
         ovr = _SM120_SYAV_A8_OVERRIDE.get() or {}
         hidden = int(driver.hidden_size)
@@ -291,6 +292,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             fc2_ring_slots=eff_ring_slots,
             fc2_in_kernel_finalize=eff_in_kern,
             fc2_ep_rows=fc2_ep_rows,
+            route_num_experts=route_num_experts,
         )
         if self.ws_native or self.ws_flat_t4:
             self.ws_coop_fc2 = False

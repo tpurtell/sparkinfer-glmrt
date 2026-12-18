@@ -3426,9 +3426,11 @@ def compile_mixed_trellis(
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
                 )
-                if _FitqWSA8Cls is FitqMixedTrellisWSA8Kernel or row_addresses:
+                general_a8 = _FitqWSA8Cls is FitqMixedTrellisWSA8Kernel or row_addresses
+                if general_a8:
                     a8_kwargs["shared_fc1_rotation"] = ws_shared_fc1_rotation
                     a8_kwargs["row_addresses"] = row_addresses
+                if general_a8 or flat_t4:
                     a8_kwargs["route_num_experts"] = route_num_experts
                 return _FitqWSA8Cls(**a8_kwargs)
             if use_syav_ws_a16:

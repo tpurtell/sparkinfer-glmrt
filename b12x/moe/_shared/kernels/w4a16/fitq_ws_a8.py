@@ -1838,7 +1838,7 @@ def compile_fitq_topk_sum_a8(
 # ---------------------------------------------------------------------------
 
 
-# SM120 (hidden, intermediate, top_k) whose shared-SUH K4/K6 programs decode each weight tile once
+# SM120 (hidden, intermediate, top_k) whose shared-SUH K4 and K4/K6 programs decode each weight tile once
 # for two route blocks of an expert, above this many average routes per expert (CuteAFD #750):
 # Qwen4-35B-A3B, and GLM 5.3 Flash as a whole layer and as one of two TP ranks.
 _SM120_SHARED_SUH_DECODE_SHAPES = ((2048, 512, 8), (4096, 2048, 8), (4096, 1024, 8))
@@ -2203,12 +2203,14 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # One SUH shared by every expert (CuteAFD #750): with it the shared decode measured faster
         # at 76 and 113 average routes per expert and even at 56 (RTX PRO 6000 Max-Q).
         # This counts real experts: ``d.num_experts`` sums both tier capacities, and an exporter
-        # that sizes each tier for every expert doubles it. K4/K6 only.
+        # that sizes each tier for every expert doubles it. INT8 Q3+T4 runs two flat programs.
+        # Only its T4 half uses the K4/K6 weight decoder, at the large prefill capacities.
         shared_suh_routes = (int(d.size_m) * int(d.top_k)) // max(
             1, int(d.num_experts if route_num_experts is None else route_num_experts)
         )
         shared_suh_decode = (
-            cc == (12, 0) and block == 64 and self.broadcast_suh and self.ws_bits == (4, 6)
+            cc == (12, 0) and block == 64 and self.broadcast_suh
+            and (self.ws_bits == (4, 6) or (self.ws_flat_t4 and int(d.size_m) >= 2752))
             and (hidden, inter, int(d.top_k)) in _SM120_SHARED_SUH_DECODE_SHAPES
             and shared_suh_routes > _SM120_SHARED_SUH_DECODE_MIN_ROUTES
         )
@@ -2235,8 +2237,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
-        if self.ws_native or self.ws_flat_t4:
-            # These loops only decode the original interleaved streams.
+        if self.ws_native or (self.ws_flat_t4 and not shared_suh_decode):
+            # Extended layouts lack an M128 decoder. Keep flat T4 out of the generic long-SM policy.
             m128_fc1_req = m128_fc2_req = False
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
@@ -2249,7 +2251,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             and block == 64
             and inter % 256 == 0
         ):
-            m128_fp16_gate = bool(m128_ovr.get("fp16_gate", self.ws_has_syav))
+            # Flat T4 uses the SyAv FP16 gate, unlike the K4/K6 s10 gate.
+            m128_fp16_gate = bool(m128_ovr.get("fp16_gate", self.ws_has_syav or self.ws_flat_t4))
             lay_m128_fc1 = compute_sm120_m128_fc1_layout(
                 block_m=block,
                 tile_n=256,
