@@ -1283,7 +1283,7 @@ _LAST_ROW_STEPS = 13
 
 
 def last_row_steps(max_rows: int) -> int:
-    """Halving steps ``GlmfPoolKeysTail._last_row`` unrolls for steps of up to ``max_rows`` rows.
+    """Halving steps ``IndexTailRows._last_row`` unrolls for steps of up to ``max_rows`` rows.
 
     The search starts with ``hi - lo <= max_rows - 1``, and each step leaves at most
     ``ceil((hi - lo) / 2)``, so ``ceil(log2(max_rows - 1))`` steps, ``(max_rows - 2).bit_length()``,
@@ -1369,50 +1369,29 @@ class GlmfIndexPostRows:
                 row[Int32(128) + d] = kw[token, Int64(128 + self.heads) + Int64(d)]
 
 
-class GlmfPoolKeysTail:
-    """``GlmfPoolKeys`` over the step's key | gate rows and the sequences' index tails, which
-    then advance (the compact index cache keeps no per-token keys).
+class IndexTailRows:
+    """The open pool's index rows per sequence and layer, shared by GLM Flash and Qwen4.
 
-    A row completing a pool (``pool_slots[row] >= 0``, position ``p``) pools positions
-    ``p - 3 .. p``: the ones in this step from its key | gate rows (``keys``, or ``replay``
-    when ``spec`` != 0), the ones before it from the tail of its sequence's KDA slot
-    (``tails`` this layer's ``[slots, TAIL_BYTES]``, which holds the rows of the pool open
-    before the step: ``positions[seq_first[row]] % 4`` of them). The pooled key is
-    ``GlmfPoolKeys``'s (the same operations in the same order on the same BF16 inputs).
+    A tail is ``TAIL_HEADER`` bytes (i32 row count 0..3, then zeros) and up to ``kpool - 1`` BF16
+    index rows of ``row_bytes`` bytes: the rows of the pool the sequence's last token leaves open,
+    zero past the count. GLM Flash's row is key | gate (512 bytes), Qwen4's the raw key (256).
 
-    Outside speculative steps each sequence's tail then becomes the rows of the pool its
-    last row leaves open (zero past the count). One CTA writes it: the row completing the
-    open pool, after it has read the old rows (each thread reads and writes only its own
-    channel's key and gate), or else the sequence's last row. Speculative steps leave the
-    tails alone; ``GlmfIndexTailCommit`` advances them from the replay record.
-    One CTA of 128 threads (one per channel) per row. ``max_rows`` is the most rows a step
-    may have: the search for a sequence's last row is unrolled deep enough for it.
+    A step's own rows sit ``step_bytes`` apart. Each of the ``threads`` threads owns the row's
+    channels ``c * lane_step + part * part_step``, so a thread that pools from a tail and then
+    rewrites it needs no barrier. ``max_rows`` is the most rows a step may have: the search for a
+    sequence's last row is unrolled deep enough for it.
     """
 
-    threads = 128
-
-    def __init__(self, *, kpool: int = 4, page_rows: int = 64, max_rows: int):
+    def __init__(self, *, kpool: int, row_bytes: int, step_bytes: int, threads: int, lane_step: int,
+                 part_step: int, max_rows: int):
         if kpool != 4:
             raise ValueError("pool keys are built for 4-token pools")
-        self.kpool, self.page_rows = int(kpool), int(page_rows)
-        self.page_bytes = self.page_rows * (128 + 4)
-        self.warps = self.threads // 32
+        self.kpool, self.row_bytes, self.step_bytes = int(kpool), int(row_bytes), int(step_bytes)
+        self.row_elems = self.row_bytes // 2
+        self.tail_bytes = TAIL_HEADER + (self.kpool - 1) * self.row_bytes
+        self.threads, self.parts = int(threads), self.row_elems // int(threads)
+        self.lane_step, self.part_step = int(lane_step), int(part_step)
         self.search_steps = last_row_steps(max_rows)
-
-    @cute.jit
-    def __call__(self, pool_slots: cute.Pointer, positions: cute.Pointer, kda_slots: cute.Pointer,
-                 seq_first: cute.Pointer, ape: cute.Pointer, keys: cute.Pointer, replay: cute.Pointer,
-                 tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
-                 live_rows_ptr: cute.Pointer | None = None):
-        m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(pool_slots, cute.make_layout((m,))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(kda_slots, cute.make_layout((m,))),
-            cute.make_tensor(seq_first, cute.make_layout((m,))),
-            cute.make_tensor(ape, cute.make_layout((self.kpool, 128), stride=(128, 1))),
-            keys, replay, tails, cache, spec, rows, live_rows_ptr,
-        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _last_row(self, seq_first: cute.Tensor, first: Int64, row: Int64, rows: Int32) -> Int64:
@@ -1434,6 +1413,103 @@ class GlmfPoolKeysTail:
                     else:
                         hi = mid
         return lo
+
+    @cute.jit
+    def _advance(self, tail: Int64, step: Int64, seq_first: cute.Tensor, positions: cute.Tensor, token: Int64,
+                 first: Int64, start: Int64, held: Int64, live: Int32, c: Int32):
+        """After a plain step: the tail becomes the rows of the pool the sequence's last row
+        leaves open. One CTA writes it: the row completing the pool open before the step, after
+        it has read the old rows, or else the sequence's last row."""
+        last = token + Int64(1) == Int64(live)
+        if not last:
+            last = Int64(seq_first[token + Int64(1)]) != first
+        # The row completing the pool open before the step (it reads the old tail).
+        opener = first + Int64(self.kpool - 1) - held
+        writes = Int32(0)
+        if held > Int64(0):
+            if token == opener:
+                writes = Int32(1)
+            else:
+                if last:
+                    if opener > token:
+                        writes = Int32(1)
+        else:
+            if last:
+                writes = Int32(1)
+        if writes != Int32(0):
+            end = token
+            if not last:
+                end = self._last_row(seq_first, first, token, live)
+            stop = Int64(positions[end]) + Int64(1)
+            count = stop % Int64(self.kpool)
+            opened = stop - count
+            for e in cutlass.range_constexpr(self.kpool - 1):
+                dst = cute.make_tensor(
+                    cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * self.row_bytes),
+                                  cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.row_elems,)))
+                if Int64(e) < count:
+                    position = opened + Int64(e)
+                    # Rows before the step keep their place (the open pool did not complete).
+                    if position >= start:
+                        kept = cute.make_tensor(
+                            cute.make_ptr(BFloat16, step + (first + position - start) * Int64(self.step_bytes),
+                                          cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.row_elems,)))
+                        for part in cutlass.range_constexpr(self.parts):
+                            d = Int32(part * self.part_step) + c * Int32(self.lane_step)
+                            dst[d] = kept[d]
+                else:
+                    for part in cutlass.range_constexpr(self.parts):
+                        d = Int32(part * self.part_step) + c * Int32(self.lane_step)
+                        dst[d] = Float32(0.0).to(BFloat16)
+            if c == Int32(0):
+                header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
+                header[0] = Int32(count)
+                header[1] = Int32(0)
+                header[2] = Int32(0)
+                header[3] = Int32(0)
+
+
+class GlmfPoolKeysTail(IndexTailRows):
+    """``GlmfPoolKeys`` over the step's key | gate rows and the sequences' index tails, which
+    then advance (the compact index cache keeps no per-token keys).
+
+    A row completing a pool (``pool_slots[row] >= 0``, position ``p``) pools positions
+    ``p - 3 .. p``: the ones in this step from its key | gate rows (``keys``, or ``replay``
+    when ``spec`` != 0), the ones before it from the tail of its sequence's KDA slot
+    (``tails`` this layer's ``[slots, TAIL_BYTES]``, which holds the rows of the pool open
+    before the step: ``positions[seq_first[row]] % 4`` of them). The pooled key is
+    ``GlmfPoolKeys``'s (the same operations in the same order on the same BF16 inputs).
+
+    Outside speculative steps each sequence's tail then becomes the rows of the pool its
+    last row leaves open (zero past the count). One CTA writes it: the row completing the
+    open pool, after it has read the old rows (each thread reads and writes only its own
+    channel's key and gate), or else the sequence's last row. Speculative steps leave the
+    tails alone; ``GlmfIndexTailCommit`` advances them from the replay record.
+    One CTA of 128 threads (one per channel) per row. ``max_rows`` is the most rows a step
+    may have: the search for a sequence's last row is unrolled deep enough for it.
+    """
+
+    def __init__(self, *, kpool: int = 4, page_rows: int = 64, max_rows: int):
+        super().__init__(kpool=kpool, row_bytes=KEY_ROW_BYTES, step_bytes=KEY_ROW_BYTES, threads=128, lane_step=1,
+                         part_step=128, max_rows=max_rows)
+        self.page_rows = int(page_rows)
+        self.page_bytes = self.page_rows * (128 + 4)
+        self.warps = self.threads // 32
+
+    @cute.jit
+    def __call__(self, pool_slots: cute.Pointer, positions: cute.Pointer, kda_slots: cute.Pointer,
+                 seq_first: cute.Pointer, ape: cute.Pointer, keys: cute.Pointer, replay: cute.Pointer,
+                 tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        self.kernel(
+            cute.make_tensor(pool_slots, cute.make_layout((m,))),
+            cute.make_tensor(positions, cute.make_layout((m,))),
+            cute.make_tensor(kda_slots, cute.make_layout((m,))),
+            cute.make_tensor(seq_first, cute.make_layout((m,))),
+            cute.make_tensor(ape, cute.make_layout((self.kpool, 128), stride=(128, 1))),
+            keys, replay, tails, cache, spec, rows, live_rows_ptr,
+        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, pool_slots: cute.Tensor, positions: cute.Tensor, kda_slots: cute.Tensor,
@@ -1515,72 +1591,32 @@ class GlmfPoolKeysTail:
                 scale_ptr[0] = scale
         if spec == Int32(0):
             if slot >= Int64(0):
-                last = token + Int64(1) == Int64(live)
-                if not last:
-                    last = Int64(seq_first[token + Int64(1)]) != first
-                # The row completing the pool open before the step (it reads the old tail).
-                opener = first + Int64(self.kpool - 1) - held
-                writes = Int32(0)
-                if held > Int64(0):
-                    if token == opener:
-                        writes = Int32(1)
-                    else:
-                        if last:
-                            if opener > token:
-                                writes = Int32(1)
-                else:
-                    if last:
-                        writes = Int32(1)
-                if writes != Int32(0):
-                    end = token
-                    if not last:
-                        end = self._last_row(seq_first, first, token, live)
-                    stop = Int64(positions[end]) + Int64(1)
-                    count = stop % Int64(self.kpool)
-                    opened = stop - count
-                    for e in cutlass.range_constexpr(self.kpool - 1):
-                        dst = cute.make_tensor(
-                            cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * KEY_ROW_BYTES),
-                                          cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((256,)))
-                        if Int64(e) < count:
-                            position = opened + Int64(e)
-                            # Rows before the step keep their place (the open pool did not complete).
-                            if position >= start:
-                                kept = cute.make_tensor(
-                                    cute.make_ptr(BFloat16, step + (first + position - start) * Int64(KEY_ROW_BYTES),
-                                                  cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((256,)))
-                                dst[c] = kept[c]
-                                dst[Int32(128) + c] = kept[Int32(128) + c]
-                        else:
-                            dst[c] = Float32(0.0).to(BFloat16)
-                            dst[Int32(128) + c] = Float32(0.0).to(BFloat16)
-                    if c == Int32(0):
-                        header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
-                        header[0] = Int32(count)
-                        header[1] = Int32(0)
-                        header[2] = Int32(0)
-                        header[3] = Int32(0)
+                self._advance(tail, step, seq_first, positions, token, first, start, held, live, c)
 
 
 class GlmfIndexTailCommit:
     """After a speculative step: each sequence's index tail in every DSA layer from its old
     tail and its kept rows, in one launch.
 
-    ``tails`` u8 ``[layers, slots, TAIL_BYTES]``, ``replay`` the layers' key | gate records
-    (BF16 ``[layers, replay_rows, 256]``, written by the speculative step), ``tables`` i32
+    ``tails`` u8 ``[layers, slots, tail_bytes]``, ``replay`` the layers' index row records
+    (BF16 ``[layers, replay_rows, row_bytes / 2]``, written by the speculative step), ``tables`` i32
     ``[3, sequences]`` as ``GlmfKdaCommit``'s: KDA slot (negative: skip), first step row and
     kept rows. The tail becomes the rows of the pool left open after the kept rows, as the
-    non-speculative producer leaves it. Grid ``(sequences * layers)``, 128 threads (one per
+    non-speculative producer leaves it. ``row_bytes``: 512 for GLM Flash's key | gate rows, 256 for
+    Qwen4's raw keys (``IndexTailRows``). Grid ``(sequences * layers)``, 128 threads (one per
     channel).
     """
 
     threads = 128
 
-    def __init__(self, *, kpool: int = 4, replay_rows: int = REPLAY_ROWS):
+    def __init__(self, *, kpool: int = 4, replay_rows: int = REPLAY_ROWS, row_bytes: int = KEY_ROW_BYTES):
         if kpool != 4:
             raise ValueError("index tails are built for 4-token pools")
         self.kpool = int(kpool)
         self.replay_rows = int(replay_rows)
+        self.row_bytes, self.row_elems = int(row_bytes), int(row_bytes) // 2
+        self.tail_bytes = TAIL_HEADER + (self.kpool - 1) * self.row_bytes
+        self.parts = self.row_elems // self.threads
 
     @cute.jit
     def __call__(self, tails: cute.Pointer, replay: cute.Pointer, tables: cute.Pointer, sequences: Int32,
@@ -1600,7 +1636,7 @@ class GlmfIndexTailCommit:
         first = Int64(tables[1, seq])
         keep = Int64(tables[2, seq])
         if slot >= Int64(0):
-            tail = Int64(tails.toint()) + (layer * Int64(slots) + slot) * Int64(TAIL_BYTES)
+            tail = Int64(tails.toint()) + (layer * Int64(slots) + slot) * Int64(self.tail_bytes)
             header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
             held = Int64(header[0])
             # Every thread holds the old count before thread 0 rewrites it.
@@ -1609,23 +1645,24 @@ class GlmfIndexTailCommit:
             count = total % Int64(self.kpool)
             # Offset of the new tail's first row from the old tail's first row.
             opened = total - count
-            record = Int64(replay.toint()) + layer * Int64(self.replay_rows * KEY_ROW_BYTES)
+            record = Int64(replay.toint()) + layer * Int64(self.replay_rows * self.row_bytes)
             for e in cutlass.range_constexpr(self.kpool - 1):
                 dst = cute.make_tensor(
-                    cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * KEY_ROW_BYTES), cute.AddressSpace.gmem,
-                                  assumed_align=16), cute.make_layout((256,)))
+                    cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * self.row_bytes), cute.AddressSpace.gmem,
+                                  assumed_align=16), cute.make_layout((self.row_elems,)))
                 if Int64(e) < count:
                     offset = opened + Int64(e)
                     # Old rows keep their place (the open pool did not complete).
                     if offset >= held:
                         src = cute.make_tensor(
-                            cute.make_ptr(BFloat16, record + (first + offset - held) * Int64(KEY_ROW_BYTES),
-                                          cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((256,)))
-                        dst[c] = src[c]
-                        dst[Int32(128) + c] = src[Int32(128) + c]
+                            cute.make_ptr(BFloat16, record + (first + offset - held) * Int64(self.row_bytes),
+                                          cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.row_elems,)))
+                        for part in cutlass.range_constexpr(self.parts):
+                            d = Int32(part * self.threads) + c
+                            dst[d] = src[d]
                 else:
-                    dst[c] = Float32(0.0).to(BFloat16)
-                    dst[Int32(128) + c] = Float32(0.0).to(BFloat16)
+                    for part in cutlass.range_constexpr(self.parts):
+                        dst[Int32(part * self.threads) + c] = Float32(0.0).to(BFloat16)
             if c == Int32(0):
                 header[0] = Int32(count)
                 header[1] = Int32(0)
@@ -1637,6 +1674,7 @@ __all__ += [
     "GlmfIndexPostRows",
     "GlmfIndexTailCommit",
     "GlmfPoolKeysTail",
+    "IndexTailRows",
     "KEY_ROW_BYTES",
     "TAIL_BYTES",
 ]

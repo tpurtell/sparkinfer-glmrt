@@ -109,7 +109,8 @@ class Qwen4AttnPost:
     -> K, V copied; record ``[K 2x256 | V 2x256]`` BF16 at ``kv_slots[row]``),
     ``26..29`` index query heads (``iq_norm`` + RoPE -> ``index_q``), ``30``
     the raw index key -> ``token_keys[kv_slots[row]]``. Negative slots skip
-    the cache writes.
+    the cache writes. ``raw_keys=False`` drops item ``30`` (``token_keys`` None):
+    ``qwen4_index_tail`` reads the step's raw keys from ``proj``.
 
     BMS contract (``kv_format in ("i4m", "i8:i4m")``):
     - **Page-crossing staging precondition (RFC #402 / Review #1152 I1):**
@@ -132,7 +133,7 @@ class Qwen4AttnPost:
       dereference.
     """
 
-    def __init__(self, g, kv_format: str = "bf16", indexed: bool = True):
+    def __init__(self, g, kv_format: str = "bf16", indexed: bool = True, raw_keys: bool = True):
         self.g = g
         self.kv_format = kv_format
         self.record_bytes = g.kv_record_bytes(kv_format)
@@ -169,7 +170,7 @@ class Qwen4AttnPost:
         self.v_off = self.k_off + self.kv_heads * self.d
         self.iq_off = self.v_off + self.kv_heads * self.d
         self.ik_off = self.iq_off + self.ih * self.id
-        self.items = self.heads + self.kv_heads + (self.ih + 1 if indexed else 0)
+        self.items = self.heads + self.kv_heads + (self.ih + int(raw_keys) if indexed else 0)
         self.eps = float(g.norm_eps)
         self.rope = _Rope(g.rope_dim, g.rope_theta)
         if self.d != 256 or self.id != 128 or g.rope_dim != 64:
@@ -509,7 +510,7 @@ class Qwen4AttnPost:
                 cute.make_ptr(BFloat16, Int64(index_q.toint()) + (row * Int64(self.ih) + ih) * Int64(self.id * 2),
                               cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.id,)))
             self._head128(src, iq_norm, position, lane, out, True)
-        else:
+        elif cutlass.const_expr(token_keys is not None):
             if slot >= Int64(0):
                 src = cute.make_tensor(
                     cute.make_ptr(BFloat16, base + Int64(self.ik_off * 2), cute.AddressSpace.gmem, assumed_align=16),
