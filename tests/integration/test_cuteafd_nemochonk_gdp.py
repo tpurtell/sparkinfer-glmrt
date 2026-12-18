@@ -64,10 +64,9 @@ def _candidate_ref_dirs() -> list[Path]:
         cands.extend(
             [
                 Path("/workspace/cuteafd/python/reference"),
-                Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/tasks/nemochonk-ref-963/python/reference"),
-                Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/main/python/reference"),
-                Path("/home/tj/Developer/cuteafd/python/reference"),
                 ROOT.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent.parent / "cuteafd" / "python" / "reference",
+                ROOT.parent / "main" / "python" / "reference",
                 ROOT.parent / "nemochonk-ref-963" / "python" / "reference",
             ]
         )
