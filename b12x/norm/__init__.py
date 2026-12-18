@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("hyperconnection", "mhc")
+_OP_MODULES = ("hyperconnection", "mhc", "wide_residual")
 
 
 def __getattr__(name: str) -> Any:

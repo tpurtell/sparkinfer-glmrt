@@ -25,6 +25,7 @@ _OP_MODULES = (
     "paged",
     "dense_mla",
     "sparse_mla",
+    "sparse_mqa",
     "compressed_sparse_mla",
     "dsv4_compressor",
     "dsv4_producer",
