@@ -281,6 +281,14 @@ def test_invalid_arguments_fail_closed():
         NemoChonkAttnGeometry(dsa_kv_heads=2)
     with pytest.raises(ValueError):
         NemoChonkAttnGeometry(index_topk=123)
+    for bad_scale in (1e-50, 1e-44, 1e40, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError):
+            NemoChonkAttnGeometry(clamp_scale=bad_scale)  # type: ignore[arg-type]
+    for bad_eps in (1e-50, 1e40, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError):
+            NemoChonkAttnGeometry(norm_eps=bad_eps)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            NemoChonkAttnGeometry(index_norm_eps=bad_eps)  # type: ignore[arg-type]
 
     # Wide residual
     with pytest.raises(ValueError):
@@ -349,14 +357,42 @@ def test_invalid_arguments_fail_closed():
         compile_nemochonk_sparse_mqa_aot(num_q_heads=16, max_rows=64, tile_n=128)
     with pytest.raises(ValueError):
         nemochonk_sparse_mqa_scratch_bytes(num_q_heads=16, max_rows=64, mode="invalid")
+    for bad_splits in (65536, 0, -1, True):
+        with pytest.raises(ValueError):
+            nemochonk_sparse_mqa_scratch_bytes(
+                num_q_heads=16, max_rows=64, num_splits=bad_splits  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            compile_nemochonk_sparse_mqa_aot(
+                num_q_heads=16, max_rows=64, num_splits=bad_splits  # type: ignore[arg-type]
+            )
+    assert nemochonk_sparse_mqa_scratch_bytes(
+        num_q_heads=16, max_rows=64, mode="decode", num_splits=None
+    ) == nemochonk_sparse_mqa_scratch_bytes(
+        num_q_heads=16, max_rows=64, mode="decode", num_splits=8
+    )
+    assert nemochonk_sparse_mqa_scratch_bytes(num_q_heads=16, max_rows=64, mode="prefill") == 0
+    assert (
+        nemochonk_sparse_mqa_scratch_bytes(num_q_heads=16, max_rows=64, mode="decode", num_splits=1)
+        == 0
+    )
+    assert (
+        nemochonk_sparse_mqa_scratch_bytes(
+            num_q_heads=16, max_rows=1, mode="decode", num_splits=65535
+        )
+        > 0
+    )
 
     # clamped_relu2
     with pytest.raises(ValueError):
         compile_nemochonk_clamped_relu2_aot(width=0)
     with pytest.raises(ValueError):
-        compile_nemochonk_clamped_relu2_aot(width=4096, clamp_scale=0.0)
+        compile_nemochonk_clamped_relu2_aot(width=65535 * 256 * 8 + 8)
     with pytest.raises(ValueError):
-        compile_nemochonk_clamped_relu2_aot(width=4096, clamp_scale=float("nan"))
+        compile_nemochonk_clamped_relu2_aot(width=65535 * 256 + 1)
+    for bad_scale in (1e-50, 1e-44, 1e40, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError):
+            compile_nemochonk_clamped_relu2_aot(width=4096, clamp_scale=bad_scale)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         compile_nemochonk_clamped_relu2_aot(width=4096, round_before_relu=1)  # type: ignore[arg-type]
 
@@ -480,7 +516,9 @@ with exportable_compilation():
     for tag, g in (("nano", na.NEMOCHONK_NANO_ATTN), ("flash", na.NEMOCHONK_FLASH_ATTN)):
         # 1. Wide Residual (single, dual, MXFP8, write, extra write, fused write+read_norm)
         p = na.compile_nemochonk_wide_residual_read_norm_aot(hidden=g.hidden, live_rows=True)
-        summary[f"{tag}_wr_read_live"] = check_program(f"{tag}_wr_read_live", p, [(-1, 1e-5), (4, 0.0)])
+        summary[f"{tag}_wr_read_live"] = check_program(
+            f"{tag}_wr_read_live", p, [(-1, 1e-5), (4, 0.0), (4, 1e-50), (4, 1e40)]
+        )
 
         p = na.compile_nemochonk_wide_residual_read_norm_aot(hidden=g.hidden, dual_read=True, live_rows=False)
         summary[f"{tag}_wr_read2"] = check_program(f"{tag}_wr_read2", p, [(4, 1e-5, -1.0)])
@@ -502,11 +540,15 @@ with exportable_compilation():
         summary[f"{tag}_wr_wer2_live"] = check_program(f"{tag}_wr_wer2_live", p)
 
         p = na.compile_nemochonk_add_rmsnorm_aot(hidden=g.hidden, has_extra_delta=True, live_rows=True)
-        summary[f"{tag}_add_rmsnorm_live"] = check_program(f"{tag}_add_rmsnorm_live", p, [(-1, 1e-5), (4, 0.0)])
+        summary[f"{tag}_add_rmsnorm_live"] = check_program(
+            f"{tag}_add_rmsnorm_live", p, [(-1, 1e-5), (4, 0.0), (4, 1e-50), (4, 1e40)]
+        )
 
         # 2. DSA FP8 Indexer
         p = na.compile_nemochonk_layernorm_bf16_aot(hidden=g.hidden, live_rows=True)
-        summary[f"{tag}_ln_bf16_live"] = check_program(f"{tag}_ln_bf16_live", p, [(-1, 1e-6), (4, 0.0)])
+        summary[f"{tag}_ln_bf16_live"] = check_program(
+            f"{tag}_ln_bf16_live", p, [(-1, 1e-6), (4, 0.0), (4, 1e-50), (4, 1e40)]
+        )
 
         p = na.compile_nemochonk_index_q_quant_aot(num_heads=g.index_heads, live_rows=True)
         summary[f"{tag}_idx_q_live"] = check_program(f"{tag}_idx_q_live", p, [(4, 1.0, -1.0)])
@@ -559,7 +601,9 @@ with exportable_compilation():
 
     # Shared index_k_write & kv_cache_write (both fp8 & bf16)
     p = na.compile_nemochonk_index_k_write_aot(page_size=64, live_rows=True)
-    summary["idx_k_write_live"] = check_program("idx_k_write_live", p, [(4, 0.0, 0.0), (4, 1e-6, -1.0)])
+    summary["idx_k_write_live"] = check_program(
+        "idx_k_write_live", p, [(4, 0.0, 0.0), (4, 1e-50, 0.0), (4, 1e40, 0.0), (4, 1e-6, -1.0)]
+    )
     for kv_fmt in ("fp8", "bf16"):
         p = na.compile_nemochonk_kv_cache_write_aot(kv_format=kv_fmt, page_size=64, live_rows=True)
         bad = [(4, -1.0)] if kv_fmt == "fp8" else [(-1,)]

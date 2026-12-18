@@ -51,6 +51,7 @@ decode/verify buckets with ``live_rows == 0`` no-op safety.
 from __future__ import annotations
 
 import math
+import struct
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -127,6 +128,41 @@ _INDEX_DATA_BYTES = _INDEX_PAGE_SIZE * _INDEX_HEAD_DIM  # 8192 bytes/page
 _TILE_BLOCK_Q = 32
 _PAGED_TILE_BLOCK_K = 512
 _DEFAULT_DECODE_SPLITS = 8
+_CUDA_MAX_GRID_YZ = 65535
+
+
+def _check_positive_f32(
+    value: object,
+    name: str,
+    *,
+    require_finite_reciprocal: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive float32, got {value!r}")
+    try:
+        raw = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive float32, got {value!r}") from exc
+    if not math.isfinite(raw) or raw <= 0.0:
+        raise ValueError(f"{name} must be a finite positive float32, got {value!r}")
+    try:
+        val_f32 = struct.unpack("<f", struct.pack("<f", raw))[0]
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float32, got {value!r}") from exc
+    if not math.isfinite(val_f32) or val_f32 <= 0.0:
+        raise ValueError(
+            f"{name} must be positive after float32 conversion, got {value!r}"
+        )
+    if require_finite_reciprocal:
+        try:
+            inv_f32 = struct.unpack("<f", struct.pack("<f", 1.0 / val_f32))[0]
+        except OverflowError as exc:
+            raise ValueError(f"1 / {name} overflows float32, got {value!r}") from exc
+        if not math.isfinite(inv_f32) or inv_f32 <= 0.0:
+            raise ValueError(
+                f"1 / {name} must be finite and positive in float32, got {value!r}"
+            )
+    return val_f32
 
 
 # ---------------------------------------------------------------------------
@@ -185,8 +221,11 @@ class NemoChonkAttnGeometry:
             raise ValueError(f"index_topk must be 512, 1024, or 2048, got {self.index_topk}")
         if self.dense_inter <= 0 or self.shared_inter <= 0:
             raise ValueError("dense_inter and shared_inter must be positive")
-        if not math.isfinite(self.clamp_scale) or self.clamp_scale <= 0.0:
-            raise ValueError(f"clamp_scale must be finite and positive, got {self.clamp_scale}")
+        _check_positive_f32(self.norm_eps, "norm_eps")
+        _check_positive_f32(self.index_norm_eps, "index_norm_eps")
+        _check_positive_f32(
+            self.clamp_scale, "clamp_scale", require_finite_reciprocal=True
+        )
 
     @property
     def wide_width(self) -> int:
@@ -1484,15 +1523,11 @@ def compile_nemochonk_wide_residual_read_norm_aot(
 
     def _validate(s_vals) -> None:
         rows_v = int(s_vals[0])
-        eps_v = float(s_vals[1])
         if rows_v < 0:
             raise ValueError(f"rows must be non-negative, got {rows_v}")
-        if not math.isfinite(eps_v) or eps_v <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {eps_v}")
+        _check_positive_f32(s_vals[1], "eps")
         if dual_read:
-            eps2_v = float(s_vals[2])
-            if not math.isfinite(eps2_v) or eps2_v <= 0.0:
-                raise ValueError(f"eps2 must be finite and positive, got {eps2_v}")
+            _check_positive_f32(s_vals[2], "eps2")
 
     tags = ("_dual" if dual_read else "") + ("_mxfp8" if quantize else "")
     return compile_program(
@@ -1661,17 +1696,13 @@ def compile_nemochonk_wide_residual_write_read_norm_aot(
     def _validate(s_vals) -> None:
         rows_v = int(s_vals[0])
         mf_v = float(s_vals[1])
-        eps_v = float(s_vals[2])
         if rows_v < 0:
             raise ValueError(f"rows must be non-negative, got {rows_v}")
         if not math.isfinite(mf_v) or not 0.0 <= mf_v <= 1.0:
             raise ValueError(f"max_forget must be finite in [0, 1], got {mf_v}")
-        if not math.isfinite(eps_v) or eps_v <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {eps_v}")
+        _check_positive_f32(s_vals[2], "eps")
         if dual_read:
-            eps2_v = float(s_vals[3])
-            if not math.isfinite(eps2_v) or eps2_v <= 0.0:
-                raise ValueError(f"eps2 must be finite and positive, got {eps2_v}")
+            _check_positive_f32(s_vals[3], "eps2")
 
     tags = (
         ("_extra" if has_extra_update else "")
@@ -2007,11 +2038,10 @@ def compile_nemochonk_add_rmsnorm_aot(
         )
 
     def _validate(s_vals) -> None:
-        rows_v, eps_v = int(s_vals[0]), float(s_vals[1])
+        rows_v = int(s_vals[0])
         if rows_v < 0:
             raise ValueError(f"rows must be non-negative, got {rows_v}")
-        if not math.isfinite(eps_v) or eps_v <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {eps_v}")
+        _check_positive_f32(s_vals[1], "eps")
 
     suffix = "_extra" if has_extra_delta else ""
     return compile_program(
@@ -2241,11 +2271,10 @@ def compile_nemochonk_layernorm_bf16_aot(
     inner = _NemoChonkLayerNormBf16(hidden)
 
     def _validate(s_vals) -> None:
-        rows_v, eps_v = int(s_vals[0]), float(s_vals[1])
+        rows_v = int(s_vals[0])
         if rows_v < 0:
             raise ValueError(f"rows must be non-negative, got {rows_v}")
-        if not math.isfinite(eps_v) or eps_v <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {eps_v}")
+        _check_positive_f32(s_vals[1], "eps")
 
     return compile_program(
         _NemoChonkLayerNormBf16Live(inner) if live_rows else inner,
@@ -2660,11 +2689,10 @@ def compile_nemochonk_index_k_write_aot(
     page_bytes = page_size * (_INDEX_HEAD_DIM + 4)
 
     def _validate(s_vals) -> None:
-        rows_v, eps_v, af_v = int(s_vals[0]), float(s_vals[1]), float(s_vals[2])
+        rows_v, af_v = int(s_vals[0]), float(s_vals[2])
         if rows_v < 0:
             raise ValueError(f"rows must be non-negative, got {rows_v}")
-        if not math.isfinite(eps_v) or eps_v <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {eps_v}")
+        _check_positive_f32(s_vals[1], "eps")
         if not math.isfinite(af_v) or af_v < 0.0:
             raise ValueError(f"amax_floor must be finite and non-negative, got {af_v}")
 
@@ -3694,8 +3722,13 @@ def compile_nemochonk_index_topk_aot(
             raise ValueError(f"decode table_stride {ts_v} < table_width {tw_v}")
         if mode == "prefill" and ts_v < 0:
             raise ValueError(f"table_stride must be non-negative, got {ts_v}")
-        if launch.runtime_sm_count and int(s_vals[3]) <= 0:
-            raise ValueError(f"device_sm_count must be positive, got {int(s_vals[3])}")
+        if launch.runtime_sm_count:
+            sm_v = int(s_vals[3])
+            ctas = max(1, (sm_v + max_rows - 1) // max_rows)
+            if sm_v <= 0 or ctas > _CUDA_MAX_GRID_YZ:
+                raise ValueError(
+                    f"device_sm_count must be positive with gridDim.y <= {_CUDA_MAX_GRID_YZ}, got {sm_v}"
+                )
 
     return compile_program(
         callable_,
@@ -4057,7 +4090,12 @@ def _resolve_mqa_splits(mode: str, num_splits: int | None) -> int:
         raise ValueError(f"mode must be 'decode' or 'prefill', got {mode!r}")
     if num_splits is None:
         return _DEFAULT_DECODE_SPLITS if mode == "decode" else 1
-    return _check_positive_int(num_splits, "num_splits")
+    splits = _check_positive_int(num_splits, "num_splits")
+    if splits > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"num_splits must be in [1, {_CUDA_MAX_GRID_YZ}], got {splits}"
+        )
+    return splits
 
 
 def _mqa_scratch_layout(
@@ -4787,9 +4825,15 @@ def compile_nemochonk_clamped_relu2_aot(
 ) -> AotProgram:
     """Dense / Shared FFN ``clamped_relu2`` pointwise (``round_before_relu=False`` matches ``ops.py``)."""
     _check_positive_int(width, "width")
-    clamp_scale = float(clamp_scale)
-    if not math.isfinite(clamp_scale) or clamp_scale <= 0.0:
-        raise ValueError(f"clamp_scale must be finite and positive, got {clamp_scale!r}")
+    packs = width // _PACK if (width % _PACK == 0) else width
+    blocks_x = (packs + _THREADS - 1) // _THREADS
+    if blocks_x > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"width {width} requires gridDim.y={blocks_x} > {_CUDA_MAX_GRID_YZ}"
+        )
+    clamp_scale = _check_positive_f32(
+        clamp_scale, "clamp_scale", require_finite_reciprocal=True
+    )
     _check_bool(round_before_relu, "round_before_relu")
     _check_bool(live_rows, "live_rows")
     vec_align = 16 if (width % _PACK == 0) else 2
