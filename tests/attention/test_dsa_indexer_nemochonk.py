@@ -342,7 +342,7 @@ def test_nope_prep_alignment_guards_zero_rows_and_warm_frozen():
 
 @requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
-@pytest.mark.parametrize("route", ["paged_fused", "paged_tiled"])
+@pytest.mark.parametrize("route", ["auto", "paged_fused", "paged_tiled"])
 @torch.inference_mode()
 def test_dsa_indexer_nemochonk_decode_oracle(num_heads: int, route: str):
     ref_ops = _load_nemochonk_ops()
@@ -412,6 +412,8 @@ def test_dsa_indexer_nemochonk_decode_oracle(num_heads: int, route: str):
             active_width=active_width,
             output_indices=out_indices,
         )
+        if route in ("auto", "paged_fused"):
+            assert binding.runtime.route == "paged_fused"
         dsa_indexer.run(binding)
         torch.cuda.synchronize()
 
@@ -425,30 +427,33 @@ def test_dsa_indexer_nemochonk_decode_oracle(num_heads: int, route: str):
         page_size=PAGE_SIZE,
     )
     _assert_topk_matches_oracle(
-        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=(route == "paged_tiled")
+        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=True
     )
 
 
 @requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
+@pytest.mark.parametrize("route", ["paged_fused", "paged_tiled"])
 @torch.inference_mode()
-def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int):
-    """A-I1 & A-N4: exact equal scores must break ties deterministically to lower logical key ID."""
+def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int, route: str):
+    """A-I1 & A-N4: exact equal scores must break ties deterministically to lower logical key ID
+    across multi-CTA split-K chunks for both paged_fused and paged_tiled (plus AOT)."""
+    from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_topk_aot
+
     ref_ops = _load_nemochonk_ops()
-    seq_len = 3000  # > topk=2048 so tie-breaking actively decides the boundary!
+    seq_len = 12000  # >> topk=2048 & spans multiple 512-token split-K chunks + local trims!
     topk = 2048
     width_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
     cache = torch.zeros((width_pages, PAGE_BYTES), dtype=torch.uint8, device="cuda")
 
-    # Build keys with two exact score tiers:
-    # - Row 0: ALL 3000 keys have identical positive vector -> all 3000 scores are bit-equal!
-    #   Deterministic lower-key-id tie-break MUST select exact {0, 1, ..., 2047}!
-    # - Row 1: Keys [2500..2999] (500 keys) align strongly with Q1 (+2x), while keys [0..2499]
-    #   are identical lower-score ties -> MUST select {2500..2999} U {0..1547}!
+    # Build keys with two exact score tiers across split-K boundaries:
+    # - Row 0: ALL 12000 keys have identical positive score -> MUST select exact {0..2047} ascending!
+    # - Row 1: Keys [11500..11999] (500 keys in tail split-K chunks) score strictly higher, while
+    #   keys [0..11499] are bit-equal lower-score ties -> MUST select {0..1547} U {11500..11999} ascending!
     k_pattern_lo = torch.tensor([1.0, -1.0] * (HEAD_DIM // 2), dtype=torch.bfloat16, device="cuda")
     k_pattern_hi = torch.tensor([1.0, 1.0, -1.0, -1.0] * (HEAD_DIM // 4), dtype=torch.bfloat16, device="cuda")
     k_raw = k_pattern_lo.unsqueeze(0).repeat(seq_len, 1).contiguous()
-    k_raw[2500:] = k_pattern_hi
+    k_raw[11500:] = k_pattern_hi
 
     kn_w = torch.ones((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
     kn_b = torch.zeros((HEAD_DIM,), dtype=torch.bfloat16, device="cuda")
@@ -457,10 +462,6 @@ def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int)
         k_raw, kn_w, kn_b, index_k_cache=cache, slot_mapping=slots, eps=1e-6
     )
 
-    # Row 0 query: orthogonal to k_pattern_hi - k_pattern_lo difference -> wait: make row 0 dot equal for BOTH patterns!
-    # Notice k_pattern_lo = [1, -1, 1, -1, ...] and k_pattern_hi = [1, 1, -1, -1, ...].
-    # q0 = [1, 0, 0, -1, 1, 0, 0, -1, ...] has dot(q0, k_lo) = 32*(1+1)=64 AND dot(q0, k_hi) = 32*(1+1)=64!
-    # q1 = [1, 1, -1, -1, ...] has dot(q1, k_lo) = 0 (relu=0) AND dot(q1, k_hi) = 128 > 0!
     q0_vec = torch.tensor([1.0, 0.0, 0.0, -1.0] * (HEAD_DIM // 4), dtype=torch.bfloat16, device="cuda")
     q1_vec = k_pattern_hi.clone()
     q_raw = torch.stack(
@@ -485,7 +486,7 @@ def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int)
         max_page_table_width=width_pages,
         topk=topk,
         mode="decode",
-        route="paged_tiled",
+        route=route,
     )
     inv = dsa_indexer.invocation_from_tensors(
         caps,
@@ -526,15 +527,47 @@ def test_dsa_indexer_nemochonk_exact_tie_break_lower_key_id_wins(num_heads: int)
         seqlens_per_query=cache_lengths,
         page_size=PAGE_SIZE,
     )
-    # Confirm our test actually created exact bit-equal ties across all 3000 (row 0) and 2500 (row 1) keys!
+    # Confirm our test actually created exact bit-equal ties across all 12000 (row 0) and 11500 (row 1) keys!
     assert (logits_ref[0, :seq_len] == logits_ref[0, 0]).all()
-    assert (logits_ref[1, :2500] == logits_ref[1, 0]).all()
-    assert (logits_ref[1, 2500:seq_len] > logits_ref[1, 0]).all()
+    assert (logits_ref[1, :11500] == logits_ref[1, 0]).all()
+    assert (logits_ref[1, 11500:seq_len] > logits_ref[1, 0]).all()
 
-    # Exact deterministic lower-key-id assertions!
-    assert set(out_indices[0].tolist()) == set(range(topk))
-    assert set(out_indices[1].tolist()) == (set(range(2500, 3000)) | set(range(topk - 500)))
+    # Exact deterministic lower-key-id + canonical ascending logical order assertions!
+    expected_row0 = torch.arange(topk, dtype=torch.int32, device="cuda")
+    expected_row1 = torch.cat(
+        [
+            torch.arange(topk - 500, dtype=torch.int32, device="cuda"),
+            torch.arange(11500, 12000, dtype=torch.int32, device="cuda"),
+        ]
+    )
+    assert torch.equal(out_indices[0], expected_row0)
+    assert torch.equal(out_indices[1], expected_row1)
     _assert_topk_matches_oracle(out_indices, logits_ref, topk, ref_ops=ref_ops, exact_tie_break=True)
+
+    # Also verify compile_nemochonk_index_topk_aot (narrow-head paged_fused AOT) matches bit-for-bit!
+    if route == "paged_fused":
+        prog = compile_nemochonk_index_topk_aot(
+            num_heads=num_heads,
+            max_rows=64,
+            max_pages=width_pages,
+            mode="decode",
+            topk=topk,
+            output_index_space="logical",
+            live_rows=True,
+        )
+        assert prog.geometry["route"] == "paged_fused"
+        sc_aot = torch.full((prog.scratch_bytes(64)["scratch"],), 0xA5, dtype=torch.uint8, device="cuda")
+        q64 = torch.zeros((64, num_heads, HEAD_DIM), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+        w64 = torch.zeros((64, num_heads), dtype=torch.float32, device="cuda")
+        pt64 = torch.full((64, width_pages), -1, dtype=torch.int32, device="cuda")
+        sl64 = torch.zeros((64,), dtype=torch.int32, device="cuda")
+        q64[:2], w64[:2], pt64[:2], sl64[:2] = q_fp8, q_weights, page_table, cache_lengths
+        out_aot = torch.full((64, topk), -77, dtype=torch.int32, device="cuda")
+        live_t = torch.tensor([2], dtype=torch.int32, device="cuda")
+        prog.launch(q64, w64, cache, pt64, sl64, out_aot, sc_aot, live_t, scalars=(64, width_pages, width_pages))
+        torch.cuda.synchronize()
+        assert torch.equal(out_aot[:2], out_indices)
+        assert (out_aot[2:] == -77).all()
 
 
 @requires_cuda
@@ -618,8 +651,9 @@ def test_dsa_indexer_nemochonk_prefill_oracle(num_heads: int):
 
 @requires_cuda
 @pytest.mark.parametrize("num_heads", [4, 8])
+@pytest.mark.parametrize("route", ["auto", "paged_tiled"])
 @torch.inference_mode()
-def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
+def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int, route: str):
     gen = torch.Generator(device="cuda").manual_seed(500 + num_heads)
     seq_len = 2500
     width_pages = 64
@@ -652,7 +686,7 @@ def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
         max_page_table_width=width_pages,
         topk=2048,
         mode="decode",
-        route="paged_tiled",
+        route=route,
     )
     caps128 = dsa_indexer.Caps(
         device="cuda",
@@ -661,7 +695,7 @@ def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
         max_page_table_width=width_pages,
         topk=2048,
         mode="decode",
-        route="paged_tiled",
+        route=route,
     )
     inv64 = dsa_indexer.invocation_from_tensors(
         caps64,
@@ -697,19 +731,20 @@ def test_dsa_indexer_nemochonk_m64_equals_m128_and_cuda_graph(num_heads: int):
         s128 = torch.empty(dsa_indexer.scratch_specs(p128, device=q_fp8_128.device)[0].shape, dtype=torch.uint8, device="cuda")
 
         with kernel_resolution_guard("frozen"):
-            dsa_indexer.run(
-                dsa_indexer.bind(
-                    p128,
-                    scratch=s128,
-                    q_fp8=q_fp8_128,
-                    query_weights=w_128,
-                    index_k_cache=cache,
-                    page_table=page_table_128,
-                    cache_lengths=cache_lengths_128,
-                    active_width=active_width,
-                    output_indices=out_128_cap,
-                )
+            b128 = dsa_indexer.bind(
+                p128,
+                scratch=s128,
+                q_fp8=q_fp8_128,
+                query_weights=w_128,
+                index_k_cache=cache,
+                page_table=page_table_128,
+                cache_lengths=cache_lengths_128,
+                active_width=active_width,
+                output_indices=out_128_cap,
             )
+            if route == "auto":
+                assert b128.runtime.route == "paged_fused"
+            dsa_indexer.run(b128)
             for live in (1, 4, 16, 64):
                 out_sub = torch.empty((live, 2048), dtype=torch.int32, device="cuda")
                 dsa_indexer.run(
@@ -842,6 +877,134 @@ def test_dsa_indexer_nemochonk_big_pid_int64_past_2gb(route: str):
         page_size=PAGE_SIZE,
     )
     _assert_topk_matches_oracle(
-        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=(route == "paged_tiled")
+        out_indices, logits_ref, 2048, ref_ops=ref_ops, exact_tie_break=True
     )
     del cache
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_heads", [4, 8])
+@torch.inference_mode()
+def test_dsa_indexer_nemochonk_auto_frozen_callable_reuse_c1_to_c128(num_heads: int):
+    """Prove one prepared narrow-head auto (paged_fused) callable is reused under frozen resolution
+    across C=1,4,8,16,64,128 and varying contexts (<=2048, 8192, 131072), matching AOT bit-for-bit."""
+    from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_topk_aot
+
+    max_pages = 2048  # 128K
+    gen = torch.Generator(device="cuda").manual_seed(900 + num_heads)
+    cache = torch.empty((max_pages, PAGE_BYTES), dtype=torch.uint8, device="cuda")
+    k_fp8 = (
+        torch.randn((max_pages, PAGE_SIZE, HEAD_DIM), generator=gen, device="cuda") * 0.5
+    ).clamp(-448, 448).to(torch.float8_e4m3fn)
+    s_f32 = torch.rand((max_pages, PAGE_SIZE), generator=gen, device="cuda") * 0.5 + 0.5
+    cache[:, : PAGE_SIZE * HEAD_DIM] = k_fp8.view(torch.uint8).reshape(max_pages, -1)
+    cache[:, PAGE_SIZE * HEAD_DIM :] = s_f32.view(torch.uint8).reshape(max_pages, -1)
+
+    q128 = (
+        torch.randn((128, num_heads, HEAD_DIM), generator=gen, device="cuda") * 0.5
+    ).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w128 = torch.randn((128, num_heads), generator=gen, device="cuda")
+    pt128 = (
+        torch.arange(max_pages, dtype=torch.int32, device="cuda")
+        .unsqueeze(0)
+        .repeat(128, 1)
+        .contiguous()
+    )
+    sl128 = torch.full((128,), max_pages * PAGE_SIZE, dtype=torch.int32, device="cuda")
+    aw128 = torch.tensor([max_pages * PAGE_SIZE], dtype=torch.int32, device="cuda")
+    out128 = torch.empty((128, 2048), dtype=torch.int32, device="cuda")
+
+    caps = dsa_indexer.Caps(
+        device="cuda",
+        num_q_heads=num_heads,
+        max_q_rows=128,
+        max_page_table_width=max_pages,
+        topk=2048,
+        mode="decode",
+        route="auto",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q128,
+        query_weights=w128,
+        index_k_cache=cache,
+        page_table=pt128,
+        cache_lengths=sl128,
+        active_width=aw128,
+        output_indices=out128,
+    )
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    prog_aot = compile_nemochonk_index_topk_aot(
+        num_heads=num_heads,
+        max_rows=128,
+        max_pages=max_pages,
+        mode="decode",
+        topk=2048,
+        output_index_space="logical",
+        live_rows=True,
+    )
+    assert prog_aot.geometry["route"] == "paged_fused"
+    assert prog_aot.geometry["deterministic"] is True
+    assert prog_aot.geometry["runtime_sm_count"] is False
+    sc_aot = torch.full(
+        (prog_aot.scratch_bytes(128)["scratch"],), 0x5A, dtype=torch.uint8, device="cuda"
+    )
+    out_aot = torch.empty((128, 2048), dtype=torch.int32, device="cuda")
+    live_t = torch.zeros((1,), dtype=torch.int32, device="cuda")
+
+    with PreparationSession(device="cuda", autotune=False) as session:
+        session.prepare((plan.request(name="frz", prepare_call=lambda _s: PreparedCall(run=lambda: None)),))
+        sc = torch.empty(dsa_indexer.scratch_specs(plan, device=q128.device)[0].shape, dtype=torch.uint8, device="cuda")
+        with kernel_resolution_guard("frozen"):
+            for pages in (32, 128, 2048):
+                toks = pages * PAGE_SIZE
+                sl_ctx = torch.full((128,), toks, dtype=torch.int32, device="cuda")
+                aw_ctx = torch.tensor([toks], dtype=torch.int32, device="cuda")
+                pt_ctx = pt128[:, :pages].contiguous()
+                b128 = dsa_indexer.bind(
+                    plan,
+                    scratch=sc,
+                    q_fp8=q128,
+                    query_weights=w128,
+                    index_k_cache=cache,
+                    page_table=pt_ctx,
+                    cache_lengths=sl_ctx,
+                    active_width=aw_ctx,
+                    output_indices=out128,
+                )
+                assert b128.runtime.route == "paged_fused"
+                dsa_indexer.run(b128)
+                for C in (1, 4, 8, 16, 64, 128):
+                    out_c = torch.empty((C, 2048), dtype=torch.int32, device="cuda")
+                    dsa_indexer.run(
+                        dsa_indexer.bind(
+                            plan,
+                            scratch=sc,
+                            q_fp8=q128[:C],
+                            query_weights=w128[:C],
+                            index_k_cache=cache,
+                            page_table=pt_ctx[:C].contiguous(),
+                            cache_lengths=sl_ctx[:C],
+                            active_width=aw_ctx,
+                            output_indices=out_c,
+                        )
+                    )
+                    live_t.fill_(C)
+                    prog_aot.launch(
+                        q128,
+                        w128,
+                        cache,
+                        pt128,
+                        sl_ctx,
+                        out_aot,
+                        sc_aot,
+                        live_t,
+                        scalars=(128, pages, max_pages),
+                    )
+                    torch.cuda.synchronize()
+                    assert torch.equal(out_c, out128[:C]), (
+                        f"frozen reuse invariance mismatch H={num_heads} pages={pages} C={C}"
+                    )
+                    assert torch.equal(out_aot[:C], out128[:C]), (
+                        f"AOT vs dsa_indexer auto mismatch H={num_heads} pages={pages} C={C}"
+                    )

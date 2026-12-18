@@ -263,6 +263,41 @@ def test_fused_indexer_scratch_rows_cover_sm12x_c4_policy(compute_capability):
     )
 
 
+@pytest.mark.parametrize("num_heads", [1, 4, 8])
+@pytest.mark.parametrize("topk", [512, 1024, 2048])
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32, 64, 128])
+def test_fused_indexer_route_covers_narrow_head_decode_buckets(num_heads, topk, rows):
+    assert resolve_fused_indexer_path(
+        topk=topk,
+        num_rows=rows,
+        width=16384 * 64,
+        num_heads=num_heads,
+    )
+
+
+@pytest.mark.parametrize("num_heads", [4, 8])
+def test_fused_indexer_route_stops_after_narrow_head_limit(num_heads):
+    assert not resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=129,
+        width=16384 * 64,
+        num_heads=num_heads,
+    )
+    assert fused_indexer_scratch_max_rows(topk=2048, num_heads=num_heads) == 128
+
+
+def test_fused_indexer_warmup_rows_narrow_head_single_callable(monkeypatch):
+    props = type("Props", (), {"major": 12, "minor": 0, "multi_processor_count": 188})()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    for num_heads in (4, 8):
+        assert fused_indexer_decode_warmup_rows(
+            topk=2048,
+            num_heads=num_heads,
+            max_pages=16384,
+            device=torch.device("cuda"),
+        ) == (1,)
+
+
 def _build_case(rows, heads, seqlen, topk, *, seed, device):
     g = torch.Generator(device="cpu").manual_seed(seed)
     pr = (seqlen + _PS - 1) // _PS

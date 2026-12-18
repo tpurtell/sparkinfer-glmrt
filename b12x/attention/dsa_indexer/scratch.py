@@ -1017,27 +1017,46 @@ def _indexer_paged_scratch_layout(
     if route == INDEXER_PAGED_ROUTE_FUSED:
         from b12x.attention.dsa_indexer.fused_indexer import (
             fused_indexer_scratch_capacity,
+            is_narrow_head_fused_indexer,
+            narrow_head_fused_scratch_capacity,
             resolve_fused_merge_threshold,
         )
 
-        fused_ctas_per_group = max(
-            1,
-            min(
-                int(caps.max_page_table_width),
-                int(num_sms) // max(1, max_q_rows),
-            ),
-        )
-        fused_merge_threshold = resolve_fused_merge_threshold(
-            caps.fused_merge,
-            ctas_per_group=fused_ctas_per_group,
+        if is_narrow_head_fused_indexer(
             num_heads=int(caps.num_q_heads),
             topk=int(caps.topk),
-        )
-        fused_pack_elements, fused_state_words = fused_indexer_scratch_capacity(
-            max_q_rows,
-            int(caps.topk),
-            int(num_sms),
-        )
+        ):
+            fused_ctas_per_group = max(1, (int(num_sms) + max_q_rows - 1) // max_q_rows)
+            fused_merge_threshold = resolve_fused_merge_threshold(
+                caps.fused_merge,
+                ctas_per_group=fused_ctas_per_group,
+                num_heads=int(caps.num_q_heads),
+                topk=int(caps.topk),
+            )
+            fused_pack_elements, fused_state_words = narrow_head_fused_scratch_capacity(
+                max_q_rows,
+                int(caps.topk),
+                int(num_sms),
+            )
+        else:
+            fused_ctas_per_group = max(
+                1,
+                min(
+                    int(caps.max_page_table_width),
+                    int(num_sms) // max(1, max_q_rows),
+                ),
+            )
+            fused_merge_threshold = resolve_fused_merge_threshold(
+                caps.fused_merge,
+                ctas_per_group=fused_ctas_per_group,
+                num_heads=int(caps.num_q_heads),
+                topk=int(caps.topk),
+            )
+            fused_pack_elements, fused_state_words = fused_indexer_scratch_capacity(
+                max_q_rows,
+                int(caps.topk),
+                int(num_sms),
+            )
     gather_k_rows = (
         int(supertile_tokens) if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS else 0
     )

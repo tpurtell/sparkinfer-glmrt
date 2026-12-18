@@ -863,6 +863,7 @@ def index_topk_fp8(
     # Fused score+top-k route: single launch, no logits blob. Route selection is
     # owned by the scratch plan; launch only carries it out.
     from b12x.attention.dsa_indexer.fused_indexer import (
+        is_narrow_head_fused_indexer,
         run_fused_paged_indexer,
     )
 
@@ -874,6 +875,10 @@ def index_topk_fp8(
             )
         cache = scratch.get_fused_indexer_scratch(topk=topk)
         quant, scales = _split_index_k_cache_runtime_views(index_k_cache)
+        narrow_fused = is_narrow_head_fused_indexer(
+            num_heads=indexer_heads,
+            topk=topk,
+        )
         idx, _ = run_fused_paged_indexer(
             q_bytes=q_fp8.view(torch.uint8),
             weights=weights,
@@ -891,9 +896,10 @@ def index_topk_fp8(
             merge_state_preinitialized=bool(
                 getattr(scratch, "fused_indexer_merge_state_preinitialized", False)
             ),
-            ctas_per_group=int(scratch.fused_ctas_per_group),
+            ctas_per_group=None if narrow_fused else int(scratch.fused_ctas_per_group),
             merge_threshold=int(scratch.fused_merge_threshold),
             output_physical_slots=output_physical_slots,
+            return_values=out_scores is not None,
             launcher=None if launchers is None else launchers["fused"],
         )
         return idx

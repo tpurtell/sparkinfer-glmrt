@@ -56,6 +56,19 @@ from b12x.attention.dsa_indexer.persistent_topk import (
     _RADIX,
     _RADIX_THRESHOLD,
 )
+from b12x.attention.dsa_indexer._narrow_fused import (
+    DSANarrowHeadFusedIndexerKernel,
+    _NARROW_AOT_GRID_CTAS,
+    _NARROW_HEAD_FUSED_MAX_HEADS,
+    _NARROW_HEAD_FUSED_MAX_ROWS,
+    _NARROW_STATE_WORDS,
+    _ZeroNarrowMergeState,
+    _build_narrow_head_fused_indexer_kernel,
+    _to_narrow_kernel_tensor,
+    is_narrow_head_fused_indexer,
+    narrow_head_fused_grid_ctas,
+    narrow_head_fused_scratch_capacity,
+)
 from b12x.attention.dsa_indexer.tiled_topk import (
     _SCAN_UNROLL,
     _SUPPORTED_TOPK,
@@ -919,6 +932,8 @@ def resolve_fused_indexer_path(
     """
     if not supports_fused_indexer(topk=topk, num_rows=num_rows, width=width):
         return False
+    if is_narrow_head_fused_indexer(num_heads=num_heads, topk=topk):
+        return int(num_rows) <= _NARROW_HEAD_FUSED_MAX_ROWS
     if int(topk) == 512 and num_heads is not None and int(num_heads) in {32, 64}:
         # C4 (DSV4 heads=64, GLM-5.3-Flash heads=32): both RTX-class SM120 and
         # GB10/SM121 use the same fixed-page scorer and top-k specialization.
@@ -939,6 +954,8 @@ def fused_indexer_scratch_max_rows(
 ) -> int:
     """Return the fixed row capacity needed by fused decode scratch."""
 
+    if is_narrow_head_fused_indexer(num_heads=num_heads, topk=topk):
+        return _NARROW_HEAD_FUSED_MAX_ROWS
     if (
         int(topk) == 512
         and int(num_heads) in {32, 64}
@@ -1002,6 +1019,8 @@ def resolve_fused_merge_threshold(
             f"unsupported fused_merge {fused_merge!r}; expected one of "
             f"{FUSED_MERGE_CHOICES}"
         )
+    if is_narrow_head_fused_indexer(num_heads=num_heads, topk=topk):
+        return _FORCE_LAST_CTA
     if int(ctas_per_group) <= 1 or fused_merge == FUSED_MERGE_SERIAL:
         return _FORCE_LAST_CTA
     if fused_merge == FUSED_MERGE_COOPERATIVE:
@@ -1035,6 +1054,17 @@ def fused_indexer_decode_warmup_rows(
         if hasattr(props, "major") and hasattr(props, "minor")
         else None
     )
+    if is_narrow_head_fused_indexer(num_heads=num_heads, topk=topk):
+        width = int(max_pages) * _PAGE_SIZE
+        if resolve_fused_indexer_path(
+            topk=int(topk),
+            num_rows=1,
+            width=width,
+            num_heads=int(num_heads),
+            compute_capability=compute_capability,
+        ):
+            return (1,)
+        return ()
     max_rows = fused_indexer_scratch_max_rows(
         topk=int(topk),
         num_heads=int(num_heads),
@@ -3014,6 +3044,187 @@ def fused_indexer_scratch_capacity(
 
 
 
+def _narrow_fused_tensor_key(name: str, tensor: torch.Tensor) -> tuple[object, ...]:
+    if name == "pt":
+        return tensor_compile_fact(
+            name, tensor, dynamic_dims=(0, 1), dynamic_strides=(0,)
+        )
+    if name in {"q", "w", "kq", "ks", "sl", "oi", "ov", "pv", "pi", "st"}:
+        return tensor_compile_fact(name, tensor, dynamic_dims=(0,))
+    return tensor_compile_fact(name, tensor)
+
+
+def _run_narrow_head_fused_paged_indexer(
+    *,
+    q_bytes: torch.Tensor,
+    weights: torch.Tensor,
+    k_quant_bytes: torch.Tensor,
+    k_scales: torch.Tensor,
+    real_page_table: torch.Tensor,
+    seqlens: torch.Tensor,
+    num_heads: int,
+    topk: int,
+    out_indices: torch.Tensor | None,
+    out_values: torch.Tensor | None,
+    ctas_per_group: int | None,
+    pack_values: torch.Tensor | None,
+    pack_indices: torch.Tensor | None,
+    merge_state: torch.Tensor | None,
+    merge_state_preinitialized: bool,
+    output_physical_slots: bool,
+    return_values: bool,
+    launcher,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    rows = int(q_bytes.shape[0])
+    dev = q_bytes.device
+    out_i = (
+        torch.empty((rows, topk), dtype=torch.int32, device=dev)
+        if out_indices is None
+        else out_indices
+    )
+    write_values = bool(out_values is not None or return_values)
+    out_v: torch.Tensor | None
+    if out_values is not None:
+        out_v = out_values
+    elif return_values:
+        out_v = torch.empty((rows, topk), dtype=torch.float32, device=dev)
+    else:
+        out_v = None
+
+    if rows == 0:
+        return out_i, out_v
+
+    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    have_caller_scratch = (
+        pack_values is not None
+        and pack_indices is not None
+        and merge_state is not None
+    )
+    if have_caller_scratch:
+        pack_cap_ctas = min(pack_values.numel(), pack_indices.numel()) // int(topk)
+        if ctas_per_group is None:
+            ctas_pg, grid_ctas = narrow_head_fused_grid_ctas(
+                rows, num_sms, pack_cap_ctas=pack_cap_ctas
+            )
+        else:
+            ctas_pg = max(1, int(ctas_per_group))
+            grid_ctas = rows * ctas_pg
+        pack_need = max(1, grid_ctas * int(topk)) if ctas_pg > 1 else 1
+        state_need = rows * _NARROW_STATE_WORDS
+        if pack_values.numel() < pack_need or pack_indices.numel() < pack_need:
+            raise ValueError(
+                f"narrow-head fused indexer pack scratch too small: need {pack_need}, "
+                f"have {min(pack_values.numel(), pack_indices.numel())} "
+                "(size via narrow_head_fused_scratch_capacity)"
+            )
+        if merge_state.numel() < state_need:
+            raise ValueError(
+                f"narrow-head fused indexer merge_state too small: need {state_need}, "
+                f"have {merge_state.numel()} (size via narrow_head_fused_scratch_capacity)"
+            )
+        pack_v = pack_values.narrow(0, 0, pack_need)
+        pack_i = pack_indices.narrow(0, 0, pack_need)
+        state = merge_state.narrow(0, 0, state_need)
+        if not bool(merge_state_preinitialized):
+            state.zero_()
+    else:
+        if ctas_per_group is None:
+            ctas_pg, grid_ctas = narrow_head_fused_grid_ctas(rows, num_sms)
+        else:
+            ctas_pg = max(1, int(ctas_per_group))
+            grid_ctas = rows * ctas_pg
+        if ctas_pg <= 1:
+            pack_v = torch.empty((1,), dtype=torch.float32, device=dev)
+            pack_i = torch.empty((1,), dtype=torch.int32, device=dev)
+            state = torch.zeros((rows * _NARROW_STATE_WORDS,), dtype=torch.int32, device=dev)
+        else:
+            cap = grid_ctas * int(topk)
+            pack_v = torch.empty((cap,), dtype=torch.float32, device=dev)
+            pack_i = torch.empty((cap,), dtype=torch.int32, device=dev)
+            state = torch.zeros((rows * _NARROW_STATE_WORDS,), dtype=torch.int32, device=dev)
+
+    out_v_arg = out_v if out_v is not None else pack_v.narrow(0, 0, 1).view(1, 1)
+
+    k_quant_page_stride = int(k_quant_bytes.stride(0))
+    k_scales_row_stride = int(k_scales.stride(0))
+    vectorized_q_load = (
+        (hasattr(q_bytes, "fake_mode") or int(q_bytes.data_ptr()) % 16 == 0)
+        and int(q_bytes.stride(2)) == 1
+        and int(q_bytes.stride(1)) == _INDEX_HEAD_DIM
+        and int(q_bytes.stride(0)) % 16 == 0
+    )
+    q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
+    kernel = _build_narrow_head_fused_indexer_kernel(
+        int(num_heads),
+        int(topk),
+        bool(output_physical_slots),
+        write_values=write_values,
+        k_quant_page_stride=k_quant_page_stride,
+        k_scales_row_stride=k_scales_row_stride,
+        vectorized_q_load=vectorized_q_load,
+        q_row_stride_bytes=q_row_stride_bytes,
+    )
+    cute_args = (
+        _to_narrow_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
+        _to_narrow_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
+        _to_narrow_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
+        _to_narrow_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
+        _to_narrow_kernel_tensor(real_page_table, cutlass.Int32, assumed_align=4),
+        _to_narrow_kernel_tensor(seqlens, cutlass.Int32, assumed_align=4),
+        _to_narrow_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
+        _to_narrow_kernel_tensor(out_v_arg, cutlass.Float32, assumed_align=4),
+        _to_narrow_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
+        _to_narrow_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
+        _to_narrow_kernel_tensor(state, cutlass.Int32, assumed_align=4),
+        Int32(grid_ctas),
+        current_cuda_stream(),
+    )
+    if launcher is not None:
+        from b12x._lib.compiler import run_compiled
+
+        run_compiled(launcher, cute_args)
+        return out_i, out_v
+
+    key_tensors = [
+        ("q", q_bytes),
+        ("w", weights),
+        ("kq", k_quant_bytes),
+        ("ks", k_scales),
+        ("pt", real_page_table),
+        ("sl", seqlens),
+        ("oi", out_i),
+        ("ov", out_v_arg),
+        ("pv", pack_v),
+        ("pi", pack_i),
+        ("st", state),
+    ]
+    policy = (
+        "narrow_head_fused_v1",
+        int(num_heads),
+        int(topk),
+        bool(output_physical_slots),
+        bool(write_values),
+        k_quant_page_stride,
+        k_scales_row_stride,
+        bool(vectorized_q_load),
+        q_row_stride_bytes,
+    )
+    cache_key = tuple(_narrow_fused_tensor_key(name, t) for name, t in key_tensors) + (
+        policy,
+    )
+    labels = tuple(name for name, _ in key_tensors) + ("policy",)
+    compile_spec = KernelCompileSpec.from_key(
+        "attention.indexer.narrow_head_fused_indexer", 1, cache_key, labels=labels
+    )
+    b12x_launch(
+        kernel,
+        compile_spec=compile_spec,
+        compile_args=cute_args,
+        runtime_args=cute_args,
+    )
+    return out_i, out_v
+
+
 def run_fused_paged_indexer(
     *,
     q_bytes: torch.Tensor,  # uint8 view of fp8 q, [rows, heads, 128]
@@ -3033,8 +3244,9 @@ def run_fused_paged_indexer(
     merge_state: torch.Tensor | None = None,
     merge_state_preinitialized: bool = False,
     output_physical_slots: bool = False,
+    return_values: bool = True,
     launcher=None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Paged fused indexer. ctas_per_group>1 splits the row's K across cooperating CTAs.
     Returns (indices, values).
 
@@ -3053,6 +3265,27 @@ def run_fused_paged_indexer(
     A group that oversubscribes the SMs (ctas_per_group > num_sms) always takes the
     serial last-CTA arm regardless of merge_threshold: the cooperative grid barrier
     needs every CTA of the group co-resident (1 CTA/SM), impossible past num_sms."""
+    if is_narrow_head_fused_indexer(num_heads=int(num_heads), topk=int(topk)):
+        return _run_narrow_head_fused_paged_indexer(
+            q_bytes=q_bytes,
+            weights=weights,
+            k_quant_bytes=k_quant_bytes,
+            k_scales=k_scales,
+            real_page_table=real_page_table,
+            seqlens=seqlens,
+            num_heads=int(num_heads),
+            topk=int(topk),
+            out_indices=out_indices,
+            out_values=out_values,
+            ctas_per_group=ctas_per_group,
+            pack_values=pack_values,
+            pack_indices=pack_indices,
+            merge_state=merge_state,
+            merge_state_preinitialized=merge_state_preinitialized,
+            output_physical_slots=output_physical_slots,
+            return_values=return_values,
+            launcher=launcher,
+        )
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device
     max_pages = int(real_page_table.shape[1])
@@ -3109,7 +3342,7 @@ def run_fused_paged_indexer(
     k_quant_page_stride = int(k_quant_bytes.stride(0))
     k_scales_row_stride = int(k_scales.stride(0))
     vectorized_q_load = (
-        int(q_bytes.data_ptr()) % 16 == 0
+        (hasattr(q_bytes, "fake_mode") or int(q_bytes.data_ptr()) % 16 == 0)
         and int(q_bytes.stride(2)) == 1
         and int(q_bytes.stride(1)) == _INDEX_HEAD_DIM
         and int(q_bytes.stride(0)) % 16 == 0
@@ -3214,7 +3447,7 @@ def run_fused_indexer_mla(
     )
     pack_v, pack_i, state = _alloc_merge_scratch(rows, topk, 1, dev)
     vectorized_q_load = (
-        int(q_bytes.data_ptr()) % 16 == 0
+        (hasattr(q_bytes, "fake_mode") or int(q_bytes.data_ptr()) % 16 == 0)
         and int(q_bytes.stride(2)) == 1
         and int(q_bytes.stride(1)) == _INDEX_HEAD_DIM
         and int(q_bytes.stride(0)) % 16 == 0

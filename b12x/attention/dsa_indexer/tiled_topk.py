@@ -364,6 +364,34 @@ def _fallback_load_value(
 
 
 @cute.jit
+def _fallback_logical_index(
+    flat: cutlass.Constexpr[bool],
+    idx: Int32,
+    carry_indices,
+    row_start: Int32,
+    output_index_offset: Int32,
+    carry_base: Int32,
+    chunk_len: Int32,
+    is_first: cutlass.Constexpr[bool],
+) -> Int32:
+    """Load a candidate's logical index for the exact overflow fallback."""
+    gidx = Int32(0)
+    if cutlass.const_expr(flat):
+        gidx = Int32(carry_indices[idx])
+    else:
+        gidx = _logical_index_virtual(
+            carry_indices,
+            row_start,
+            output_index_offset,
+            carry_base,
+            chunk_len,
+            idx,
+            is_first,
+        )
+    return gidx
+
+
+@cute.jit
 def _exact_overflow_fallback(
     tx: Int32,
     n_total: Int32,
@@ -441,7 +469,7 @@ def _exact_overflow_fallback(
             if cutlass.const_expr(ex_round == 0):
                 _smem_red_add(h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1))
             else:
-                ex_mask = Uint32(0xFFFFFFFF) << Uint32(32 - ex_round * 8)
+                ex_mask = Uint32((0xFFFFFFFF << (32 - ex_round * 8)) & 0xFFFFFFFF)
                 if (ex_key & ex_mask) == ex_prefix:
                     _smem_red_add(
                         h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1)
@@ -503,15 +531,21 @@ def _exact_overflow_fallback(
                 )
                 if ex_key == ex_pivot:
                     ex_tie = _tie_key(
-                        _logical_index_virtual(
-                            carry_indices, row_start, output_index_offset, carry_base, chunk_len, idx_base,
+                        _fallback_logical_index(
+                            flat,
+                            idx_base,
+                            carry_indices,
+                            row_start,
+                            output_index_offset,
+                            carry_base,
+                            chunk_len,
                             is_first,
                         )
                     )
                     if cutlass.const_expr(tie_round == 0):
                         _smem_red_add(h0, Int32((ex_tie >> ex_shift) & Uint32(0xFF)), Int32(1))
                     else:
-                        ex_mask = Uint32(0xFFFFFFFF) << Uint32(32 - tie_round * 8)
+                        ex_mask = Uint32((0xFFFFFFFF << (32 - tie_round * 8)) & 0xFFFFFFFF)
                         if (ex_tie & ex_mask) == ex_prefix:
                             _smem_red_add(h0, Int32((ex_tie >> ex_shift) & Uint32(0xFF)), Int32(1))
                 idx_base += Int32(_THREADS_PER_CTA)
@@ -575,8 +609,15 @@ def _exact_overflow_fallback(
         if cutlass.const_expr(tie_break):
             if ex_key == ex_pivot:
                 ex_above = _tie_key(
-                    _logical_index_virtual(
-                        carry_indices, row_start, output_index_offset, carry_base, chunk_len, idx_base, is_first,
+                    _fallback_logical_index(
+                        flat,
+                        idx_base,
+                        carry_indices,
+                        row_start,
+                        output_index_offset,
+                        carry_base,
+                        chunk_len,
+                        is_first,
                     )
                 ) > ex_tie_pivot
         if ex_above:
@@ -608,8 +649,15 @@ def _exact_overflow_fallback(
         if cutlass.const_expr(tie_break):
             if ex_at:
                 ex_at = _tie_key(
-                    _logical_index_virtual(
-                        carry_indices, row_start, output_index_offset, carry_base, chunk_len, idx_base, is_first,
+                    _fallback_logical_index(
+                        flat,
+                        idx_base,
+                        carry_indices,
+                        row_start,
+                        output_index_offset,
+                        carry_base,
+                        chunk_len,
+                        is_first,
                     )
                 ) == ex_tie_pivot
         if ex_at:

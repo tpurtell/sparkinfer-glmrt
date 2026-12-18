@@ -2767,6 +2767,76 @@ def _validate_index_topk_args(
         raise ValueError("live_rows is supported only for mode='decode'")
 
 
+@dataclass(frozen=True)
+class _NarrowFusedAotScratchLayout:
+    """Compact context-independent scratch layout for narrow-head fused decode AOT."""
+
+    route: str
+    supertile_tokens: int
+    prefill_block_k: int
+    stream_scorer_ctas: int
+    max_chunks: int
+    fused_pack_elements: int
+    fused_state_words: int
+    fused_pack_values_offset_bytes: int
+    fused_pack_indices_offset_bytes: int
+    fused_merge_state_offset_bytes: int
+    nbytes: int
+
+
+def _uses_narrow_fused_decode(
+    *,
+    num_heads: int,
+    max_rows: int,
+    mode: str,
+    topk: int,
+) -> bool:
+    from b12x.attention.dsa_indexer._narrow_fused import (
+        _NARROW_HEAD_FUSED_MAX_ROWS,
+        is_narrow_head_fused_indexer,
+    )
+
+    return (
+        mode == "decode"
+        and int(max_rows) <= _NARROW_HEAD_FUSED_MAX_ROWS
+        and is_narrow_head_fused_indexer(num_heads=int(num_heads), topk=int(topk))
+    )
+
+
+def _nemochonk_narrow_fused_scratch_layout(
+    *,
+    max_rows: int,
+    topk: int,
+) -> _NarrowFusedAotScratchLayout:
+    from b12x.attention.dsa_indexer._narrow_fused import (
+        _NARROW_AOT_GRID_CTAS,
+        _NARROW_STATE_WORDS,
+    )
+
+    pack_elems = _NARROW_AOT_GRID_CTAS * int(topk)
+    state_words = max(int(max_rows), 1) * _NARROW_STATE_WORDS
+    cursor = 0
+    pack_v_off = cursor
+    cursor = align_up(cursor + pack_elems * 4, SCRATCH_ALIGN_BYTES)
+    pack_i_off = cursor
+    cursor = align_up(cursor + pack_elems * 4, SCRATCH_ALIGN_BYTES)
+    state_off = cursor
+    cursor = align_up(cursor + state_words * 4, SCRATCH_ALIGN_BYTES)
+    return _NarrowFusedAotScratchLayout(
+        route="paged_fused",
+        supertile_tokens=0,
+        prefill_block_k=0,
+        stream_scorer_ctas=0,
+        max_chunks=1,
+        fused_pack_elements=pack_elems,
+        fused_state_words=state_words,
+        fused_pack_values_offset_bytes=pack_v_off,
+        fused_pack_indices_offset_bytes=pack_i_off,
+        fused_merge_state_offset_bytes=state_off,
+        nbytes=cursor,
+    )
+
+
 def _nemochonk_prepared_indexer_layout(
     *,
     num_heads: int,
@@ -2842,6 +2912,17 @@ def nemochonk_index_topk_scratch_bytes(
         topk=topk,
         output_index_space=output_index_space,
     )
+    if _uses_narrow_fused_decode(
+        num_heads=num_heads,
+        max_rows=max_rows,
+        mode=mode,
+        topk=topk,
+    ):
+        return int(
+            _nemochonk_narrow_fused_scratch_layout(
+                max_rows=max_rows, topk=topk
+            ).nbytes
+        )
     layout = _nemochonk_prepared_indexer_layout(
         num_heads=num_heads,
         max_rows=max_rows,
@@ -2888,6 +2969,41 @@ class _NemoChonkIndexTopK:
         self.topk = int(topk)
         self.output_index_space = output_index_space
         self.emit_physical = output_index_space == "physical"
+
+        if _uses_narrow_fused_decode(
+            num_heads=self.heads,
+            max_rows=self.max_rows,
+            mode=self.mode,
+            topk=self.topk,
+        ):
+            from b12x.attention.dsa_indexer._narrow_fused import (
+                _NARROW_AOT_GRID_CTAS,
+                _ZeroNarrowMergeState,
+                _build_narrow_head_fused_indexer_kernel,
+            )
+
+            self.layout = _nemochonk_narrow_fused_scratch_layout(
+                max_rows=self.max_rows,
+                topk=self.topk,
+            )
+            self.route = "paged_fused"
+            self.runtime_tiled = False
+            self.runtime_sm_count = False
+            self.supertile = 0
+            self.supertile_pages = 0
+            self.narrow_aot_grid_ctas = int(_NARROW_AOT_GRID_CTAS)
+            self.zero_merge_state = _ZeroNarrowMergeState(self.max_rows)
+            self.fused = _build_narrow_head_fused_indexer_kernel(
+                self.heads,
+                self.topk,
+                self.emit_physical,
+                write_values=False,
+                k_quant_page_stride=_INDEX_PAGE_BYTES,
+                k_scales_row_stride=_INDEX_PAGE_BYTES // 4,
+                vectorized_q_load=True,
+                q_row_stride_bytes=self.heads * _INDEX_HEAD_DIM,
+            )
+            return
 
         layout = _nemochonk_prepared_indexer_layout(
             num_heads=self.heads,
@@ -3087,137 +3203,182 @@ class _NemoChonkIndexTopK:
                 weights, cute.make_layout((m, self.heads), stride=(self.heads, 1))
             )
             lengths = cute.make_tensor(cache_lengths, cute.make_layout((m,)))
-            tile_logits = self._flat(
-                Float32, base, L.tile_logits_offset_bytes, L.tile_logits_elements
-            )
-            live = Int32(m) * Int32(topk)
-            final_values = cute.make_tensor(
-                self._ptr(Float32, base, L.topk_values_offset_bytes),
-                cute.make_layout((live,)),
-            )
-            final_indices = cute.make_tensor(output_indices, cute.make_layout((live,)))
-            half = self.max_rows * topk
-            carry_v0 = cute.make_tensor(
-                self._ptr(Float32, base, L.candidate_values_offset_bytes),
-                cute.make_layout((live,)),
-            )
-            carry_v1 = cute.make_tensor(
-                self._ptr(Float32, base, L.candidate_values_offset_bytes + half * 4),
-                cute.make_layout((live,)),
-            )
-            carry_i0 = cute.make_tensor(
-                self._ptr(Int32, base, L.candidate_indices_offset_bytes),
-                cute.make_layout((live,)),
-            )
-            carry_i1 = cute.make_tensor(
-                self._ptr(Int32, base, L.candidate_indices_offset_bytes + half * 4),
-                cute.make_layout((live,)),
-            )
-            if const_expr(self.route == "packed_contiguous"):
-                table_flat = cute.make_tensor(page_table, cute.make_layout((table_width,)))
-                table_row_stride = Int32(0)
-            else:
-                table_flat = cute.make_tensor(
-                    page_table, cute.make_layout((m * table_stride,))
+            if const_expr(self.route == "paged_fused"):
+                k_quant = cute.make_tensor(
+                    cute.make_ptr(
+                        Uint8, cache, cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    cute.make_layout(
+                        (Int32(1 << 30), _INDEX_PAGE_SIZE, _INDEX_HEAD_DIM),
+                        stride=(_INDEX_PAGE_BYTES, _INDEX_HEAD_DIM, 1),
+                    ),
                 )
-                table_row_stride = table_stride
-                self.active_width(
-                    self._ptr(Int32, base, L.active_width_offset_bytes, 4),
-                    cache_lengths,
-                    rows,
-                    table_width,
-                    stream,
-                    live_rows_ptr=live_rows_ptr,
+                k_scales = cute.make_tensor(
+                    cute.make_ptr(
+                        Float32,
+                        cache + Int64(_INDEX_DATA_BYTES),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    cute.make_layout(
+                        (Int32(1 << 30), _INDEX_PAGE_SIZE),
+                        stride=(_INDEX_PAGE_BYTES // 4, 1),
+                    ),
                 )
-            dummy_desc = cute.make_tensor(
-                self._ptr(Int64, base, L.active_width_offset_bytes, 8),
-                cute.make_layout((1,)),
-            )
-            chunks = (table_width + Int32(self.supertile_pages - 1)) // Int32(
-                self.supertile_pages
-            )
-            chunk = Int32(0)
-            while chunk < chunks:
-                page_begin = chunk * Int32(self.supertile_pages)
-                pages_here = table_width - page_begin
-                if pages_here > Int32(self.supertile_pages):
-                    pages_here = Int32(self.supertile_pages)
-                token_begin = page_begin * Int32(_INDEX_PAGE_SIZE)
-                tokens_here = pages_here * Int32(_INDEX_PAGE_SIZE)
-                self._score(
-                    q_fp8,
-                    w,
-                    cache,
-                    q_bytes,
+                table = cute.make_tensor(
                     page_table,
-                    lengths,
-                    cache_lengths,
+                    cute.make_layout((m, table_width), stride=(table_stride, 1)),
+                )
+                out_2d = cute.make_tensor(
+                    output_indices, cute.make_layout((m, topk), stride=(topk, 1))
+                )
+                dummy_out_values = cute.make_tensor(
+                    self._ptr(Float32, base, L.fused_pack_values_offset_bytes),
+                    cute.make_layout((1, 1), stride=(1, 1)),
+                )
+                pack_values = self._flat(
+                    Float32,
                     base,
+                    L.fused_pack_values_offset_bytes,
+                    L.fused_pack_elements,
+                    align=16,
+                )
+                pack_indices = self._flat(
+                    Int32,
+                    base,
+                    L.fused_pack_indices_offset_bytes,
+                    L.fused_pack_elements,
+                    align=16,
+                )
+                merge_state = self._flat(
+                    Int32,
+                    base,
+                    L.fused_merge_state_offset_bytes,
+                    L.fused_state_words,
+                    align=16,
+                )
+                self.zero_merge_state(
+                    self._ptr(Int32, base, L.fused_merge_state_offset_bytes, 16),
                     rows,
-                    table_width,
-                    table_stride,
-                    page_begin,
-                    tile_logits,
-                    dummy_desc,
-                    Int32(self.supertile),
                     stream,
-                    device_sm_count,
                     live_rows_ptr=live_rows_ptr,
                 )
-                is_first = chunk == Int32(0)
-                is_last = chunk == chunks - Int32(1)
-                odd = (chunk % Int32(2)) == Int32(1)
-                if is_first:
-                    if is_last:
-                        self._fold(
-                            True,
-                            True,
-                            tile_logits,
-                            lengths,
-                            final_values,
-                            final_indices,
-                            final_values,
-                            final_indices,
-                            table_flat,
-                            table_row_stride,
-                            rows,
-                            token_begin,
-                            tokens_here,
-                            Int32(self.k_tiles),
-                            stream,
-                            live_rows_ptr=live_rows_ptr,
-                        )
-                    else:
-                        self._fold(
-                            True,
-                            False,
-                            tile_logits,
-                            lengths,
-                            carry_v0,
-                            carry_i0,
-                            carry_v0,
-                            carry_i0,
-                            table_flat,
-                            table_row_stride,
-                            rows,
-                            token_begin,
-                            tokens_here,
-                            Int32(self.k_tiles),
-                            stream,
-                            live_rows_ptr=live_rows_ptr,
-                        )
+                self.fused(
+                    q_bytes,
+                    w,
+                    k_quant,
+                    k_scales,
+                    table,
+                    lengths,
+                    out_2d,
+                    dummy_out_values,
+                    pack_values,
+                    pack_indices,
+                    merge_state,
+                    Int32(self.narrow_aot_grid_ctas),
+                    stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+            else:
+                tile_logits = self._flat(
+                    Float32, base, L.tile_logits_offset_bytes, L.tile_logits_elements
+                )
+                live = Int32(m) * Int32(topk)
+                final_values = cute.make_tensor(
+                    self._ptr(Float32, base, L.topk_values_offset_bytes),
+                    cute.make_layout((live,)),
+                )
+                final_indices = cute.make_tensor(
+                    output_indices, cute.make_layout((live,))
+                )
+                half = self.max_rows * topk
+                carry_v0 = cute.make_tensor(
+                    self._ptr(Float32, base, L.candidate_values_offset_bytes),
+                    cute.make_layout((live,)),
+                )
+                carry_v1 = cute.make_tensor(
+                    self._ptr(
+                        Float32, base, L.candidate_values_offset_bytes + half * 4
+                    ),
+                    cute.make_layout((live,)),
+                )
+                carry_i0 = cute.make_tensor(
+                    self._ptr(Int32, base, L.candidate_indices_offset_bytes),
+                    cute.make_layout((live,)),
+                )
+                carry_i1 = cute.make_tensor(
+                    self._ptr(
+                        Int32, base, L.candidate_indices_offset_bytes + half * 4
+                    ),
+                    cute.make_layout((live,)),
+                )
+                if const_expr(self.route == "packed_contiguous"):
+                    table_flat = cute.make_tensor(
+                        page_table, cute.make_layout((table_width,))
+                    )
+                    table_row_stride = Int32(0)
                 else:
-                    if is_last:
-                        if odd:
+                    table_flat = cute.make_tensor(
+                        page_table, cute.make_layout((m * table_stride,))
+                    )
+                    table_row_stride = table_stride
+                    self.active_width(
+                        self._ptr(Int32, base, L.active_width_offset_bytes, 4),
+                        cache_lengths,
+                        rows,
+                        table_width,
+                        stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+                dummy_desc = cute.make_tensor(
+                    self._ptr(Int64, base, L.active_width_offset_bytes, 8),
+                    cute.make_layout((1,)),
+                )
+                chunks = (table_width + Int32(self.supertile_pages - 1)) // Int32(
+                    self.supertile_pages
+                )
+                chunk = Int32(0)
+                while chunk < chunks:
+                    page_begin = chunk * Int32(self.supertile_pages)
+                    pages_here = table_width - page_begin
+                    if pages_here > Int32(self.supertile_pages):
+                        pages_here = Int32(self.supertile_pages)
+                    token_begin = page_begin * Int32(_INDEX_PAGE_SIZE)
+                    tokens_here = pages_here * Int32(_INDEX_PAGE_SIZE)
+                    self._score(
+                        q_fp8,
+                        w,
+                        cache,
+                        q_bytes,
+                        page_table,
+                        lengths,
+                        cache_lengths,
+                        base,
+                        rows,
+                        table_width,
+                        table_stride,
+                        page_begin,
+                        tile_logits,
+                        dummy_desc,
+                        Int32(self.supertile),
+                        stream,
+                        device_sm_count,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+                    is_first = chunk == Int32(0)
+                    is_last = chunk == chunks - Int32(1)
+                    odd = (chunk % Int32(2)) == Int32(1)
+                    if is_first:
+                        if is_last:
                             self._fold(
-                                False,
+                                True,
                                 True,
                                 tile_logits,
                                 lengths,
                                 final_values,
                                 final_indices,
-                                carry_v0,
-                                carry_i0,
+                                final_values,
+                                final_indices,
                                 table_flat,
                                 table_row_stride,
                                 rows,
@@ -3229,14 +3390,14 @@ class _NemoChonkIndexTopK:
                             )
                         else:
                             self._fold(
-                                False,
                                 True,
+                                False,
                                 tile_logits,
                                 lengths,
-                                final_values,
-                                final_indices,
-                                carry_v1,
-                                carry_i1,
+                                carry_v0,
+                                carry_i0,
+                                carry_v0,
+                                carry_i0,
                                 table_flat,
                                 table_row_stride,
                                 rows,
@@ -3247,45 +3408,85 @@ class _NemoChonkIndexTopK:
                                 live_rows_ptr=live_rows_ptr,
                             )
                     else:
-                        if odd:
-                            self._fold(
-                                False,
-                                False,
-                                tile_logits,
-                                lengths,
-                                carry_v1,
-                                carry_i1,
-                                carry_v0,
-                                carry_i0,
-                                table_flat,
-                                table_row_stride,
-                                rows,
-                                token_begin,
-                                tokens_here,
-                                Int32(self.k_tiles),
-                                stream,
-                                live_rows_ptr=live_rows_ptr,
-                            )
+                        if is_last:
+                            if odd:
+                                self._fold(
+                                    False,
+                                    True,
+                                    tile_logits,
+                                    lengths,
+                                    final_values,
+                                    final_indices,
+                                    carry_v0,
+                                    carry_i0,
+                                    table_flat,
+                                    table_row_stride,
+                                    rows,
+                                    token_begin,
+                                    tokens_here,
+                                    Int32(self.k_tiles),
+                                    stream,
+                                    live_rows_ptr=live_rows_ptr,
+                                )
+                            else:
+                                self._fold(
+                                    False,
+                                    True,
+                                    tile_logits,
+                                    lengths,
+                                    final_values,
+                                    final_indices,
+                                    carry_v1,
+                                    carry_i1,
+                                    table_flat,
+                                    table_row_stride,
+                                    rows,
+                                    token_begin,
+                                    tokens_here,
+                                    Int32(self.k_tiles),
+                                    stream,
+                                    live_rows_ptr=live_rows_ptr,
+                                )
                         else:
-                            self._fold(
-                                False,
-                                False,
-                                tile_logits,
-                                lengths,
-                                carry_v0,
-                                carry_i0,
-                                carry_v1,
-                                carry_i1,
-                                table_flat,
-                                table_row_stride,
-                                rows,
-                                token_begin,
-                                tokens_here,
-                                Int32(self.k_tiles),
-                                stream,
-                                live_rows_ptr=live_rows_ptr,
-                            )
-                chunk = chunk + Int32(1)
+                            if odd:
+                                self._fold(
+                                    False,
+                                    False,
+                                    tile_logits,
+                                    lengths,
+                                    carry_v1,
+                                    carry_i1,
+                                    carry_v0,
+                                    carry_i0,
+                                    table_flat,
+                                    table_row_stride,
+                                    rows,
+                                    token_begin,
+                                    tokens_here,
+                                    Int32(self.k_tiles),
+                                    stream,
+                                    live_rows_ptr=live_rows_ptr,
+                                )
+                            else:
+                                self._fold(
+                                    False,
+                                    False,
+                                    tile_logits,
+                                    lengths,
+                                    carry_v0,
+                                    carry_i0,
+                                    carry_v1,
+                                    carry_i1,
+                                    table_flat,
+                                    table_row_stride,
+                                    rows,
+                                    token_begin,
+                                    tokens_here,
+                                    Int32(self.k_tiles),
+                                    stream,
+                                    live_rows_ptr=live_rows_ptr,
+                                )
+                    chunk = chunk + Int32(1)
 
     @cute.jit
     def _score(
