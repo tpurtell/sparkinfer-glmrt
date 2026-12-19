@@ -106,24 +106,22 @@ def test_a8_cross_family_launches_and_scratch(family, k, n, bits, side, out_f32,
             assert all(at % routes.SCRATCH_ALIGN == 0 for at, _ in spans)
             assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
         gemm = launches[1]
-        r_s, k_s, n_s, _, ctas, limit, mode, _ = gemm.scalars
+        r_s, k_s, n_s, _, _, _, mode, _ = gemm.scalars
         assert (r_s, k_s, n_s) == (rows, k, n)
         assert mode in (0, 1, 2), (family, rows, gemm)
-        assert 0 < ctas <= sms and limit == 4 * sms, (family, rows, gemm)
-        # The GEMM runs on ``ctas`` CTAs, chosen so that no tile's K range is split: a row's result never depends
-        # on the rows sharing its launch, and nothing lands in the partial scratch.
         tile = (192, 128, 64)[mode]
-        assert mode == 2 or _split_slots(k // 128, n // 128, rows, tile, ctas) == (0, 0), (family, rows, gemm)
-        assert gemm.scratch["partial"][1] == 0, (family, rows, gemm)
+        slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
+        assert gemm.scratch["partial"][1] >= slots * tile * 128 * 4, (family, rows, gemm)
+        assert counters <= routes.counter_words(sms)
 
     if sms == 188 and family in ("hy4_k8_s1", "ergo_k8_s2_raw"):
-        # m=1778 is the boundary of the 8% tile-waste rule: 192-row tiles, data-parallel on the unsplit CTA count.
+        # Specifically verify m=1778 lands on 192x128_sk (boundary of the 8% tile-waste rule).
         l_1777 = routes.dense_launches_a8(k, n, bits, side, 1777, sms, out_f32=out_f32, out_raw_f32=out_raw_f32)[1]
         l_1778 = routes.dense_launches_a8(k, n, bits, side, 1778, sms, out_f32=out_f32, out_raw_f32=out_raw_f32)[1]
         assert l_1777.scalars[6] == 1
         assert l_1778.scalars[6] == 0
-        tag, dp, sk = _classify_a8_launch(k, n, 1778, 0, l_1778.scalars[4])
-        assert tag == "192x128_dp" and dp > 0 and sk == 0, (family, tag, dp, sk)
+        tag, dp, sk = _classify_a8_launch(k, n, 1778, 0, sms)
+        assert tag == "192x128_sk" and dp > 0 and sk > 0, (family, tag, dp, sk)
 
 
 def test_a8_entry_points_match_abi_table(monkeypatch):

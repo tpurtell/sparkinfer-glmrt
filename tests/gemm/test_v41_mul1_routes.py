@@ -76,31 +76,28 @@ def _check_list(launches, sms):
         assert all(at % routes.SCRATCH_ALIGN == 0 for at, _ in spans)
         assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
         if launch.program.startswith(("v41_prefill_a16", "v41_prefill_a8")):
-            # The GEMM runs whole K per tile at every row count: no split, so no split-K slot or counter, and a
-            # row's result never depends on the rows that share the launch.
-            rows, k, n, _, ctas, limit, mode, _ = launch.scalars
-            assert 0 < ctas <= sms and limit == 4 * sms, launch
+            rows, k, n, *_, mode, _ = launch.scalars
             if "_a8_" in launch.program:
                 assert mode in (0, 1, 2), launch
                 tile = (192, 128, 64)[mode]
-                slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, ctas)
+                slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
             else:
                 assert mode in (0, 1), launch
                 tile = routes.TILE_ROWS[mode]
-                slots, counters = _split_slots(k // 128, n // 128, rows, tile, ctas)
-            assert (slots, counters) == (0, 0), launch
-            assert launch.scratch["partial"][1] == 0, launch
+                slots, counters = _split_slots(k // 128, n // 128, rows, tile, sms)
+            assert launch.scratch["partial"][1] >= slots * tile * 128 * 4, launch
+            assert counters <= routes.counter_words(sms)
 
 
 @pytest.mark.parametrize("sms", SMS)
 def test_wo_a_launches_cover_every_row_and_slice(sms):
     from b12x.gemm.trellis_linear import _v41_routes as routes
 
-    for rows, prefill in ((rows, prefill) for rows in range(1, 8193) for prefill in (False, True)):
-        launches = routes.wo_a_launches(5, rows, sms, prefill)
+    for rows in range(1, 8193):
+        launches = routes.wo_a_launches(5, rows, sms)
         _check_list(launches, sms)
         programs = [launch.program for launch in launches]
-        if rows <= 128 and not prefill:
+        if rows <= 128:
             assert programs == ["v41_wo_a_decode_k5_s8"]
         elif "v41_prefill_unpacked_bf16" in programs:
             assert rows >= 2048
@@ -123,6 +120,24 @@ def test_dense_launches_cover_every_column(k, n, bits, side, sms):
         bands = [launch.scalars for launch in launches if launch.program == "v41_prefill_unpacked_bf16"]
         if bands:
             assert [tile for s in bands for tile in range(s[2], s[2] + s[3])] == list(range(n // 128))
+
+
+@pytest.mark.parametrize("sms", SMS)
+@pytest.mark.parametrize("k,n,bits,side,out_f32,out_raw_f32", CROSS_FAMILY_DENSE)
+def test_unpacked_min_rows_moves_only_the_unpacked_threshold(k, n, bits, side, out_f32, out_raw_f32, sms):
+    """The cross-family cores take unpacked weights only in 4096-row units; every other list is the default one."""
+    from b12x.gemm.trellis_linear import _v41_routes as routes
+
+    kw = dict(out_f32=out_f32, out_raw_f32=out_raw_f32)
+    for rows in (1, 128, 1023, 1024, 1536, 2048, 3072, 4095, 4096):
+        default = routes.dense_launches(k, n, bits, side, rows, sms, **kw)
+        late = routes.dense_launches(k, n, bits, side, rows, sms, unpacked_min_rows=4096, **kw)
+        _check_list(late, sms)
+        if rows >= 4096 or not any(launch.program.startswith("v41_prefill_unpacked") for launch in default):
+            assert late == default, (rows, late)
+        else:
+            assert not any(launch.program.startswith("v41_prefill_unpacked") for launch in late), rows
+            assert [launch.program for launch in late][0] == "v41_h128_ingress_bf16", rows
 
 
 @pytest.mark.parametrize("sms", SMS)
@@ -163,8 +178,7 @@ def test_wo_a_scratch_at_the_engine_capacities():
 
     assert routes.counter_words(188) == 188 and routes.counter_words(100) == 128
     got = {rows: routes.wo_a_scratch_bytes(5, rows, 188) for rows in (16, 64, 128, 2048, 2752, 4096)}
-    # From 129 rows on, the prefill GEMM keeps no split-K slots: the 768-row chunks hold the rotated rows only.
-    assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 62930944, 2752: 78659584, 4096: 78659584}
+    assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 66519040, 2752: 78659584, 4096: 78659584}
 
 
 def test_prefill_a16_only_selects_tile_modes_0_and_1_and_rejects_removed_mode_2(monkeypatch):
@@ -637,17 +651,17 @@ def test_wo_a_routes_share_one_scratch_and_one_set_of_counters(bits):
         (3072, 3072, 6, 2, False, True),
         # ernie55_flash / glm5_flash K6 side=2 raw_f32
         (4096, 4096, 6, 2, False, True),
-        # ergo K8 side=2 raw_f32 (tile modes 0 and 1, whole K per tile; unpacked K8 at 4096 rows)
+        # ergo K8 side=2 raw_f32 (exercises 128x128 SK, 256x128 SK, and unpacked K8!)
         (4096, 8192, 8, 2, False, True),
         # qwen4_moe K6 side=1 bf16 (wide + narrow K)
         (2048, 8192, 6, 1, False, False),
         (512, 2048, 6, 1, False, False),
-        # K8 side=1 f32 (hy4 / ergo K8 lm_head prefill path; A16 below 4096 rows, unpacked K8 s=1 at 4096)
+        # K8 side=1 f32 (hy4 / ergo K8 lm_head prefill path; n=4096 exercises both A16 and unpacked K8 s=1)
         (2048, 4096, 8, 1, True, False),
     ],
 )
 def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f32, out_raw_f32):
-    """End-to-end dense_launches GPU verification (A16 modes 0/1, whole K per tile, + unpacked K6/K8 at 4096 rows)
+    """End-to-end dense_launches GPU verification (A16 modes 0/1 incl. Stream-K + unpacked K6/K8)
     against an independent FP64 Reference('mul1') oracle, plus post-reduce trellis_output check on raw_f32."""
     require_b12x()
     import numpy as np
@@ -669,7 +683,7 @@ def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f
         )
     }
 
-    row_list = (64, 130, 320, 768, 1050, routes.UNPACKED_MIN_ROWS)
+    row_list = (64, 130, 320, 768, 1050)
     capacity = max(row_list)
     rng = np.random.default_rng(91200 + k + n + bits * 13 + side * 7)
     gen = torch.Generator("cuda").manual_seed(91200 + k + n + bits * 13 + side * 7)
@@ -743,4 +757,6 @@ def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f
             )
             assert rel_post <= 0.0025, f"raw_f32+trellis_output rows={r}: rel={rel_post:.6e}"
 
-    assert seen_a16 and seen_unpacked
+    assert seen_a16
+    if n >= 3072:
+        assert seen_unpacked
