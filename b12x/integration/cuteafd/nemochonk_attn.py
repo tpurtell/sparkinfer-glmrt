@@ -4346,6 +4346,7 @@ class _NemoChonkSparseMqaLaunch:
         tile_n: int,
         has_cache_seqlens: bool,
         store_lse: bool,
+        k1_layout=None,
     ) -> None:
         self.num_q_heads = int(num_q_heads)
         self.max_rows = int(max_rows)
@@ -4355,7 +4356,12 @@ class _NemoChonkSparseMqaLaunch:
         self.num_splits = int(num_splits)
         self.direct_output = self.num_splits <= 1
         self.row_stride_bytes = FP8_KV_ROW_BYTES if self.is_fp8 else BF16_KV_ROW_BYTES
+        if k1_layout is not None:
+            self.row_stride_bytes = k1_layout.record_bytes
         self.page_stride_bytes = self.page_size * self.row_stride_bytes
+        if k1_layout is not None:
+            from b12x.attention._shared.kv_int_quant import gqa_bms_page_layout
+            self.page_stride_bytes = gqa_bms_page_layout(k1_layout).page_stride_bytes
         self.q_row_stride_elems = self.num_q_heads * _MQA_HEAD_DIM
         self.plse_offset, self.scratch_nbytes = _mqa_scratch_layout(
             num_q_heads=self.num_q_heads,
@@ -4366,6 +4372,7 @@ class _NemoChonkSparseMqaLaunch:
             num_q_heads=self.num_q_heads,
             page_size=self.page_size,
             is_fp8=self.is_fp8,
+            k1_layout=k1_layout,
             is_dense=self.is_dense,
             direct_output=self.direct_output,
             tile_n=int(tile_n),
@@ -4718,12 +4725,45 @@ def compile_nemochonk_sparse_mqa_aot(
     defaults to ``num_splits=1`` (0 scratch bytes). Consumes logical token indices
     directly from :func:`compile_nemochonk_index_topk_aot`.
     """
+    if kv_format not in ("fp8", "bf16"):
+        raise ValueError(f"kv_format must be 'fp8' or 'bf16', got {kv_format!r}")
+    return _compile_sparse_mqa(
+        num_q_heads=num_q_heads, max_rows=max_rows, kv_format=kv_format, mode=mode,
+        selection_mode=selection_mode, page_size=page_size, topk=topk, num_splits=num_splits,
+        tile_n=tile_n, has_cache_seqlens=has_cache_seqlens, store_lse=store_lse, live_rows=live_rows,
+    )
+
+
+def _compile_sparse_mqa(
+    *,
+    num_q_heads: int,
+    max_rows: int,
+    kv_format: str = "fp8",
+    mode: str = "decode",
+    selection_mode: str = "sparse",
+    page_size: int = 64,
+    topk: int = 2048,
+    num_splits: int | None = None,
+    tile_n: int = 64,
+    has_cache_seqlens: bool = True,
+    store_lse: bool = False,
+    live_rows: bool = False,
+) -> AotProgram:
+    from b12x.attention._shared.gqa_int_cache import GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, integer_record_layout
+
+    k1_layout = None
+    if kv_format in GQA_ALL_INT_FORMATS:
+        if kv_format in GQA_BMS_FORMATS and mode == "decode" and max_rows > 64:
+            raise ValueError("BMS decode supports at most 64 rows")
+        if page_size != 64:
+            raise ValueError("NemoChonk K1 requires 64-token pages")
+        k1_layout = integer_record_layout(1, _MQA_HEAD_DIM, _MQA_HEAD_DIM, kv_format)
+    elif kv_format not in ("fp8", "bf16"):
+        raise ValueError(f"unsupported MQA format {kv_format!r}")
     _check_positive_int(num_q_heads, "num_q_heads")
     if num_q_heads > 128:
         raise ValueError(f"num_q_heads must be in [1, 128], got {num_q_heads}")
     _check_positive_int(max_rows, "max_rows")
-    if kv_format not in ("fp8", "bf16"):
-        raise ValueError(f"kv_format must be 'fp8' or 'bf16', got {kv_format!r}")
     splits = _resolve_mqa_splits(mode, num_splits)
     if selection_mode not in ("sparse", "dense"):
         raise ValueError(
@@ -4741,6 +4781,7 @@ def compile_nemochonk_sparse_mqa_aot(
         num_q_heads=num_q_heads,
         max_rows=max_rows,
         kv_format=kv_format,
+        k1_layout=k1_layout,
         selection_mode=selection_mode,
         page_size=page_size,
         num_splits=splits,
@@ -4765,11 +4806,12 @@ def compile_nemochonk_sparse_mqa_aot(
         Operand(
             "kv_cache",
             torch.uint8,
-            f"[num_cache_pages,{page_size},{FP8_KV_ROW_BYTES}]",
+            (f"[num_cache_pages,{base.page_stride_bytes}]" if kv_format in GQA_BMS_FORMATS
+             else f"[num_cache_pages,{page_size},{base.row_stride_bytes}]"),
             "in",
             align=16,
         )
-        if kv_format == "fp8"
+        if kv_format != "bf16"
         else Operand(
             "kv_cache",
             torch.bfloat16,
@@ -4862,7 +4904,7 @@ def compile_nemochonk_sparse_mqa_aot(
     lse_tag = "_lse" if store_lse else ""
     return compile_program(
         callable_,
-        name=f"nemochonk_{selection_mode}_mqa_{kv_format}_{mode}_h{num_q_heads}{lse_tag}",
+        name=f"nemochonk_{selection_mode}_mqa_{kv_format.replace(':', '_')}_{mode}_h{num_q_heads}{lse_tag}",
         operands=with_live_rows(tuple(ops), live_rows),
         scalars=scalars,
         key=(
