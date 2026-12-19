@@ -641,7 +641,7 @@ def _tile_geometry(launch) -> dict:
 class _Kda:
     def __init__(self, g: GLMFGeometry, max_rows: int = 64, fp8=False, state_dtype: str = "float32",
                  state_rounding: str = "window", decode: bool | None = None, seq_ctas: int = 1,
-                 decode_tiles: bool = False, bf16_wide: bool = False):
+                 decode_tiles: bool = False, bf16_wide: bool = False, chunked_all_rows: bool = False):
         self.g = g
         self.output_norm = False
         fp8, prefill = _fp8_mode(fp8)
@@ -667,6 +667,13 @@ class _Kda:
         self.chunked = (_KdaChunked(g, max_rows, state, round_tiles,
                                     round_beta=layout["round_recurrent_beta"], round_qk=round_qk)
                         if structure > CHUNKED_MIN_ROWS else None)
+        # chunked_all_rows: a prefill program runs the chunked recurrence at every live row
+        # count, not only past CHUNKED_MIN_ROWS, so a row's bits do not depend on how many
+        # rows share its unit (16-row tiles from the unit start). It extends the key.
+        self.chunked_all_rows = bool(chunked_all_rows)
+        if self.chunked_all_rows and self.chunked is None:
+            raise ValueError("chunked_all_rows needs a prefill KDA program wider than CHUNKED_MIN_ROWS")
+        self.chunked_key = (("chunked_all_rows",),) if self.chunked_all_rows else ()
         d, p = g.kda_width, g.kda_in_width
         self.d, self.p = d, p
         self.full_rank_gate = layout["full_rank_gate"]
@@ -710,7 +717,7 @@ class _Kda:
     def key(self) -> tuple:
         return (self.in_proj.key(), self.fg.key(), self.o_proj.key(), self.g,
                 None if self.chunked is None else self.chunked.key()) + (("norm",) if self.output_norm else ()) \
-            + self.state_key + self.replay_key + self.seq_key
+            + self.state_key + self.replay_key + self.seq_key + self.chunked_key
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_fg: cute.Pointer, conv_w: cute.Pointer,
@@ -755,7 +762,11 @@ class _Kda:
         else:
             if cutlass.const_expr(live_rows_ptr is not None):
                 raise ValueError("_Kda chunked prefill route does not support live_rows_ptr")
-            if rows > Int32(CHUNKED_MIN_ROWS):
+            if cutlass.const_expr(self.chunked_all_rows):
+                self.chunked(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
+                             _ptr(bf16, o_off), y_off + _align_i64(m * Int64(2 * d)), 3 * d,
+                             self.fg_stride, p, rows, stream)
+            elif rows > Int32(CHUNKED_MIN_ROWS):
                 self.chunked(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
                              _ptr(bf16, o_off), y_off + _align_i64(m * Int64(2 * d)), 3 * d,
                              self.fg_stride, p, rows, stream)

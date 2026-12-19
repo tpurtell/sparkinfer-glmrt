@@ -261,8 +261,9 @@ def test_projected_flash_preserves_rounding_geometry():
 @pytest.mark.parametrize("decode", [True, False])
 def test_fully_projected_kda_abi(heads, decode):
     g = Geometry(kda_width=heads*128, kda_heads=heads, kda_in_width=3*heads*128+256+heads)
-    def launch(*args):
-        return SimpleNamespace(core=SimpleNamespace(replay_rows=64, chunked_bytes=1024))
+    def launch(*args, chunked_all_rows=False, **kwargs):
+        key = (("chunked_all_rows",),) if chunked_all_rows else ()
+        return SimpleNamespace(core=SimpleNamespace(replay_rows=64, chunked_bytes=1024, chunked_key=key))
     ns = extracted(ROOT / "b12x/integration/cuteafd/kimi_split.py",
         {"compile_projected_kda_core_aot"}, dict(
             KDAGeometry=type("KimiGeometry", (), {}), GLMFGeometry=Geometry,
@@ -290,6 +291,12 @@ def test_fully_projected_kda_abi(heads, decode):
     assert p["key"] == (g, 4096, decode, "float32", "window")
     assert p["geometry"]["projected_inputs"] is True
     assert p["scratch"]["scratch"](17) == 17*g.kda_in_width*2+1024
+    assert "exact_row_cap" not in p["geometry"]
+    if not decode:
+        fixed = ns["compile_projected_kda_core_aot"](g, max_rows=4096, decode=False, chunked_all_rows=True)
+        assert fixed["key"] == p["key"] + (("chunked_all_rows",),)
+        assert fixed["geometry"]["exact_row_cap"] == 4096 and fixed["geometry"]["chunked_all_rows"] is True
+        assert fixed["operands"] == p["operands"]
     with pytest.raises(ValueError, match="requires"):
         ns["compile_projected_kda_core_aot"](object())
 

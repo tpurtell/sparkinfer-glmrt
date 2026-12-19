@@ -53,6 +53,7 @@ def compile_ling3_kda_core_aot(
     state_rounding: str = "window",
     seq_ctas: int = 1,
     live_rows: bool = False,
+    chunked_all_rows: bool = False,
 ) -> AotProgram:
     """Compile Ling-3.2-flash projected KDA core (``m64``, ``m128``, or ``m4096``).
 
@@ -60,6 +61,7 @@ def compile_ling3_kda_core_aot(
     FP8 (``q/k/v/f/g``) and BF16 (``b_proj``) projections. Supports both FP32
     (default) and BF16 (opt-in) recurrent states, ``live_rows=True`` twins for
     CUDA-graph decode/verify, and ``seq_ctas`` parallel sequence scheduling.
+    ``chunked_all_rows`` (prefill only): the chunked recurrence at every unit size.
     """
     _check_ling_kda(g)
     prog = compile_projected_kda_core_aot(
@@ -70,6 +72,7 @@ def compile_ling3_kda_core_aot(
         state_rounding=state_rounding,
         live_rows=live_rows,
         seq_ctas=seq_ctas,
+        chunked_all_rows=chunked_all_rows,
     )
     geometry = {
         **prog.geometry,
@@ -107,8 +110,12 @@ def ling3_kda_program_inventory(
     include_live: bool = True,
     seq_ctas: int = 1,
     prefill_rows: int = 4096,
+    prefill_chunked_all_rows: bool = False,
 ) -> dict[str, tuple[int, partial]]:
-    """Additive Ling-3.2-flash KDA AOT export inventory (``m64``, ``m128``, ``m4096``)."""
+    """Additive Ling-3.2-flash KDA AOT export inventory (``m64``, ``m128``, ``m4096``).
+
+    ``prefill_chunked_all_rows``: the prefill cores take the chunked recurrence at every
+    unit size (one route; the program attests ``exact_row_cap``)."""
     if tp not in (1, 2):
         raise ValueError(f"Ling KDA tp must be 1 or 2, got {tp!r}")
     g = LING3_KDA if tp == 1 else LING3_KDA_TP2
@@ -159,6 +166,7 @@ def ling3_kda_program_inventory(
                 decode=False,
                 state_dtype=sd,
                 live_rows=False,
+                chunked_all_rows=prefill_chunked_all_rows,
             ),
         )
     return items

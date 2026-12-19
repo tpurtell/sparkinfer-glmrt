@@ -395,6 +395,64 @@ def test_ling3_kda_exported_program_abi_pinned(monkeypatch):
                 assert scalars == [("sequences", "int32"), ("layers", "int32"), ("slots", "int32")]
 
 
+def test_ling3_kda_chunked_all_rows_prefill_is_opt_in_and_attested(monkeypatch):
+    """#1023: ``chunked_all_rows`` gives the Ling prefill core one recurrence route at every
+    unit size. It keeps the ABI, attests ``exact_row_cap``, extends only its own key, and
+    leaves the default inventory (and every other family's ``_Kda``) unchanged."""
+    from b12x.integration.cuteafd import glmf, kimi_split
+    from b12x.integration.cuteafd.ling3_kda import (
+        LING3_KDA,
+        LING3_KDA_TP2,
+        compile_ling3_kda_core_aot,
+        ling3_kda_program_inventory,
+    )
+
+    keys = []
+
+    def stub(launch, *, name, operands, scalars, key, geometry=None, scratch=None, doc="", version=1,
+             validate_scalars=None):
+        prog = _stub_compile_program(launch, name=name, operands=operands, scalars=scalars, key=key,
+                                     geometry=geometry, scratch=scratch, doc=doc, version=version,
+                                     validate_scalars=validate_scalars)
+        keys.append(key)
+        return prog
+
+    monkeypatch.setattr(kimi_split, "compile_program", stub)
+    monkeypatch.setattr(glmf, "compile_program", stub)
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    for g in (LING3_KDA, LING3_KDA_TP2):
+        for state_dtype in ("float32", "bfloat16"):
+            base = compile_ling3_kda_core_aot(g, max_rows=4096, decode=False, state_dtype=state_dtype)
+            fixed = compile_ling3_kda_core_aot(g, max_rows=4096, decode=False, state_dtype=state_dtype,
+                                               chunked_all_rows=True)
+            base_key, fixed_key = keys[-2:]
+            assert fixed.name == base.name == "ling3_kda_core"
+            assert _abi_with_align(fixed) == _abi_with_align(base)
+            assert fixed.scratch.keys() == base.scratch.keys()
+            assert all(fixed.scratch[k](r) == base.scratch[k](r) for k in base.scratch for r in (1, 44, 4096))
+            assert "exact_row_cap" not in base.geometry and "chunked_all_rows" not in base.geometry
+            assert fixed.geometry["exact_row_cap"] == 4096 and fixed.geometry["chunked_all_rows"] is True
+            assert {k: v for k, v in fixed.geometry.items() if k not in ("exact_row_cap", "chunked_all_rows")} \
+                == base.geometry
+            assert fixed_key == base_key + (("chunked_all_rows",),)
+        # Decode cores keep the token-sequential recurrence (replay records for verify).
+        with pytest.raises(ValueError, match="chunked_all_rows"):
+            compile_ling3_kda_core_aot(g, max_rows=64, decode=True, chunked_all_rows=True)
+
+    # The default inventory is unchanged; the opt-in reaches only the prefill cores.
+    for tp in (1, 2):
+        default = ling3_kda_program_inventory(tp=tp)
+        fixed = ling3_kda_program_inventory(tp=tp, prefill_chunked_all_rows=True)
+        assert default.keys() == fixed.keys()
+        for name, (cap, factory) in fixed.items():
+            assert default[name][0] == cap
+            expect = cap == 4096 and "_kda_core_" in name
+            assert factory.keywords.get("chunked_all_rows", False) is expect, name
+            assert default[name][1].keywords.get("chunked_all_rows", False) is False, name
+
+
 def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch):
     """Pin complete exported ABI for every Ling Gated MLA program AND validate_scalars contracts."""
     from b12x.integration.cuteafd import ling3_mla, mla_bms
