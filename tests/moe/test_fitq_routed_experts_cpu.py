@@ -1587,3 +1587,56 @@ def test_fitq2_mixed_a8_widths(monkeypatch, target, bits, words):
     assert plan.fitq_ws_a8_fused_reduce and plan.tier_keys == bits
     assert kernel.ws_tile_words == words and kernel.ws_needs_row_sum == (1035 in bits)
     assert not kernel.ws_m128_fc1 and not kernel.ws_m128_fc2
+
+
+@pytest.mark.parametrize("arch", ["sm120", "sm121"])
+def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
+    """Trace the real consumer through tier dispatch before the first MMA."""
+    import inspect
+
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_ws as ws
+
+    dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    # The K4 policy consults availability before reading the mocked capability.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_: aot_target.TARGETS[arch])
+    kernel, _ = dispatch(
+        aot_target.TARGETS[arch], size_m=2752, moe_block_size=64, warp_specialized=True,
+        hidden_size=2048, intermediate_size=1024, top_k=10, activation="situ",
+        tier0_bits=4, tier1_bits=5, trellis_codebook="mul1",
+    )
+    assert kernel.ernie_pipe
+    consume = inspect.unwrap(type(kernel)._ws_consumer)
+    monkeypatch.setattr(ws, "Int32", int)
+    monkeypatch.setattr(ws.cutlass, "Float32", float)
+    monkeypatch.setattr(ws.cutlass, "const_expr", bool)
+    monkeypatch.setattr(ws.cutlass, "range_constexpr", range)
+    monkeypatch.setattr(ws.cute, "make_rmem_tensor", lambda *_: [None])
+    monkeypatch.setattr(ws, "_mbar_wait", lambda *_: None)
+    monkeypatch.setattr(ws, "ld_shared_f32", lambda *_: 1.0)
+
+    class PipeReached(Exception):
+        pass
+
+    def trace(is_fc1, tier, active, *_):
+        raise PipeReached(is_fc1, tier, active)
+
+    monkeypatch.setattr(kernel, "_ws_kloop_ernie_k4_pipe", trace)
+    monkeypatch.setattr(kernel, "_ws_kloop", lambda *_: pytest.fail("generic loop on K4 producer"))
+    for is_fc1 in (True, False):
+        for tier in (0, 1):
+            header = {kernel.ws_tile_off: 16, kernel.ws_tile_off + 8: 0, kernel.ws_tile_off + 12: tier}
+            monkeypatch.setattr(ws, "ld_shared_i32_relaxed", header.__getitem__)
+            with pytest.raises(PipeReached) as reached:
+                consume(kernel, is_fc1, 2048, 2048, 0, 0, 0, None, None)
+            assert reached.value.args == (is_fc1, tier, 1)
+
+
+def test_compact_m128_rejects_unknown_split_code():
+    import inspect
+
+    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import _fitq_split_to_s8x4x2_compact
+
+    with pytest.raises(ValueError, match="unexpected FITQ split code"):
+        inspect.unwrap(_fitq_split_to_s8x4x2_compact)(None, None, None, None, "fitq_fq2")

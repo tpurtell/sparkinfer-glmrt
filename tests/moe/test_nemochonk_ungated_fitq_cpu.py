@@ -482,7 +482,7 @@ def test_ungated_unsupported_modes_and_retired_markers_fail_closed(monkeypatch) 
                 "fitq_srow_bytes": 4,
             }
         )
-    # Retired legacy Q / pre-2.0 markers must fail closed under FITQ 2.0.
+    # Reject bare widths and retired markers under FITQ 2.0.
     for retired in ((2, 3), (1032, 1033), (1022, 1023), (4, 6)):
         with pytest.raises(ValueError, match="FITQ 2.0 marker"):
             compile_mixed_trellis(

@@ -4999,6 +4999,38 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
                                         row_scales, scale_lane=scale_lane,
                                     )
+                            elif cutlass.const_expr(use_pipe_k4):
+                                if tier == Int32(0):
+                                    step, blk = self._ws_kloop_ernie_k4_pipe(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                else:
+                                    step, blk = self._ws_kloop_ernie_k4_pipe(
+                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
+                                    half_tiles = Int32((n_total // 2) // self.ws_n)
+                                    if nt < half_tiles:
+                                        self._ws_store_gate(active, acc, tid, base, valid, scale, row_scales)
+                                    else:
+                                        self._ws_store_fused_up(
+                                            active,
+                                            acc,
+                                            tid,
+                                            base,
+                                            hdr,
+                                            nt - half_tiles,
+                                            valid,
+                                            scale,
+                                            c_out,
+                                            intermediate_rotations,
+                                            row_scales,
+                                        )
+                                else:
+                                    self._ws_store(
+                                        active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
+                                        row_scales, scale_lane=scale_lane,
+                                    )
                             else:
                                 if tier == Int32(0):
                                     step, blk = self._ws_kloop(

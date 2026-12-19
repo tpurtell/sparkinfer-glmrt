@@ -193,6 +193,8 @@ def _fitq_split_to_s8x4x2_compact(
     ip=None,
 ):
     """Exact bit-identical split-trellis decode using immediate constants (zero hoisted GPRs)."""
+    if kind not in (FITQ_T4, FITQ_Q4K6):
+        raise ValueError(f"unexpected FITQ split code {kind!r}")
     t4 = kind == FITQ_T4
     lines = [
         "{ .reg .b32 x, A, B, t, c, f, r, fb, k0, k1, sh;",

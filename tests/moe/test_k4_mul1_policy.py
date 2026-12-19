@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+from dataclasses import replace
 import inspect
 import threading
 from types import SimpleNamespace
@@ -912,27 +913,39 @@ def test_fitq_q_ws_policy_qwen4_long_prefill():
         compact_weights=False, row_addresses=False, ws_wire=False, activations="a16", capability=(12, 0),
     )
     qwen4 = dict(common, hidden_size=2048, intermediate_size=512)
-    names = ("fused_fc1_act", "stream_store_fc2", "q_fc1_32x512")
+    standard = K4Mul1WSPolicy(
+        profile_id="fitq_q_sm120", force_dynamic_tiles=True, bidir_claim=True,
+        stream_store=True, stream_store_fc1=False, stream_store_fc2=False,
+        fused_fc1_act=True, widen_fc1_from_128_to_256=True, widen_fc2_from_128_to_256=True,
+        act_ctas_per_sm_small_block=10, q_gate_pad=True,
+    )
     cases = {
-        (256, 32): (True, False, False),
-        (512, 64): (True, False, False),
-        (1024, 64): (False, False, False),
-        (4096, 64): (False, False, False),
+        (256, 32): replace(standard, stream_store=False),
+        (512, 64): replace(standard, stream_store=False),
+        (1024, 64): replace(standard, fused_fc1_act=False),
+        (4096, 64): replace(standard, fused_fc1_act=False, override_prerotate=False),
     }
-    for (capacity, block), q_want in cases.items():
-        q = resolve_k4_mul1_ws_policy(**qwen4, capacity=capacity, block=block, fitq_q=True)
-        assert q.profile_id == "fitq_q_sm120"
-        assert tuple(getattr(q, name) for name in names) == q_want
-    for shape in (dict(hidden_size=512, intermediate_size=512), dict(hidden_size=2048, intermediate_size=1536, top_k=4),
-                  dict(hidden_size=4096, intermediate_size=1024)):
-        other = {**common, **shape}
-        policy_bytes = other["hidden_size"] * other["top_k"] * 4
-        for capacity in (1024, 4096):
-            policy = resolve_k4_mul1_ws_policy(**other, capacity=capacity, block=64, fitq_q=True)
-            assert policy.fused_fc1_act == (capacity * policy_bytes <= 128 * 1024 * 1024)
+    for (capacity, block), expected in cases.items():
+        assert resolve_k4_mul1_ws_policy(**qwen4, capacity=capacity, block=block, fitq_q=True) == expected
+
+    # On other shapes the 128 MiB boundary still uses prerotation and fused FC1.
+    in_tile = replace(standard, stream_store_fc2=True, override_prerotate=False,
+                      fused_fc1_act=False, q_fc1_32x512=True)
+    for hidden, inter, top_k, expected_4096 in (
+        (512, 512, 8, standard),
+        (2048, 1536, 4, standard),
+        (4096, 1024, 8, in_tile),
+    ):
+        other = dict(common, hidden_size=hidden, intermediate_size=inter, top_k=top_k)
+        for capacity, expected in ((1024, standard), (4096, expected_4096)):
+            assert resolve_k4_mul1_ws_policy(**other, capacity=capacity, block=64, fitq_q=True) == expected
+
     sm121 = dict(qwen4, capability=(12, 1))
-    policy = resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64, fitq_q=True)
-    assert policy.profile_id == "fitq_q_sm121" and policy.fused_fc1_act
+    assert resolve_k4_mul1_ws_policy(**sm121, capacity=1024, block=64, fitq_q=True) == K4Mul1WSPolicy(
+        profile_id="fitq_q_sm121", force_dynamic_tiles=True, bidir_claim=True,
+        stream_store=True, fused_fc1_act=True,
+        widen_fc1_from_128_to_256=True, widen_fc2_from_128_to_256=True,
+    )
 
 
 @pytest.mark.parametrize("inter", (384, 768, 1152, 2304))

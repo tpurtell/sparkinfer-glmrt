@@ -3056,8 +3056,8 @@ def compile_mixed_trellis(
             (tier0_bits, tier1_bits),
         )
     tier0_bits, tier1_bits = bits
-    # K2/K3 Q tiers plan as Q widths. Extended A16 markers stay
-    # intact so all address calculations can use the native tile size.
+    # FQ2 and FQ3 use physical widths 2 and 3 for scheduling. Extended
+    # layouts keep their markers so addressing uses the native tile size.
     fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
     flat_t4 = trellis_codebook == FITQ and bits == (4, 4)
     # Mixed native widths and Spark use the general A8 pipeline. The SM120
@@ -3078,8 +3078,8 @@ def compile_mixed_trellis(
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
         if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
-            # Native half steps are four u32 words per tile. Legacy Q
-            # markers (including 25) cannot stand in for the Q codes.
+            # Each half-bit increment adds four u32 words to a 256-weight tile.
+            # Validate the markers before comparing their physical sizes.
             if (not set(bits) <= {4, *FITQ_Q_WIDTHS}
                     or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
                 raise ValueError("expected a FITQ pair at most one bit apart")

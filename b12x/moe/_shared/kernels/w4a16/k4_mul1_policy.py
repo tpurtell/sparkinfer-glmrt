@@ -113,9 +113,9 @@ class K4Mul1WSPolicy:
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
     stream_store_fc1: bool | None = None
     stream_store_fc2: bool | None = None
-    # Zero-bank-conflict +64B gate/up SMEM, ping-pong 8-row up_tmp, and warp-contiguous ZP rotation.
+    # Pad gate/up SMEM by 64 bytes and alternate two 8-row up buffers.
     q_gate_pad: bool = False
-    # Unfused 32x512 wide-N FC1 (halves in-tile H128 rotations & ZP MMAs on m >= 4096).
+    # Unfused 32x512 wide-N FC1 (halves in-tile H128 rotations on m >= 4096).
     q_fc1_32x512: bool = False
 
     def __post_init__(self) -> None:
