@@ -1579,11 +1579,12 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
 
 @pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035, 4, 2030])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
-def test_flat_a16_native_routes(marker, capacity, block, ws):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_flat_a16_native_routes(marker, capacity, block, ws, srow_dtype):
     units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)),
-        (marker, marker), assign=UNIFORM_TIERS, units=units,
+        (marker, marker), assign=UNIFORM_TIERS, units=units, srow_dtype=srow_dtype,
     )
 
 
@@ -1633,22 +1634,23 @@ def test_flat_a16_native_golden_fragments(marker, name):
     assert torch.equal(out.view(torch.float16).cpu(), expected.half())
 
 
-@pytest.mark.parametrize("bits,assign", [
-    ((2030, 4), None),
-    ((2030, 4), UNIFORM_TIERS),
-    ((2030, 4), ((1,) * 4,) * 3),
-    ((2030, 4), (GATE_TIERS, GATE_TIERS, DOWN_TIERS)),
-    *((pair, None) for pair in (
-        (2020, 10325), (10325, 2030), (2030, 10235), (10235, 4), (4, 10345), (10345, 1035),
-        (2020, 2030), (10325, 10235), (10235, 10345), (4, 1035),
-    )),
+# Ordered by physical width, independent of the production pair registry.
+_A16_WIDTHS = (2020, 10325, 2030, 10235, 4, 10345, 1035)
+_A16_PAIRS = [pair for gap in (1, 2) for pair in zip(_A16_WIDTHS, _A16_WIDTHS[gap:])]
+
+
+@pytest.mark.parametrize("bits,assign,srow_dtype", [
+    *((pair, None, torch.float16) for pair in _A16_PAIRS),
+    *(((2030, 4), assign, dtype)
+      for assign in (UNIFORM_TIERS, ((1,) * 4,) * 3, (GATE_TIERS, GATE_TIERS, DOWN_TIERS))
+      for dtype in (torch.float16, torch.float32)),
 ])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
-def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
+def test_paired_a16_native_routes(bits, assign, srow_dtype, capacity, block, ws):
     units = tuple(None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
-        header_only=assign in (UNIFORM_TIERS, ((1,) * 4,) * 3),
+        header_only=assign in (UNIFORM_TIERS, ((1,) * 4,) * 3), srow_dtype=srow_dtype,
     )
 
 
@@ -1661,8 +1663,7 @@ def test_fitq2_fq23_ws_a16_scales(srow_dtype):
     )
 
 
-@pytest.mark.parametrize("bits", [(2020, 10325), (10325, 2030), (2030, 10235), (2020, 2030), (2030, 4),
-                                  (10325, 10235), (4, 1046)])
+@pytest.mark.parametrize("bits", [*_A16_PAIRS, (4, 1046)])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
     units = None if 1046 in bits else tuple(
