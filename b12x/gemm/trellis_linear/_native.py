@@ -1948,7 +1948,7 @@ class NativeTrellisLinear:
         if cutlass.const_expr(self.bits < 5):
             self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
-                block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
+                block=(128, 1, 1), min_blocks_per_mp=2 if self.fitq is not None and live_rows_ptr is not None else self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(16 if self.compact_head_shard else self.decode_rows):
             self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
@@ -3959,18 +3959,21 @@ class NativeTrellisLinear:
                         grid=(min(rows * Int32(4 * (self.n // 128)), cta_limit), 1, 1),
                         block=(128, 1, 1), stream=stream)
             else:
+                # Four resident CTAs cap each thread at 128 registers and
+                # spill the live FITQ decoder's extra mask and tile state.
+                live_fitq = self.fitq is not None and live_rows_ptr is not None
                 if cutlass.const_expr(self.bits < 5):
                     self.multiply_grouped(inputs, payloads, scales, partial, rows, rotation_id, live_rows_ptr).launch(
                         grid=(min(((rows + Int32(15)) // Int32(16)) * group_tiles, cta_limit), 1, 1),
-                        block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
+                        block=(128, 1, 1), min_blocks_per_mp=2 if live_fitq else self.min_blocks_per_mp, stream=stream)
                 elif rows <= Int32(_GROUPED_DECODE_ROWS):
                     self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 1, 8, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
-                        block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
+                        block=(128, 1, 1), min_blocks_per_mp=2 if live_fitq else 4, stream=stream)
                 elif rows <= Int32(_GROUPED_WIDE2_ROWS):
                     self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 2, 4, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
-                        block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
+                        block=(128, 1, 1), min_blocks_per_mp=2 if live_fitq else 4, stream=stream)
                 elif rows <= Int32(48):
                     self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 3, 8 if self.mul1 else 4, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
