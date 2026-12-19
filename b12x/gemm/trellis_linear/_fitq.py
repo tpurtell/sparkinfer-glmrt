@@ -6,12 +6,12 @@ is ported here. Tiles keep the MCG/MUL1 tensor, tile order and tensor-core
 value order; the storage contract is GPTQModel ``docs/exl3-fitq-layout.md``:
 
 - ``fitq_t4`` (K4, 32 words): ``T[2j] = C[j]``, ``T[2j+1] = F[j]``.
-- ``fitq_t6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
-- ``fitq_q4k6`` (K6, 48 words): the ``fitq_t6`` tile with its own value function (below).
+- ``fitq_q4k6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
+- Planar ``fitq_q3k4p5``, ``fitq_q3k5``, ``fitq_q3k5p5`` store 20/16/12 coarse
+  words followed by 16/24/32 fine words per tile.
 - ``fitq_plain8`` (K8): byte ``p`` of the tile is value ``p``; ``q = u - 128``.
-- ``fitq_t2`` (K2, 16 words), ``fitq_t2p5`` (2.5 bpw, width key 25, 20 words) and
-  ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream (``FORMAT.md`` 6.1/6.2, layout
-  section 3.3) stored as is, ``kS`` = 8 / 10 / 12 bits per step.
+- Routed ``fitq_fq2`` and ``fitq_fq3`` store 16 coarse words. The latter
+  appends eight fine words. Routed half steps keep their native tile widths.
 
 Lane ``l`` holds steps ``2l`` and ``2l+1`` (group ``j = l >> 1``, phases
 ``2*(l & 1)`` and ``2*(l & 1) + 1``), so a lane decodes from its group's coarse
@@ -20,15 +20,8 @@ word, the previous group's coarse word and one fine word.
 Decoded fragments are the exact integers ``2*q - 2*centre`` (``u - 128`` for
 plain8) in FP16; they are also exact in BF16. The per-output row scale and the
 code unit multiply the FP32 GEMM output, before the caller's output Hadamard:
-``output[n] *= fp32(srow[n]) * unit / 2``. The FP16 ``srow`` vector follows the
-tile payload: ``payload[tiles * fitq_tile_bytes(code) + 2 * n]``.
-
-The SyAv centre ``32347/256`` is not a half-integer, so its codes have no exact
-``2q - 2c`` fragment: SyAv fragments are the exact integers ``q - 128`` and the
-GEMM adds the zero point ``(128 - centre) * sum_k x[m, k]`` per row in FP32 (an
-MMA of the activation fragment against the constant :data:`FITQ_SYAV_ZERO_POINT`
-in a separate accumulator, folded in before the row factor). The row factor is
-``fp32(srow[n]) * unit`` (no halving).
+``output[n] *= fp32(srow[n]) * unit / 2``. The FP32 (legacy FP16) ``srow`` vector follows the
+tile payload: ``payload[tiles * fitq_tile_bytes(code) + fitq_srow_bytes * n]``.
 
 The ``fitq_q4k6`` centre is an integer: its fragments are ``q - 120`` in FP16, BF16
 and INT8 (zero point exactly zero), and the row factor is ``fp32(srow[n]) * unit``.
@@ -39,24 +32,29 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Uint32
+from cutlass import Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from b12x._lib.intrinsics import ld_global_nc_u32, ld_shared_u32
+from b12x.moe._shared.trellis_codebooks import FITQ_A16_LAYOUTS, FitqA16Layout
 
 FITQ_T4 = "fitq_t4"
 FITQ_T6 = "fitq_t6"
 FITQ_PLAIN8 = "fitq_plain8"
 FITQ_Q4K6 = "fitq_q4k6"
-# Dense-linear FITQ codes; the SyAv codes below are routed-expert-only.
-FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8, FITQ_Q4K6: 6}
+# Dense-linear FITQ codes, also read standalone by the offline geometry validator.
+# Planar keys are markers. Addressing always uses the physical tile size.
+FITQ_BITS = {
+    FITQ_T4: 4, FITQ_PLAIN8: 8, FITQ_Q4K6: 6,
+    "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
+}
+FITQ_PLANAR = {name: key for name, key in FITQ_BITS.items() if key > 8}
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
-# The split-trellis K6 codes: one tile layout (``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``), two value functions.
-FITQ_SPLIT_K6 = (FITQ_T6, FITQ_Q4K6)
 FITQ_T2 = "fitq_t2"
-FITQ_T2P5 = "fitq_t2p5"
 FITQ_T3 = "fitq_t3"
 # SyAv step width kS per code (FORMAT.md 6.2): a tile is 64 steps, 2*kS words.
-FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T2P5: 10, FITQ_T3: 12}
+FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T3: 12}
 FITQ_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 FITQ_SYAV_MASK = 0x87878787
 # FP16 bits of 128 - 32347/256 = 421/256, exact in FP16 (and the fragment is q - 128).
@@ -65,17 +63,25 @@ FITQ_SYAV_ZERO_POINT = 0x3E94
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # Twice the centre: fragments hold 2*q - FITQ_CENTRE2 (plain8: q - 128).
-FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
+FITQ_CENTRE2 = {FITQ_T4: 57}
 # FP32 bits of the factor applied with the row scale: unit / 2, or one.
-FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
-                         FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
+FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_PLAIN8: 0x3F800000}
 
 # fitq_q4k6 (marker 1046): A = x*K0, B = x*K1, q = SC * (nib(A) + nib(B)) + DELTA * f with
 # nib(a) = (a & m) + ((a >> 4) & m), m = 0x0F0F0F0F; q in [0, 240].
 FITQ_Q4K6_SC = 3
 FITQ_Q4K6_DELTA = 4
 FITQ_Q4K6_CENTRE = 120
+# Canonical FITQ 2.0 units divided by two for the 2*q - 2*centre fragments.
+FITQ_PLANAR_UNIT_BITS = {"fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B}
 FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6] = 0x3D116618  # unit, not halved: fragments are q - centre
+
+
+def dense_unit_bits(codebook: str) -> int:
+    # The routed producer binds units with the row table. Dense payloads store scales only.
+    if codebook in FITQ_PLANAR:
+        return FITQ_PLANAR_UNIT_BITS[codebook]
+    return FITQ_OUTPUT_UNIT_BITS[codebook]
 
 
 def is_fitq(codebook) -> bool:
@@ -89,22 +95,26 @@ def is_fitq_syav(codebook) -> bool:
 
 
 def fitq_tile_bytes(codebook: str) -> int:
-    """Bytes of one 16x16 tile of ``codebook``: ``8 * kS`` for SyAv (80 for ``fitq_t2p5``), else ``32 * K``."""
-    if codebook in FITQ_SYAV_KS:
-        return 8 * FITQ_SYAV_KS[codebook]
+    """Bytes of one native 16x16 FITQ 2.0 tile."""
+    if codebook in FITQ_PLANAR:
+        return 4 * FITQ_A16_CODES[codebook].words
     if codebook in FITQ_Q_SPECS:
-        return 32 * FITQ_Q_SPECS[codebook][2]
+        return int(32 * FITQ_Q_SPECS[codebook][2])
+    if codebook not in FITQ_BITS:
+        raise ValueError(f"unknown FITQ 2.0 code {codebook!r}")
     return 32 * FITQ_BITS[codebook]
 
 
-def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
-    """Tile bytes plus the trailing FP16 row scales."""
+def fitq_payload_bytes(input_features: int, output_features: int, codebook: str, *, fitq_srow_bytes: int = 2) -> int:
+    """Tile bytes plus the trailing native row scales."""
+    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
     if input_features <= 0 or output_features <= 0 or (input_features % 16) != 0 or (output_features % 16) != 0:
         raise ValueError(
             f"FITQ payload dimensions must be positive multiples of 16, got ({input_features}, {output_features})"
         )
     tiles = (input_features // 16) * (output_features // 16)
-    return tiles * fitq_tile_bytes(codebook) + 2 * output_features
+    return tiles * fitq_tile_bytes(codebook) + fitq_srow_bytes * output_features
 
 
 def fitq_lane_words(lane: Int32, kind: str):
@@ -897,7 +907,10 @@ def fitq_syav_lane_layout(lane: Int32, kind: str):
     uncrossed ``o1 = 32``). ``w1``/``w2`` are the following words, circular
     over the tile's ``2*kS`` words.
     """
-    ks = FITQ_SYAV_KS[kind]
+    return _ring_layout(lane, FITQ_SYAV_KS[kind])
+
+
+def _ring_layout(lane: Int32, ks: int):
     stream_bits = 64 * ks
     words = 2 * ks
     a = (Int32(ks) * (Int32(2) * lane + Int32(1)) + Int32(stream_bits - 32)) % Int32(stream_bits)
@@ -906,7 +919,7 @@ def fitq_syav_lane_layout(lane: Int32, kind: str):
     w1 = (w0 + Int32(1)) % Int32(words)
     w2 = (w0 + Int32(2)) % Int32(words)
     o1 = o0 + Int32(ks)
-    if kind == FITQ_T2:
+    if ks == 8:
         return w0, w1, w2, o0, o1, None
     cross = o1 > Int32(32)
     return w0, w1, w2, o0, cutlass.select_(cross, o1 - Int32(32), o1), cross
@@ -1093,16 +1106,10 @@ def fitq_syav_windows_to_s8x4x2_pair(
 
 
 # ---------------------------------------------------------------------------
-# Experimental Q codes (#751 / #752): Q2 and Q3 value functions at 2 and 3 bits
-# ---------------------------------------------------------------------------
-#
-# Format contract: ``fitq-q2-k2/format/FORMAT.md`` (frozen: bit layout, constants,
-# value functions, code ids, delta, centre; ``unit`` is NOT frozen and never
-# appears in a kernel: it rides the bound row-scale table, see
-# ``mixed_trellis.fitq_q_bound_row_scales``).
-#
-#   K = 2 tile (16 words):  T[j] = C[j]                               (the t2 layout)
-#   K = 3 tile (24 words):  T[3g] = C[2g], T[3g+1] = F[g], T[3g+2] = C[2g+1]
+# FITQ 2.0 routed fq2 and fq3. The marker determines the unit stored in
+# the engine-generated row-scale table header.
+#   K = 2 tile (16 words):  T[j] = C[j]
+#   K = 3 tile (24 words):  T[j] = C[j], T[16+g] = F[g]
 #   x_t = low32((C[j-1]:C[j]) >> 8*(3 - i)),  j = t >> 2,  i = t & 3
 #   A = x*K0[i]; c = (A & m) + ((A >> 4) & m)  [+ (x*K1[i] & m) for Q3],  m = 0x0F0F0F0F
 #   f = (F[t >> 3] >> (t & 7)) & 0x01010101;  q = c + delta*f
@@ -1111,37 +1118,106 @@ def fitq_syav_windows_to_s8x4x2_pair(
 # ``2q - 2*centre`` (as fitq_t4): |fragment| <= 53, so they are exact in FP16
 # and fit INT8 with a zero point of exactly zero. The row factor is
 # ``fp32(srow) * unit / 2``.
-FITQ_Q2K2 = "fitq_q2k2"
-FITQ_Q2K3 = "fitq_q2k3"
-FITQ_Q3K2 = "fitq_q3k2"
-FITQ_Q3K3 = "fitq_q3k3"
+FITQ_FQ2 = "fitq_fq2"
+FITQ_FQ3 = "fitq_fq3"
 # code -> (code id, uses the second multiply (Q3), K, delta, 2 * centre)
 FITQ_Q_SPECS = {
-    FITQ_Q2K2: (1022, False, 2, 0, 30),
-    FITQ_Q2K3: (1023, False, 3, 6, 36),
-    FITQ_Q3K2: (1032, True, 2, 0, 45),
-    FITQ_Q3K3: (1033, True, 3, 8, 53),
+    FITQ_FQ2: (2020, True, 2, 0, 45),
+    FITQ_FQ3: (2030, False, 3, 8, 38),
 }
 
 
+FITQ_A16_CODES = {layout.code: layout for layout in FITQ_A16_LAYOUTS.values()}
+FITQ_Q_SPECS.update({
+    spec.code: (key, spec.q3, spec.words / 8, spec.delta, spec.centre2)
+    for key, spec in FITQ_A16_LAYOUTS.items()
+})
+
+
+# Dense-only 5.5 bpw. Keep this out of the routed pair allowlist.
+FITQ_A16_CODES["fitq_q3k5p5"] = FitqA16Layout("fitq_q3k5p5", 6, 24, 4, True, 3, 4, 195)
+
+
+def fitq_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
+    """Two steps from a shared or global tile, packed in the Q consumer's register order."""
+    spec = FITQ_A16_CODES[kind]
+    step, fine_bits = spec.step, spec.fine
+    w0, w1, w2, o0, o1, cross = _ring_layout(lane, step)
+
+    def load(index):
+        if global_tile:
+            return ld_global_nc_u32(base + index.to(Int64) * Int64(4))
+        return ld_shared_u32(base + index * Int32(4))
+
+    a, b = load(w0), load(w1)
+    x0 = _funnel_left(a, b, o0)
+    if step == 8:
+        x1 = _funnel_left(a, b, o1)
+    else:
+        c = load(w2)
+        x1 = _funnel_left(cutlass.select_(cross, b, a), cutlass.select_(cross, c, b), o1)
+
+    fine = Uint32(0)
+    if fine_bits == 2:
+        fine = load(Int32(2 * step) + (lane >> Int32(1))) >> ((lane & Int32(1)) * Int32(4))
+    elif fine_bits == 4:
+        fine = load(Int32(2 * step) + lane)
+    elif fine_bits == 3:
+        # Six fields use the low six bits of three bytes. The last
+        # two are the concatenation of their three high pairs.
+        start = Int32(2 * step) + (lane >> Int32(2)) * Int32(3)
+        u, v, w = load(start), load(start + Int32(1)), load(start + Int32(2))
+        mask = Uint32(0x03030303)
+        high = ((u >> 6) & mask) | ((v >> 4) & (mask << 2)) | ((w >> 2) & (mask << 4))
+        pair = lane & Int32(3)
+        fine = cutlass.select_(pair < Int32(2), cutlass.select_(pair == Int32(0), u, v),
+                               cutlass.select_(pair == Int32(2), w, high))
+
+    odd = (lane & Int32(1)) != Int32(0)
+    result = []
+    for i, x in enumerate((x0, x1)):
+        if spec.window < 32:
+            x = x & Uint32((1 << spec.window) - 1)
+        a = x * cutlass.select_(odd, Uint32(FITQ_K0[i + 2]), Uint32(FITQ_K0[i]))
+        mask = Uint32(0x0f0f0f0f)
+        q = (a & mask) + ((a >> 4) & mask)
+        if spec.q3:
+            b = x * cutlass.select_(odd, Uint32(FITQ_K1[i + 2]), Uint32(FITQ_K1[i]))
+            q = q + (b & mask)
+        if fine_bits:
+            field = (fine >> (i * fine_bits)) & Uint32(0x01010101 * ((1 << fine_bits) - 1))
+            q = q * Uint32(spec.scale) + field * Uint32(spec.delta)
+        # K5 keeps q (max 229), as doubling would overflow a byte.
+        result.append(q * Uint32(2) if spec.q3 and spec.centre2 <= 127 else q)
+    return tuple(result)
+
+
+def fitq_native_s8(base, lane: Int32, kind: str, *, global_tile: bool = False):
+    """Exact IMMA words for contiguous coarse/fine streams. Wide codes
+    store q - floor(centre) and require a per-block integer correction."""
+    spec = FITQ_A16_CODES[kind]
+    a, b = fitq_a16_codes(base, lane, kind, global_tile=global_tile)
+    if not spec.q3:
+        a, b = a + a, b + b
+    centre = spec.centre2 if spec.centre2 <= 127 else spec.centre2 // 2
+    bias = Uint32((128 - centre) * 0x01010101)
+    sign = Uint32(0x80808080)
+    return (a + bias) ^ sign, (b + bias) ^ sign
+
+
 def is_fitq_q(codebook) -> bool:
-    """True for an experimental Q code id (``fitq_q2k2`` / ``q2k3`` / ``q3k2`` / ``q3k3``)."""
+    """True for a routed Q code with a runtime output unit."""
     return isinstance(codebook, str) and codebook in FITQ_Q_SPECS
 
 
 def fitq_q_lane_words(lane: Int32, kind: str):
     """Tile word indices ``(previous coarse, coarse, fine)`` of one lane (``fine`` is None at K = 2).
 
-    At K = 3 the three words are consecutive in the tile, cyclically: ``T[3g-1], T[3g], T[3g+1]`` for an
-    even group ``j = 2g`` and ``T[3g], T[3g+1], T[3g+2]`` (coarse last) for an odd one."""
+    FITQ 2.0 fq3 appends eight fine words after the sixteen coarse words.
+    fq2 has no fine words."""
     group = lane >> Int32(1)
-    if FITQ_Q_SPECS[kind][2] == 2:
-        return (group + Int32(15)) & Int32(15), group, None
-    g3 = (lane >> Int32(2)) * Int32(3)
-    odd_group = group & Int32(1)
-    previous = g3 + odd_group - Int32(1)
-    previous = previous + Int32(24) * (previous < Int32(0)).to(Int32)
-    return previous, g3 + odd_group * Int32(2), g3 + Int32(1)
+    fine = Int32(16) + (lane >> Int32(2)) if kind == FITQ_FQ3 else None
+    return (group + Int32(15)) & Int32(15), group, fine
 
 
 def fitq_q_lane_consts(lane: Int32, kind: str, lean: bool = False):
@@ -1352,8 +1428,12 @@ def fitq_q_to_codes(prev: Uint32, coarse: Uint32, fine, consts, kind: str, inter
 @dsl_user_op
 def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=None):
     """:func:`fitq_q_to_codes` words as four exact FP16 pairs of ``2q - 2*centre``."""
-    _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
-    if q3:
+    if kind in FITQ_PLANAR:
+        q3, centre2 = True, FITQ_A16_CODES[kind].centre2
+    else:
+        _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
+    doubled = q3 and centre2 <= 127
+    if doubled:
         kexp, kneg = 0x64646464, _half_const(centre2)
     else:
         kexp, kneg = 0x68686868, (0xE800 | (centre2 // 2)) * 0x10001
@@ -1362,6 +1442,11 @@ def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=N
         for pair, selector in enumerate((0x4140, 0x4342)):
             lines += [f"prmt.b32 p, ${4 + step}, kexp, {selector:#x};",
                       f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
+            if not doubled and centre2 % 2:
+                # 2048 + 229 is not representable. Subtract 2276 first,
+                # then one more in the exact small-integer range.
+                dst = 2 * step + pair
+                lines += ["mov.b32 p, 0xbc00bc00;", f"add.rn.f16x2 ${dst}, ${dst}, p;"]
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [Uint32(r0).ir_value(loc=loc, ip=ip), Uint32(r1).ir_value(loc=loc, ip=ip)],

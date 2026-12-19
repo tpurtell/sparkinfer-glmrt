@@ -2,7 +2,7 @@
 """Reproducible FITQ vs MUL1 vs MCG decode/prefill benchmark, resource census, and cubin hash audit.
 
 Shared lockstep duel harness for PeerSwarm #447 covering all three FITQ surfaces on GLM-5.3-Flash:
-  1. Dense ``trellis_linear`` (``fitq_t4``, ``fitq_t6``, ``fitq_plain8`` vs ``mul1`` & ``mcg`` K4/K6/K8)
+  1. Dense ``trellis_linear`` (``fitq_t4``, ``fitq_q4k6``, ``fitq_plain8`` vs ``mul1`` & ``mcg`` K4/K6/K8)
   2. Fused K8 ``FusedK8TrellisDecode`` (``fitq_plain8`` vs ``mul1`` & ``mcg`` K8, ``bf16`` & ``raw_f32``)
   3. Routed MoE ``compile_mixed_trellis`` (``fitq`` K4/K6 vs ``mul1`` & ``mcg`` K4/K6 on GLMF TP2/TP1,
      routed rows 1..2048)
@@ -401,8 +401,8 @@ def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str
 
         dense_specs = [
             ("fitq_t4_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=4, codebook="fitq_t4", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
-            ("fitq_t6_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=6, codebook="fitq_t6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
-            ("fitq_t6_dense_4096x1536_s1", dict(input_features=4096, output_features=1536, bits=6, codebook="fitq_t6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
+            ("fitq_q4k6_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=6, codebook="fitq_q4k6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
+            ("fitq_q4k6_dense_4096x1536_s1", dict(input_features=4096, output_features=1536, bits=6, codebook="fitq_q4k6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
             ("fitq_plain8_glmf_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=8, codebook="fitq_plain8", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")),
             ("fitq_plain8_glmf_4096x512_s1", dict(input_features=4096, output_features=512, bits=8, codebook="fitq_plain8", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")),
         ]
@@ -428,10 +428,10 @@ def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str
             inspect_obj(label, tdir / f"{stem}.o")
 
         moe_specs = [
-            ("fitq_moe_glmf_tp2_cap1_b8", dict(size_m=1, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap16_b8", dict(size_m=16, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap80_b8", dict(size_m=80, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap256_b64_ws", dict(size_m=256, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=64, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=True)),
+            ("fitq_moe_glmf_tp2_cap1_b8", dict(size_m=1, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
+            ("fitq_moe_glmf_tp2_cap16_b8", dict(size_m=16, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
+            ("fitq_moe_glmf_tp2_cap80_b8", dict(size_m=80, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
+            ("fitq_moe_glmf_tp2_cap256_b64_ws", dict(size_m=256, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=64, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=True)),
         ]
         for label, kw in moe_specs:
             slots = max_packed_route_slots(kw["size_m"] * kw["top_k"], kw["moe_block_size"], kw["route_num_experts"])
@@ -490,14 +490,14 @@ def bench_dense_surface(
         (4, "fitq_t4", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
         (4, "fitq_t4", "shared_gu_4096x1024_s1", 4096, 1024, 1),
         (4, "fitq_t4", "shared_dn_1024x4096_s2", 1024, 4096, 2),
-        (6, "fitq_t6", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
-        (6, "fitq_t6", "q_a_4096x1536_s1", 4096, 1536, 1),
-        (6, "fitq_t6", "kv_a_4096x512_s1", 4096, 512, 1),
-        (6, "fitq_t6", "q_b_1536x8192_s1", 1536, 8192, 1),
-        (6, "fitq_t6", "o_tp2_8192x4096_s2", 8192, 4096, 2),
-        (6, "fitq_t6", "dense_gu_4096x6144_s1", 4096, 6144, 1),
-        (6, "fitq_t6", "dense_dn_6144x4096_s2", 6144, 4096, 2),
-        (6, "fitq_t6", "shared_dn_1024x4096_s2", 1024, 4096, 2),
+        (6, "fitq_q4k6", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
+        (6, "fitq_q4k6", "q_a_4096x1536_s1", 4096, 1536, 1),
+        (6, "fitq_q4k6", "kv_a_4096x512_s1", 4096, 512, 1),
+        (6, "fitq_q4k6", "q_b_1536x8192_s1", 1536, 8192, 1),
+        (6, "fitq_q4k6", "o_tp2_8192x4096_s2", 8192, 4096, 2),
+        (6, "fitq_q4k6", "dense_gu_4096x6144_s1", 4096, 6144, 1),
+        (6, "fitq_q4k6", "dense_dn_6144x4096_s2", 6144, 4096, 2),
+        (6, "fitq_q4k6", "shared_dn_1024x4096_s2", 1024, 4096, 2),
         (8, "fitq_plain8", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
         (8, "fitq_plain8", "q_a_4096x1536_s1", 4096, 1536, 1),
         (8, "fitq_plain8", "kv_a_4096x512_s1", 4096, 512, 1),
@@ -739,7 +739,7 @@ def _build_moe_fixture(
             srow_fc2 = [torch.empty(hidden, dtype=torch.float16, device=device).uniform_(0.5, 2.0) for _ in range(count)]
             prepared = replace(
                 prepared,
-                trellis=replace(prepared.trellis, codebook="fitq"),
+                trellis=replace(prepared.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),
                 w13_global_scale=fitq_row_scale_table(srow_fc1, device=device),
                 w2_global_scale=fitq_row_scale_table(srow_fc2, device=device),
             )
@@ -810,12 +810,15 @@ def bench_moe_surface(
             tier0_num_experts=num_experts // 2, tier1_num_experts=num_experts // 2,
             route_num_experts=num_experts, top_k=top_k, max_m_blocks=max_m_blocks,
             sms=sms, max_shared_mem=optin, force_tile_config=tc,
-            tier0_bits=4, tier1_bits=6, moe_block_size=block_m,
+            tier0_bits=4, moe_block_size=block_m,
             activation="silu", swiglu_limit=10.0,
             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
             warp_specialized=ws,
         )
-        launches = {arm: compile_mixed_trellis(**common, trellis_codebook=arm) for arm in arms}
+        launches = {
+            arm: compile_mixed_trellis(**common, trellis_codebook=arm, tier1_bits=1046 if arm == "fitq" else 6)
+            for arm in arms
+        }
 
         bindings = {}
         buffers = {}

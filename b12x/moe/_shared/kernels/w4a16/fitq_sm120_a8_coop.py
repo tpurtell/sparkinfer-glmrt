@@ -660,7 +660,7 @@ class CoopSM120SyAvA8Mixin:
         tier0_fc2_experts: Int32,
         tier1_fc2_experts: Int32,
         active_m: Int32,
-        workspace: cute.Tensor,
+        workspace,
         accum_shift: Int32,
     ):
         from .fitq_ws_a8_syav_sm120 import _had128_quad_pair_unscaled_branchless
@@ -713,9 +713,9 @@ class CoopSM120SyAvA8Mixin:
         claim_idx = Int32(0)
         rb = Int32(0)
         while rb >= Int32(0):
-            ws_base_c = get_ptr_as_int64(workspace, Int64(0))
+            ws_base_c = self._ws_base(workspace)
             claim_idx, rb, nt, dt, dl = self._coop_fc2_claim_tile(
-                lay, tid, cta, grid, route_blocks, n_tiles, base, ws_base_c, claim_idx,
+                lay, tid, cta, grid, route_blocks, n_tiles, base, self._ws_claim_addr(workspace), claim_idx,
                 block_expert_ids, descriptor_map,
                 tier0_num_experts, tier1_num_experts,
                 tier0_fc2_experts, tier1_fc2_experts,
@@ -747,7 +747,7 @@ class CoopSM120SyAvA8Mixin:
                             )
                             _cp_async_u32_pred(
                                 emax_smem_p + tid * Int32(4),
-                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4),
+                                ws_base_c + self._ws_token_offset(workspace) + Int64(tok_p) * Int64(4),
                                 Int32(1),
                             )
                         else:
@@ -755,7 +755,7 @@ class CoopSM120SyAvA8Mixin:
                                 get_ptr_as_int64(topk_weights, Int64(0)) + Int64(r_val) * Int64(4)
                             )
                             em_bits = ld_global_nc_u32(
-                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4)
+                                ws_base_c + self._ws_token_offset(workspace) + Int64(tok_p) * Int64(4)
                             )
                             self._coop_fc2_fold_metadata(
                                 wt_smem_p, emax_smem_p, tid, wt_bits, em_bits, accum_shift
@@ -823,12 +823,12 @@ class CoopSM120SyAvA8Mixin:
                     )
                 drs_base = cutlass.select_(
                     dt_e == Int32(1),
-                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
-                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
+                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                 )
                 sc_col = w_n * Int32(32) + Int32(2) * q
-                d_sc_u32 = [
-                    ld_global_nc_u32(drs_base + (sc_col + Int32(8 * wi)).to(Int64) * Int64(2))
+                down_pairs = [
+                    self._fitq_load_pair(drs_base, (sc_col + Int32(8 * wi)).to(Int64))
                     for wi in range(4)
                 ]
 
@@ -850,7 +850,7 @@ class CoopSM120SyAvA8Mixin:
                                         for h in cutlass.range_constexpr(2):
                                             w_idx = 2 * jj + h
                                             o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                                            rs0_i, rs1_i = f16x2_to_f32x2(d_sc_u32[w_idx])
+                                            rs0_i, rs1_i = down_pairs[w_idx]
                                             st_shared_v2_u32_a8(
                                                 ep_st_base + row_off + Int32(32 * w_idx),
                                                 _f32_as_u32(acc[o][0] * (rs0_i * dscale)),
@@ -858,7 +858,7 @@ class CoopSM120SyAvA8Mixin:
                                             )
                         cute.arch.sync_threads()
 
-                        ws_base_e = get_ptr_as_int64(workspace, Int64(0))
+                        ws_base_e = self._ws_base(workspace)
                         nt_r = ld_shared_i32_relaxed(base + Int32(meta_off + 4))
                         comb_e = ld_shared_i32_relaxed(base + Int32(meta_off + 8))
                         w_in_half = tid >> Int32(5)
@@ -981,7 +981,7 @@ class CoopSM120SyAvA8Mixin:
 
         if cutlass.const_expr(self.ws_dynamic):
             if tid == Int32(0):
-                ws_base_f = get_ptr_as_int64(workspace, Int64(0))
+                ws_base_f = self._ws_claim_addr(workspace)
                 done_addr = ws_base_f + Int64(4)
                 if _atom_add_acq_rel_gpu(done_addr, Int32(1)) == grid - Int32(1):
                     _st_relaxed_gpu_u32(ws_base_f, Int32(0))

@@ -29,7 +29,7 @@ Execution pipeline inside one unified AOT program:
 ``fitq_plain8`` decodes the integer codes ``u - 128`` (see ``_fitq``) and the
 egress multiplies the reduced sum by ``fl32(fp32(srow) * unit)`` before the
 output H128 (and before the raw F32 store), as the unfused ``scale_rows`` does.
-Its FP16 ``srow`` follows the tiles in ``payload`` (offset ``K * N``), and the
+Its native ``srow`` follows the tiles in ``payload`` (offset ``K * N``), and the
 egress always runs, also for ``splits == 1`` raw F32.
 
 Bitwise contract:
@@ -53,7 +53,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32,
     f16x2_to_f32x2,
-    ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_u32,
@@ -69,8 +68,8 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.integration.cuteafd.pointwise import _mul
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
-from ._fitq_linear import fitq_row_scale
 
 
 FUSED_DECODE_MAX_ROWS = 129
@@ -116,6 +115,7 @@ class FusedK8TrellisDecode:
         if self.fitq is not None:
             if FITQ_BITS[self.fitq] != self.bits:
                 raise ValueError(f"fused K8 decode has no {self.fitq} route")
+            self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
             self.row_scale_offset = self.k * self.n * self.bits // 8
             self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.input_units = int(g["sharded_side"]) == 2
@@ -377,8 +377,8 @@ class FusedK8TrellisDecode:
                 if cutlass.const_expr(self.fitq_direct_raw_f32):
                     srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
                     unit = u32_as_f32(Uint32(self.output_unit_bits))
-                    s0_0, s1_0 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col_base.to(Int64) * Int64(2)))
-                    s0_1, s1_1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + (col_base + Int32(8)).to(Int64) * Int64(2)))
+                    s0_0, s1_0 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
+                    s0_1, s1_1 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
                     s0_0, s1_0 = s0_0 * unit, s1_0 * unit
                     s0_1, s1_1 = s0_1 * unit, s1_1 * unit
                     if row0 < live_rows:
@@ -790,9 +790,7 @@ class FusedK8TrellisDecode:
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 sc = cute.make_rmem_tensor((2 * n16_per_warp, 2), Float32)
                 for n in cutlass.range_constexpr(2 * n16_per_warp):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                     sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
                 for mb in cutlass.range_constexpr(active):
                     if cutlass.const_expr(mb == 0 or not gate_mb):
@@ -889,7 +887,7 @@ class FusedK8TrellisDecode:
     ):
         """Ascending split-K F32 sum fused with output H128 * svh -> BF16/F32 (or raw F32).
 
-        FITQ: ``payload`` carries the FP16 row scales after the tiles.
+        FITQ: ``payload`` carries the native row scales after the tiles.
         """
         tid, _, _ = cute.arch.thread_idx()
         block_idx, _, _ = cute.arch.block_idx()
@@ -920,9 +918,7 @@ class FusedK8TrellisDecode:
                 t3 = t3 + u32_as_f32(v3)
             if cutlass.const_expr(self.fitq is not None):
                 srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-                sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
-                rs0, rs1 = f16x2_to_f32x2(sr01)
-                rs2, rs3 = f16x2_to_f32x2(sr23)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 t0 = _mul(t0, rs0 * unit)
                 t1 = _mul(t1, rs1 * unit)

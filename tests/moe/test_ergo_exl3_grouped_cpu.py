@@ -305,7 +305,7 @@ def test_compile_mixed_trellis_fail_closed_before_cuda() -> None:
         ({"fused_input_rotation": True}, "fused_input_rotation"),
         ({"_kimi_tp6_override": True}, "_kimi_tp6_override"),
         ({"_k4_decode_override": True}, "_k4_decode_override"),
-        ({"trellis_codebook": "fitq", "tier1_bits": 6, "compact_weights": False}, "MCG or MUL1"),
+        ({"trellis_codebook": "fitq", "tier1_bits": 1046, "compact_weights": False}, "MCG or MUL1"),
     ]:
         with pytest.raises(ValueError, match=match):
             compile_mixed_trellis(**{**common, **bad_overrides})
@@ -610,6 +610,7 @@ def test_bind_mixed_trellis_ungated_requires_gate_suh_none(monkeypatch) -> None:
         trellis_codebook="mul1",
         broadcast_suh=False,
         broadcast_svh=False,
+        fitq_srow_bytes=2,
         fitq_ws_a8_fused_reduce=False,
         topk_sum=SimpleNamespace(route_num_experts=num_live),
     )

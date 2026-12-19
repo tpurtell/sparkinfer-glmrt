@@ -23,10 +23,10 @@ def test_fused_geometry_admits_plain8_only():
 
     g = fused_geometry(4096, 512, bits=8, codebook="fitq_plain8")
     assert g["codebook"] == "fitq_plain8" and g["fused_transform"] is True
-    for codebook in ("fitq_t4", "fitq_t6"):
+    for codebook in ("fitq_t4", "fitq_q4k6"):
         with pytest.raises(ValueError, match="fitq_plain8"):
             fused_geometry(4096, 512, bits=8, codebook=codebook)
-    for codebook, bits in (("fitq_t4", 4), ("fitq_t6", 6), ("fitq_plain8", 6)):
+    for codebook, bits in (("fitq_t4", 4), ("fitq_q4k6", 6), ("fitq_plain8", 6)):
         with pytest.raises(ValueError):
             fused_geometry(4096, 512, bits=bits, codebook=codebook)
 
@@ -64,7 +64,7 @@ def test_glmf_k8_routes_and_live_programs():
         assert decode_route_thresholds(fitq) == decode_route_thresholds(mcg) == (8, 16, 32, 48)
         assert live_rows_unsupported(fitq) == live_rows_unsupported(mcg)
         assert "fused K8 live program" in live_rows_unsupported(fitq)
-        for codebook, bits in (("fitq_t4", 4), ("fitq_t6", 6)):
+        for codebook, bits in (("fitq_t4", 4), ("fitq_q4k6", 6)):
             assert not is_glmf_k8_mcg(geometry(k, n, bits=bits, codebook=codebook, **common))
     # Other FITQ K8 shapes keep their unfused live programs.
     generic = geometry(1152, 256, bits=8, codebook="fitq_plain8", rotation_count=1, max_rows=64, input_dtype="bf16")
@@ -115,6 +115,42 @@ except ValueError as error:
 else:
     raise AssertionError("GLM Flash FITQ K8 shapes have no unfused live program")
 assert not torch.cuda.is_initialized()
+"""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True,
+                            timeout=900)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+def test_fp32_srow_offline_export(tmp_path: Path, arch: int):
+    """Exercise native FP32 fused, A16 prefill/decode, and A8 programs without a GPU."""
+    code = f"""
+from b12x._lib.aot_target import describe_target
+describe_target({arch})
+from b12x.integration.cuteafd import exportable_compilation
+from b12x.integration.cuteafd import trellis_linear as tl
+
+k, n = 1152, 256
+with exportable_compilation():
+    for build, bits, codebook, rows in (
+        (tl.compile_trellis_linear_aot, 6, "fitq_q4k6", 256),
+        (tl.compile_trellis_linear_fused_aot, 8, "fitq_plain8", 64),
+        (tl.compile_trellis_linear_a8_aot, 4, "fitq_t4", 256),
+        (tl.compile_trellis_linear_h128_a8_aot, 6, "fitq_q4k6", 256),
+        (tl.compile_trellis_linear_a8_prequant_aot, 8, "fitq_plain8", 256),
+        (tl.compile_trellis_linear_aot, 10345, "fitq_q3k4p5", 256),
+        (tl.compile_trellis_linear_h128_a8_aot, 1035, "fitq_q3k5", 256),
+        (tl.compile_trellis_linear_a8_prequant_aot, 10355, "fitq_q3k5p5", 256),
+    ):
+        program = build(input_features=k, output_features=n, bits=bits, codebook=codebook,
+                        input_dtype="bf16", fitq_srow_bytes=4, max_rows=rows)
+        assert program.geometry["fitq_srow_bytes"] == 4
+        payload = next(o for o in program.operands if o.name == "payload")
+        tile_bytes = {{10345: 144, 1035: 160, 10355: 176}}.get(bits, 32 * bits)
+        assert payload.shape == f"[{{k * n // 256 * tile_bytes + 4 * n}}]"
+        stem = build.__name__ + "_" + codebook
+        program.export_to_c({str(tmp_path)!r}, stem, "cuteafd_" + stem)
 """
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True,

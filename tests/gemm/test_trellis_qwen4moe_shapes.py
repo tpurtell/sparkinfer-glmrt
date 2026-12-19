@@ -97,7 +97,7 @@ def test_mcg_mul1_accuracy_rows_and_ctas(name, k, n, codebook, bits):
     _check_rows_and_ctas(launch, output, partial, expected, rows)
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t6", "fitq_plain8"])
+@pytest.mark.parametrize("codebook", ["fitq_q4k6", "fitq_plain8"])
 @pytest.mark.parametrize("name,k,n", SHAPES)
 def test_fitq_accuracy_rows_and_ctas(name, k, n, codebook):
     require_b12x()

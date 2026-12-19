@@ -294,9 +294,9 @@ def _compile_pair(
 @pytest.mark.parametrize(
     "codebook,bits,hidden,inter,num_experts,top_k,activation,swiglu_limit,output_dtype,tile_k,tile_n_ovr",
     [
-        (FITQ, (4, 6), 512, 256, 32, 8, "silu", None, "bf16", 64, 32),
-        (FITQ, (4, 6), 512, 256, 32, 8, "silu", None, "bf16", 64, 64),
-        (FITQ, (4, 6), 512, 256, 32, 8, "silu", None, "bf16", 128, 64),
+        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 64, 32),
+        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 64, 64),
+        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 128, 64),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 64, 32),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 64, 64),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 128, 64),
@@ -416,7 +416,7 @@ def test_sm120_k4_decode_edge_routes_and_zero_weights():
     """Masked (-1), OOB, unmapped, duplicate expert routes, zero weights, and all-invalid rows."""
     device = _require_sm120()
     hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 12, 8
-    for codebook, bits in ((FITQ, (4, 6)), (MUL1, (4, 5)), (MCG, (4, 5))):
+    for codebook, bits in ((FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))):
         bundle = _make_bundle(
             codebook=codebook,
             bits=bits,
@@ -563,7 +563,7 @@ def test_sm120_k4_decode_compact_weights_and_kimi_desc10_cap80():
     _assert_bitwise_equal(act_k, exp_k, "kimi E=896 topk=16 cap=80")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 6)), (MUL1, (4, 5)), (MCG, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))])
 def test_sm120_k4_decode_live_rows_cuda_graph_twin(codebook, bits):
     """One captured cap=64 live_rows CUDA graph serves live M=0..64 with zero writes past live_m."""
     device = _require_sm120()
@@ -685,9 +685,9 @@ def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
     assert k16_stock.cta_threads == 256 and k16_stock.pdl_route_stride == 8
 
     device = _require_sm120()
-    # 2. Verify wave_c3_throttle (True/False) and 1-word vs 2-block ws_state on FITQ (4, 6) + MUL1 topk=16.
+    # 2. Verify wave_c3_throttle (True/False) and 1-word vs 2-block ws_state on FITQ (4, 1046) + MUL1 topk=16.
     for codebook, bits, top_k, out_dtype in (
-        (FITQ, (4, 6), 8, "bf16"),
+        (FITQ, (4, 1046), 8, "bf16"),
         (MUL1, (4, 5), 16, "fp32"),
     ):
         hidden, inter, num_experts, active_experts = 512, 256, 64, 24
@@ -738,7 +738,7 @@ def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
                 _assert_bitwise_equal(actual, expected[:m], f"r2 {codebook} k={top_k} ovr={ovr} m={m}")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 6)), (MUL1, (4, 5)), (MCG, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))])
 def test_sm120_k4_decode_deadlock_free_low_residency_ctas(codebook, bits):
     """Review #2797 Blocker #1: low-residency serialized persistent CTAs complete deadlock-free and bitwise exact."""
     device = _require_sm120()
@@ -807,7 +807,7 @@ def test_sm120_k4_decode_deadlock_free_low_residency_ctas(codebook, bits):
         _assert_bitwise_equal(actual, expected, f"low_residency_2cta {codebook}{bits}")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 6)), (MUL1, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5))])
 def test_sm120_k4_decode_asymmetric_chunk_mode(codebook, bits):
     """Review #2797 Important #5: asymmetric FC1 N32 / FC2 N64 chunk mode is exact with no OOB writes."""
     device = _require_sm120()

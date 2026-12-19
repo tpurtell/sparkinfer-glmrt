@@ -800,9 +800,12 @@ def test_bf16_k4_live_payload_above_2gib(codebook):
 
 # Mirrors CuteAFD's `dense_trellis::TRELLIS_PARTIAL_ROWS` / `splits_every_row` contract:
 # - MCG/MUL1 (and non-FITQ) allocate at most 129 partial rows (`min(rows, 129) * splits * N * 4`).
-# - FITQ (`fitq_t4` K4, `fitq_t6` K6, `fitq_plain8` K8) allocates all `rows` only when `splits > 1`.
+# - FITQ (including planar codes) allocates all `rows` only when `splits > 1`.
 _CUTEAFD_TRELLIS_PARTIAL_ROWS = 129
-_CUTEAFD_FITQ_BITS = {"fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
+_CUTEAFD_FITQ_BITS = {
+    "fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
+    "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
+}
 
 
 def _cuteafd_splits_every_row(codebook: str, bits: int, k: int) -> bool:
@@ -820,7 +823,7 @@ def _decode_col_unit(
 ) -> torch.Tensor:
     from tests._reference import fitq_trellis as ft
 
-    tiles_raw = raw[: k * n * bits // 8]
+    tiles_raw = raw[:-2 * n] if codebook in _CUTEAFD_FITQ_BITS else raw
     if side == 1:
         unit = tiles_raw.reshape(n // 128, -1)[nb]
     else:
@@ -828,7 +831,7 @@ def _decode_col_unit(
     data = unit.cpu().numpy().tobytes()
     if codebook.startswith("fitq"):
         tiles = ft.tile_matrix(ft.engine_fragments(data, codebook))
-        row_scales = raw[k * n * bits // 8 :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
+        row_scales = raw[-2 * n :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
         return (ft.unit_matrix(tiles, "gate", k).double() * ft.engine_scale(row_scales, codebook).double()).to(raw.device)
     return torch.from_numpy(reference(codebook).decode_unit(data, bits, "gate", k)).to(
         device=raw.device, dtype=torch.float64,
@@ -842,6 +845,9 @@ def test_partial_rows_contract_cpu():
 
     from b12x.gemm.trellis_linear._native import _PREFILL_MIN_ROWS
 
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS
+
+    assert _CUTEAFD_FITQ_BITS == FITQ_BITS
     assert _PREFILL_MIN_ROWS == _CUTEAFD_TRELLIS_PARTIAL_ROWS + 1
     pkg_dir = Path(__file__).resolve().parents[2] / "b12x" / "gemm" / "trellis_linear"
     assert not (pkg_dir / "_sm120_prefill.py").exists()
@@ -938,8 +944,9 @@ CUTEAFD_PARTIAL_GUARD_CASES = (
     # FITQ shapes: splits > 1 allocates full-row partial (native split-K mode=4 & tail_mode=4);
     # splits == 1 allocates at most 129 partial rows and must never touch partial at rows >= 130.
     ("qwen4_o_fitq_t4", 4096, 2048, 1, 4, "fitq_t4"),
-    ("wide6k_fitq_t6", 6144, 6144, 1, 6, "fitq_t6"),
+    ("wide6k_fitq_q4k6", 6144, 6144, 1, 6, "fitq_q4k6"),
     ("qwen4_sgu_fitq_plain8", 2048, 1024, 1, 8, "fitq_plain8"),
+    ("fitq_planar_k5", 2048, 512, 1, 1035, "fitq_q3k5"),
     ("fitq_single_split_plain8", 1024, 1536, 1, 8, "fitq_plain8"),
 )
 
@@ -973,7 +980,9 @@ def test_cuteafd_partial_bytes_guard_band(label, k, n, side, bits, codebook):
     gen = torch.Generator(device=device).manual_seed(2665 + k * 13 + n * 7 + bits * 3)
     x = torch.randn((max_rows, k), device=device, dtype=torch.bfloat16, generator=gen) * 0.1
     inputs = torch.tensor([x.data_ptr()], device=device, dtype=torch.int64)
-    payload_bytes = k * n * bits // 8 + (2 * n if fitq else 0)
+    from tests._reference.fitq_trellis import TILE_WORDS
+
+    payload_bytes = k * n // 256 * 4 * TILE_WORDS[codebook] + 2 * n if fitq else k * n * bits // 8
     payload = torch.randint(0, 256, (payload_bytes,), device=device, dtype=torch.uint8, generator=gen)
     if fitq:
         payload[-2 * n :].view(torch.float16).uniform_(0.2, 1.0, generator=gen)

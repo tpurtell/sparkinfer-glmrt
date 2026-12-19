@@ -41,14 +41,14 @@ def _bits(tensor):
 class Chain:
     """One FITQ operand with its unfused three-program chain and fused programs."""
 
-    def __init__(self, k, n, side, max_rows=64, seed=465):
+    def __init__(self, k, n, side, max_rows=64, seed=465, srow_dtype=torch.float16):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
         rng = np.random.default_rng(seed)
         self.k, self.n, self.side, self.max_rows = k, n, side, max_rows
         self.splits = (k + 1023) // 1024
-        self.w = Weight(rng, k, n, side, CODEBOOK)
+        self.w = Weight(rng, k, n, side, CODEBOOK, srow_dtype)
         self.x = torch.tensor(rng.normal(0, 0.04, (max_rows, k)), device="cuda", dtype=torch.bfloat16)
         self.suh = torch.tensor(np.where(rng.random(k) < 0.5, -1.0, 1.0), device="cuda", dtype=torch.float16)
         self.svh = torch.tensor(np.where(rng.random(n) < 0.5, -1.0, 1.0), device="cuda", dtype=torch.float16)
@@ -61,7 +61,7 @@ class Chain:
         self.inp = compile_trellis_input_aot(features=k, input_dtype="bf16", max_rows=max_rows, output_dtype="bf16")
         self.core = compile_trellis_linear_aot(
             input_features=k, output_features=n, bits=8, codebook=CODEBOOK, sharded_side=side,
-            rotation_count=1, max_rows=max_rows, input_dtype="bf16")
+            fitq_srow_bytes=self.w.srow.element_size(), rotation_count=1, max_rows=max_rows, input_dtype="bf16")
         self.egress = {}
 
     def unfused(self, rows, output_dtype):
@@ -95,7 +95,8 @@ class Fused:
         self.output_dtype, self.live = output_dtype, live_rows
         self.program = compile_trellis_linear_fused_aot(
             input_features=c.k, output_features=c.n, bits=8, codebook=CODEBOOK, sharded_side=c.side,
-            max_rows=c.max_rows, input_dtype="bf16", output_dtype=output_dtype, live_rows=live_rows)
+            fitq_srow_bytes=c.w.srow.element_size(), max_rows=c.max_rows, input_dtype="bf16",
+            output_dtype=output_dtype, live_rows=live_rows)
         self.scratch = torch.empty(fused_scratch_bytes(c.max_rows, c.k, c.n), device="cuda", dtype=torch.uint8)
         self.out = torch.empty((c.max_rows, c.n), device="cuda",
                                dtype=torch.bfloat16 if output_dtype == "bf16" else torch.float32)
@@ -184,9 +185,10 @@ def _hadamard64(x):
 
 
 @pytest.mark.parametrize("k,n,side", ((4096, 1536, 1), (6144, 4096, 2), (1152, 256, 2)))
-def test_fused_reads_oracle_weights(k, n, side):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_fused_reads_oracle_weights(k, n, side, srow_dtype):
     """Raw F32 against the oracle on the program's own rotated inputs; F32 against the composed W."""
-    c = Chain(k, n, side)
+    c = Chain(k, n, side, srow_dtype=srow_dtype)
     rows = 64
     # The oracle's rotated weight: Wr = fl32(s * (u - 128)), FP64 products.
     scale = ref.format_weight(torch.tensor([129]), c.w.srow, CODEBOOK)  # fl32(s * 1)

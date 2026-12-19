@@ -121,6 +121,8 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_lane_words,
     fitq_q_lane_consts,
     fitq_q_lane_words,
+    FITQ_A16_CODES,
+    fitq_a16_codes,
     fitq_q_codes_to_half2x4,
     fitq_q_to_codes,
     fitq_split_to_half2x4_hoisted,
@@ -131,7 +133,7 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_syav_windows_to_half2x4,
     fitq_syav_windows_to_half2x4_interleaved,
 )
-from b12x.moe._shared.trellis_codebooks import FITQ_T2P5_BITS, MUL1_K2P5_BITS, trellis_tile_bytes, trellis_tile_u32
+from b12x.moe._shared.trellis_codebooks import MUL1_K2P5_BITS, trellis_tile_bytes, trellis_tile_u32
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -603,6 +605,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
         tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
         block = int(d.moe_block_size)
+        # Uniform A16 t4 shares Q rotation and activation policy, but still
+        # uses t4's native fragment decoder and its static output unit.
+        self.ws_flat_t4 = bool(d.fc1.fitq and tier0.trellis_bits == tier1.trellis_bits == 4)
         ws_policy = resolve_k4_mul1_ws_policy(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
@@ -618,7 +623,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             activations=str(activations),
             capacity=int(d.size_m),
             block=block,
-            fitq_q=bool(tier0.fc1.fitq_q),
+            fitq_q=bool(tier0.fc1.fitq_q or tier1.fc1.fitq_q or self.ws_flat_t4),
         )
         if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
             self.ws_prerotate = bool(ws_policy.override_prerotate)
@@ -710,8 +715,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
-        if self.ws_fitq and FITQ_T2P5_BITS in (int(tier0.trellis_bits), int(tier1.trellis_bits)):
-            raise ValueError("fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel only")
         # MUL1 half-rate K=2.5 (key 25): 80-byte tiles, decoded in the consumers
         # like the integer rates (two ring words per lane).
         self.ws_k2p5 = not self.ws_fitq and MUL1_K2P5_BITS in (
@@ -727,10 +730,22 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # layout and policies (ws_syav), with the split-trellis Q decode in the
         # pipelined consumer and no zero point anywhere (ws_syav_t0/t1 stay off).
         self.ws_q = any(bool(moe.fc1.fitq_q) for moe in (tier0, tier1))
-        if self.ws_q and not all(bool(moe.fc1.fitq_q) for moe in (tier0, tier1)):
-            raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
+        if self.ws_q and not all(
+            moe.fc1.fitq_q or moe.fc1.fitq_code == "fitq_t4" for moe in (tier0, tier1)
+        ):
+            raise ValueError("a FITQ Q tier requires another Q tier or t4")
         if self.ws_q and (activations != "a16" or self.row_addresses or self.ws_wire):
             raise ValueError("fitq Q codes run the A16 warp-specialized kernel over BF16 rows only")
+        self.ws_q = self.ws_q or self.ws_flat_t4
+        # Flat launches can overlap. K4.5/K5 cannot always fit the fused
+        # gate tile, so all widths join before a separate activation.
+        separate_act = self.ws_q and (
+            tier0.fc1.fitq_code == tier1.fc1.fitq_code
+            or any(moe.trellis_bits not in (2, 3) for moe in (tier0, tier1))
+        )
+        # Keep one scale pair per lane live across the mixed K loop.
+        if separate_act and tier0.fc1.fitq_code != tier1.fc1.fitq_code:
+            self.ws_gather_scales = True
         self.ws_syav = self.ws_q or any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
         self.ws_syav_t0 = bool(tier0.fc1.fitq_syav)
         self.ws_syav_t1 = bool(tier1.fc1.fitq_syav)
@@ -774,6 +789,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("warp-specialized fused_fc1_act requires ws_bidir_claim")
         want_fused_fc1_act = bool(
             ws_policy.fused_fc1_act
+            and not separate_act
             and self.ws_bidir_claim
             and not compact_weights
             and activations != "a8"
@@ -790,6 +806,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
         self.ws_codes = (tier0.fc1.fitq_code, tier1.fc1.fitq_code)  # None for other codebooks
+        self.ws_native_stride = self.ws_k2p5 or any(code in FITQ_A16_CODES for code in self.ws_codes)
         # Integer-rate SyAv subclasses still consume this field in phase selection.
         self.ws_max_bits = max(self.ws_bits)
         # Bytes of the widest tier's 16x16 tile (32 * K; 80 for K2.5).
@@ -1052,6 +1069,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
         self.ws_syav_fc1_32x512 = bool(
             self.ws_syav
+            and not separate_act  # t4 consumes two N16 fragments per warp
             and ws_policy.syav_fc1_32x512
             and self.ws_bidir_claim
             and not self.ws_fused_fc1_act
@@ -2348,8 +2366,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             gate_count = tier1_lo_experts
         tile_u32 = Int64(8) * bits.to(Int64)
         row_bytes = Int32(self.ws_n16 * 32) * bits
-        if cutlass.const_expr(self.ws_k2p5):
-            # Width key 25 is not bits per weight: take each tier's tile size.
+        if cutlass.const_expr(self.ws_native_stride):
+            # Marker keys are not bit counts. Use each native tile size.
             tile_u32 = Int64(trellis_tile_u32(self.ws_bits[0]))
             row_bytes = Int32(self.ws_n16 * trellis_tile_bytes(self.ws_bits[0]))
             if tier == Int32(1):
@@ -3375,18 +3393,26 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
             scale = cutlass.Float32(0.0)
             row_scales = None
-            if cutlass.const_expr(self.ws_q):
+            if cutlass.const_expr(self.ws_q and not self.ws_flat_t4):
                 # Q codes: the header scale is the tier table's runtime unit / 2
                 # (the four bytes before the table's first row).
                 row_scales = Int64(0)
                 if ptid == Int32(0):
-                    scale = ld_global_nc_f32(
-                        cutlass.select_(
+                    if cutlass.const_expr(self.tier0.fc1.fitq_q and self.tier1.fc1.fitq_q):
+                        scale = ld_global_nc_f32(
+                            cutlass.select_(
+                                dtier == Int32(1),
+                                get_ptr_as_int64(t1_global, Int32(0)),
+                                get_ptr_as_int64(t0_global, Int32(0)),
+                            ) - Int64(4)
+                        )
+                    else:
+                        # Only the Q table has a unit header. Never load before t4.
+                        scale = cutlass.select_(
                             dtier == Int32(1),
-                            get_ptr_as_int64(t1_global, Int32(0)),
-                            get_ptr_as_int64(t0_global, Int32(0)),
-                        ) - Int64(4)
-                    )
+                            self._ws_a16_unit(1, t1_global),
+                            self._ws_a16_unit(0, t0_global),
+                        )
                     row_scales = cutlass.select_(
                         dtier == Int32(1),
                         self._ws_fitq_row_scales(is_fc1, n_total, t1_global, dlocal, dnt),
@@ -3651,9 +3677,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     # ------------------------------------------------------------------
 
     @cute.jit
+    def _ws_a16_unit(self, tier_idx: cutlass.Constexpr, table: cute.Tensor):
+        kernel = (self.tier0, self.tier1)[tier_idx].fc1
+        if cutlass.const_expr(kernel.fitq_q):
+            return ld_global_nc_f32(get_ptr_as_int64(table, Int32(0)) - Int64(4))
+        else:
+            return cutlass.Float32(kernel.fitq_output_unit)
+
+    @cute.jit
     def _ws_fitq_row_scales(self, is_fc1: cutlass.Constexpr, n_total: cutlass.Constexpr,
                             table: cute.Tensor, local: Int32, nt: Int32) -> Int64:
-        """Address of the tile's first FP16 ``fitq_srow`` (the cooperative
+        """Address of the tile's first ``fitq_srow`` (the cooperative
         kernel's ``_fitq_row_scales`` over a WS N tile)."""
         n0 = Int64(nt) * Int64(self.ws_n)
         index = Int64(local) * Int64(n_total) + n0
@@ -3662,7 +3696,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(table)) // Int64(2)
             index = proj * plane + Int64(local) * half + (n0 - proj * half)
-        return get_ptr_as_int64(table, Int32(0)) + index * Int64(2)
+        return get_ptr_as_int64(table, Int32(0)) + index * Int64(self.fitq_srow_bytes)
 
     @cute.jit
     def _ws_header_row_scales(self, hdr: Int32) -> Int64:
@@ -3676,7 +3710,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         """FP16 pair of columns ``32*cw + 8*word + 2*q (+1)``, each times its
         factor ``fp32(fitq_srow) * unit``."""
         col = (cw * Int32(32) + Int32(8 * word) + Int32(2) * q).to(Int64)
-        s0, s1 = f16x2_to_f32x2(ld_global_nc_u32(row_scales + col * Int64(2)))
+        s0, s1 = self._fitq_load_pair(row_scales, col)
         return pack_f32x2_to_f16x2(v0 * (s0 * unit), v1 * (s1 * unit))
 
     @cute.jit
@@ -4143,6 +4177,16 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         return step, blk
 
     @cute.jit
+    def _ws_kloop_a16_pair(
+        self, is_fc1: cutlass.Constexpr, tier_idx: cutlass.Constexpr, active: cutlass.Constexpr,
+        live_k: Int32, acc, base: Int32, lut_addr: Int64, tid: Int32, step: Int32, blk: Int32,
+    ):
+        if cutlass.const_expr(self.ws_codes[tier_idx] == "fitq_t4"):
+            return self._ws_kloop(is_fc1, tier_idx, active, live_k, acc, base, lut_addr, tid, step, blk)
+        else:
+            return self._ws_kloop_q_pipe(tier_idx, active, live_k, acc, base, tid, step, blk)
+
+    @cute.jit
     def _ws_kloop_q_pipe(
         self,
         tier_idx: cutlass.Constexpr,
@@ -4168,25 +4212,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         nc = self.ws_bc_stages
         mb_count = self.ws_mb
         blocks = Int32(k_size // 128)
-        tile_bytes = 32 * bits
+        tile_bytes = trellis_tile_bytes(bits)
         row_bytes = self.ws_n16 * tile_bytes
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
 
-        wp, wc, wf = fitq_q_lane_words(lane, kind)
-        has_fine = wf is not None
+        extended = kind in FITQ_A16_CODES
         jj_count = self.ws_jj
-        # One hoisted SMEM offset per tile word (the warp's first tile of an N16 row plus the lane's
-        # word); the row, the fragment and the ring slot are constant displacements on top.
         t_off = cw * Int32(jj_count * tile_bytes)
-        off_p = t_off + wp * Int32(4)
-        off_c = t_off + wc * Int32(4)
-        off_f = t_off + wf * Int32(4) if has_fine else None
-        # A uniform plan has one decoder. Hoist its multipliers and shifts
-        # out of the K loop. Wide mixed plans still rematerialize the keys.
-        mixed = self.ws_bits[0] != self.ws_bits[1]
-        qc = fitq_q_lane_consts(lane, kind, lean=mixed and mb_count >= 4)
+        if cutlass.const_expr(not extended):
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            has_fine = wf is not None
+            # One hoisted SMEM offset per tile word (the warp's first tile of an N16 row plus the lane's
+            # word); the row, the fragment and the ring slot are constant displacements on top.
+            off_p = t_off + wp * Int32(4)
+            off_c = t_off + wc * Int32(4)
+            off_f = t_off + wf * Int32(4) if has_fine else None
+            # A uniform plan has one decoder. Hoist its multipliers and shifts
+            # out of the K loop. Wide mixed plans still rematerialize the keys.
+            mixed = self.ws_bits[0] != self.ws_bits[1]
+            qc = fitq_q_lane_consts(lane, kind, lean=mixed and mb_count >= 4)
 
         b = Int32(0)
         while b < blocks:
@@ -4208,11 +4254,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
             # Prefetch q = 0, jj = 0 weight words.
-            p_c = ld_shared_u32(bc0 + off_p)
-            c_c = ld_shared_u32(bc0 + off_c)
-            f_c = c_c
-            if cutlass.const_expr(has_fine):
-                f_c = ld_shared_u32(bc0 + off_f)
+            if cutlass.const_expr(not extended):
+                p_c = ld_shared_u32(bc0 + off_p)
+                c_c = ld_shared_u32(bc0 + off_c)
+                f_c = c_c
+                if cutlass.const_expr(has_fine):
+                    f_c = ld_shared_u32(bc0 + off_f)
 
             for q in cutlass.range_constexpr(8):
                 chain = (q % 4) // 2
@@ -4226,30 +4273,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 for jj in cutlass.range_constexpr(jj_count):
                     # Decode to the two code words first, so the tile words die before the next
                     # fragment's words load (behind this fragment's FP16 conversion and HMMA).
-                    r0, r1 = fitq_q_to_codes(p_c, c_c, f_c, qc, kind, False)
-                    if cutlass.const_expr(jj + 1 < jj_count):
-                        disp = Int32((q % 4) * row_bytes + (jj + 1) * tile_bytes)
-                        p_c = ld_shared_u32(bc_q + off_p + disp)
-                        c_c = ld_shared_u32(bc_q + off_c + disp)
+                    if cutlass.const_expr(extended):
+                        addr = bc_q + t_off + Int32((q % 4) * row_bytes + jj * tile_bytes)
+                        r0, r1 = fitq_a16_codes(addr, lane, kind)
+                    else:
+                        r0, r1 = fitq_q_to_codes(p_c, c_c, f_c, qc, kind, False)
+                    if cutlass.const_expr(q == 3 and jj + 1 == jj_count):
+                        _fence_proxy_async_shared_cta()
+                        _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                        _mbar_wait(
+                            base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                            ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                        )
+                    if cutlass.const_expr(not extended and (jj + 1 < jj_count or q < 7)):
+                        next_q = q + (jj + 1) // jj_count
+                        bc_n = bc0 if cutlass.const_expr(next_q < 4) else bc1
+                        disp = Int32((next_q % 4) * row_bytes + ((jj + 1) % jj_count) * tile_bytes)
+                        p_c = ld_shared_u32(bc_n + off_p + disp)
+                        c_c = ld_shared_u32(bc_n + off_c + disp)
                         f_c = c_c
                         if cutlass.const_expr(has_fine):
-                            f_c = ld_shared_u32(bc_q + off_f + disp)
-                    else:
-                        if cutlass.const_expr(q == 3):
-                            _fence_proxy_async_shared_cta()
-                            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
-                            _mbar_wait(
-                                base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
-                                ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
-                            )
-                        if cutlass.const_expr(q < 7):
-                            bc_n = bc0 if cutlass.const_expr(q + 1 < 4) else bc1
-                            disp_n = Int32(((q + 1) % 4) * row_bytes)
-                            p_c = ld_shared_u32(bc_n + off_p + disp_n)
-                            c_c = ld_shared_u32(bc_n + off_c + disp_n)
-                            f_c = c_c
-                            if cutlass.const_expr(has_fine):
-                                f_c = ld_shared_u32(bc_n + off_f + disp_n)
+                            f_c = ld_shared_u32(bc_n + off_f + disp)
                     b_frag = fitq_q_codes_to_half2x4(r0, r1, kind)
                     self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
 
@@ -5024,27 +5068,26 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 live_n = ld_shared_i32_relaxed(hdr + Int32(24))
                 col_valid = (col < live_n).to(Int32)
         fitq_sc = []
-        fitq_sc_u32 = []
+        fitq_pairs = []
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(warp_cols) + Int32(2) * q
             if cutlass.const_expr(scale_lane is not None):
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    word = cute.arch.shuffle_sync(scale_lane, q + Int32(4 * w_idx))
+                    src = q + Int32(4 * w_idx)
+                    rs0 = cute.arch.shuffle_sync(scale_lane[0], src)
+                    rs1 = cute.arch.shuffle_sync(scale_lane[1], src)
                     if cutlass.const_expr(zp_base is not None):
-                        fitq_sc_u32.append(word)
+                        fitq_pairs.append((rs0, rs1))
                     else:
-                        rs0, rs1 = f16x2_to_f32x2(word)
                         fitq_sc.append((rs0 * scale, rs1 * scale))
             elif cutlass.const_expr(zp_base is not None):
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    fitq_sc_u32.append(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                    fitq_pairs.append(
+                        self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     )
             else:
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
@@ -5072,7 +5115,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     else:
                                         w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                                 elif cutlass.const_expr(zp_base is not None):
-                                    urs0, urs1 = f16x2_to_f32x2(fitq_sc_u32[2 * jj + h])
+                                    urs0, urs1 = fitq_pairs[2 * jj + h]
                                     usc0 = urs0 * scale
                                     usc1 = urs1 * scale
                                     w.append(Int32(pack_f32x2_to_f16x2(v0 * usc0, v1 * usc1)))
@@ -5209,24 +5252,22 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         local_col = cw * Int32(32) + Int32(8) * q
         gate_base = base + Int32(self.ws_gate_off) + local_col * Int32(2)
         fitq_sc = []
-        fitq_sc_u32 = []
+        fitq_pairs = []
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(2) * q
             if cutlass.const_expr(self.ws_q):
                 # One 64-bit address and constant displacements (not four hoisted addresses).
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(2)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
                 for w_idx in cutlass.range_constexpr(4):
-                    fitq_sc_u32.append(ld_global_nc_u32(sc_addr + Int64(16 * w_idx)))
+                    fitq_pairs.append(self._fitq_load_pair(sc_addr, Int64(8 * w_idx)))
             elif cutlass.const_expr(zp_base is not None):
                 for w_idx in cutlass.range_constexpr(4):
-                    fitq_sc_u32.append(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                    fitq_pairs.append(
+                        self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     )
             else:
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
@@ -5249,7 +5290,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(row_scales is None):
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                             elif cutlass.const_expr(zp_base is not None or self.ws_q):
-                                urs0, urs1 = f16x2_to_f32x2(fitq_sc_u32[2 * jj + h])
+                                urs0, urs1 = fitq_pairs[2 * jj + h]
                                 usc0 = urs0 * scale
                                 usc1 = urs1 * scale
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * usc0, v1 * usc1)))
@@ -5349,15 +5390,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(2) * q
             if cutlass.const_expr(self.ws_q):
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(2)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(sc_addr + Int64(16 * w_idx)))
+                    rs0, rs1 = self._fitq_load_pair(sc_addr, Int64(8 * w_idx))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
             else:
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
 
         for mb in cutlass.range_constexpr(active):
@@ -5802,9 +5841,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 row_scales = None
                 if cutlass.const_expr(self.ws_fitq):
                     row_scales = self._ws_header_row_scales(hdr)
-                # A warp covers 32 or 64 columns. Load their packed FP16
-                # scales before the K loop, holding just one register per
-                # lane instead of four or eight across the accumulator chain.
+                # A warp covers 32 or 64 columns. Hold one pair per lane
+                # across the K loop and redistribute in the epilogue.
                 scale_lane = None
                 # The wider split-trellis FC1 K loop needs the register for its
                 # own operands. Its unfused epilogue loads scales as before.
@@ -5813,7 +5851,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 ):
                     pairs = 8 * self.ws_jj
                     pair = (tid >> Int32(5)) * Int32(pairs) + (tid & Int32(pairs - 1))
-                    scale_lane = ld_global_nc_u32(row_scales + Int64(pair) * Int64(4))
+                    scale_lane = self._fitq_load_pair(row_scales, Int64(pair) * Int64(2))
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))
@@ -5864,13 +5902,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 )
                         else:
                             if cutlass.const_expr(self.ws_q):
-                                if tier == Int32(0):
-                                    step, blk = self._ws_kloop_q_pipe(
-                                        0, active, live_k, acc, base, tid, step, blk
+                                if cutlass.const_expr(self.ws_flat_t4):
+                                    step, blk = self._ws_kloop(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                elif tier == Int32(0):
+                                    step, blk = self._ws_kloop_a16_pair(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
                                     )
                                 else:
-                                    step, blk = self._ws_kloop_q_pipe(
-                                        1, active, live_k, acc, base, tid, step, blk
+                                    step, blk = self._ws_kloop_a16_pair(
+                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
                                     )
                                 if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                     half_tiles = Int32((n_total // 2) // self.ws_n)

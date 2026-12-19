@@ -42,7 +42,7 @@ def plan(monkeypatch):
                 max_m_blocks=(slots + block - 1) // block, sms=target.multi_processor_count,
                 max_shared_mem=target.shared_memory_per_block_optin,
                 force_tile_config=(64, 128, 64, 128) if block == 8 else (64, 256, 64, 256),
-                tier0_bits=2, tier1_bits=3, trellis_codebook="fitq", moe_block_size=block,
+                tier0_bits=2020, tier1_bits=2030, trellis_codebook="fitq", moe_block_size=block,
                 rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", **kwargs,
             )
         return exc.value.args[0]
@@ -62,12 +62,12 @@ def test_benchmark_a8_claims(plan, monkeypatch, rows):
     assert static.__cache_key__ != dynamic.__cache_key__ == default.__cache_key__
 
 
-def test_syav_zp_policy(plan):
+def test_fq23_needs_no_zero_point(plan):
     default = plan()
     with k4_mul1_policy_override(ws={"syav_prod_zp": False}):
         consumer = plan()
-    assert default.ws_syav_prod_zp and not consumer.ws_syav_prod_zp
-    assert default.__cache_key__ != consumer.__cache_key__
+    assert not default.ws_syav_prod_zp and not consumer.ws_syav_prod_zp
+    assert default.__cache_key__ == consumer.__cache_key__
     assert plan().__cache_key__ == default.__cache_key__
     # SM121 uses its own zero-SMEM / consumer-ZP path and never enables SM120 prod_zp by default.
     assert not plan(arch=121).ws_syav_prod_zp

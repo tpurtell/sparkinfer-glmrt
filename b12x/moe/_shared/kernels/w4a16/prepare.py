@@ -9,8 +9,7 @@ import torch
 
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
-    FITQ_STREAM_BITS,
-    FITQ_T2P5_BITS,
+    FITQ_CODES,
     MCG,
     MCG_MULTIPLIER,
     MUL1,
@@ -1607,11 +1606,11 @@ def _trellis256_bits_from_native_tensor(
     name: str,
     fitq: bool = False,
     allow_half_rate: bool = False,
+    marker: int | None = None,
 ) -> int:
     """Recover the trellis bitrate from the native tile's final dimension.
 
-    A 40-int16 (20-int32) tile is 2.5 bpw, width key ``25`` (``FITQ_T2P5_BITS``
-    for FITQ SyAv or ``MUL1_K2P5_BITS`` for EXL3 half-rate MUL1)."""
+    FITQ always declares a marker. Its stored width is checked here."""
     if tensor.ndim < 1:
         raise ValueError(f"trellis_t256 {name} must have at least one dimension")
     words_per_bit = 16 if tensor.dtype == torch.int16 else 8
@@ -1621,7 +1620,13 @@ def _trellis256_bits_from_native_tensor(
             f"got {tensor.dtype}"
         )
     last = int(tensor.shape[-1])
-    if (fitq or allow_half_rate) and last * 8 == words_per_bit * trellis_tile_u32(
+    if fitq:
+        if marker not in FITQ_CODES:
+            raise ValueError(f"{name} requires a FITQ 2.0 marker, got {marker}")
+        if last * 8 != words_per_bit * trellis_tile_u32(marker):
+            raise ValueError(f"{name} native tile size disagrees with FITQ marker {marker}")
+        return marker
+    if allow_half_rate and last * 8 == words_per_bit * trellis_tile_u32(
         MUL1_K2P5_BITS
     ):
         return MUL1_K2P5_BITS
@@ -1728,7 +1733,7 @@ def prepare_trellis256_moe_weights(
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
     # ``codebook="fitq"`` wraps MC-FITQ routed-expert tiles (no checkpoint
-    # marker); their width keys are FITQ code ids (t2p5 = 25).
+    # marker). FITQ uses marker IDs as width keys.
     # ``codebook="mul1"`` (or ``mul1=`` marker) also admits EXL3 half-rate K=2.5
     # (KA=2, MASK=0xAAAA, width key 25, 40 int16 = 20 u32 per tile).
     fitq = isinstance(codebook, str) and codebook.strip().lower() == FITQ
@@ -1743,17 +1748,13 @@ def prepare_trellis256_moe_weights(
             and (int(codebook) & 0xFFFFFFFF) == MUL1_MULTIPLIER
         )
     )
-    # A code id (the tensor's ``fitq`` marker, e.g. 1022 or 1046) names the code;
-    # its tile width is that of its stored K and is only checked against it.
-    native_bits = (2, 3, 4, 5, 6) + (
-        (FITQ_T2P5_BITS, *FITQ_STREAM_BITS)
-        if fitq
-        else ((MUL1_K2P5_BITS,) if mul1_hint else ())
+    native_bits = tuple(FITQ_CODES) if fitq else (
+        (2, 3, 4, 5, 6) + ((MUL1_K2P5_BITS,) if mul1_hint else ())
     )
     requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
     if requested_trellis_bits is not None and requested_trellis_bits not in native_bits:
         raise ValueError(
-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
+            f"trellis_t256 bits must be one of {native_bits}, "
             f"got {requested_trellis_bits}"
         )
     if num_experts <= 0:
@@ -1872,22 +1873,19 @@ def prepare_trellis256_moe_weights(
         assert w13 is not None and w2 is not None
         allow_half_rate = fitq or normalized_codebook == MUL1
         w13_bits = _trellis256_bits_from_native_tensor(
-            w13, name="w13", fitq=fitq, allow_half_rate=allow_half_rate
+            w13, name="w13", fitq=fitq, allow_half_rate=allow_half_rate, marker=requested_trellis_bits
         )
         w2_bits = _trellis256_bits_from_native_tensor(
-            w2, name="w2", fitq=fitq, allow_half_rate=allow_half_rate
+            w2, name="w2", fitq=fitq, allow_half_rate=allow_half_rate, marker=requested_trellis_bits
         )
         if w13_bits != w2_bits:
             raise ValueError(
                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
             )
         resolved_trellis_bits = w13_bits
-        if fitq and FITQ_STREAM_BITS.get(requested_trellis_bits) == resolved_trellis_bits:
-            resolved_trellis_bits = requested_trellis_bits
         if resolved_trellis_bits not in native_bits:
             raise ValueError(
-                "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
+                f"trellis_t256 tensors must encode one of {native_bits}, got {resolved_trellis_bits}"
             )
         if (
             requested_trellis_bits is not None

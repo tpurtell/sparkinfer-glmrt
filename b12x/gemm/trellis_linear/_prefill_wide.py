@@ -26,8 +26,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     _f16x2_to_bf16x2,
-    f16x2_to_f32x2,
-    ld_global_nc_u32,
     packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_stream_to_half2x4,
@@ -38,6 +36,7 @@ from b12x._lib.intrinsics import (
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
+from ._fitq_srow import load_srow_pair
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
@@ -360,6 +359,7 @@ class WidePrefillK8K6:
         self.bits = native.bits
         self.mul1 = native.mul1
         self.fitq = native.fitq
+        self.fitq_srow_bytes = native.fitq_srow_bytes
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.input_units = native.input_units
@@ -683,9 +683,7 @@ class WidePrefillK8K6:
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((4, 2), Float32)
             for n in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                 sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
@@ -1146,12 +1144,12 @@ class WidePrefillK8K6:
                 c_n = col_base + Int32(n * 8)
                 if cutlass.const_expr(self.n % 96 != 0):
                     if c_n < Int32(self.n):
-                        rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + c_n.to(Int64) * Int64(2)))
+                        rs0, rs1 = load_srow_pair(srow_ptr, c_n, self.fitq_srow_bytes)
                         sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                     else:
                         sc[n, 0], sc[n, 1] = Float32(1.0), Float32(1.0)
                 else:
-                    rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + c_n.to(Int64) * Int64(2)))
+                    rs0, rs1 = load_srow_pair(srow_ptr, c_n, self.fitq_srow_bytes)
                     sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
@@ -1548,9 +1546,7 @@ class WidePrefillK8K6:
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 sc = cute.make_rmem_tensor((4, 2), Float32)
                 for n in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                     sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                 for m_local in cutlass.range_constexpr(2):
                     row0 = row_base + Int32(m_local * 16)

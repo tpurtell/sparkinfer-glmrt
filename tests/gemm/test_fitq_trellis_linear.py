@@ -5,7 +5,7 @@ import torch
 
 from tests._reference import fitq_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8")
+CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8")
 
 
 def _sm12x_available() -> bool:
@@ -31,10 +31,9 @@ def _fragments(raw, codebook, k, n, side):
 class Weight:
     """One random FITQ operand: tiles, row scales, and the oracle's rotated weight."""
 
-    def __init__(self, rng, k, n, side, codebook):
-        bits = ref.BITS[codebook]
-        self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
-        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+    def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float16):
+        self.raw = rng.integers(0, 256, k * n // 256 * ref.TILE_WORDS[codebook] * 4, dtype=np.uint8)
+        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
         self.fragments = _fragments(self.raw, codebook, k, n, side)
@@ -61,7 +60,8 @@ class Case:
         self.output = torch.empty((rows, n), dtype=torch.float32, device="cuda")
         self.live_rows = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.program = compile_trellis_linear_aot(
-            input_features=k, output_features=n, sharded_side=side, bits=ref.BITS[codebook],
+            input_features=k, output_features=n, sharded_side=side,
+            bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]),
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
             live_rows=live_rows)
 
@@ -141,7 +141,7 @@ def test_decoded_fragments_bitwise_equal_reference(codebook, staged):
     assert torch.equal(values.view(torch.int16), expected.to(torch.float16).view(torch.int16))
     # The whole code range of the code type is exercised.
     codes = ref.decode_codes(raw.tobytes(), codebook)
-    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_t6": 225, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
+    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
@@ -161,7 +161,7 @@ def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype):
         assert torch.isnan(c.output[rows:]).all()
 
 
-@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype):
@@ -338,7 +338,6 @@ def test_grouped_live_rows_match_exact_rows(codebook):
 
 @pytest.mark.parametrize("codebook,k,n,side", [
     ("fitq_t4", 2048, 1536, 1), ("fitq_t4", 1536, 2048, 2),      # routed-expert K4 shapes
-    ("fitq_t6", 2048, 6144, 1), ("fitq_t6", 6144, 2048, 2),      # K6 core projections
     ("fitq_q4k6", 2048, 6144, 1), ("fitq_q4k6", 6144, 2048, 2),
     ("fitq_plain8", 2048, 6144, 1), ("fitq_plain8", 6144, 2048, 2),  # K8 core projections
 ])
@@ -382,27 +381,29 @@ def _route_rows(geometry, max_rows):
     return sorted(r for r in {1, max_rows} | edges | {e + 1 for e in edges} if r <= max_rows)
 
 
-@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("live_rows", [False, True])
-def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows, srow_dtype):
     """Each program route (narrow, wide, prefill; grouped; live) against the oracle's weights."""
     from b12x.gemm.trellis_linear._native import live_rows_unsupported
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
 
     rng = np.random.default_rng(1212)
-    k, n, bits = 1152, 256, ref.BITS[codebook]
+    k, n, bits = 1152, 256, ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook])
     max_rows = 64 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
-                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16")
+                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",
+                  fitq_srow_bytes=4 if srow_dtype == torch.float32 else 2)
     g = geometry(**{key: value for key, value in common.items()})
     if live_rows and live_rows_unsupported(g) is not None:
         with pytest.raises(ValueError):
             compile_trellis_linear_aot(live_rows=True, **common)
         return
     program = compile_trellis_linear_aot(live_rows=live_rows, **common)
-    weights = [Weight(rng, k, n, side, codebook) for _ in range(groups)]
+    weights = [Weight(rng, k, n, side, codebook, srow_dtype) for _ in range(groups)]
     picks = [torch.randperm(k, generator=torch.Generator().manual_seed(7 + i))[:max_rows] for i in range(4)]
     xs = []
     for pick in picks:

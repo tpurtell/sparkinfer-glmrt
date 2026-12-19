@@ -1,7 +1,7 @@
-"""SM120 (RTX PRO 6000 / RTX 5090) FITQ SyAv (K2 t2 / K3 t3) non-cooperative decode kernel.
+"""SM120 (RTX PRO 6000 / RTX 5090) FITQ SyAv, Q2/Q3 and T4 non-cooperative decode kernel.
 
 Targets the SM120 cooperative decode/verify path (``size_m <= 80``, ``moe_block_size == 8``,
-``trellis_codebook == "fitq"``, SyAv bitrates ``(2, 3)`` / ``(2, 2)`` / ``(3, 3)``) for BOTH
+``trellis_codebook == "fitq"``, SyAv or Q at K2/K3, Q3K3 + T4, or flat T4) for BOTH
 2-chain (``tile_k == 64``, e.g. ``m=1, 8, 80``) AND 4-chain (``tile_k == 128``, e.g. ``m=16, 32``)
 geometries.
 
@@ -14,6 +14,7 @@ Structural highlights (100% bitwise identical to ``W4A16MixedTrellisKernel`` & t
    4 pipeline stages at 4 resident CTAs/SM (752 CTAs on 188-SM RTX PRO 6000) across ALL decode
    capacities (``m=1, 8, 32``), and pins ``activated`` A-slabs in SMEM across multi-tile FC2
    chunks whenever ``intermediate_size <= 512`` (``k_slabs <= 4 == stages``).
+   N64 T4 needs 4096 B per slab and uses three stages. Q3 retains its four-stage ring.
 3. Zero-division hoisted 2-bit (exact 1 ``cp.async.cg``/thread, zero loop, zero predication) and
    3-bit (hoisted ``Int64`` offsets, 1 unconditional + 1 predicated ``cp.async.cg``) B-slab loaders.
 4. Zero-shuffle double-buffered SyAv consumer with predicated ``t2`` LDS for K3 and compact 2-reg
@@ -47,6 +48,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v2_u32,
     ld_shared_i32_relaxed,
     ld_shared_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_f32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
@@ -63,6 +65,8 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_SYAV_ZERO_POINT,
     FITQ_T2,
     FITQ_T3,
+    FITQ_T4,
+    fitq_cf_to_half2x4,
     fitq_q_lane_consts,
     fitq_q_lane_words,
     fitq_q_to_half2x4,
@@ -153,23 +157,20 @@ def _cp_async_wait_rem(rem: Int32, max_rem: cutlass.Constexpr[int]):
 
 def _syav_persistent_smem_layout(
     tile_n: int,
-    max_bits: int,
-    stages: int,
+    ring0: tuple[int, int],
+    ring1: tuple[int, int],
     a_slab_bytes: int,
-) -> tuple[int, int, int, int, int, int]:
-    """Return ``(b_stage_bytes, a_off, fold_off, zero16_off, ctrl_off, total_words)``
-    for the unified ``tile_n in (32, 64)`` SyAv persistent kernel."""
-    cta_n_blocks = tile_n // 16
-    b_stage_bytes = 8 * cta_n_blocks * 32 * max_bits
-    a_off = stages * b_stage_bytes
-    fold_off = a_off + stages * a_slab_bytes
+) -> tuple[int, int, int, int, int]:
+    """Each B ring is (depth, stride in bytes). Only one tier runs per chunk."""
+    a_off = max(depth * stride for depth, stride in (ring0, ring1))
+    fold_off = a_off + max(ring0[0], ring1[0]) * a_slab_bytes
     fold_bytes = 1024 if tile_n == 32 else 2048
     out_bytes = 8 * (tile_n + 8) * 2
     zero16_off = ((max(fold_off + fold_bytes, out_bytes) + 15) // 16) * 16
     ctrl_off = zero16_off + 16
     # 11 int32 control words: action, arg0..2, cache, is_last, rot/fc1/fc2 bases, first_iter, active_ctas (44 B).
     total_bytes = ((ctrl_off + 44 + 15) // 16) * 16
-    return b_stage_bytes, a_off, fold_off, zero16_off, ctrl_off, total_bytes // 4
+    return a_off, fold_off, zero16_off, ctrl_off, total_bytes // 4
 
 
 def _syav_nonpersistent_smem_layout(
@@ -232,7 +233,7 @@ def _consume_slab_syav(
     acc,
     zacc,
 ):
-    """Consume one K128 SMEM slab of FITQ SyAv (K2/K3) tiles with zero shuffles and
+    """Consume one K128 SMEM slab of FITQ SyAv, Q or T4 tiles with zero shuffles and
     exact per-warp zero-point accumulation.
 
     Supports both ``chains == 2`` (``tile_k == 64``: 4 K16 steps per K128 slab per warp,
@@ -333,9 +334,13 @@ def _consume_slab_syav(
 
 
 @cute.jit
-def _q_load_tile_words(tb: Int32, wp_b: Int32, wc_b: Int32, wf_b):
-    """One Q tile's ``(previous coarse, coarse, fine)`` words of this lane: 2 LDS at K = 2, 3 at K = 3
+def _centered_tile_words(kind: cutlass.Constexpr[str], tb: Int32, wp_b: Int32, wc_b: Int32, wf_b):
+    """Load T4 with one LDS.64 or one Q tile's ``(previous coarse, coarse, fine)`` words of this lane: 2 LDS at K = 2, 3 at K = 3
     (``wf_b`` is None at K = 2 and the fine word is unused)."""
+    if cutlass.const_expr(kind == FITQ_T4):
+        # T4 stores adjacent coarse/fine words per lane pair. Previous coarse comes by shuffle.
+        coarse, fine = ld_shared_v2_u32(tb + wp_b)
+        return coarse, coarse, fine
     prev = ld_shared_u32(tb + wp_b)
     coarse = ld_shared_u32(tb + wc_b)
     fine = coarse
@@ -345,7 +350,7 @@ def _q_load_tile_words(tb: Int32, wp_b: Int32, wc_b: Int32, wf_b):
 
 
 @cute.jit
-def _consume_slab_q(
+def _consume_slab_centered(
     kind: cutlass.Constexpr[str],
     bits: cutlass.Constexpr[int],
     tile_n: cutlass.Constexpr[int],
@@ -363,7 +368,7 @@ def _consume_slab_q(
     qc,
     acc,
 ):
-    """Consume one K128 SMEM slab of FITQ Q-code tiles (``kind``; ``bits`` is the stored K): the slab
+    """Consume one K128 SMEM slab of FITQ Q or T4 tiles (``kind``; ``bits`` is the stored K): the slab
     walk of :func:`_consume_slab_syav` with the split-trellis Q decode and no zero-point MMA (the
     fragments ``2q - 2*centre`` carry their centre). LDS of fragment ``jj + 1`` are issued before the
     decode and MMA of fragment ``jj``."""
@@ -382,14 +387,17 @@ def _consume_slab_q(
             b_sub_base = b_warp_base + Int32(
                 (kk if chains == 4 else sub * 4 + kk) * k16_bytes
             )
-            p_cur, c_cur, f_cur = _q_load_tile_words(b_sub_base, wp_b, wc_b, wf_b)
+            p_cur, c_cur, f_cur = _centered_tile_words(kind, b_sub_base, wp_b, wc_b, wf_b)
             a0, a1 = ldmatrix_m8n8x2_b16(a_addr)
             for jj in cutlass.range_constexpr(n_frags):
                 if cutlass.const_expr(jj + 1 < n_frags):
-                    p_nxt, c_nxt, f_nxt = _q_load_tile_words(
-                        b_sub_base + Int32((jj + 1) * tile_bytes), wp_b, wc_b, wf_b
+                    p_nxt, c_nxt, f_nxt = _centered_tile_words(
+                        kind, b_sub_base + Int32((jj + 1) * tile_bytes), wp_b, wc_b, wf_b
                     )
-                p0, p1, p2, p3 = fitq_q_to_half2x4(p_cur, c_cur, f_cur, qc, kind)
+                if cutlass.const_expr(kind == FITQ_T4):
+                    p0, p1, p2, p3 = fitq_cf_to_half2x4(c_cur, f_cur, cute.arch.lane_idx(), kind)
+                else:
+                    p0, p1, p2, p3 = fitq_q_to_half2x4(p_cur, c_cur, f_cur, qc, kind)
                 d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
                     acc[jj * 4 + 0][0], acc[jj * 4 + 1][0],
                     acc[jj * 4 + 2][0], acc[jj * 4 + 3][0],
@@ -404,9 +412,9 @@ def _consume_slab_q(
 
 
 class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
-    """SM120 non-cooperative persistent decode kernel for FITQ SyAv (K2/K3) routed experts."""
+    """SM120 non-cooperative persistent decode kernel for FITQ SyAv, Q or T4 routed experts."""
 
-    SM120_SYAV_DECODE_VERSION = 6
+    SM120_SYAV_DECODE_VERSION = 7
 
     def __init__(
         self,
@@ -427,8 +435,8 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         )
         if (
             self.tier0.trellis_codebook != FITQ
-            or self.tier0.trellis_bits not in (2, 3)
-            or self.tier1.trellis_bits not in (2, 3)
+            or self.tier0.trellis_bits not in (2, 3, 4)
+            or self.tier1.trellis_bits not in (2, 3, 4)
             or self.driver.moe_block_size != 8
             or self.driver.fc2.moe_block_size != 8
             or self.driver.fc2.schedule_route_block_factor != 1
@@ -443,40 +451,58 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
             or self.intermediate_size % 128 != 0
         ):
             raise ValueError(
-                "W4A16MixedTrellisSM120SyAvDecode requires SM120 FITQ SyAv (K2/K3) m8 K64/K128 geometry"
+                "W4A16MixedTrellisSM120SyAvDecode requires SM120 FITQ SyAv, Q or T4 m8 K64/K128 geometry"
             )
         ovr = _SM120_SYAV_DECODE_OVERRIDE.get() or {}
-        # Q code tiers (fitq_q2k2 ...): same tiles and schedule, the split-trellis Q decode, no zero
-        # point, and the unit read at run time from the bound row-scale table (never compiled in).
-        self.is_q = bool(self.tier0.fc1.fitq_q)
-        if self.is_q != bool(self.tier1.fc1.fitq_q):
-            raise ValueError("fitq Q code tiers cannot be mixed with SyAv tiers")
+        # Both Q and T4 return centered fragments. Only Q has a runtime unit header.
+        tiers = (self.tier0.fc1, self.tier1.fc1)
+        self.centered = all(t.fitq_q or t.fitq_code == FITQ_T4 for t in tiers)
+        if not self.centered and not all(t.fitq_syav for t in tiers):
+            raise ValueError("fitq centered tiers cannot be mixed with SyAv tiers")
         self.kind_by_bits = {
             int(self.tier0.trellis_bits): self.tier0.fc1.fitq_code,
             int(self.tier1.trellis_bits): self.tier1.fc1.fitq_code,
         }
-        self.t0_fitq_unit = None if self.is_q else float(self.tier0.fc1.fitq_output_unit)
-        self.t1_fitq_unit = None if self.is_q else float(self.tier1.fc1.fitq_output_unit)
+        self.t0_fitq_unit = None if tiers[0].fitq_q else float(tiers[0].fitq_output_unit)
+        self.t1_fitq_unit = None if tiers[1].fitq_q else float(tiers[1].fitq_output_unit)
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.chains = int(self.driver.fc1.tile_k) // 32  # 2 (K64) or 4 (K128)
         self.is_m1_bucket = int(self.size_m) == 1
-        req_tile_n = int(ovr.get("tile_n", 64))
+        default_n = 64
+        if self.max_bits == 4:
+            from .mixed_trellis_k4_decode_sm120 import _default_sm120_k4_persistent_fc1_tile_n
+
+            # Both projections share a GEMM body. Spread small one-token jobs across
+            # more CTAs while keeping four warps for the rotation and activation.
+            default_n = _default_sm120_k4_persistent_fc1_tile_n(
+                size_m=self.size_m, intermediate_size=self.intermediate_size,
+                top_k=self.top_k, chains=self.chains,
+            )
+        req_tile_n = int(ovr.get("tile_n", default_n))
         if req_tile_n == 32 and self.chains != 2:
             req_tile_n = 64
         self.persistent_tile_n = req_tile_n
-        self.persistent_threads = 64 if self.persistent_tile_n == 32 else 128
+        self.narrow_t4 = self.max_bits == 4 and req_tile_n == 32
+        self.persistent_threads = 64 if req_tile_n == 32 and not self.narrow_t4 else 128
         self.persistent_warps = self.persistent_threads // 32
         self.fc1_fallback_warps = 4
         self.persistent_a_slab_bytes = (
-            _A_SLAB_BYTES_M1 if self.is_m1_bucket else _A_SLAB_BYTES_FULL
+            _A_SLAB_BYTES_M1 if self.is_m1_bucket and self.max_bits < 4 else _A_SLAB_BYTES_FULL
         )
-        default_stages = 4
-        default_ctas = 4
-        self.persistent_stages = int(ovr.get("stages", default_stages))
-        self.persistent_ctas_per_sm = int(ovr.get("ctas_per_sm", default_ctas))
-        _, _, _, _, _, smem_w = _syav_persistent_smem_layout(
-            self.persistent_tile_n, self.max_bits, self.persistent_stages, self.persistent_a_slab_bytes
+        # The B rings are mutually exclusive. Four Q3 slabs and three T4 slabs
+        # both use 12 KiB at N64. A uses the deeper ring, including for I512 pinning.
+        def ring(bits):
+            depth = int(ovr.get("stages", 3 if bits == 4 and req_tile_n == 64 else 4))
+            stride_bits = bits if self.max_bits == 4 else self.max_bits
+            return depth, 8 * (req_tile_n // 16) * 32 * stride_bits
+
+        self.ring0 = ring(int(self.tier0.trellis_bits))
+        self.ring1 = ring(int(self.tier1.trellis_bits))
+        self.persistent_ctas_per_sm = int(ovr.get("ctas_per_sm", 4))
+        self.persistent_layout = _syav_persistent_smem_layout(
+            req_tile_n, self.ring0, self.ring1, self.persistent_a_slab_bytes
         )
+        smem_w = self.persistent_layout[-1]
         smem_b = smem_w * 4 + 1024
         max_fit_ctas = max(1, 102400 // smem_b)
         if self.persistent_ctas_per_sm > max_fit_ctas:
@@ -502,7 +528,8 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 self.chains,
                 self.is_m1_bucket,
                 self.persistent_tile_n,
-                self.persistent_stages,
+                self.ring0,
+                self.ring1,
                 self.persistent_a_slab_bytes,
                 self.persistent_ctas_per_sm,
                 self.rot_splits,
@@ -772,17 +799,14 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         use_evict_first: Int32,
         b_l2_policy: Uint64,
     ):
-        """Load one K128 x N32 SyAv weight slab with 64 threads, zero divisions.
-
-        - ``bits == 2``: 64 chunks -> exact 1 unconditional 16B ``cp.async.cg``/thread.
-        - ``bits == 3``: 96 chunks -> 1 unconditional + 1 predicated (``tid < 32``) 16B copy.
-        """
+        """One vector per thread for four-warp N32, two passes for two-warp Q3."""
         b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
-        if cutlass.const_expr(bits == 2):
-            if use_evict_first != Int32(0):
-                _cp_async4_l2hint(b_dst_tid, b_slab_addr, b_l2_policy)
-            else:
-                cp_async4_shared_global(b_dst_tid, b_slab_addr)
+        if cutlass.const_expr(self.narrow_t4 or bits == 2):
+            if cutlass.const_expr(bits == 4 or not self.narrow_t4) or tid < Int32(32 * bits):
+                if use_evict_first != Int32(0):
+                    _cp_async4_l2hint(b_dst_tid, b_slab_addr, b_l2_policy)
+                else:
+                    cp_async4_shared_global(b_dst_tid, b_slab_addr)
         else:
             if use_evict_first != Int32(0):
                 _cp_async4_l2hint(b_dst_tid, b_slab_addr + b3_off0, b_l2_policy)
@@ -820,6 +844,13 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 _cp_async4_l2hint(b_dst_tid, b_slab_addr, b_l2_policy)
             else:
                 cp_async4_shared_global(b_dst_tid, b_slab_addr)
+        elif cutlass.const_expr(bits == 4):
+            if use_evict_first != Int32(0):
+                _cp_async4_l2hint(b_dst_tid, b_slab_addr, b_l2_policy)
+                _cp_async4_l2hint(b_dst_tid + Int32(2048), b_slab_addr + b3_off1, b_l2_policy)
+            else:
+                cp_async4_shared_global(b_dst_tid, b_slab_addr)
+                cp_async4_shared_global(b_dst_tid + Int32(2048), b_slab_addr + b3_off1)
         else:
             if use_evict_first != Int32(0):
                 _cp_async4_l2hint(b_dst_tid, b_slab_addr + b3_off0, b_l2_policy)
@@ -864,6 +895,14 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 cp_async4_shared_global(
                     b_dst_tid + Int32(2048), b_slab_addr + b2_iter_step_bytes
                 )
+        elif cutlass.const_expr(bits == 4):
+            for j in cutlass.range_constexpr(4):
+                dst = b_dst_tid + Int32(2048 * j)
+                src = b_slab_addr + Int64(j) * b2_iter_step_bytes
+                if use_evict_first != Int32(0):
+                    _cp_async4_l2hint(dst, src, b_l2_policy)
+                else:
+                    cp_async4_shared_global(dst, src)
         else:
             if use_evict_first != Int32(0):
                 _cp_async4_l2hint(b_dst_tid, b_slab_addr + b3_off0, b_l2_policy)
@@ -1050,7 +1089,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         lane: Int32,
         row_scales_addr: Int64,
     ):
-        """Disjoint-SMEM epilogue for persistent ``tile_n = 64`` (both 2-chain and 4-chain).
+        """Disjoint-SMEM epilogue for persistent decode (both 2-chain and 4-chain).
 
         Folds each warp's exact zero-point accumulator into its partials BEFORE cross-warp
         reduction so the FP32 summation order is bitwise identical to ``W4A16GemmKernel``
@@ -1070,7 +1109,40 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 acc[jj * 4 + 2][0] = acc[jj * 4 + 2][0] + z0
                 acc[jj * 4 + 3][0] = acc[jj * 4 + 3][0] + z1
 
-        if cutlass.const_expr(self.chains == 2):
+        if cutlass.const_expr(self.narrow_t4):
+            # One 16-column fragment per N warp. Keep the K64 chain sum
+            # before row scaling and reuse each warp's fold area after the read.
+            base = fold_base + w_n * Int32(512)
+            if warp_row == Int32(1):
+                st_shared_v4_f32(base + lane * Int32(16), acc[0][0], acc[1][0], acc[2][0], acc[3][0])
+            cute.arch.sync_threads()
+            if warp_row == Int32(0):
+                f0, f1, f2, f3 = ld_shared_v4_f32(base + lane * Int32(16))
+                cute.arch.sync_warp()
+                row0 = (lane & Int32(3)) << Int32(1)
+                col = lane >> Int32(2)
+                scale_col = Int64(w_n * Int32(16) + (col & Int32(-2)))
+                lo0, lo1 = self._fitq_load_pair(row_scales_addr, scale_col)
+                hi0, hi1 = self._fitq_load_pair(row_scales_addr, scale_col + Int64(8))
+                odd = (lane & Int32(4)) != Int32(0)
+                lo = cutlass.select_(odd, lo1, lo0) * unit_f32
+                hi = cutlass.select_(odd, hi1, hi0) * unit_f32
+                dst = base + (row0 * Int32(24) + col) * Int32(2)
+                st_shared_f16_from_f32(dst, (acc[0][0] + f0) * lo)
+                st_shared_f16_from_f32(dst + Int32(48), (acc[1][0] + f1) * lo)
+                st_shared_f16_from_f32(dst + Int32(16), (acc[2][0] + f2) * hi)
+                st_shared_f16_from_f32(dst + Int32(64), (acc[3][0] + f3) * hi)
+                cute.arch.sync_warp()
+                row = lane >> Int32(1)
+                c8 = lane & Int32(1)
+                route_idx = cute.arch.shuffle_sync(route_lane, row)
+                if lane < Int32(16) and row < valid_rows:
+                    q0, q1, q2, q3 = ld_shared_v4_u32(base + row * Int32(48) + c8 * Int32(16))
+                    out_elem = Int64(route_idx) * Int64(c_stride_elem) + Int64(
+                        output_n_tile * Int32(32) + w_n * Int32(16) + c8 * Int32(8)
+                    )
+                    st_global_v4_u32(c_tensor_base + out_elem * Int64(2), q0, q1, q2, q3)
+        elif cutlass.const_expr(self.chains == 2):
             if warp_row == Int32(1):
                 for jj in cutlass.range_constexpr(2):
                     f_addr = (
@@ -1103,29 +1175,13 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
                 tile_col0 = w_n * Int32(32) + col_lo0
                 odd_col = (lane & Int32(4)) != Int32(0)
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + (tile_col0 & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, (tile_col0 & Int32(-2)).to(Int64))
                 sc_lo0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64))
                 sc_hi0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64))
                 sc_lo1 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64))
                 sc_hi1 = cutlass.select_(odd_col, s1, s0) * unit_f32
 
                 st_shared_f16_from_f32(
@@ -1244,29 +1300,13 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                     f1_0, f1_1, f1_2, f1_3 = ld_shared_v4_f32(fold_base + Int32(512) + lane * Int32(16))
 
                     tile_col0 = Int32(half * 32) + col_lo0
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + (tile_col0 & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, (tile_col0 & Int32(-2)).to(Int64))
                     sc_lo0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64))
                     sc_hi0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64))
                     sc_lo1 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64))
                     sc_hi1 = cutlass.select_(odd_col, s1, s0) * unit_f32
 
                     half_out_base = fold_base + Int32(1024)
@@ -1318,7 +1358,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                     cute.arch.sync_threads()
 
     # ------------------------------------------------------------------
-    # Multi-tile pipelined persistent GEMM chunk (tile_n=64, 4 stages)
+    # Multi-tile pipelined persistent GEMM chunk
     # ------------------------------------------------------------------
 
     @cute.jit
@@ -1358,7 +1398,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         row_scales_addr: Int64,
     ):
         tile_n = self.persistent_tile_n
-        n_frags = 2 if self.chains == 2 else 4
+        n_frags = 1 if self.narrow_t4 else (2 if self.chains == 2 else 4)
         cta_n_blocks = tile_n // 16
         tile_u32 = 8 * bits
         pref = stages - 1
@@ -1369,7 +1409,11 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
         kind = self.kind_by_bits[int(bits)]
         qc = None
-        if cutlass.const_expr(self.is_q):
+        if cutlass.const_expr(kind == FITQ_T4):
+            w0_b = (lane & Int32(30)) * Int32(4)
+            w1_b = w0_b
+            w2_b = None
+        elif cutlass.const_expr(self.centered):
             wp, wc, wf = fitq_q_lane_words(lane, kind)
             w0_b = wp * Int32(4)
             w1_b = wc * Int32(4)
@@ -1414,10 +1458,20 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         b3_off0 = Int64(0)
         b3_off1 = Int64(0)
         b3_valid1 = Int32(0)
-        if cutlass.const_expr(tile_n == 32):
-            if cutlass.const_expr(bits == 2):
-                k16_0 = tid >> Int32(3)
-                in_k16_0 = tid & Int32(7)
+        if cutlass.const_expr(self.narrow_t4):
+            # Four warps cover the 128 T4 or 96 Q3 vector copies in a single pass.
+            chunks = 4 * bits
+            k16_0 = tid // Int32(chunks)
+            in_k16_0 = tid - k16_0 * Int32(chunks)
+            b_base_addr = b_tensor_base + (
+                b_tile_base_u32 + Int64(k16_0) * b_k16_stride_u32 + Int64(in_k16_0 * 4)
+            ) * Int64(4)
+        elif cutlass.const_expr(tile_n == 32):
+            if cutlass.const_expr(bits != 3):
+                chunk_shift = 3 if bits == 2 else 4
+                k16_0 = tid >> Int32(chunk_shift)
+                in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
+                b3_off1 = Int64(16) * b_k16_stride_u32  # T4 second copy starts four K16s later
                 b_base_addr = b_tensor_base + (
                     b_tile_base_u32
                     + Int64(k16_0) * b_k16_stride_u32
@@ -1434,9 +1488,11 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 b3_off1 = (Int64(k16_1) * b_k16_stride_u32 + Int64(in_k16_1 * 4)) * Int64(4)
                 b3_valid1 = (tid < Int32(32)).to(Int32)
         else:
-            if cutlass.const_expr(bits == 2):
-                k16_0 = tid >> Int32(4)
-                in_k16_0 = tid & Int32(15)
+            if cutlass.const_expr(bits != 3):
+                chunk_shift = 4 if bits == 2 else 5
+                k16_0 = tid >> Int32(chunk_shift)
+                in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
+                b3_off1 = Int64(16) * b_k16_stride_u32  # T4 second copy starts four K16s later
                 b_base_addr = b_tensor_base + (
                     b_tile_base_u32
                     + Int64(k16_0) * b_k16_stride_u32
@@ -1468,7 +1524,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
             + Int64(c0_a << Int32(4))
         )
         # When tile_n==32 (64 threads) runs with full 8-row A slabs, each thread copies 2 rows.
-        need_a_row1 = tile_n == 32 and a_slab_bytes != _A_SLAB_BYTES_M1
+        need_a_row1 = self.persistent_threads == 64 and a_slab_bytes != _A_SLAB_BYTES_M1
         a_swz_off1 = Int32(0)
         a_valid1 = Int32(0)
         a_row_base1 = Int64(0)
@@ -1588,14 +1644,14 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
         acc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * n_frags)]
         zacc = None
-        if cutlass.const_expr(not self.is_q):
+        if cutlass.const_expr(not self.centered):
             zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(2)]
 
         c_idx = Int32(0)
         while c_idx < n_chunk:
             for idx in cutlass.range_constexpr(4 * n_frags):
                 acc[idx].fill(0.0)
-            if cutlass.const_expr(not self.is_q):
+            if cutlass.const_expr(not self.centered):
                 zacc[0].fill(0.0)
                 zacc[1].fill(0.0)
 
@@ -1645,8 +1701,8 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 if pin_a != Int32(0):
                     a_st = s
                 a_stage_off = a_st * a_stage_stride
-                if cutlass.const_expr(self.is_q):
-                    _consume_slab_q(
+                if cutlass.const_expr(self.centered):
+                    _consume_slab_centered(
                         kind,
                         bits,
                         tile_n,
@@ -1715,7 +1771,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                         warp_row,
                         w_n,
                         lane,
-                        row_scales_addr + Int64(c_idx) * Int64(tile_n * 2),
+                        row_scales_addr + Int64(c_idx) * Int64(tile_n * self.fitq_srow_bytes),
                     )
                     if c_idx + Int32(1) < n_chunk:
                         _cp_async_wait_rem(rem_after, pref - 1)
@@ -1767,18 +1823,16 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         persistent_ctas: cutlass.Int32,
     ):
         tile_n = self.persistent_tile_n
-        stages = self.persistent_stages
         a_slab_bytes = self.persistent_a_slab_bytes
         rot_splits = self.rot_splits
         rot_ready_val = rot_splits * _ROT_DONE_STEP
         (
-            b_stage_bytes,
             a_off,
             fold_off,
             zero16_off,
             ctrl_off,
             smem_words,
-        ) = _syav_persistent_smem_layout(tile_n, self.max_bits, stages, a_slab_bytes)
+        ) = self.persistent_layout
 
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1786,7 +1840,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         cta = Int32(bidx)
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
-        if cutlass.const_expr(tile_n == 32):
+        if cutlass.const_expr(self.persistent_threads == 64):
             w_n = Int32(0)
             warp_row = warp_id
         elif cutlass.const_expr(self.chains == 2):
@@ -2261,7 +2315,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                 if is_t0:
                                     bits0 = self.tier0.trellis_bits
                                     tile_u32_0 = 8 * bits0
-                                    unit_f32 = cutlass.Float32(0.0 if self.is_q else self.t0_fitq_unit)
+                                    unit_f32 = cutlass.Float32(0.0 if self.t0_fitq_unit is None else self.t0_fitq_unit)
                                     b_base_0 = Int64(0)
                                     row_scales_addr = Int64(0)
                                     b_k16_stride_0 = Int64(0)
@@ -2274,7 +2328,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         half_n16 = self.intermediate_size // 16
                                         proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_0
                                         b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
@@ -2290,7 +2344,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_0
                                         b_k16_stride_0 = Int64(n16 * tile_u32_0)
@@ -2298,14 +2352,14 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(expert_u32)
                                             + Int64(output_n_tile) * Int64(cta_n_blocks * tile_u32_0)
                                         )
-                                    if cutlass.const_expr(self.is_q):
+                                    if cutlass.const_expr(self.t0_fitq_unit is None):
                                         # The table's runtime unit / 2 (four bytes before its first row).
                                         unit_table = get_ptr_as_int64(t0_w2_global, Int64(0))
                                         if is_fc1_rt != Int32(0):
                                             unit_table = get_ptr_as_int64(t0_w13_global, Int64(0))
                                         unit_f32 = ld_global_nc_f32(unit_table - Int64(4))
                                     self._run_gemm_chunk_persistent(
-                                        bits0, stages, a_slab_bytes, b_stage_bytes,
+                                        bits0, self.ring0[0], a_slab_bytes, self.ring0[1],
                                         a_off, fold_off, zero16_off,
                                         a_stride_bytes, c_tensor_base, c_stride_elem,
                                         unit_f32, output_n_tile, n_chunk,
@@ -2319,7 +2373,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                 else:
                                     bits1 = self.tier1.trellis_bits
                                     tile_u32_1 = 8 * bits1
-                                    unit_f32 = cutlass.Float32(0.0 if self.is_q else self.t1_fitq_unit)
+                                    unit_f32 = cutlass.Float32(0.0 if self.t1_fitq_unit is None else self.t1_fitq_unit)
                                     b_base_1 = Int64(0)
                                     row_scales_addr = Int64(0)
                                     b_k16_stride_1 = Int64(0)
@@ -2332,7 +2386,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         half_n16 = self.intermediate_size // 16
                                         proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_1
                                         b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
@@ -2348,7 +2402,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_1
                                         b_k16_stride_1 = Int64(n16 * tile_u32_1)
@@ -2356,14 +2410,14 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(expert_u32)
                                             + Int64(output_n_tile) * Int64(cta_n_blocks * tile_u32_1)
                                         )
-                                    if cutlass.const_expr(self.is_q):
+                                    if cutlass.const_expr(self.t1_fitq_unit is None):
                                         # The table's runtime unit / 2 (four bytes before its first row).
                                         unit_table = get_ptr_as_int64(t1_w2_global, Int64(0))
                                         if is_fc1_rt != Int32(0):
                                             unit_table = get_ptr_as_int64(t1_w13_global, Int64(0))
                                         unit_f32 = ld_global_nc_f32(unit_table - Int64(4))
                                     self._run_gemm_chunk_persistent(
-                                        bits1, stages, a_slab_bytes, b_stage_bytes,
+                                        bits1, self.ring1[0], a_slab_bytes, self.ring1[1],
                                         a_off, fold_off, zero16_off,
                                         a_stride_bytes, c_tensor_base, c_stride_elem,
                                         unit_f32, output_n_tile, n_chunk,
@@ -2568,16 +2622,16 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
                             acc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * n_frags)]
                             zacc = None
-                            if cutlass.const_expr(not self.is_q):
+                            if cutlass.const_expr(not self.centered):
                                 zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(2)]
                             for idx in cutlass.range_constexpr(4 * n_frags):
                                 acc[idx].fill(0.0)
-                            if cutlass.const_expr(not self.is_q):
+                            if cutlass.const_expr(not self.centered):
                                 zacc[0].fill(0.0)
                                 zacc[1].fill(0.0)
 
                             cta_n_blocks = tile_n // 16  # 8
-                            unit_f32 = cutlass.Float32(0.0 if self.is_q else self.t0_fitq_unit)
+                            unit_f32 = cutlass.Float32(0.0 if self.t0_fitq_unit is None else self.t0_fitq_unit)
                             row_scales_addr = Int64(0)
 
                             for t_idx in cutlass.range_constexpr(2):
@@ -2591,7 +2645,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                     t_b = t0_b if cutlass.const_expr(t_idx == 0) else t1_b
                                     t_g = t0_global if cutlass.const_expr(t_idx == 0) else t1_global
                                     gate_cnt = tier0_bound0 if cutlass.const_expr(t_idx == 0) else tier1_bound0
-                                    if cutlass.const_expr(self.is_q):
+                                    if cutlass.const_expr(self.centered and bits_t != 4):
                                         unit_f32 = ld_global_nc_f32(get_ptr_as_int64(t_g, Int64(0)) - Int64(4))
                                     else:
                                         unit_f32 = cutlass.Float32(
@@ -2628,16 +2682,18 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(expert_u32)
                                             + Int64(output_n_tile) * Int64(cta_n_blocks * tile_u32)
                                         )
-                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
-                                    b2_iter_step_bytes = Int64(4) * b_k16_stride * Int64(4)
+                                    b2_iter_step_bytes = Int64(0)
                                     b3_off0 = Int64(0)
                                     b3_off1 = Int64(0)
                                     b3_off2 = Int64(0)
-                                    if cutlass.const_expr(bits_t == 2):
-                                        k16_0 = tid >> Int32(5)
-                                        in_k16_0 = tid & Int32(31)
+                                    if cutlass.const_expr(bits_t != 3):
+                                        chunk_shift = 5 if bits_t == 2 else 6
+                                        k16_0 = tid >> Int32(chunk_shift)
+                                        in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
+                                        b2_iter_step_bytes = Int64(16 if bits_t == 2 else 8) * b_k16_stride
                                         b_base_addr = b_tensor_base + (
                                             b_tile_base
                                             + Int64(k16_0) * b_k16_stride
@@ -2659,7 +2715,11 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
                                     kind = self.kind_by_bits[int(bits_t)]
                                     qc = None
-                                    if cutlass.const_expr(self.is_q):
+                                    if cutlass.const_expr(kind == FITQ_T4):
+                                        w0_b = (lane & Int32(30)) * Int32(4)
+                                        w1_b = w0_b
+                                        w2_b = None
+                                    elif cutlass.const_expr(self.centered):
                                         wp, wc, wf = fitq_q_lane_words(lane, kind)
                                         w0_b = wp * Int32(4)
                                         w1_b = wc * Int32(4)
@@ -2763,8 +2823,8 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             cute.arch.cp_async_commit_group()
 
                                         a_stage_off = stage * a_stage_stride
-                                        if cutlass.const_expr(self.is_q):
-                                            _consume_slab_q(
+                                        if cutlass.const_expr(self.centered):
+                                            _consume_slab_centered(
                                                 kind, bits_t, tile_n, n_frags, self.chains,
                                                 smem_base + stage * Int32(b_stage_bytes),
                                                 a_rd_base0 + a_stage_off, a_rd_base1 + a_stage_off,
@@ -2896,13 +2956,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                     f0, f1, f2, f3 = ld_shared_v4_f32(f_addr)
                     col_lo = col_base + Int32(jj * 16)
                     col_hi = col_lo + Int32(8)
-                    s0_lo, s1_lo = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales_addr + (col_lo & Int32(-2)).to(Int64) * Int64(2))
-                    )
+                    s0_lo, s1_lo = self._fitq_load_pair(row_scales_addr, (col_lo & Int32(-2)).to(Int64))
                     sc_lo = cutlass.select_(odd_col, s1_lo, s0_lo) * unit_f32
-                    s0_hi, s1_hi = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales_addr + (col_hi & Int32(-2)).to(Int64) * Int64(2))
-                    )
+                    s0_hi, s1_hi = self._fitq_load_pair(row_scales_addr, (col_hi & Int32(-2)).to(Int64))
                     sc_hi = cutlass.select_(odd_col, s1_hi, s0_hi) * unit_f32
                     st_shared_f16_from_f32(
                         out_base + (row0 * Int32(out_stride_elem) + col_lo) * Int32(2),
@@ -2978,13 +3034,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                         )
                         col_lo = Int32(jj * 16) + (lane >> Int32(2))
                         col_hi = col_lo + Int32(8)
-                        s0_lo, s1_lo = f16x2_to_f32x2(
-                            ld_global_nc_u32(row_scales_addr + (col_lo & Int32(-2)).to(Int64) * Int64(2))
-                        )
+                        s0_lo, s1_lo = self._fitq_load_pair(row_scales_addr, (col_lo & Int32(-2)).to(Int64))
                         sc_lo = cutlass.select_(odd_col, s1_lo, s0_lo) * unit_f32
-                        s0_hi, s1_hi = f16x2_to_f32x2(
-                            ld_global_nc_u32(row_scales_addr + (col_hi & Int32(-2)).to(Int64) * Int64(2))
-                        )
+                        s0_hi, s1_hi = self._fitq_load_pair(row_scales_addr, (col_hi & Int32(-2)).to(Int64))
                         sc_hi = cutlass.select_(odd_col, s1_hi, s0_hi) * unit_f32
                         st_shared_f16_from_f32(
                             out_base + (row0 * Int32(out_stride_elem) + col_lo) * Int32(2),

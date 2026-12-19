@@ -14,13 +14,6 @@ VECTORS = {
            17, 25, 20, 27, 18, 30, 11, 20, 31, 52, 29, 33, 36, 39, 31, 13],
         total=7444, check=0x000E8E63,
         w=[0x3E0F8FFF, 0x3DCD16DA, 0xBEAE536D, 0x3E99D124, 0xBF002E49, 0x3DCD16DA, 0x3F2932DA, 0x3F14B092]),
-    "fitq_t6": dict(
-        q=[102, 110, 116, 167, 91, 120, 156, 160, 107, 121, 118, 98, 131, 118, 119, 150,
-           155, 77, 98, 121, 136, 92, 124, 154, 64, 154, 120, 60, 99, 169, 108, 64,
-           129, 150, 148, 127, 57, 81, 111, 78, 130, 140, 109, 90, 153, 133, 138, 182,
-           104, 113, 113, 135, 56, 94, 73, 86, 111, 187, 149, 177, 118, 138, 88, 72],
-        total=29236, check=0x0038D490,
-        w=[0xBE03C81C, 0xBCFB0341, 0x3D2FB57B, 0x3F2B009E, 0xBE86EB59, 0x3DBC4270, 0x3F087CF8, 0x3F1509EF]),
 }
 
 
@@ -45,7 +38,7 @@ def _interleave(words, codebook):
     return np.array(tile, dtype="<u4").tobytes()
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6"])
+@pytest.mark.parametrize("codebook", ["fitq_t4"])
 def test_split_trellis_matches_format_vectors(codebook):
     vector = VECTORS[codebook]
     data = _interleave(_xorshift_words(8 * ref.BITS[codebook]), codebook)
@@ -63,7 +56,7 @@ def test_split_trellis_matches_format_vectors(codebook):
     assert (engine.view(torch.int32) - exact.view(torch.int32)).abs().max() <= 2
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6", "fitq_q4k6"])
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_q4k6"])
 def test_all_zero_stream_decodes_to_zero_codes(codebook):
     assert not ref.decode_codes(bytes(32 * ref.BITS[codebook]), codebook).any()
 
@@ -82,7 +75,7 @@ def test_value_order_is_the_tensor_core_order():
         assert [int(matrix[row, col]) for row, col in positions] == list(range(8 * lane, 8 * lane + 8))
 
 
-@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4"), (4, "fitq_q4k6"),
+@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4"), (4, "fitq_q4k6"),
                                            (8, "fitq_q4k6")])
 def test_geometry_rejects_mismatched_fitq_bitrate(bits, codebook):
     pytest.importorskip("cutlass")
@@ -99,7 +92,7 @@ def test_geometry_rejects_unknown_fitq_codebook(codebook):
         geometry(1152, 256, bits=4, codebook=codebook)
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6", "fitq_plain8"])
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_plain8"])
 def test_oracle_matches_quantizer_golden_tiles(codebook):
     """The quantizer's golden tiles (its own reference decoder) decode to the same codes."""
     import base64
@@ -170,3 +163,35 @@ def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
         assert hasattr(NativeTrellisLinear, name), name
         with pytest.raises(ValueError, match="no FITQ decode"):
             getattr(FitqTrellisLinear, name)(None)
+
+
+def test_dense_srow_geometry_and_payload_size():
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, dense_unit_bits, fitq_payload_bytes
+    from b12x.integration.cuteafd.trellis_linear import fused_geometry, geometry
+
+    k, n = 1152, 256
+    for codebook, bits in FITQ_BITS.items():
+        tiles = k * n // 256 * ref.TILE_WORDS[codebook] * 4
+        assert fitq_payload_bytes(k, n, codebook) == tiles + 2 * n
+        assert fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=4) == tiles + 4 * n
+        g = geometry(k, n, codebook=codebook, bits=bits, fitq_srow_bytes=4)
+        assert g["fitq_srow_bytes"] == 4
+        if codebook in ref.DENSE_PLANAR:
+            assert g["bits"] == ref.DENSE_PLANAR[codebook]
+            assert dense_unit_bits(codebook) == ref.UNIT_BITS[codebook] - (1 << 23)
+            with pytest.raises(ValueError):
+                geometry(k, n, codebook=codebook, bits=5)
+        grouped = geometry(k, n, codebook=codebook, bits=bits, groups=4)
+        assert tuple(g.values()) != tuple(grouped.values())
+    for build in (geometry, fused_geometry):
+        for invalid in (1, 3, 4.0, None):
+            with pytest.raises(ValueError, match="fitq_srow_bytes"):
+                build(k, n, bits=8, codebook="fitq_plain8", fitq_srow_bytes=invalid)
+        with pytest.raises(ValueError, match="FITQ"):
+            build(k, n, bits=8, codebook="mul1", fitq_srow_bytes=4)
+
+
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_fq2", "fitq_fq3"])
+def test_zero_tiles_decode_to_an_empty_result(codebook):
+    assert ref.decode_codes(b"", codebook).shape == (0, 256)

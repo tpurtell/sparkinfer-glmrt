@@ -23,8 +23,8 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
-PAIRS = [(4, 1046), (1032, 1033)]
-IDS = ["t4+q4k6", "q3k2+q3k3"]
+PAIRS = [(4, 1046), (2020, 2030)]
+IDS = ["t4+q4k6", "fq2+fq3"]
 EXPERTS, TOP_K = 4, 2
 # The routed cells of Qwen4-35B-A3B (hidden 2048, intermediate 512): decode, then warp-specialized prefill.
 CASES = [
@@ -43,18 +43,9 @@ CASES = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def _codes_json(monkeypatch, tmp_path):
-    path = tmp_path / "codes.json"
-    path.write_text(json.dumps(ref.q_codes_json()))
-    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
-
-
 def _weight(projection):
     """F64 weight of the rotated space, row scales applied."""
     fragments = projection.fragments.to(projection.scale.device).double()
-    if projection.zero_point is not None:
-        fragments = fragments + projection.zero_point
     return fragments * projection.scale.double()[None, :]
 
 

@@ -1,12 +1,12 @@
-"""Dedicated high-throughput MC-FITQ decode kernels (``fitq_t4``, ``fitq_t6``, ``fitq_plain8``).
+"""Dedicated high-throughput MC-FITQ decode kernels (``fitq_t4``, ``fitq_q4k6``, ``fitq_plain8``).
 
 Provides cliff-free decode across ``rows = 1..64`` (exact and ``live_rows``; BF16 and FP16
 inputs) with:
 - Hoisted per-lane split-trellis decode constants and direct-to-BF16x2 / FP16x2 primitives.
 - 64-bit coalesced ``(coarse, fine)`` loads for ``fitq_t4`` / ``fitq_plain8`` and
-  2-load + 1-shuffle loads for ``fitq_t6`` with 8-tile K128 weight prefetch.
+  2-load + 1-shuffle loads for ``fitq_q4k6`` with 8-tile K128 weight prefetch.
 - In-CTA split-K fusion on narrow/low-M shapes and SMEM-staged N64 on medium/wide shapes.
-- Fused FP16 ``fitq_srow`` row-scale multiplication at final store / split-K reduction,
+- Fused native ``fitq_srow`` row-scale multiplication at final store / split-K reduction,
   eliminating the standalone ``scale_rows`` kernel launch completely.
 
 Bitwise contract:
@@ -27,9 +27,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32,
     f16_mma_m16n8k16_f32,
-    f16x2_to_f32x2,
-    ld_global_nc_u32,
-    ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_u32,
     shared_ptr_to_u32,
@@ -41,6 +38,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
@@ -132,6 +130,7 @@ class FitqDecode:
         self.input_units = int(g["sharded_side"]) == 2
         self.tile_bytes = 32 * self.bits
         self.k16_byte_stride = 8 * self.tile_bytes
+        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.routes = _fitq_route_for_shape(self.k, self.n, self.splits, self.bits)
@@ -356,9 +355,7 @@ class FitqDecode:
                     unit = u32_as_f32(Uint32(self.output_unit_bits))
                     sc = cute.make_rmem_tensor((2, 2), Float32)
                     for n in cutlass.range_constexpr(2):
-                        rs0, rs1 = f16x2_to_f32x2(
-                            ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                        )
+                        rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                         sc[n, 0], sc[n, 1] = (
                             (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                         )
@@ -567,9 +564,7 @@ class FitqDecode:
                         srow_ptr = payload_ptr + Int64(self.row_scale_offset)
                         unit = u32_as_f32(Uint32(self.output_unit_bits))
                         for n in cutlass.range_constexpr(2):
-                            rs0, rs1 = f16x2_to_f32x2(
-                                ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                            )
+                            rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                             sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
                             sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
                             st_global_v2_f32(
@@ -596,9 +591,7 @@ class FitqDecode:
                                 p0, p1 = ld_shared_v2_f32_offset(pb_base, sp * 512 + n * 256)
                                 s0 = s0 + p0
                                 s1 = s1 + p1
-                            rs0, rs1 = f16x2_to_f32x2(
-                                ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                            )
+                            rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                             sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
                             sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
                             st_global_v2_f32(o_addr + Int64(n * 32), s0 * sc0, s1 * sc1)
@@ -832,9 +825,7 @@ class FitqDecode:
                         unit = u32_as_f32(Uint32(self.output_unit_bits))
                         sc = cute.make_rmem_tensor((2, 2), Float32)
                         for n in cutlass.range_constexpr(2):
-                            rs0, rs1 = f16x2_to_f32x2(
-                                ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                            )
+                            rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                             sc[n, 0], sc[n, 1] = (
                                 (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                             )
@@ -879,9 +870,7 @@ class FitqDecode:
                         unit = u32_as_f32(Uint32(self.output_unit_bits))
                         sc = cute.make_rmem_tensor((2, 2), Float32)
                         for n in cutlass.range_constexpr(2):
-                            rs0, rs1 = f16x2_to_f32x2(
-                                ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                            )
+                            rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                             sc[n, 0], sc[n, 1] = (
                                 (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                             )
@@ -950,9 +939,7 @@ class FitqDecode:
                 t1 = t1 + u32_as_f32(v1)
                 t2 = t2 + u32_as_f32(v2)
                 t3 = t3 + u32_as_f32(v3)
-            sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
-            rs0, rs1 = f16x2_to_f32x2(sr01)
-            rs2, rs3 = f16x2_to_f32x2(sr23)
+            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
@@ -998,9 +985,7 @@ class FitqDecode:
                 t1 = t1 + u32_as_f32(v1)
                 t2 = t2 + u32_as_f32(v2)
                 t3 = t3 + u32_as_f32(v3)
-            sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
-            rs0, rs1 = f16x2_to_f32x2(sr01)
-            rs2, rs3 = f16x2_to_f32x2(sr23)
+            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)

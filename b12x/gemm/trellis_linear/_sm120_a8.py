@@ -6,7 +6,7 @@ so SM121 compiled objects and cubins remain 100% SHA256 byte-identical.
 Architecture (Round 2 v2):
 1. **``prefill_128x128_tma_a8`` (1 CTA/SM, ``1 M-warp x 8 N-warps`` = ``128 x 16`` per warp)**:
    - Producer thread 0 issues a single 1D TMA bulk copy (``cp_async_bulk_g2s_mbar``) per
-     contiguous ``K64 x N128`` compressed FITQ half-unit (4/6/8 KiB for T4/T6/PLAIN8),
+     contiguous ``K64 x N128`` compressed FITQ half-unit (4/6/8 KiB for T4/Q4K6/PLAIN8),
      while 4 producer warps issue truly asynchronous ``cp.async.cg.L2::128B`` for swizzled
      ``128 x 64`` INT8 ``A_q`` + ``128`` FP32 ``asc_kb`` scales completed via
      ``cp.async.mbarrier.arrive.noinc`` (zero ``cp.async.wait_group 0`` stalls, 5 stages deep!).
@@ -22,8 +22,7 @@ Architecture (Round 2 v2):
    - Asynchronous 3-stage K64 TMA-B + 2-stage K128 A ring for underfilled long-K medium-N
      shapes (``K >= 8192, N >= 4096``, 2x split-K), reusing caller ``part_off`` (zero scratch size increase).
 3. **High-occupancy SM120 quantizers**:
-   - 2D ``(row, k_chunk)`` quantizers for ``fitq_t4`` / ``fitq_plain8`` and 8-warp/CTA
-     quantizers for ``fitq_t6`` (both A8 and fused H128 A8).
+   - 2D ``(row, k_chunk)`` quantizers for the split and plain8 codes.
 """
 from __future__ import annotations
 
@@ -38,8 +37,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
     f16x2_to_f32x2,
-    ld_global_nc_f32,
-    ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_f32,
@@ -50,7 +47,6 @@ from b12x._lib.intrinsics import (
     st_global_f32,
     st_global_u32,
     st_global_v2_u32,
-    st_shared_f32,
     u32_as_f32,
 )
 from b12x._lib.smem import check_mbarriers_clear_of_data
@@ -65,8 +61,8 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
+from ._fitq_srow import load_srow_pair
 from ._fitq import (
-    FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
     fitq_lane_decode_consts,
@@ -77,7 +73,6 @@ from ._fitq import (
 from ._fitq_a8 import (
     _A8_SK_MAX_TILES,
     _bf16x2_to_f32x2,
-    _dp4a_s8_ones,
     _fmax_abs_f32,
     _fmax_f32,
 )
@@ -229,7 +224,7 @@ for _b in (4, 6, 8):
 
 
 class Sm120PrefillA8:
-    """SM120-specialized TMA-B INT8 IMMA prefill engine for FITQ (t4 / t6 / plain8)."""
+    """SM120-specialized TMA-B INT8 IMMA prefill engine for FITQ (t4 / q4k6 / plain8)."""
 
     def __init__(self, parent):
         self.parent = parent
@@ -237,15 +232,14 @@ class Sm120PrefillA8:
         self.n = parent.n
         self.bits = parent.bits
         self.fitq = parent.fitq
-        self.is_t6 = parent.is_t6
         self.input_units = parent.input_units
         self.max_rows = parent.max_rows
         self.sk_splits = parent.sk_splits
+        self.fitq_srow_bytes = parent.fitq_srow_bytes
         self.row_scale_offset = parent.row_scale_offset
         self.output_unit_bits = parent.output_unit_bits
         self.aq_off = parent.aq_off
         self.asc_off = parent.asc_off
-        self.bias_off = parent.bias_off
         self.part_off = parent.part_off
         self.tile_bytes = 32 * self.bits
         self.k16_stride = 8 * self.tile_bytes
@@ -261,15 +255,6 @@ class Sm120PrefillA8:
         }
         return cute.struct(Storage)
 
-    def _quant_storage_16(self):
-        class Storage:
-            pass
-
-        Storage.__annotations__ = {
-            "bias": cute.struct.Align[cute.struct.MemRange[Float32, 16], 16],
-        }
-        return cute.struct(Storage)
-
     # ------------------------------------------------------------------ #
     # 1. High-occupancy SM120 quantizers (A8 & fused H128 A8)
     # ------------------------------------------------------------------ #
@@ -279,7 +264,7 @@ class Sm120PrefillA8:
         self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor,
         rows: Int32, rotation_id: Int32,
     ):
-        """2D (row, k_chunk) quantizer for non-t6 (fitq_t4/plain8): saturates 188 SMs at m=256."""
+        """2D (row, k_chunk) quantizer for split and plain8 codes: saturates 188 SMs at m=256."""
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
         step = Int32(cute.arch.grid_dim()[0])
@@ -344,99 +329,10 @@ class Sm120PrefillA8:
             task += step
 
     @cute.kernel
-    def quantize_a8_k128_t6_w8(
-        self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor,
-        rows: Int32, rotation_id: Int32,
-    ):
-        """16-half-warp (256-thread) per-row quantizer for fitq_t6 (2x parallelism at m=256)."""
-        tid = Int32(cute.arch.thread_idx()[0])
-        row = Int32(cute.arch.block_idx()[0])
-        step = Int32(cute.arch.grid_dim()[0])
-        hw = tid >> Int32(4)  # 0..15 (16 half-warps = 16 K128 blocks in parallel per row!)
-        l16 = tid & Int32(15)
-        odd = l16 & Int32(1)
-        x_ptr = inputs[rotation_id]
-        scales_ptr = scales.iterator.toint()
-        sc_base = scratch.iterator.toint()
-        aq_ptr = sc_base + Int64(self.aq_off)
-        asc_ptr = sc_base + Int64(self.asc_off)
-        bias_ptr = sc_base + Int64(self.bias_off)
-        num_kb = Int32(self.k // 128)
-        num_kb_even = ((num_kb + Int32(1)) // Int32(2)) * Int32(2)
-
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._quant_storage_16())
-        sb = shared_ptr_to_u32(storage.bias.data_ptr())
-
-        while row < rows:
-            bias_acc = Float32(0.0)
-            x_row = x_ptr + row.to(Int64) * Int64(self.k * 2)
-            aq_row = aq_ptr + row.to(Int64) * Int64(self.k)
-            kb = hw
-            while kb < num_kb_even:
-                valid_kb = kb < num_kb
-                f0 = f1 = f2 = f3 = f4 = f5 = f6 = f7 = Float32(0.0)
-                if valid_kb:
-                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
-                        x_row + (kb * Int32(128) + l16 * Int32(8)).to(Int64) * Int64(2)
-                    )
-                    f0, f1 = _bf16x2_to_f32x2(v0)
-                    f2, f3 = _bf16x2_to_f32x2(v1)
-                    f4, f5 = _bf16x2_to_f32x2(v2)
-                    f6, f7 = _bf16x2_to_f32x2(v3)
-                amax = _fmax_abs_f32(Float32(0.0), f0)
-                amax = _fmax_abs_f32(amax, f1)
-                amax = _fmax_abs_f32(amax, f2)
-                amax = _fmax_abs_f32(amax, f3)
-                amax = _fmax_abs_f32(amax, f4)
-                amax = _fmax_abs_f32(amax, f5)
-                amax = _fmax_abs_f32(amax, f6)
-                amax = _fmax_abs_f32(amax, f7)
-                for si in cutlass.range_constexpr(4):
-                    amax = _fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << si))
-                inv = Float32(0.0)
-                if amax > Float32(0.0):
-                    inv = Float32(127.0) / amax
-                lo = f32x4_to_s8x4(f0, f1, f2, f3, inv)
-                hi = f32x4_to_s8x4(f4, f5, f6, f7, inv)
-                send = cutlass.select_(odd != Int32(0), lo, hi)
-                recv = cute.arch.shuffle_sync_bfly(send, offset=1)
-                p_a = cutlass.select_(odd != Int32(0), recv, lo)
-                p_b = cutlass.select_(odd != Int32(0), hi, recv)
-                w0 = prmt_b32(p_a, p_b, 0x5410)
-                w1 = prmt_b32(p_a, p_b, 0x7632)
-                s_sum = _dp4a_s8_ones(lo, _dp4a_s8_ones(hi, Int32(0)))
-                for si in cutlass.range_constexpr(4):
-                    s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
-                if valid_kb:
-                    st_global_v2_u32(aq_row + (kb * Int32(128) + l16 * Int32(8)).to(Int64), w0, w1)
-                    if l16 == Int32(0):
-                        k_scale = _side_value(scales_ptr, kb)
-                        a_scale = (amax * Float32(1.0 / 127.0)) * k_scale
-                        st_global_f32(
-                            asc_ptr + (kb.to(Int64) * rows.to(Int64) + row.to(Int64)) * Int64(4),
-                            a_scale * Float32(2.0),
-                        )
-                        bias_acc = bias_acc - Float32(s_sum) * a_scale
-                kb += Int32(16)
-
-            if l16 == Int32(0):
-                st_shared_f32(sb + hw * Int32(4), bias_acc)
-            cute.arch.sync_threads()
-            if tid == Int32(0):
-                tot_b = Float32(0.0)
-                for i in cutlass.range_constexpr(16):
-                    tot_b = tot_b + ld_shared_f32(sb + Int32(i * 4))
-                st_global_f32(bias_ptr + row.to(Int64) * Int64(4), tot_b)
-            if row + step < rows:
-                cute.arch.sync_threads()
-            row += step
-
-    @cute.kernel
     def h128_quantize_a8_k128_2d(
         self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32,
     ):
-        """2D (row, k_chunk) fused H128 quantizer for non-t6 (4 K128 blocks/CTA)."""
+        """2D (row, k_chunk) fused H128 quantizer (4 K128 blocks/CTA)."""
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
         step = Int32(cute.arch.grid_dim()[0])
@@ -495,88 +391,6 @@ class Sm120PrefillA8:
                         a_scale,
                     )
             task += step
-
-    @cute.kernel
-    def h128_quantize_a8_k128_t6_w8(
-        self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32,
-    ):
-        """8-warp/CTA fused H128 quantizer for fitq_t6."""
-        tid = Int32(cute.arch.thread_idx()[0])
-        row = Int32(cute.arch.block_idx()[0])
-        step = Int32(cute.arch.grid_dim()[0])
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
-        odd = lane & Int32(1)
-        src_lane = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
-        x_ptr = x.iterator.toint()
-        suh_ptr = suh.iterator.toint()
-        sc_base = scratch.iterator.toint()
-        aq_ptr = sc_base + Int64(self.aq_off)
-        asc_ptr = sc_base + Int64(self.asc_off)
-        bias_ptr = sc_base + Int64(self.bias_off)
-        num_kb = Int32(self.k // 128)
-
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._quant_storage_16())
-        sb = shared_ptr_to_u32(storage.bias.data_ptr())
-
-        while row < rows:
-            bias_acc = Float32(0.0)
-            x_row = x_ptr + row.to(Int64) * Int64(self.k * 2)
-            aq_row = aq_ptr + row.to(Int64) * Int64(self.k)
-            kb = warp
-            while kb < num_kb:
-                col = kb * Int32(128) + lane * Int32(4)
-                col_b2 = col.to(Int64) * Int64(2)
-                x01, x23 = ld_global_nc_v2_u32(x_row + col_b2)
-                s01, s23 = ld_global_nc_v2_u32(suh_ptr + col_b2)
-                f0, f1 = _bf16x2_to_f32x2(x01)
-                f2, f3 = _bf16x2_to_f32x2(x23)
-                s0, s1 = f16x2_to_f32x2(s01)
-                s2, s3 = f16x2_to_f32x2(s23)
-                h0, h1, h2, h3 = _w4a8_had128_quad(f0 * s0, f1 * s1, f2 * s2, f3 * s3, lane)
-
-                amax = _fmax_abs_f32(Float32(0.0), h0)
-                amax = _fmax_abs_f32(amax, h1)
-                amax = _fmax_abs_f32(amax, h2)
-                amax = _fmax_abs_f32(amax, h3)
-                for si in cutlass.range_constexpr(5):
-                    amax = _fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << si))
-                inv = Float32(0.0)
-                if amax > Float32(0.0):
-                    inv = Float32(127.0) / amax
-                natural = f32x4_to_s8x4(h0, h1, h2, h3, inv)
-
-                lo_w = cute.arch.shuffle_sync(natural, src_lane)
-                hi_w = cute.arch.shuffle_sync(natural, src_lane + Int32(2))
-                packed = prmt_b32(lo_w, hi_w, 0x5410)
-                if odd != Int32(0):
-                    packed = prmt_b32(lo_w, hi_w, 0x7632)
-                st_global_u32(aq_row + col.to(Int64), packed)
-
-                s_sum = _dp4a_s8_ones(natural, Int32(0))
-                for si in cutlass.range_constexpr(5):
-                    s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
-                if lane == Int32(0):
-                    a_scale = amax * Float32(1.0 / 127.0)
-                    st_global_f32(
-                        asc_ptr + (kb.to(Int64) * rows.to(Int64) + row.to(Int64)) * Int64(4),
-                        a_scale * Float32(2.0),
-                    )
-                    bias_acc = bias_acc - Float32(s_sum) * a_scale
-                kb += Int32(8)
-
-            if lane == Int32(0):
-                st_shared_f32(sb + warp * Int32(4), bias_acc)
-            cute.arch.sync_threads()
-            if tid == Int32(0):
-                tot_b = Float32(0.0)
-                for i in cutlass.range_constexpr(8):
-                    tot_b = tot_b + ld_shared_f32(sb + Int32(i * 4))
-                st_global_f32(bias_ptr + row.to(Int64) * Int64(4), tot_b)
-            if row + step < rows:
-                cute.arch.sync_threads()
-            row += step
 
     # ------------------------------------------------------------------ #
     # 2. Shared consumer SMEM load + decode helpers (zero shuffles!)
@@ -726,7 +540,6 @@ class Sm120PrefillA8:
         else:
             cute.arch.warpgroup_reg_alloc(_P128_CONS_REGS)
             sc_base = scratch.iterator.toint()
-            bias_ptr = sc_base + Int64(self.bias_off)
             payload_ptr = payload.iterator.toint()
             output_ptr = output.iterator.toint()
             lane = tid & Int32(31)
@@ -864,12 +677,12 @@ class Sm120PrefillA8:
                         c_step += Int32(1)
                     kb += Int32(1)
 
-                # Epilogue: fused FITQ srow * unit + optional t6 row bias
+                # Epilogue: fused FITQ srow * unit
                 col_base = nb128 * Int32(128) + cw * Int32(16) + (lane & Int32(3)) * Int32(2)
                 srow_ptr = payload_ptr + Int64(self.row_scale_offset)
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
-                rs00, rs01 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col_base.to(Int64) * Int64(2)))
-                rs10, rs11 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + (col_base + Int32(8)).to(Int64) * Int64(2)))
+                rs00, rs01 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
+                rs10, rs11 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
                 sc00, sc01 = (rs00, rs01) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs00 * unit, rs01 * unit)
                 sc10, sc11 = (rs10, rs11) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs10 * unit, rs11 * unit)
 
@@ -879,15 +692,13 @@ class Sm120PrefillA8:
                     row0 = row_base + Int32(mb * 16)
                     row1 = row0 + Int32(8)
                     if row0 < rows:
-                        rb0 = ld_global_nc_f32(bias_ptr + row0.to(Int64) * Int64(4)) if cutlass.const_expr(self.is_t6) else Float32(0.0)
                         r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        _st_global_cs_v2_f32_offset(r0_addr, 0, (total[mb, 0, 0] + rb0) * sc00, (total[mb, 0, 1] + rb0) * sc01)
-                        _st_global_cs_v2_f32_offset(r0_addr, 32, (total[mb, 1, 0] + rb0) * sc10, (total[mb, 1, 1] + rb0) * sc11)
+                        _st_global_cs_v2_f32_offset(r0_addr, 0, total[mb, 0, 0] * sc00, total[mb, 0, 1] * sc01)
+                        _st_global_cs_v2_f32_offset(r0_addr, 32, total[mb, 1, 0] * sc10, total[mb, 1, 1] * sc11)
                     if row1 < rows:
-                        rb1 = ld_global_nc_f32(bias_ptr + row1.to(Int64) * Int64(4)) if cutlass.const_expr(self.is_t6) else Float32(0.0)
                         r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        _st_global_cs_v2_f32_offset(r1_addr, 0, (total[mb, 0, 2] + rb1) * sc00, (total[mb, 0, 3] + rb1) * sc01)
-                        _st_global_cs_v2_f32_offset(r1_addr, 32, (total[mb, 1, 2] + rb1) * sc10, (total[mb, 1, 3] + rb1) * sc11)
+                        _st_global_cs_v2_f32_offset(r1_addr, 0, total[mb, 0, 2] * sc00, total[mb, 0, 3] * sc01)
+                        _st_global_cs_v2_f32_offset(r1_addr, 32, total[mb, 1, 2] * sc10, total[mb, 1, 3] * sc11)
                 c_task += step
 
     # ------------------------------------------------------------------ #
@@ -974,7 +785,7 @@ class Sm120PrefillA8:
         self, total: cute.Tensor, tid: Int32, m_block: Int32, nb128: Int32,
         kb_lo: Int32, kb_hi: Int32, to_partial: cutlass.Constexpr,
         tile_id: Int32, split_idx: Int32, sk_count: Int32,
-        bias_ptr: Int64, payload_ptr: Int64, dst_ptr: Int64, rows: Int32, ring: Int32,
+        payload_ptr: Int64, dst_ptr: Int64, rows: Int32, ring: Int32,
         bar_a_full: Int32, bar_a_empty: Int32, bar_b_full: Int32, bar_b_empty: Int32,
         a_step: Int32, b_step: Int32,
     ):
@@ -1134,9 +945,7 @@ class Sm120PrefillA8:
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((4, 2), Float32)
             for n in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                 sc[n, 0], sc[n, 1] = (
                     (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                 )
@@ -1146,22 +955,20 @@ class Sm120PrefillA8:
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
                 if row0 < rows:
-                    rb0 = ld_global_nc_f32(bias_ptr + row0.to(Int64) * Int64(4)) if cutlass.const_expr(self.is_t6) else Float32(0.0)
                     r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
                     for n in cutlass.range_constexpr(4):
                         _st_global_cs_v2_f32_offset(
                             r0_addr, n * 32,
-                            (total[mb, n, 0] + rb0) * sc[n, 0],
-                            (total[mb, n, 1] + rb0) * sc[n, 1],
+                            total[mb, n, 0] * sc[n, 0],
+                            total[mb, n, 1] * sc[n, 1],
                         )
                 if row1 < rows:
-                    rb1 = ld_global_nc_f32(bias_ptr + row1.to(Int64) * Int64(4)) if cutlass.const_expr(self.is_t6) else Float32(0.0)
                     r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
                     for n in cutlass.range_constexpr(4):
                         _st_global_cs_v2_f32_offset(
                             r1_addr, n * 32,
-                            (total[mb, n, 2] + rb1) * sc[n, 0],
-                            (total[mb, n, 3] + rb1) * sc[n, 1],
+                            total[mb, n, 2] * sc[n, 0],
+                            total[mb, n, 3] * sc[n, 1],
                         )
         return a_step, b_step
 
@@ -1228,7 +1035,6 @@ class Sm120PrefillA8:
         else:
             cute.arch.warpgroup_reg_alloc(_TMA128_CONS_REGS)
             sc_base = scratch.iterator.toint()
-            bias_ptr = sc_base + Int64(self.bias_off)
             payload_ptr = payload.iterator.toint()
             dst_ptr = (sc_base + Int64(self.part_off)) if cutlass.const_expr(to_partial) else output.iterator.toint()
             total = cute.make_rmem_tensor((4, 4, 4), Float32)
@@ -1250,7 +1056,7 @@ class Sm120PrefillA8:
                 c_a_step, c_b_step = self._consume_64x128_tile(
                     total, tid, m_block, nb128, kb_lo, kb_hi, to_partial,
                     local_id, split_idx, sk_count,
-                    bias_ptr, payload_ptr, dst_ptr, rows, ring,
+                    payload_ptr, dst_ptr, rows, ring,
                     bar_a_full, bar_a_empty, bar_b_full, bar_b_empty, c_a_step, c_b_step,
                 )
                 c_task += step
@@ -1260,7 +1066,7 @@ class Sm120PrefillA8:
         self, scratch: cute.Tensor, payload: cute.Tensor, output: cute.Tensor,
         rows: Int32, m64: Int32, swizzle_cfg: Int32, sk_count: Int32,
     ):
-        """Reduce ``[local_id, sk_count, 64, 128]`` FP32 partials with fused FITQ srow + t6 bias."""
+        """Reduce ``[local_id, sk_count, 64, 128]`` FP32 partials with fused FITQ srow."""
         tid = Int32(cute.arch.thread_idx()[0])
         local_id = Int32(cute.arch.block_idx()[0])
         n128 = Int32(self.n // 128)
@@ -1269,12 +1075,11 @@ class Sm120PrefillA8:
         row_grp = tid >> Int32(6)
         col = nb128 * Int32(128) + col_pair * Int32(2)
         srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-        rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col.to(Int64) * Int64(2)))
+        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
         sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
         sc_base = scratch.iterator.toint()
-        bias_ptr = sc_base + Int64(self.bias_off)
         part_base = sc_base + Int64(self.part_off) + (local_id * sk_count).to(Int64) * Int64(64 * 128 * 4)
         out_ptr = output.iterator.toint() + col.to(Int64) * Int64(4)
 
@@ -1291,10 +1096,9 @@ class Sm120PrefillA8:
                     acc0 = acc0 + v0
                     acc1 = acc1 + v1
                     s += Int32(1)
-                rb = ld_global_nc_f32(bias_ptr + row.to(Int64) * Int64(4)) if cutlass.const_expr(self.is_t6) else Float32(0.0)
                 _st_global_cs_v2_f32_offset(
                     out_ptr + row.to(Int64) * Int64(self.n * 4), 0,
-                    (acc0 + rb) * sc0, (acc1 + rb) * sc1,
+                    acc0 * sc0, acc1 * sc1,
                 )
 
     # ------------------------------------------------------------------ #
@@ -1307,20 +1111,11 @@ class Sm120PrefillA8:
         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         sms = max(Int32(1), cta_limit // Int32(4))
-        if cutlass.const_expr(not self.is_t6):
-            k_chunks = Int32((self.k // 128 + 7) // 8)
-            total_tasks = rows * k_chunks
-            self.quantize_a8_k128_2d(inputs, scales, scratch, rows, rotation_id).launch(
-                grid=(min(total_tasks, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
-        elif cutlass.const_expr(self.k >= 6144):
-            self.quantize_a8_k128_t6_w8(inputs, scales, scratch, rows, rotation_id).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(256, 1, 1), stream=stream,
-            )
-        else:
-            self.parent.quantize_a8_k128(inputs, scales, scratch, rows, rotation_id).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
+        k_chunks = Int32((self.k // 128 + 7) // 8)
+        total_tasks = rows * k_chunks
+        self.quantize_a8_k128_2d(inputs, scales, scratch, rows, rotation_id).launch(
+            grid=(min(total_tasks, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
+        )
 
     @cute.jit
     def launch_h128_quantize(
@@ -1328,20 +1123,11 @@ class Sm120PrefillA8:
         rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
     ):
         sms = max(Int32(1), cta_limit // Int32(4))
-        if cutlass.const_expr(not self.is_t6):
-            k_chunks = Int32((self.k // 128 + 3) // 4)
-            total_tasks = rows * k_chunks
-            self.h128_quantize_a8_k128_2d(x, suh, scratch, rows).launch(
-                grid=(min(total_tasks, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
-        elif cutlass.const_expr(self.k >= 6144):
-            self.h128_quantize_a8_k128_t6_w8(x, suh, scratch, rows).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(256, 1, 1), stream=stream,
-            )
-        else:
-            self.parent.h128_quantize_a8_k128(x, suh, scratch, rows).launch(
-                grid=(min(rows, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
-            )
+        k_chunks = Int32((self.k // 128 + 3) // 4)
+        total_tasks = rows * k_chunks
+        self.h128_quantize_a8_k128_2d(x, suh, scratch, rows).launch(
+            grid=(min(total_tasks, sms * Int32(8)), 1, 1), block=(128, 1, 1), stream=stream,
+        )
 
     @cute.jit
     def _swizzle_128(self, m_tiles: Int32) -> Int32:

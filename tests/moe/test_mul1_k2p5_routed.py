@@ -65,7 +65,6 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import W4A16MixedTrellisWSK
 from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
-    FITQ_T2P5_BITS,
     MCG,
     MUL1,
     MUL1_K2P5_BITS,
@@ -443,21 +442,21 @@ def _build_mixed_fixture(
 
 
 def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
-    """MUL1 supports resident V4.1 WS in both precisions, FITQ stays cooperative."""
+    """MUL1 supports resident V4.1 WS in both precisions, FITQ uses distinct markers."""
     assert MUL1_K2P5_BITS == 25
-    assert FITQ_T2P5_BITS == 25
     assert trellis_tile_u32(MUL1_K2P5_BITS) == 20
     assert trellis_tile_bytes(MUL1_K2P5_BITS) == 80
 
     validate_codebook_bits(MUL1, MUL1_K2P5_BITS)
-    validate_codebook_bits(FITQ, FITQ_T2P5_BITS)
+    validate_codebook_bits(FITQ, 10325)
     for other_cb in (MCG, SQG_E4M3, SQG_FP16):
         with pytest.raises(ValueError):
             validate_codebook_bits(other_cb, 25)
 
     assert _normalize_mixed_trellis_format("mul1", (25, 3)) == ("mul1", (25, 3))
     assert _normalize_mixed_trellis_format(MUL1_MULTIPLIER, (3, 25)) == ("mul1", (3, 25))
-    assert _normalize_mixed_trellis_format("fitq", (25, 3)) == ("fitq", (25, 3))
+    with pytest.raises(ValueError):
+        _normalize_mixed_trellis_format("fitq", (25, 3))
     with pytest.raises(ValueError):
         _normalize_mixed_trellis_format("mcg", (25, 3))
 
@@ -498,9 +497,9 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
         tier1=make_moe(2, 3, "mul1", block_m=8),
     )
     fitq_coop = W4A16MixedTrellisKernel(
-        driver=make_moe(4, 25, "fitq", block_m=8),
-        tier0=make_moe(2, 25, "fitq", block_m=8),
-        tier1=make_moe(2, 3, "fitq", block_m=8),
+        driver=make_moe(4, 10325, "fitq", block_m=8),
+        tier0=make_moe(2, 10325, "fitq", block_m=8),
+        tier1=make_moe(2, 2030, "fitq", block_m=8),
     )
     assert mul1_coop.tier0.trellis_tile_u32 == 20
     assert mul1_coop.tier1.trellis_tile_u32 == 24
@@ -520,7 +519,7 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
         assert ws.ws_max_tile_bytes == 96
         assert ws.ws_bc_slot == 4 * (256 // 16) * 96
         assert ws.__cache_key__ != mul1_coop.__cache_key__
-    with pytest.raises(ValueError, match="fitq t2p5"):
+    with pytest.raises(ValueError, match="FITQ 2.0"):
         W4A16MixedTrellisWSKernel(
             driver=make_moe(4, 25, "fitq", block_m=64),
             tier0=make_moe(2, 25, "fitq", block_m=64),
@@ -555,7 +554,7 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
                 compile_mixed_trellis(
                     **(base_kwargs | invalid), warp_specialized=True, activations=precision
                 )
-        with pytest.raises(ValueError, match="fitq t2p5"):
+        with pytest.raises(ValueError, match="FITQ 2.0"):
             compile_mixed_trellis(
                 **(base_kwargs | dict(trellis_codebook="fitq")),
                 warp_specialized=True, activations=precision,
