@@ -13,7 +13,8 @@ Routes of ``wo_a`` (eight 4096x1024 slices, BF16):
   weights, two slices per launch or one.
 - everything else: the prefill GEMM in chunks of 768 rows.
 
-Plain projections take the unpacked weights from 1024 rows on where that fills enough SMs, else the prefill GEMM.
+Plain projections take the unpacked weights in 4096-row units where that fills enough SMs, else the prefill GEMM.
+Below 4096 rows the packed GEMM is as fast or faster on every measured shape (#1025 rule study, job #28755).
 
 INT8 activations have their own lists (``*_a8``): one quantizing input program and one GEMM at every row count.
 
@@ -31,7 +32,7 @@ DECODE_ROWS = 128
 WO_A_CHUNK_ROWS = 768
 WO_A_A8_CHUNK_ROWS = 1024
 WO_A_UNPACKED_MIN_ROWS = 2048
-UNPACKED_MIN_ROWS = 1024
+UNPACKED_MIN_ROWS = 4096
 UNPACKED_MIN_FILL = 0.6  # of the SMs, per launch
 UNPACKED_BAND_BYTES = 64 << 20  # unpacked weights of one launch, to stay inside L2 with the input
 SCRATCH_ALIGN = 256
