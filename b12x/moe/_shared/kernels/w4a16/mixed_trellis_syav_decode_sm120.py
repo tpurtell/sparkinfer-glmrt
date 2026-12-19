@@ -802,7 +802,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         """One vector per thread for four-warp N32, two passes for two-warp Q3."""
         b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
         if cutlass.const_expr(self.narrow_t4 or bits == 2):
-            if cutlass.const_expr(bits != 3) or tid < Int32(96):
+            if cutlass.const_expr(bits == 4 or not self.narrow_t4) or tid < Int32(32 * bits):
                 if use_evict_first != Int32(0):
                     _cp_async4_l2hint(b_dst_tid, b_slab_addr, b_l2_policy)
                 else:
