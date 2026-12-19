@@ -48,8 +48,10 @@ from b12x._lib.intrinsics import (
     st_global_v2_u32,
     st_global_v4_u32,
     st_shared_u32,
+    st_shared_v4_u32,
     u32_as_f32,
 )
+from b12x.attention._shared.gqa_int_cache import load_int_head8
 from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -1781,10 +1783,12 @@ class _SparseMqaForwardKernel:
         tile_n: int = 64,
         has_cache_seqlens: bool = True,
         store_lse: bool = False,
+        k1_layout=None,
     ) -> None:
         self.num_q_heads = int(num_q_heads)
         self.page_size = int(page_size)
         self.is_fp8 = bool(is_fp8)
+        self.k1_layout = k1_layout
         self.is_dense = bool(is_dense)
         self.direct_output = bool(direct_output)
         self.tile_n = int(tile_n)
@@ -1864,18 +1868,17 @@ class _SparseMqaForwardKernel:
         return q_half_layout, kv_half_layout, prob_layout
 
     @cute.jit
-    def _load_bf16_half_pair_async(
+    def _stage_bf16_half_pair(
         self,
         kv_base_addr: Int64,
         shared_bases: cute.Tensor,
         dst0: cute.Tensor,
         dst1: cute.Tensor,
-        src_offset0: cutlass.Constexpr,
-        src_offset1: cutlass.Constexpr,
+        is_k: cutlass.Constexpr,
         worker_tid: Int32,
         worker_threads: cutlass.Constexpr,
     ) -> None:
-        """Async 16B copy of two 128-element BF16 halves (`K0/K1` or `V0/V1`) into swizzled SMEM."""
+        """Stage two 128-element BF16 halves (`K0/K1` or `V0/V1`) into swizzled SMEM."""
         vecs_per_half: cutlass.Constexpr = HALF_DIM // 8  # 16 vectors of 16B
         total_vecs: cutlass.Constexpr = self.tile_n * vecs_per_half
         iters: cutlass.Constexpr = (total_vecs + worker_threads - 1) // worker_threads
@@ -1896,18 +1899,30 @@ class _SparseMqaForwardKernel:
                 smem1 = shared_ptr_to_u32(
                     dst1.iterator + cute.crd2idx((tok, dim), dst1.layout)
                 )
-                _cp_async_load_128b_zfill(
-                    smem0,
-                    kv_base_addr + safe_off + Int64(src_offset0) + dim_bytes,
-                    src_bytes,
-                )
-                _cp_async_load_128b_zfill(
-                    smem1,
-                    kv_base_addr + safe_off + Int64(src_offset1) + dim_bytes,
-                    src_bytes,
-                )
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+                if const_expr(self.k1_layout is not None):
+                    # Masked indices must stay negative even after adding the cache base.
+                    record = Int64(cutlass.select_(valid, kv_base_addr + row_off, Int64(-1)))
+                    for half in cutlass.range_constexpr(2):
+                        a, b, c, d = load_int_head8(
+                            record, Int32(0), dim + Int32(half * HALF_DIM), self.k1_layout, is_k
+                        )
+                        st_shared_v4_u32(smem0 if half == 0 else smem1, a, b, c, d)
+                else:
+                    src_offset0: cutlass.Constexpr = 0 if is_k else 512
+                    src_offset1: cutlass.Constexpr = src_offset0 + 256
+                    _cp_async_load_128b_zfill(
+                        smem0,
+                        kv_base_addr + safe_off + Int64(src_offset0) + dim_bytes,
+                        src_bytes,
+                    )
+                    _cp_async_load_128b_zfill(
+                        smem1,
+                        kv_base_addr + safe_off + Int64(src_offset1) + dim_bytes,
+                        src_bytes,
+                    )
+        if const_expr(self.k1_layout is None):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
 
     @cute.jit
     def __call__(
@@ -2247,13 +2262,12 @@ class _SparseMqaForwardKernel:
 
             if shared_tile_valid[0] != Int32(0):
                 # Stage K0 and K1 across all CTA threads.
-                self._load_bf16_half_pair_async(
+                self._stage_bf16_half_pair(
                     kv_base_addr,
                     shared_bases,
                     shared_k0,
                     shared_k1,
-                    0,
-                    256,
+                    True,
                     tid,
                     self.threads,
                 )
@@ -2316,13 +2330,12 @@ class _SparseMqaForwardKernel:
                             shared_row_scale[s_coords[m, 0][0]] = row_scale[m]
                 else:
                     v_tid = tid - Int32(self.qk_warps * 32)
-                    self._load_bf16_half_pair_async(
+                    self._stage_bf16_half_pair(
                         kv_base_addr,
                         shared_bases,
                         shared_v0,
                         shared_v1,
-                        512,
-                        768,
+                        False,
                         v_tid,
                         v_worker_threads,
                     )
