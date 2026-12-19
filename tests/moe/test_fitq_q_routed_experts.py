@@ -425,7 +425,7 @@ def _a8_metrics(got, want):
 
 
 def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, units=None, seed=0, experts=4, top_k=2,
-             assign=None, m128=None):
+             assign=None, m128=None, srow_dtype=torch.float16):
     """A16 and INT8 launches of one fixture, bound, with buffers and inputs. ``m128`` forces the SM120 M128
     INT8 kernels on or off (None: the kernel's own static choice). ``prerotate="shared"`` gives every
     expert one gate/up SUH and the INT8 kernel one input row per token (the Spark export)."""
@@ -436,7 +436,7 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
     hidden, intermediate, tile_config = shape
     tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
         hidden, intermediate, tile_config, "silu", device, seed=752_500 + hidden + block_m + seed, bits=bits,
-        assign=assign)
+        assign=assign, srow_dtype=srow_dtype)
     a8_rotations, a8_options = rotations, dict(ws_prerotate=prerotate)
     if prerotate == "shared":
         suh = rotations.gate_suh[:1].contiguous()
@@ -452,16 +452,19 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
         force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        fitq_srow_bytes=tiers[0].w13_global_scale.element_size(),
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic)
     with sm120_m128_a8_override(None if m128 is None else {"m128_fc1": m128, "m128_fc2": m128}):
         launches = (compile_mixed_trellis(**common, activations="a16"),
                     compile_mixed_trellis(**common, activations="a8", **a8_options))
-    assert launches[1].fitq_ws_a8_fused_reduce and launches[1].fitq_q_codes == tuple(base.CODES[b] for b in bits)
+    assert launches[1].fitq_ws_a8_fused_reduce
+    assert launches[1].fitq_q_codes == tuple(None if b == 4 else base.CODES[b] for b in bits)
     if units is not None:
         for projections, tier_ids in zip(
                 (gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):
             for proj, tier in zip(projections, tier_ids):
-                proj.scale = _scale(proj, bits[tier], units[tier])
+                if units[tier] is not None:
+                    proj.scale = _scale(proj, bits[tier], units[tier])
     bound = [bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotation, launch,
                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
                                 fitq_units=units) for launch, rotation in zip(launches, (rotations, a8_rotations))]
@@ -497,8 +500,19 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
     (itself bitwise equal to the oracle), at several live row counts of one compiled capacity, with a
     non-default unit, and stable under CUDA graph replay with no allocation."""
     units = tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * (1.0 + 0.07 * t))) for t, b in enumerate(bits))
+    _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float16)
+
+
+@pytest.mark.parametrize("bits", [(10325, 10235), (10235, 4), (4, 1035), (10345, 1035)])
+def test_fitq2_mixed_a8_replay(bits):
+    units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
+    _check_a8_replay(256, 64, True, None if _is_sm120() else "shared",
+                     (512, 256, (64, 256, 64, 256)), bits, units, torch.float32)
+
+
+def _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, srow_dtype):
     launches, bound, buffers, (x, weights, ids), (gate, up, down, rotations) = _a8_pair(
-        capacity, block_m, ws_dynamic, shape, bits, prerotate=prerotate, units=units)
+        capacity, block_m, ws_dynamic, shape, bits, prerotate=prerotate, units=units, srow_dtype=srow_dtype)
     device = x.device
     got = None
     for rows in (17, capacity // 2 + 2, capacity):

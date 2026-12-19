@@ -3043,22 +3043,29 @@ def compile_mixed_trellis(
     # intact so all address calculations can use the native tile size.
     fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
     flat_t4 = trellis_codebook == FITQ and bits == (4, 4)
-    flat_native_a8 = (trellis_codebook == FITQ and activations == "a8" and bits[0] == bits[1]
-                      and (flat_t4 or bits[0] in FITQ_A16_LAYOUTS))
-    if flat_native_a8:
+    # Mixed native widths and Spark use the general A8 pipeline. The SM120
+    # flat schedule remains available with its separately staged FC1/FC2.
+    native_a8 = (
+        trellis_codebook == FITQ and activations == "a8" and (
+            flat_t4 or any(key in FITQ_A16_LAYOUTS for key in bits)
+            or (4 in bits and any(key in FITQ_Q_STREAM_BITS for key in bits))
+        )
+    )
+    flat_native_a8 = False
+    if native_a8:
         from .fitq_ws_a8 import _resolve_target_cc
-        if (_resolve_target_cc() != (12, 0) or ws_shared_fc1_rotation or a8_schedule == "retrofit"
-                or not is_gated or row_addresses):
-            raise ValueError("flat native FITQ A8 requires gated resident SM120 fused prefill")
+        if not is_gated or row_addresses or a8_schedule == "retrofit":
+            raise ValueError("native FITQ A8 requires gated resident fused prefill")
+        flat_native_a8 = bits[0] == bits[1] and _resolve_target_cc() == (12, 0) and not ws_shared_fc1_rotation
     fitq_q = False
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
         if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
             # Native half steps are four u32 words per tile. Legacy SyAv
             # markers (including 25) cannot stand in for the Q codes.
-            if (not flat_native_a8 and (activations != "a16" or not set(bits) <= {1032, 1033, 4, *FITQ_A16_LAYOUTS}
-                    or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8)):
-                raise ValueError("expected an A16 FITQ pair at most one bit apart")
+            if (not set(bits) <= {1032, 1033, 4, *FITQ_A16_LAYOUTS}
+                    or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
+                raise ValueError("expected a FITQ pair at most one bit apart")
         elif not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         q_stream = tuple(FITQ_Q_STREAM_BITS.get(value, value) for value in bits)
@@ -3074,7 +3081,7 @@ def compile_mixed_trellis(
     elif trellis_codebook == FITQ:
         # fitq_q4k6 (1046) tiers plan as fitq_t6 tiers; only their kernels' decode differs.
         tier0_bits, tier1_bits = (FITQ_STREAM_BITS.get(value, value) for value in bits)
-        if flat_t4 and not flat_native_a8 and (not is_gated or activations != "a16" or row_addresses):
+        if flat_t4 and not native_a8 and (not is_gated or activations != "a16" or row_addresses):
             raise ValueError("flat FITQ t4 requires gated resident A16")
         if tier0_bits == tier1_bits and not flat_t4:
             raise ValueError("mixed Trellis tiers must differ in bits per weight")
@@ -3259,6 +3266,7 @@ def compile_mixed_trellis(
             fc2_tile_n=raw_fc2_tile_n,
             tier0_bits=tier0_bits,
             tier1_bits=tier1_bits,
+            native_pair=native_a8,
             ws_input_stages=ws_input_stages,
             decode_schedule=schedule,
             broadcast_suh=broadcast_suh,
@@ -5633,7 +5641,8 @@ def bind_mixed_trellis(
             descriptor_bits=_descriptor_bits(route_num_experts),
             total_experts=total_experts,
             code_max_mag=(
-                tuple(_fitq_q_code_max_mag(code, unit) for code, unit in zip(fitq_q_codes, fitq_q_bound_units))
+                tuple(_fitq_q_code_max_mag(code, unit) if code else FITQ_WS_A8_CODE_MAX_MAG[key]
+                      for key, code, unit in zip(launch.tier_keys, fitq_q_codes, fitq_q_bound_units))
                 if any(fitq_q_codes) else tuple(FITQ_WS_A8_CODE_MAX_MAG[key] for key in launch.tier_keys)
             ),
         )

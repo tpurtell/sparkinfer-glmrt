@@ -1691,8 +1691,8 @@ def test_extended_q_needs_its_marker_and_supported_pair(monkeypatch):
         with pytest.raises(ValueError, match="tile size"):
             _trellis256_bits_from_native_tensor(tile[:-1], name="w", fitq=True, marker=marker)
     dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    for key, act in ((10345, "a16"), (25, "a16"), (1033, "a8")):
-        with pytest.raises(ValueError, match="A16"):
+    for key, act in ((10345, "a16"), (25, "a16"), (1035, "a8")):
+        with pytest.raises(ValueError, match="at most one bit"):
             dispatch(aot_target.TARGETS["sm120"], size_m=1024, moe_block_size=64, warp_specialized=True,
                      tier0_bits=10325, tier1_bits=key, activations=act, broadcast_suh=act == "a8")
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import _normalize_mixed_trellis_format
@@ -1756,8 +1756,9 @@ def test_flat_a8_side_claim_and_shared_stages(monkeypatch, capacity, hidden, wid
         assert not kernel.ws_fc2_in_kernel_finalize
         stages.add((kernel.ws_tok_exp_off, kernel.ws_tiles, kernel.ws_accum_bits, kernel.ws_fp16_gate))
         if key not in (1032, 1033):
-            with pytest.raises(ValueError, match="SM120"):
-                dispatch(aot_target.TARGETS["sm121"], **opts)
+            spark, _ = dispatch(aot_target.TARGETS["sm121"], ws_shared_fc1_rotation=True, **opts)
+            assert spark.ws_tile_words == (words, words)
+            assert spark.ws_needs_row_sum == (key == 1035)
     assert len(stages) == 1
 
 
@@ -1894,3 +1895,19 @@ def test_fitq_fp32_plan_and_header(monkeypatch, target, capacity):
     assert keys[0] != keys[1]
     with pytest.raises(ValueError, match="fitq_srow_bytes"):
         dispatch(aot_target.TARGETS[target], fitq_srow_bytes=1)
+
+@pytest.mark.parametrize("target", ["sm120", "sm121"])
+@pytest.mark.parametrize("bits,words", [((10325, 10235), (20, 28)), ((10235, 4), (28, 32)),
+                                         ((4, 1035), (32, 40)), ((10345, 1035), (36, 40))])
+def test_fitq2_mixed_a8_widths(monkeypatch, target, bits, words):
+    from b12x._lib import aot_target
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    kernel, _ = dispatch(aot_target.TARGETS[target], size_m=256, moe_block_size=64,
+                         tier0_bits=bits[0], tier1_bits=bits[1], warp_specialized=True,
+                         broadcast_suh=True, ws_shared_fc1_rotation=target == "sm121",
+                         activations="a8", ws_dynamic_tiles=True, fitq_srow_bytes=4)
+    plan, = mt._CACHE.values()
+    assert plan.fitq_ws_a8_fused_reduce and plan.tier_keys == bits
+    assert kernel.ws_tile_words == words and kernel.ws_needs_row_sum == (1035 in bits)
+    assert not kernel.ws_m128_fc1 and not kernel.ws_m128_fc2
