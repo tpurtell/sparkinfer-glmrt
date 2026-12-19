@@ -2,7 +2,7 @@
 """Reproducible FITQ vs MUL1 vs MCG decode/prefill benchmark, resource census, and cubin hash audit.
 
 Shared lockstep duel harness for PeerSwarm #447 covering all three FITQ surfaces on GLM-5.3-Flash:
-  1. Dense ``trellis_linear`` (``fitq_t4``, ``fitq_t6``, ``fitq_plain8`` vs ``mul1`` & ``mcg`` K4/K6/K8)
+  1. Dense ``trellis_linear`` (``fitq_t4``, ``fitq_q4k6``, ``fitq_plain8`` vs ``mul1`` & ``mcg`` K4/K6/K8)
   2. Fused K8 ``FusedK8TrellisDecode`` (``fitq_plain8`` vs ``mul1`` & ``mcg`` K8, ``bf16`` & ``raw_f32``)
   3. Routed MoE ``compile_mixed_trellis`` (``fitq`` K4/K6 vs ``mul1`` & ``mcg`` K4/K6 on GLMF TP2/TP1,
      routed rows 1..2048)
@@ -401,8 +401,8 @@ def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str
 
         dense_specs = [
             ("fitq_t4_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=4, codebook="fitq_t4", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
-            ("fitq_t6_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=6, codebook="fitq_t6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
-            ("fitq_t6_dense_4096x1536_s1", dict(input_features=4096, output_features=1536, bits=6, codebook="fitq_t6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
+            ("fitq_q4k6_dense_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=6, codebook="fitq_q4k6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
+            ("fitq_q4k6_dense_4096x1536_s1", dict(input_features=4096, output_features=1536, bits=6, codebook="fitq_q4k6", sharded_side=1, rotation_count=1, max_rows=128, input_dtype="bf16")),
             ("fitq_plain8_glmf_4096x4096_s1", dict(input_features=4096, output_features=4096, bits=8, codebook="fitq_plain8", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")),
             ("fitq_plain8_glmf_4096x512_s1", dict(input_features=4096, output_features=512, bits=8, codebook="fitq_plain8", sharded_side=1, rotation_count=1, max_rows=64, input_dtype="bf16")),
         ]
@@ -490,14 +490,14 @@ def bench_dense_surface(
         (4, "fitq_t4", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
         (4, "fitq_t4", "shared_gu_4096x1024_s1", 4096, 1024, 1),
         (4, "fitq_t4", "shared_dn_1024x4096_s2", 1024, 4096, 2),
-        (6, "fitq_t6", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
-        (6, "fitq_t6", "q_a_4096x1536_s1", 4096, 1536, 1),
-        (6, "fitq_t6", "kv_a_4096x512_s1", 4096, 512, 1),
-        (6, "fitq_t6", "q_b_1536x8192_s1", 1536, 8192, 1),
-        (6, "fitq_t6", "o_tp2_8192x4096_s2", 8192, 4096, 2),
-        (6, "fitq_t6", "dense_gu_4096x6144_s1", 4096, 6144, 1),
-        (6, "fitq_t6", "dense_dn_6144x4096_s2", 6144, 4096, 2),
-        (6, "fitq_t6", "shared_dn_1024x4096_s2", 1024, 4096, 2),
+        (6, "fitq_q4k6", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
+        (6, "fitq_q4k6", "q_a_4096x1536_s1", 4096, 1536, 1),
+        (6, "fitq_q4k6", "kv_a_4096x512_s1", 4096, 512, 1),
+        (6, "fitq_q4k6", "q_b_1536x8192_s1", 1536, 8192, 1),
+        (6, "fitq_q4k6", "o_tp2_8192x4096_s2", 8192, 4096, 2),
+        (6, "fitq_q4k6", "dense_gu_4096x6144_s1", 4096, 6144, 1),
+        (6, "fitq_q4k6", "dense_dn_6144x4096_s2", 6144, 4096, 2),
+        (6, "fitq_q4k6", "shared_dn_1024x4096_s2", 1024, 4096, 2),
         (8, "fitq_plain8", "kda_qkv_4096x4096_s1", 4096, 4096, 1),
         (8, "fitq_plain8", "q_a_4096x1536_s1", 4096, 1536, 1),
         (8, "fitq_plain8", "kv_a_4096x512_s1", 4096, 512, 1),

@@ -37,7 +37,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
     f16x2_to_f32x2,
-    ld_global_nc_f32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_f32,
@@ -64,7 +63,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
 from ._fitq_srow import load_srow_pair
 from ._fitq import (
-    FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
     fitq_lane_decode_consts,
