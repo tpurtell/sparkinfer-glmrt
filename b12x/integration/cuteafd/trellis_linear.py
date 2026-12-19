@@ -6,9 +6,10 @@ static ``input_dtype``, with K-element row stride.
 The caller owns H128/sign rotations, including private id 0, and output H128
 and channel scales. ``input_block_scales`` multiplies each K128 FP32 accumulator.
 Output and partials stay F32. No allocation, atomics or live-row specialization.
-``live_rows=True`` decode programs (max_rows <= 64) append ``live_rows_ptr``:
+``live_rows=True`` decode programs (up to 128 rows for FITQ, 64 otherwise) append ``live_rows_ptr``:
 the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed
 and stored, and padded rows write neither partials nor output.
+Update the device count outside graph capture before each replay.
 """
 from __future__ import annotations
 
