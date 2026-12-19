@@ -5543,8 +5543,10 @@ def bind_mixed_trellis(
         w2_fitq_scale_bound, eff_w2_bound = compute_fitq_w2_scale_bound(
             tier0_w2_srow=tier0.w2_global_scale,
             tier1_w2_srow=tier1.w2_global_scale,
-            tier0_bits=int(launch.tier0_bits),
-            tier1_bits=int(launch.tier1_bits),
+            # Scale bounds are keyed by code marker. The normalized widths
+            # 2, 3 and 6 only describe the number of stored bits per weight.
+            tier0_bits=launch.tier_keys[0],
+            tier1_bits=launch.tier_keys[1],
             down_svh=rotations.down_svh,
             hidden_size=int(launch.hidden_size),
             broadcast_svh=bool(launch.broadcast_svh),
