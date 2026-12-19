@@ -1899,7 +1899,7 @@ class Sm120Decode:
                 if cutlass.const_expr(active <= 1 or (active == 2 and self.fitq not in (FITQ_T4, FITQ_Q4K6))):
                     min_bmp = 4
                 else:
-                    # active >= 3 (M48/M64) and FITQ_T4/T6 active >= 2 need >128 regs: avoid
+                    # active >= 3 (M48/M64) and T4/Q4K6 active >= 2 need >128 regs: avoid
                     # forcing maxrregcount=128 (eliminates all live64 stack spills and keeps
                     # natural 3-4 CTAs/SM load-latency hiding).
                     min_bmp = 2

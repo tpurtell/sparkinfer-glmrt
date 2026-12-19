@@ -12,7 +12,7 @@ import torch
 pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_module
-from b12x.moe._shared.kernels.w4a16.fitq_syav_topk_sum import W4A16SyAvTopKSumKernel
+from b12x.moe._shared.kernels.w4a16.routed_topk_sum import W4A16RoutedTopKSumKernel
 from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqTopKSumA8Kernel
 from b12x.moe._shared.kernels.w4a16.host import (
     make_w4a16_packed_buffers,
@@ -446,9 +446,9 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     assert len(calls) == 1
 
     # The fixed arguments bind to the plain 10-argument top-k sum ABI shared by
-    # W4A16TopKSumKernel and W4A16SyAvTopKSumKernel when live_rows=False. The
+    # W4A16TopKSumKernel and W4A16RoutedTopKSumKernel when live_rows=False. The
     # one starred tail carries at most one mutually exclusive trailing runtime
-    # argument: live_rows_ptr for W4A16TopKSumKernel / W4A16SyAvTopKSumKernel
+    # argument: live_rows_ptr for W4A16TopKSumKernel / W4A16RoutedTopKSumKernel
     # (live_rows=True) or accum_shift for FitqTopKSumA8Kernel.
     *fixed, extra = calls[0].args
     assert not calls[0].keywords
@@ -466,11 +466,11 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     sum_signature.bind(None, *fixed)
     sum_signature.bind(None, *fixed, "live_rows_ptr")
     assert len(fixed) == len(required_sum_parameters) - 1
-    syav_signature = inspect.signature(W4A16SyAvTopKSumKernel.__call__)
-    assert list(syav_signature.parameters) == [*required_sum_parameters, "live_rows_ptr"]
-    assert syav_signature.parameters["live_rows_ptr"].default is None
-    syav_signature.bind(None, *fixed)
-    syav_signature.bind(None, *fixed, "live_rows_ptr")
+    q_signature = inspect.signature(W4A16RoutedTopKSumKernel.__call__)
+    assert list(q_signature.parameters) == [*required_sum_parameters, "live_rows_ptr"]
+    assert q_signature.parameters["live_rows_ptr"].default is None
+    q_signature.bind(None, *fixed)
+    q_signature.bind(None, *fixed, "live_rows_ptr")
     fitq_signature = inspect.signature(FitqTopKSumA8Kernel.__call__)
     assert list(fitq_signature.parameters) == [
         *required_sum_parameters,

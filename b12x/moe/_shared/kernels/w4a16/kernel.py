@@ -131,7 +131,6 @@ from b12x.moe._shared.trellis_codebooks import (
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_Q4K6,
-    FITQ_SYAV_ZERO_POINT,
     fitq_cf_to_half2x4,
     fitq_q_codes_to_half2x4,
     fitq_q_lane_consts,
@@ -139,12 +138,7 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_A16_CODES,
     fitq_a16_codes,
     fitq_q_to_codes,
-    fitq_syav_lane_keys,
-    fitq_syav_lane_layout,
-    fitq_syav_windows,
-    fitq_syav_windows_to_half2x4,
     is_fitq_q,
-    is_fitq_syav,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
     sqg_fp16_d3l_descriptors,
@@ -228,8 +222,6 @@ _E8M0_LOGICAL_TAIL_SCALE_N_ALIGNMENT = 64
 _DEVICE_MAX_REG_BYTES = 255 * 1024
 _DEFAULT_MAX_SHARED_MEM = 101_376
 _SCALAR_ACC_FRAGMENT_WIDTH = 1
-# FITQ SyAv zero-point accumulator slots after the M8 (16) / large-M (32) ones.
-_SYAV_ZP_SLOTS = 4
 _WEIGHT_LAYOUTS = {"packed", "modelopt", "trellis_t256"}
 _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
 _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
@@ -1186,7 +1178,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             source_n_rotation = 0
         if weight_layout == "trellis_t256":
             _check_trellis256_codebook(trellis_codebook, mixed_fitq_row_scales)
-            # FITQ width keys (code ids, e.g. t2p5 = 25) and MUL1 half-rate K=2.5
+            # FITQ width keys (code ids, e.g. fq2 = 2020) and MUL1 half-rate K=2.5
             # (key 25) are checked against their respective codebooks by
             # validate_codebook_bits.
             if (
@@ -1352,7 +1344,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
         # u32 words per 16x16 tile: 8 * bits, or the FITQ code's stream words
-        # (t2p5, width key 25: 20). Every B tile size and address uses this.
+        # (FQ2, width key 2020: 16). Every B tile size and address uses this.
         self.trellis_tile_u32 = trellis_tile_u32(trellis_bits)
         self.fitq_srow_bytes = fitq_srow_bytes
         self.trellis_codebook = trellis_codebook
@@ -1368,7 +1360,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         if self.fitq and (trellis_pair_kind is not None or not self.is_fp16):
             raise ValueError("fitq trellis tiles require unpaired fp16 GEMM operands")
         # FITQ output factor: fp32(fitq_srow) * unit / 2 per output column
-        # (SyAv and fitq_q4k6: fp32(fitq_srow) * unit).
+        # (fitq_q4k6: fp32(fitq_srow) * unit).
         self.fitq_code = fitq_code
         # Q codes: fragments 2q - 2*centre like t4, but the unit is runtime
         # data. The bound row-scale table carries fp32(unit / 2) in the four
@@ -1377,11 +1369,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         self.fitq_output_unit = (
             struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[self.fitq_code]))[0]
             if self.fitq and not self.fitq_q else None)
-        # FITQ SyAv (t2/t2p5/t3): fragments q - 128 plus the per-row zero point
-        # (128 - centre) * sum_k x, accumulated by one extra MMA per K16 into
-        # _SYAV_ZP_SLOTS trailing accumulator slots and folded in before the
-        # cross-warp reduction (see _syav_fold_zero_point).
-        self.fitq_syav = self.fitq and is_fitq_syav(self.fitq_code)
         self.trellis_pair_dynamic = trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
         self.trellis_pair_compact_offsets = trellis_pair_kind == "P33_P43"
         static_pair_rates = {
@@ -1586,7 +1573,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                 "Trellis FC1 with 64-wide K tiles, H128-aligned K and 16+ row blocks"
             )
         # Native t256 uses 4*bits bytes per 32 codes (an eighth of a tile:
-        # 10 for t2p5); packed/modelopt use 16 bytes for the same logical unit.
+        # 10 for MUL1 K2.5); packed/modelopt use 16 bytes for the same logical unit.
         self.b_unit_bytes = 16
         if self.weight_layout_trellis256:
             self.b_unit_bytes = self.trellis_tile_u32 // 2
@@ -2856,7 +2843,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         # control-flow joins, repeatedly packing adjacent values through i64
         # temporaries.  Keep the values in independent scalar fragments, as in
         # the large-M path below, so those PHIs remain scalar.
-        acc_slots = 16 + (_SYAV_ZP_SLOTS if self.fitq_syav else 0)
+        acc_slots = 16
         acc = [
             cute.make_rmem_tensor((_SCALAR_ACC_FRAGMENT_WIDTH,), cutlass.Float32)
             for _ in range(acc_slots // _SCALAR_ACC_FRAGMENT_WIDTH)
@@ -3221,7 +3208,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         # Keep each accumulator element in its own scalar rmem tensor. LLVM 23
         # otherwise promotes the 128-f32 accumulator to wide vector PHIs and
         # repeatedly packs/unpacks adjacent f32 values through i64 temporaries.
-        acc_slots = 32 + (_SYAV_ZP_SLOTS if self.fitq_syav else 0)
+        acc_slots = 32
         acc0 = [
             cute.make_rmem_tensor((_SCALAR_ACC_FRAGMENT_WIDTH,), cutlass.Float32)
             for _ in range(acc_slots // _SCALAR_ACC_FRAGMENT_WIDTH)
@@ -3889,61 +3876,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                         self._mma_accumulate_large_m(
                             acc3, a_regs_cur, mb, jj, b_frag
                         )
-        if cutlass.const_expr(self.fitq_syav):
-            if cutlass.const_expr(uses_m_block_8):
-                self._syav_zero_point_mma_m8(acc0, a_regs_cur)
-            else:
-                for mb in cutlass.range_constexpr(self._traced_m_blocks):
-                    self._syav_zero_point_mma_large_m(
-                        (acc0, acc1, acc2, acc3)[mb], a_regs_cur, mb
-                    )
-
-    @cute.jit
-    def _syav_zero_point_mma_m8(self, acc, a_regs: cute.Tensor):
-        """``acc[16 + i] += d * sum_k x`` over this K16 (swap-AB: the constant
-        ``d`` fragment is the MMA A operand, so every row holds its token's sum)."""
-        zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
-        d0, d1, d2, d3 = self._mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-            acc[16][0], acc[17][0], acc[18][0], acc[19][0],
-            zp, zp, zp, zp, a_regs[0], a_regs[1],
-        )
-        acc[16][0] = d0
-        acc[17][0] = d1
-        acc[18][0] = d2
-        acc[19][0] = d3
-
-    @cute.jit
-    def _syav_zero_point_mma_large_m(self, acc, a_regs: cute.Tensor, mb: cutlass.Constexpr[int]):
-        """``acc[32 + 2r + c] += d * sum_k x`` of M16 block ``mb`` over this K16
-        (one N8 MMA against the constant ``d`` fragment; all columns equal)."""
-        zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
-        d0, d1, d2, d3 = self._mma_m16n8k16_f32(
-            acc[32][0], acc[33][0], acc[34][0], acc[35][0],
-            a_regs[mb, 0], a_regs[mb, 1], a_regs[mb, 2], a_regs[mb, 3], zp, zp,
-        )
-        acc[32][0] = d0
-        acc[33][0] = d1
-        acc[34][0] = d2
-        acc[35][0] = d3
-
-    @cute.jit
-    def _syav_fold_zero_point(self, acc0, acc1, acc2, acc3, uses_m_block_8: cutlass.Constexpr[bool]):
-        """Add each warp's zero-point sums to its accumulators, before the
-        cross-warp and split-K reductions (both linear): M8 fragment
-        ``4*jj + i`` holds token ``2*(lane % 4) + (i & 1)`` like slot ``16 + i``;
-        large-M fragment ``8*jj + 4*h + 2*r + c`` holds row ``lane/4 + 8*r``
-        like slot ``32 + 2*r + c``."""
-        if cutlass.const_expr(uses_m_block_8):
-            for jj in cutlass.range_constexpr(4):
-                for i in cutlass.range_constexpr(4):
-                    acc0[4 * jj + i][0] = acc0[4 * jj + i][0] + acc0[16 + i][0]
-        else:
-            for mb in cutlass.range_constexpr(self.cta_m_blocks):
-                acc = (acc0, acc1, acc2, acc3)[mb]
-                for jj in cutlass.range_constexpr(4):
-                    for h in cutlass.range_constexpr(2):
-                        for i in cutlass.range_constexpr(4):
-                            acc[8 * jj + 4 * h + i][0] = acc[8 * jj + 4 * h + i][0] + acc[32 + i][0]
 
     @cute.jit
     def _finish_tile(
@@ -3966,8 +3898,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         uses_m_block_8: cutlass.Constexpr[bool],
         row_scales: Int64 | None = None,
     ):
-        if cutlass.const_expr(self.fitq_syav):
-            self._syav_fold_zero_point(acc0, acc1, acc2, acc3, uses_m_block_8)
         if cutlass.const_expr(uses_m_block_8):
             self._fold_cta_partials_m8(acc0, smem_base, tid)
         else:
@@ -4750,7 +4680,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         """One FITQ tile's staged ``(coarse, fine)`` words for ``lane``.
 
         ``fitq_t4`` loads adjacent ``(C[j], F[j])`` in one conflict-free 64-bit
-        ``LDS.64``; ``fitq_t6`` loads ``C[j]`` and ``F[2j + (l & 1)]`` directly.
+        ``LDS.64``; ``fitq_q4k6`` loads ``C[j]`` and ``F[2j + (l & 1)]`` directly.
         """
         if cutlass.const_expr(self.trellis_bits == 4):
             return ld_shared_v2_u32(
@@ -4805,11 +4735,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         trellis_lut_addr: Int64,
         bits: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.fitq_syav):
-            # win_a / win_b are the lane's two SyAv states (see _load_b_registers_trellis256).
-            k0, k1 = fitq_syav_lane_keys(cute.arch.lane_idx())
-            o0, o1, o2, o3 = fitq_syav_windows_to_half2x4(win_a, win_b, k0, k1)
-        elif cutlass.const_expr(self.fitq_q):
+        if cutlass.const_expr(self.fitq_q):
             # win_a / win_b are the lane's two decoded code words (see _load_b_registers_trellis256).
             o0, o1, o2, o3 = fitq_q_codes_to_half2x4(win_a, win_b, self.fitq_code)
         elif cutlass.const_expr(self.fitq):
@@ -5164,19 +5090,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
-        if cutlass.const_expr(self.fitq_syav):
-            # SyAv: the lane's two 32-bit stream windows (steps 2l, 2l + 1).
-            kind = FITQ_CODES[self.trellis_bits]
-            w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-            for jj in cutlass.range_constexpr(4):
-                tbase = base_u32 + Int32(jj * tile_u32)
-                t0 = ld_shared_u32(b_region + (tbase + w0) * Int32(4))
-                t1 = ld_shared_u32(b_region + (tbase + w1) * Int32(4))
-                t2 = t1
-                if cutlass.const_expr(cross is not None):
-                    t2 = ld_shared_u32(b_region + (tbase + w2) * Int32(4))
-                wa[jj], wb[jj] = fitq_syav_windows(t0, t1, t2, o0, o1, cross, kind)
-        elif cutlass.const_expr(self.fitq_code in FITQ_A16_CODES):
+        if cutlass.const_expr(self.fitq_code in FITQ_A16_CODES):
             for jj in cutlass.range_constexpr(4):
                 addr = b_region + (base_u32 + Int32(jj * tile_u32)) * Int32(4)
                 wa[jj], wb[jj] = fitq_a16_codes(addr, lane, self.fitq_code)

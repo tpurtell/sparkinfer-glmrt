@@ -685,10 +685,6 @@ class FitqWSFc2ArriveMixin:
         warps finalize), then the tokens this tile completed."""
         n_acc = 2 * self.ws_mb * 2 * 2 * 4
         acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]
-        zacc = None
-        if cutlass.const_expr(self.ws_syav):
-            z_regs = 2 if self.ws_consumer_warps >= 2 * self.ws_mb else 4
-            zacc = [cute.make_rmem_tensor((1,), Float32) for _ in range(z_regs)]
         step = Int32(0)
         blk = Int32(0)
         ti = Int32(0)
@@ -719,11 +715,11 @@ class FitqWSFc2ArriveMixin:
                     if occupied == Int32(active):
                         if tier == Int32(0):
                             step, blk = self._ws_af_kloop(
-                                0, active, acc, zacc, base, lut_addr, tid, step, blk, ti
+                                0, active, acc, base, lut_addr, tid, step, blk, ti
                             )
                         else:
                             step, blk = self._ws_af_kloop(
-                                1, active, acc, zacc, base, lut_addr, tid, step, blk, ti
+                                1, active, acc, base, lut_addr, tid, step, blk, ti
                             )
                         self._ws_store_fc2_rows(
                             active, acc, tid, hdr, nt, valid, scale, fc2_buf, row_scales,

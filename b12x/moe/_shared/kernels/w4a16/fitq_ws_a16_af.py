@@ -1,4 +1,4 @@
-"""SM121 (GB10) FITQ (t4/t6) warp-specialized A16 routed-MoE prefill with the
+"""SM121 (GB10) FITQ (t4/q4k6) warp-specialized A16 routed-MoE prefill with the
 arrive-finalize FC2 (``fitq_ws_fc2_arrive``): the exact top-k sum runs inside
 FC2, so no top-k sum kernel follows it.
 
@@ -36,7 +36,7 @@ class W4A16MixedTrellisFitqWSAFKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSK
     """SM121 FITQ WS A16 kernel whose FC2 finalizes the exact top-k sum."""
 
     FITQ_WS_AF_VERSION = 1
-    # Two routes per finalize batch: four keep more registers than the t4/t6
+    # Two routes per finalize batch: four keep more registers than the t4/q4k6
     # K loop leaves the consumer warps (spills at 64-row blocks).
     AF_LOAD_BATCH = 2
 
@@ -108,12 +108,12 @@ class W4A16MixedTrellisFitqWSAFKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSK
 
     @cute.jit
     def _ws_af_kloop(
-        self, tier: cutlass.Constexpr, active: cutlass.Constexpr, acc, zacc, base: Int32,
+        self, tier: cutlass.Constexpr, active: cutlass.Constexpr, acc, base: Int32,
         lut_addr: Int64, tid: Int32, step: Int32, blk: Int32, ti: Int32,
     ):
         return self._ws_kloop(
             False, tier, active, Int32(self.intermediate_size), acc, base, lut_addr, tid,
-            step, blk, zacc,
+            step, blk,
         )
 
     @cute.jit

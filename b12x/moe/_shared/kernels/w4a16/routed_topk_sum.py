@@ -1,7 +1,4 @@
-"""SM121 (GB10) FITQ SyAv (t2/t3) fast 1-warp-per-unit PDL top-k sum kernel.
-
-Leaves ``W4A16TopKSumKernel`` in ``kernel.py`` 100% byte-identical for all
-existing ``t4``/``t6``/MCG/MUL1 cubins on both SM120 and SM121.
+"""One-warp-per-unit PDL top-k sum for FITQ A16 and V4.1 MUL1.
 
 Eliminates SMEM round-trip and 7/8 idle-warp barrier overhead in SM121's
 8-warp ``kernel_pdl_full_rot`` by running one warp per ``(token, H128 block)``
@@ -49,13 +46,13 @@ from .kernel import (
     _vote_ballot_u32,
 )
 
-_SYAV_TOPK_SUM_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {}
+_ROUTED_TOPK_SUM_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {}
 
 
-class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
-    """SM121 FITQ SyAv 1-warp-per-unit zero-SMEM PDL top-k sum kernel."""
+class W4A16RoutedTopKSumKernel(W4A16TopKSumKernel):
+    """SM121 routed 1-warp-per-unit zero-SMEM PDL top-k sum kernel."""
 
-    SYAV_TOPK_VERSION = 1
+    ROUTED_TOPK_VERSION = 1
 
     def __init__(
         self,
@@ -89,9 +86,9 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
             sm121_pdl_full_rot=False,
             live_rows=live_rows,
         )
-        self.syav_warps_per_cta = 4
-        self.syav_cta_threads = self.syav_warps_per_cta * 32
-        self.syav_1warp_max_units = 256
+        self.routed_warps_per_cta = 4
+        self.routed_cta_threads = self.routed_warps_per_cta * 32
+        self.routed_1warp_max_units = 256
         self.in_kernel_finalize = bool(in_kernel_finalize)
 
     @cute.jit
@@ -143,7 +140,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
             layout=cute.make_layout((svh_rows * Int64(self.hidden_size),), stride=(1,)),
         )
         total = active_m * Int32(self.hidden_size // 128)
-        if total <= Int32(self.syav_1warp_max_units):
+        if total <= Int32(self.routed_1warp_max_units):
             self.kernel_1warp(
                 fc2_flat,
                 output_flat,
@@ -162,7 +159,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
                 stream=stream,
             )
         else:
-            grid = (_covering_count(total, self.syav_warps_per_cta), 1, 1)
+            grid = (_covering_count(total, self.routed_warps_per_cta), 1, 1)
             self.kernel_4warp(
                 fc2_flat,
                 output_flat,
@@ -176,13 +173,13 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
                 live_rows_ptr,
             ).launch(
                 grid=grid,
-                block=[self.syav_cta_threads, 1, 1],
+                block=[self.routed_cta_threads, 1, 1],
                 use_pdl=True,
                 stream=stream,
             )
 
     @cute.jit
-    def _run_syav_topk_sum(
+    def _run_routed_topk_sum(
         self,
         fc2_flat: cute.Tensor,
         output_flat: cute.Tensor,
@@ -347,7 +344,7 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         eff_m = load_live_rows(active_m, live_rows_ptr)
-        self._run_syav_topk_sum(
+        self._run_routed_topk_sum(
             fc2_flat, output_flat, topk_weights_flat, route_expert_ids_flat,
             expert_map_flat, svh_flat, weight_num_experts, route_num_experts,
             eff_m, Int32(tidx), Int32(bidx), 1,
@@ -370,14 +367,14 @@ class W4A16SyAvTopKSumKernel(W4A16TopKSumKernel):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         eff_m = load_live_rows(active_m, live_rows_ptr)
-        self._run_syav_topk_sum(
+        self._run_routed_topk_sum(
             fc2_flat, output_flat, topk_weights_flat, route_expert_ids_flat,
             expert_map_flat, svh_flat, weight_num_experts, route_num_experts,
-            eff_m, Int32(tidx), Int32(bidx), self.syav_warps_per_cta,
+            eff_m, Int32(tidx), Int32(bidx), self.routed_warps_per_cta,
         )
 
 
-def compile_fitq_syav_topk_sum(
+def compile_routed_topk_sum(
     *,
     topk: int,
     hidden_size: int,
@@ -394,11 +391,11 @@ def compile_fitq_syav_topk_sum(
         raise TypeError("top-k route expert ids must be int32 or int64")
     if full_rotation_output_dtype not in ("bf16", "fp32"):
         raise ValueError("full_rotation_output_dtype must be 'fp32' or 'bf16'")
-    from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_target_cc
+    from .fitq_ws_a8 import _resolve_target_cc as _routed_topk_target_cc
 
     cache_key: tuple[object, ...] = (
-        "fitq_syav_topk_sum_sm121",
-        W4A16SyAvTopKSumKernel.SYAV_TOPK_VERSION,
+        "routed_topk_sum_sm121",
+        W4A16RoutedTopKSumKernel.ROUTED_TOPK_VERSION,
         int(topk),
         int(hidden_size),
         str(full_rotation_output_dtype),
@@ -409,8 +406,8 @@ def compile_fitq_syav_topk_sum(
     )
     if live_rows:
         cache_key = (*cache_key, "live_rows", True)
-    mem_key = (_syav_topk_target_cc(), cache_key)
-    cached = _SYAV_TOPK_SUM_CACHE.get(mem_key)
+    mem_key = (_routed_topk_target_cc(), cache_key)
+    cached = _ROUTED_TOPK_SUM_CACHE.get(mem_key)
     if cached is not None:
         return attach_programs(
             replace(
@@ -420,7 +417,7 @@ def compile_fitq_syav_topk_sum(
             ),
             cached,
         )
-    kernel = W4A16SyAvTopKSumKernel(
+    kernel = W4A16RoutedTopKSumKernel(
         topk=topk,
         hidden_size=hidden_size,
         full_rotation_output_dtype=full_rotation_output_dtype,
@@ -455,7 +452,7 @@ def compile_fitq_syav_topk_sum(
     compiled = b12x_compile(
         kernel,
         *compile_args,
-        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_syav_topk_sum", 1, cache_key),
+        compile_spec=KernelCompileSpec.from_key("moe.w4a16.routed_topk_sum", 1, cache_key),
     )
     result = W4A16TopKSumCompileResult(
         compiled=compiled,
@@ -474,5 +471,5 @@ def compile_fitq_syav_topk_sum(
         live_rows=bool(live_rows),
     )
     attach_programs(result, compiled)
-    _SYAV_TOPK_SUM_CACHE[mem_key] = result
+    _ROUTED_TOPK_SUM_CACHE[mem_key] = result
     return result

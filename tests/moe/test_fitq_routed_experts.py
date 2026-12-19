@@ -419,7 +419,7 @@ def test_fitq_routed_experts_reject_retired_t6_marker():
 )
 @pytest.mark.parametrize("k6", K6_KEYS)
 def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape, k6):
-    """Opt-in FITQ WS A8 (mixed t4 + t6 tiers) matches Exact A16 within A8 noise floor and graph-replays."""
+    """Opt-in FITQ WS A8 (mixed t4 + q4k6 tiers) matches Exact A16 within A8 noise floor and graph-replays."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
@@ -696,7 +696,7 @@ def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic,
                                   gate_experts=(2, 2), up_experts=(2, 2))
     buf_tile = make_mixed_trellis_buffers(launch_tile, device=device, sms=int(props.multi_processor_count))
     buf_shared = make_mixed_trellis_buffers(launch_shared, device=device, sms=int(props.multi_processor_count))
-    # One INT8 row and one (a_sc, t6_bias) row per token.
+    # One INT8 row and one (a_sc, row_sum) row per token.
     assert buf_shared.rotation_gate.numel() * 2 == capacity * hidden
     assert buf_shared.fc1.numel() * 2 == capacity * (hidden // 16)
 
@@ -1733,7 +1733,7 @@ def test_flat_a8_native_imma(marker):
     """
     from cutlass import Uint32
     from b12x._lib.intrinsics import shared_ptr_to_u32
-    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav_sm120 import FitqMixedTrellisSM120SyAvWSA8Kernel
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import FitqMixedTrellisSM120WSA8Kernel
     from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import _mbar_init, _mbar_arrive, _fence_mbar_init
 
     code = CODES[marker]
@@ -1751,7 +1751,7 @@ def test_flat_a8_native_imma(marker):
     out = torch.empty(64 * 32, dtype=torch.float32, device="cuda")
     n = staged.numel()
 
-    class Probe(FitqMixedTrellisSM120SyAvWSA8Kernel):
+    class Probe(FitqMixedTrellisSM120WSA8Kernel):
         def __init__(self):
             self.ws_codes = (code, code)
             self.ws_q = marker != 4
@@ -1788,7 +1788,7 @@ def test_flat_a8_native_imma(marker):
             iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(64)]
             for i in cutlass.range_constexpr(64):
                 acc[i][0] = Float32(0.0)
-            self._ws_kloop_syav_a8(0, 4, 128, acc, iacc, base, lane, Int32(0), Int32(0))
+            self._ws_kloop_q_a8(0, 4, 128, acc, iacc, base, lane, Int32(0), Int32(0))
             for i in cutlass.range_constexpr(64):
                 row = Int32(i // 16 * 16 + (i // 2 % 2) * 8) + (lane >> Int32(2))
                 col = Int32(i // 4 % 4 * 8 + i % 2) + (lane & Int32(3)) * Int32(2)
@@ -1811,7 +1811,7 @@ def test_flat_a8_prerotation_matches_pair_and_exact_sums():
     class Rotation(FitqMixedTrellisWSA8Kernel):
         def __init__(self, flat):
             self.hidden_size = hidden
-            self.row_addresses = self.ws_needs_row_sum = self.ws_has_t6 = False
+            self.row_addresses = self.ws_needs_row_sum = False
             self.ws_flat_rotation = flat
 
         @cute.jit

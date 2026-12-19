@@ -1,4 +1,4 @@
-"""SM12x SyAv schedule and cache identity checks without a device or JIT."""
+"""SM12x Q schedule and cache identity checks without a device or JIT."""
 
 import inspect
 from pathlib import Path
@@ -10,7 +10,7 @@ pytest.importorskip("cutlass")
 
 from b12x._lib.aot_target import target_for  # noqa: E402
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed  # noqa: E402
-from b12x.moe._shared.kernels.w4a16 import mixed_trellis_syav_decode_sm120 as decode  # noqa: E402
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis_fitq_decode_sm120 as decode  # noqa: E402
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots  # noqa: E402
 from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import k4_mul1_policy_override  # noqa: E402
 
@@ -53,7 +53,7 @@ def plan(monkeypatch):
 @pytest.mark.parametrize("rows", [512, 1024, 4096])
 def test_benchmark_a8_claims(plan, monkeypatch, rows):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
-    import bench_fitq_syav_routed as bench
+    import bench_fitq_routed as bench
 
     static = plan(rows, compile_fn=bench._compile_arm, kernel="a8")
     default = plan(rows, activations="a8")
@@ -62,28 +62,16 @@ def test_benchmark_a8_claims(plan, monkeypatch, rows):
     assert static.__cache_key__ != dynamic.__cache_key__ == default.__cache_key__
 
 
-def test_fq23_needs_no_zero_point(plan):
-    default = plan()
-    with k4_mul1_policy_override(ws={"syav_prod_zp": False}):
-        consumer = plan()
-    assert not default.ws_syav_prod_zp and not consumer.ws_syav_prod_zp
-    assert default.__cache_key__ == consumer.__cache_key__
-    assert plan().__cache_key__ == default.__cache_key__
-    # SM121 uses its own zero-SMEM / consumer-ZP path and never enables SM120 prod_zp by default.
-    assert not plan(arch=121).ws_syav_prod_zp
-    assert not plan(rows=256, block=32, arch=121).ws_syav_prod_zp
-
-
 def test_wide_fc1_alone_distinguishes_cache_keys(plan):
     def resolve(wide):
         with k4_mul1_policy_override(ws=dict(
-            syav_gate_pad=False, stream_store_fc1=True, stream_store_fc2=True,
-            syav_fc1_32x512=wide,
+            q_gate_pad=False, stream_store_fc1=True, stream_store_fc2=True,
+            q_fc1_32x512=wide,
         )):
             kernel = plan()
-        assert not kernel.ws_syav_gate_pad
+        assert not kernel.ws_q_gate_pad
         assert kernel.ws_stream_store_fc1 == kernel.ws_stream_store_fc2 == kernel.ws_stream_store
-        assert kernel.ws_syav_fc1_32x512 is wide
+        assert kernel.ws_q_fc1_32x512 is wide
         return kernel.__cache_key__
 
     assert resolve(False) != resolve(True)
@@ -91,7 +79,7 @@ def test_wide_fc1_alone_distinguishes_cache_keys(plan):
 
 def test_n32_fused_activation_owns_each_vector_once(plan, monkeypatch):
     default = plan(rows=8, block=8)
-    with decode.sm120_syav_decode_override({"tile_n": 32}):
+    with decode.sm120_q_decode_override({"tile_n": 32}):
         kernel = plan(rows=8, block=8)
     assert default.persistent_warps == kernel.fc1_fallback_warps == 4
     assert kernel.persistent_warps == 2

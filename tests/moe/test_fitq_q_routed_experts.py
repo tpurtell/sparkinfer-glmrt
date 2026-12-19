@@ -134,19 +134,19 @@ _DECODE_CASES = [
 def test_fitq_q_decode_kernel_bitwise_matches_oracle(capacity, shape, bits, monkeypatch):
     """Every Q code in the SM120 narrow-tile decode kernel (cooperative elsewhere): bitwise at several
     live row counts of one compiled capacity, row 0 equal across them."""
-    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_syav_decode_sm120 as dec
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_fitq_decode_sm120 as dec
 
     selected = []
-    init = dec.W4A16MixedTrellisSM120SyAvDecode.__init__
+    init = dec.W4A16MixedTrellisSM120FitqDecode.__init__
 
     def recorder(self, *args, **kwargs):
         selected.append(type(self).__name__)
         init(self, *args, **kwargs)
 
-    monkeypatch.setattr(dec.W4A16MixedTrellisSM120SyAvDecode, "__init__", recorder)
+    monkeypatch.setattr(dec.W4A16MixedTrellisSM120FitqDecode, "__init__", recorder)
     rows = sorted({1, min(2, capacity), min(8, capacity), min(capacity // 2 + 1, capacity), capacity})
     _check(capacity, 8, False, None, shape, bits, seed_salt=17, rows_list=rows)
-    assert selected == (["W4A16MixedTrellisSM120SyAvDecode"] if _is_sm120() else []), selected
+    assert selected == (["W4A16MixedTrellisSM120FitqDecode"] if _is_sm120() else []), selected
 
 
 _WS_CASES = [

@@ -628,17 +628,17 @@ def test_run_bound_mixed_trellis_validates_ws_a8_contract_before_route_pack(monk
 
 def _aot_dispatcher(monkeypatch):
     """CPU-only AOT dispatch of compile_mixed_trellis: returns ``(_dispatch, mt, sm90_target)``, where
-    ``_dispatch(target, **overrides)`` compiles a Qwen4-width FITQ tier pair for ``target`` (default SyAv
+    ``_dispatch(target, **overrides)`` compiles a Qwen4-width FITQ tier pair for ``target`` (default Q
     [2, 3]) and returns the one selected kernel object and its top-k sum ``(kind, kwargs)``."""
     from dataclasses import replace
 
     from b12x._lib import aot_target
     from b12x.moe._shared.kernels.w4a16 import (
-        fitq_syav_topk_sum,
+        routed_topk_sum,
         fitq_ws_a8,
-        fitq_ws_a8_syav_sm120,
+        fitq_ws_a8_sm120,
         mixed_trellis as mt,
-        mixed_trellis_syav_decode_sm120,
+        mixed_trellis_fitq_decode_sm120,
         mixed_trellis_ws,
     )
     from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
@@ -654,8 +654,8 @@ def _aot_dispatcher(monkeypatch):
         selected_topk.append(("w4a16", kw))
         return object()
 
-    def _fake_syav_topk(**kw):
-        selected_topk.append(("syav_sm121", kw))
+    def _fake_routed_topk(**kw):
+        selected_topk.append(("q_sm121", kw))
         return object()
 
     def _fake_a8_topk(**kw):
@@ -665,7 +665,7 @@ def _aot_dispatcher(monkeypatch):
     monkeypatch.setattr(mt, "_CACHE", {})
     monkeypatch.setattr(mt, "b12x_compile", _fake_compile)
     monkeypatch.setattr(mt, "compile_w4a16_topk_sum", _fake_w4a16_topk)
-    monkeypatch.setattr(fitq_syav_topk_sum, "compile_fitq_syav_topk_sum", _fake_syav_topk)
+    monkeypatch.setattr(routed_topk_sum, "compile_routed_topk_sum", _fake_routed_topk)
     monkeypatch.setattr(fitq_ws_a8, "compile_fitq_topk_sum_a8", _fake_a8_topk)
     monkeypatch.setattr(mt, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(mt, "_trellis256_execution_lut", lambda dev, cb: None)
@@ -753,7 +753,7 @@ def test_fitq_q4k6_is_the_k6_tile_with_its_own_decode(monkeypatch):
                                    mixed_fitq_row_scales=True)
     for b in (new.fc1, new.fc2):
         assert b.fitq_code == "fitq_q4k6" and b.fitq_output_unit == unit
-        assert b.trellis_bits == 6 and not (b.fitq_q or b.fitq_syav)
+        assert b.trellis_bits == 6 and not b.fitq_q
     # max |q - 120| * unit, under the row factor srow * unit.
     assert FITQ_WS_A8_CODE_MAX_MAG[1046] == 120 * unit
     _dispatch, _, _ = _aot_dispatcher(monkeypatch)
@@ -800,8 +800,7 @@ def test_fitq2_default_units():
 
 def test_fitq_q_tables_and_tile_geometry():
     """The Q codes are keyed by their FITQ 2.0 marker: K = 2 tiles are 16 words, K = 3 tiles 24, with
-    their centres; the unit is data of the bound tier, never a kernel constant. The GEMM stages them at the
-    t2 / t3 width."""
+    their centres. The bound tier supplies the unit at runtime."""
     from b12x.gemm.trellis_linear import _fitq
     from b12x.moe._shared import trellis_codebooks as tc
     from tests._reference import fitq_trellis as ref
@@ -812,7 +811,7 @@ def test_fitq_q_tables_and_tile_geometry():
     }
     for key, (code, qmax) in Q_CODES.items():
         k = ref.BITS[code]
-        assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code) and not _fitq.is_fitq_syav(code)
+        assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code)
         assert tc.trellis_tile_u32(key) == 8 * k and tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 32 * k
         assert _fitq.FITQ_Q_SPECS[code][0] == key and _fitq.FITQ_Q_SPECS[code][2] == k
         assert _fitq.FITQ_Q_SPECS[code][4] == 2 * ref.CENTRE[code] == qmax
@@ -820,7 +819,7 @@ def test_fitq_q_tables_and_tile_geometry():
         tc.validate_codebook_bits(tc.FITQ, key)
         gemm = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": key}, trellis_codebook="fitq",
                                          mixed_fitq_row_scales=True).fc1
-        assert gemm.fitq_q and gemm.fitq_code == code and not gemm.fitq_syav and gemm.fitq_output_unit is None
+        assert gemm.fitq_q and gemm.fitq_code == code and gemm.fitq_output_unit is None
         assert gemm.trellis_tile_u32 == 8 * k
     for codebook in ("mcg", "mul1"):
         with pytest.raises(ValueError):
@@ -1054,11 +1053,9 @@ def test_large_sm120_k4_a8_claims_dynamically_with_shared_suh(monkeypatch, broad
 
 @pytest.mark.parametrize("bits", [(2020, 2030), (2030, 2020), (2020, 2020), (2030, 2030)])
 def test_fitq_q_ws_a8_kernel_selection_and_unknown_codes(monkeypatch, bits):
-    """Q codes share t2/t3's tile widths: each tier's INT8 K loop is named by its code, on the general
-    kernel for SM121 and for one shared input row, and a code the loops do not decode is refused
-    instead of decoding as t2/t3."""
+    """Check Q tier dispatch by code and reject unsupported codes even at a known width."""
     from b12x._lib import aot_target
-    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8, fitq_ws_a8_syav_sm120
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8, fitq_ws_a8_sm120
     from b12x.moe._shared.trellis_codebooks import FITQ_CODES
 
     _dispatch, _, _ = _aot_dispatcher(monkeypatch)
@@ -1070,7 +1067,7 @@ def test_fitq_q_ws_a8_kernel_selection_and_unknown_codes(monkeypatch, bits):
             (sm121, {}, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
             (sm121, shared, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
             (sm120, shared, fitq_ws_a8.FitqMixedTrellisWSA8Kernel),
-            (sm120, {}, fitq_ws_a8_syav_sm120.FitqMixedTrellisSM120SyAvWSA8Kernel)):
+            (sm120, {}, fitq_ws_a8_sm120.FitqMixedTrellisSM120WSA8Kernel)):
         built, _ = _dispatch(target, **a8, **q, **rotation)
         assert type(built) is kernel
         assert built.ws_codes == tuple(FITQ_CODES[key] for key in bits)
@@ -1357,7 +1354,7 @@ def test_flat_a16_stages_are_width_independent(monkeypatch, target, capacity, hi
         assert kernel.ws_max_tile_bytes == 4 * words
         assert not kernel.ws_fused_fc1_act
         assert kernel.ws_prerotate == (target == "sm120" and hoist_sm120)
-        stages.add((kernel.ws_prerotate, kernel.ws_tiles, kernel.ws_syav_fc1_32x512))
+        stages.add((kernel.ws_prerotate, kernel.ws_tiles, kernel.ws_q_fc1_32x512))
     assert len(stages) == 1
 
 
@@ -1491,8 +1488,8 @@ def test_flat_a8_reference_detects_missing_k5_row_sum(monkeypatch, marker):
 @pytest.mark.parametrize("bits", [(2030, 4), (4, 2030), (4, 4), (2030, 2030), (2020, 2030)])
 def test_sm120_centered_decode_tiers(monkeypatch, bits):
     from b12x._lib import aot_target
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis_syav_decode_sm120 import (
-        W4A16MixedTrellisSM120SyAvDecode,
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_fitq_decode_sm120 import (
+        W4A16MixedTrellisSM120FitqDecode,
     )
 
     dispatch, mt, _ = _aot_dispatcher(monkeypatch)
@@ -1504,8 +1501,8 @@ def test_sm120_centered_decode_tiers(monkeypatch, bits):
         if target != "sm120" or capacity > 80:
             assert type(kernel) is mt.W4A16MixedTrellisKernel
             continue
-        assert type(kernel) is W4A16MixedTrellisSM120SyAvDecode
-        assert kernel.centered and kernel.chains == 2
+        assert type(kernel) is W4A16MixedTrellisSM120FitqDecode
+        assert kernel.chains == 2
         assert kernel.persistent_ctas_per_sm == 4
         narrow = 4 in bits and capacity == 1
         assert kernel.persistent_tile_n == (32 if narrow else 64)

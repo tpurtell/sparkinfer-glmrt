@@ -9,8 +9,8 @@ and ``--ws-blocks`` route blocks (64; the Qwen4 MoE coordinator packages export
 32 at m256); ``@ws-dyn`` / ``@a8-dyn`` claim tiles dynamically. Without a suffix
 the arm runs the cooperative kernel.
 
-    python3 benchmarks/bench_fitq_syav_routed.py --rows 1,8,32,80,256,1024,4096
-    python3 benchmarks/bench_fitq_syav_routed.py --arms fitq-k2,fitq-k2@ws,fitq-k2@a8 --rows 1024,4096
+    python3 benchmarks/bench_fitq_routed.py --rows 1,8,32,80,256,1024,4096
+    python3 benchmarks/bench_fitq_routed.py --arms fitq-k2,fitq-k2@ws,fitq-k2@a8 --rows 1024,4096
 """
 from __future__ import annotations
 
@@ -103,10 +103,10 @@ def split_arm(name):
 
 def _compile_arm(kernel, **kwargs):
     if kernel == "a8":
-        # SM120 SyAv otherwise switches to dynamic claims at 512 rows.
-        from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav_sm120 import sm120_syav_a8_override
+        # SM120 Q otherwise switches to dynamic claims at 512 rows.
+        from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import sm120_q_a8_override
 
-        with sm120_syav_a8_override({"dynamic_tiles": False}):
+        with sm120_q_a8_override({"dynamic_tiles": False}):
             return compile_mixed_trellis(**kwargs, **KERNELS[kernel])
     return compile_mixed_trellis(**kwargs, **KERNELS[kernel])
 

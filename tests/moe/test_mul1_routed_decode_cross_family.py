@@ -491,11 +491,11 @@ def test_mul1_routed_decode_default_policy_preserved_and_optin_dispatch_cpu(monk
         "compile_w4a16_topk_sum",
         lambda **kw: sentinel_sum_on if kw.get("live_rows") else sentinel_sum_off,
     )
-    from b12x.moe._shared.kernels.w4a16 import fitq_syav_topk_sum as _syav_sum_mod
+    from b12x.moe._shared.kernels.w4a16 import routed_topk_sum as _routed_sum_mod
 
     monkeypatch.setattr(
-        _syav_sum_mod,
-        "compile_fitq_syav_topk_sum",
+        _routed_sum_mod,
+        "compile_routed_topk_sum",
         lambda **kw: SimpleNamespace(
             full_rotation_output_dtype=kw.get("full_rotation_output_dtype", "bf16"),
             live_rows=bool(kw.get("live_rows", False)),
@@ -567,7 +567,7 @@ def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
     """Verify effective override resolution (explicit vs ContextVar) runs before validation
     and competing branches (WS, ungated, SM121 K4, SM121 Kimi TP6) without regressing defaults."""
     from b12x._lib.aot_target import TARGETS
-    from b12x.moe._shared.kernels.w4a16 import fitq_syav_topk_sum as _syav_sum_mod
+    from b12x.moe._shared.kernels.w4a16 import routed_topk_sum as _routed_sum_mod
     from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as _ws_mod
 
     selected: list[str] = []
@@ -606,8 +606,8 @@ def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
         ),
     )
     monkeypatch.setattr(
-        _syav_sum_mod,
-        "compile_fitq_syav_topk_sum",
+        _routed_sum_mod,
+        "compile_routed_topk_sum",
         lambda **kw: SimpleNamespace(
             full_rotation_output_dtype=kw.get("full_rotation_output_dtype", "bf16"),
             live_rows=bool(kw.get("live_rows", False)),

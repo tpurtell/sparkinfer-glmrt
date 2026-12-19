@@ -113,12 +113,10 @@ class K4Mul1WSPolicy:
     # Optional per-phase streaming global store overrides (None falls back to stream_store).
     stream_store_fc1: bool | None = None
     stream_store_fc2: bool | None = None
-    # Use producer-warp ZP MMA ring for FITQ SyAv (avoids consumer ZP MMAs & spills at b64).
-    syav_prod_zp: bool | None = None  # None uses the block-size default.
     # Zero-bank-conflict +64B gate/up SMEM, ping-pong 8-row up_tmp, and warp-contiguous ZP rotation.
-    syav_gate_pad: bool = False
+    q_gate_pad: bool = False
     # Unfused 32x512 wide-N FC1 (halves in-tile H128 rotations & ZP MMAs on m >= 4096).
-    syav_fc1_32x512: bool = False
+    q_fc1_32x512: bool = False
 
     def __post_init__(self) -> None:
         if self.fused_fc1_act and not self.bidir_claim:
@@ -412,7 +410,7 @@ def resolve_k4_mul1_ws_policy(
 ) -> K4Mul1WSPolicy:
     """Resolve the static warp-specialized prefill kernel policy.
 
-    ``fitq_q``: the tiers are FITQ Q codes (fitq_q2k2 ...), planned as their same-width SyAv pair."""
+    ``fitq_q`` selects the FITQ Q ring schedule."""
     # 0. DeepSeek V4.1 Flash MUL1 K2.5/K3 (A16 and A8 prefill).
     if _POLICY_MODE.get() != "legacy" and not (row_addresses or ws_wire) and _is_v41_mul1_shape(
         hidden_size=hidden_size,
@@ -882,14 +880,14 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
-    # 7. FITQ SyAv (K2 t2 / K3 t3) on SM120 (RTX PRO 6000 / RTX 5090):
+    # 7. FITQ Q on SM120 (RTX PRO 6000 / RTX 5090):
     #    Enable dynamic bidirectional tile claiming, fused FC1+Act+H128 at
     #    block in (32, 64), N-tile widening, and in-tile rotation when the
     #    prerotated FP16 buffer would exceed L2 (> 128 MiB).
     if (
         cc == (12, 0)
         and str(codebook).strip().lower() == FITQ
-        and (fitq_q or (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3)))
+        and fitq_q
         and not compact_weights
     ):
         prerot_bytes = (
@@ -903,19 +901,19 @@ def resolve_k4_mul1_ws_policy(
         # Q codes on the long Qwen4 shape (64-row blocks, m >= 1024: where the WS kernel gathers its
         # row scales) differ in three measured choices, see below (#752 R2, all four codes).
         q_long = (
-            bool(fitq_q) and int(capacity) >= 1024 and int(block) == 64
+            int(capacity) >= 1024 and int(block) == 64
             and (int(hidden_size), int(intermediate_size), int(top_k)) == (2048, 512, 8)
         )
         # Overlapping flat programs share one rotation launch. At 128 MiB
         # rotate inside the two Qwen FC1 tiles to avoid the round trip.
         # GLM Flash TP1 reuses each rotated row across eight tiles instead.
-        if fitq_q and tier0_bits == tier1_bits and int(block) == 64:
+        if tier0_bits == tier1_bits and int(block) == 64:
             if q_long:
                 in_tile_rot = prerot_bytes >= 128 * 1024 * 1024
             elif (hidden_size, intermediate_size, top_k) == (4096, 2048, 8):
                 in_tile_rot = False
         pol = K4Mul1WSPolicy(
-            profile_id="fitq_syav_sm120",
+            profile_id="fitq_q_sm120",
             use_k4_pipe=False,
             force_dynamic_tiles=True,
             bidir_claim=True,
@@ -940,9 +938,8 @@ def resolve_k4_mul1_ws_policy(
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
             act_ctas_per_sm_small_block=10,
-            syav_prod_zp=(int(block) >= 64),
-            syav_gate_pad=True,
-            syav_fc1_32x512=(
+            q_gate_pad=True,
+            q_fc1_32x512=(
                 in_tile_rot
                 and int(block) == 64
                 and int(intermediate_size) % 512 == 0
@@ -951,7 +948,7 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
-    # 8. FITQ SyAv (t2/t3) routed experts on SM121 (GB10):
+    # 8. FITQ Q routed experts on SM121 (GB10):
     #    Dynamic bidirectional tile claims keep multi-block expert weights hot
     #    in L2, fused FC1+act+H128 eliminates the FC1 global round-trip and
     #    separate activation kernel across block=32/64, and streaming stores
@@ -959,7 +956,7 @@ def resolve_k4_mul1_ws_policy(
     if (
         cc == (12, 1)
         and str(codebook).strip().lower() == FITQ
-        and (fitq_q or (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3)))
+        and fitq_q
         and not compact_weights
     ):
         can_fuse = (
@@ -968,7 +965,7 @@ def resolve_k4_mul1_ws_policy(
             and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
         )
         pol = K4Mul1WSPolicy(
-            profile_id="fitq_syav_sm121",
+            profile_id="fitq_q_sm121",
             use_k4_pipe=False,
             force_dynamic_tiles=True,
             bidir_claim=True,

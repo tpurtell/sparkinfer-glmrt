@@ -3,7 +3,7 @@
 Targets DeepSeek-V4.1-Flash (EXL3 MUL1) routed decode (``m = 1..128``, ``top_k = 6``,
 ``H = 5120``, ``I in {384, 768, 1152}``, ``silu`` with ``swiglu_limit``, ``mul1``,
 ``tier_bits = (25, 3)``) on the exact production ``W4A16MixedTrellisKernel`` +
-2-kernel PDL ``compile_fitq_syav_topk_sum`` ABI.
+2-kernel PDL ``compile_routed_topk_sum`` ABI.
 
 Also provides shared low-level MUL1 K=2.5/K=3 decode, Hadamard, and inline-route-pack
 primitives used by the SM120 ``W4A16MixedTrellisV41Mul1SM120Decode`` kernel.

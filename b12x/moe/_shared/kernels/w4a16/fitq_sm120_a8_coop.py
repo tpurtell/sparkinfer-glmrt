@@ -1,15 +1,14 @@
-"""SM120 3-CTA/SM (12-compute-warp/SM) cooperative-A8 FITQ SyAv (t2/t3) FC2 kernel.
+"""SM120 3-CTA/SM (12-compute-warp/SM) cooperative-A8 FITQ Q FC2 kernel.
 
 Breaks the 1-CTA/SM 2-consumer-warp/subcore latency wall on SM120 (RTX PRO 6000 /
 RTX 5090, 128 MiB L2, 65536 regs/SM) for ``block_m == 64, tile_n == 128``:
-- ``1M x 4N`` (4 warps = 128 threads/CTA, ``mb_per_warp == 4``, 1x SyAv weight decode)
+- ``1M x 4N`` (4 warps = 128 threads/CTA, ``mb_per_warp == 4``, 1x Q weight decode)
   at **3 resident CTAs/SM** (12 compute warps/SM = 3 active warps/subcore, zero
   warp-specialization producer tax, ``reg <= 168, stack == 0, local == 0``).
 - Overlaid half-block (32-row) FP32 epilogue on the ``(A + B)`` cp.async staging ring
   with ``has_hi`` half-block skipping (skips upper 32 rows on half-full blocks).
 - ``mb``-pipelined IMMA-overlapped 4-wide ``_a8_rescale_x4`` at ``ks == 3``.
-- Exact ``int32`` zero point (accumulated into SMEM ``zr_smem``) and exact 64-bit
-  (``Int64``) pool-scaled global addressing.
+- Exact 64-bit (``Int64``) pool-scaled global addressing.
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v2_u32,
     ld_shared_i32_relaxed,
     ld_shared_u32,
-    ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
@@ -38,26 +36,18 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x.gemm.trellis_linear._fitq import (
-    FITQ_T2,
-    FITQ_T3,
     fitq_q_lane_consts,
     fitq_q_lane_words,
     fitq_q_to_s8x4x2,
-    fitq_syav_lane_keys,
-    fitq_syav_lane_layout,
-    fitq_syav_windows,
-    fitq_syav_windows_to_s8x4x2_pair,
 )
 
 from .fitq_ws_a8 import (
     _RS_H128,
-    FITQ_WS_A8_SYAV_ZERO_POINT,
     _cp_async8_zfill,
     _cp_async16_zfill,
     _f32_as_u32,
     _fabs_f32,
     _had128_quad_unscaled_branchless,
-    _s32_bits_to_f32_rn,
     _tok_exp_to_int_scales,
     _warp_all_i32,
 )
@@ -146,7 +136,7 @@ def compute_coop_fc2_a8_layout(
     }
 
 
-class CoopSM120SyAvA8Mixin:
+class CoopSM120A8Mixin:
     """Mixin adding the 3-CTA/SM (12-compute-warp/SM) cooperative-A8 FC2 kernel."""
 
     @cute.jit
@@ -167,7 +157,7 @@ class CoopSM120SyAvA8Mixin:
         b_k16_stride_c: cutlass.Constexpr,
         evict_b: Int32,
     ):
-        """Issue one K128 slab of A (INT8 + meta) and B (SyAv K2/K3) via cp.async."""
+        """Issue one K128 slab of A (INT8 + meta) and B (Q K2/K3) via cp.async."""
         a_src_base = get_ptr_as_int64(a_src, Int64(0))
         a_row_stride_i32 = Int32((k_size + k_size // 16 + 15) & ~15)
         c = tid & Int32(7)
@@ -244,7 +234,7 @@ class CoopSM120SyAvA8Mixin:
             st_shared_i32(emax_smem_p + tid * Int32(4), Int32(em_bits))
 
     @cute.jit
-    def _coop_fc2_kloop_syav_a8(
+    def _coop_fc2_kloop_q_a8(
         self,
         bits: cutlass.Constexpr,
         lay: cutlass.Constexpr,
@@ -262,7 +252,7 @@ class CoopSM120SyAvA8Mixin:
         accum_shift: Int32,
     ):
         """Pipelined 3-CTA/SM cooperative-A8 FC2 K-loop (zero mbarriers, reg=167, STACK=0)."""
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         eff_m = lay["eff_m"]
         tile_n = lay["tile_n"]
@@ -275,11 +265,7 @@ class CoopSM120SyAvA8Mixin:
         meta_off = lay["meta_off"]
         b_k16_stride_c = (n_total // 16) * (8 * bits) * 4
 
-        is_q = self.ws_q
-        if cutlass.const_expr(is_q):
-            kind = self.ws_q_kinds[self.ws_bits.index(bits)]
-        else:
-            kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+        kind = self.ws_q_kinds[self.ws_bits.index(bits)]
         tile_bytes = 32 * bits
         b_row_bytes = n16 * tile_bytes
         n_kblocks = k_size // 128
@@ -297,27 +283,15 @@ class CoopSM120SyAvA8Mixin:
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        if cutlass.const_expr(is_q):
-            # Q codes: exact INT8 fragments, no zero point. w0_b / w1_b / w2_b hold the lane's
-            # previous-coarse / coarse / fine word offsets.
-            wp, wc, wf = fitq_q_lane_words(lane, kind)
-            w0_b = wp * Int32(4)
-            w1_b = wc * Int32(4)
-            w2_b = None if wf is None else wf * Int32(4)
-            cross = None
-            qc = fitq_q_lane_consts(lane, kind, lean=mb_per_warp >= 4)
-        else:
-            w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-            w0_b = w0 * Int32(4)
-            w1_b = w1 * Int32(4)
-            w2_b = w2 * Int32(4)
-            k0, k1 = fitq_syav_lane_keys(lane)
+        # Q codes: exact INT8 fragments, no zero point. w0_b / w1_b / w2_b hold the lane's
+        # previous-coarse / coarse / fine word offsets.
+        wp, wc, wf = fitq_q_lane_words(lane, kind)
+        w0_b = wp * Int32(4)
+        w1_b = wc * Int32(4)
+        w2_b = None if wf is None else wf * Int32(4)
+        qc = fitq_q_lane_consts(lane, kind, lean=mb_per_warp >= 4)
         t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
 
-        zr_smem = r_smem + Int32(3 * eff_m * 4)
-        if cutlass.const_expr(not is_q):
-            if tid < Int32(eff_m):
-                st_shared_i32(zr_smem + tid * Int32(4), Int32(0))
 
         if cutlass.const_expr(pref >= 3):
             cute.arch.cp_async_wait_group(2)
@@ -352,52 +326,22 @@ class CoopSM120SyAvA8Mixin:
                 rd_st = kb % Int32(stages)
                 a_base = base + rd_st * Int32(stage_bytes)
                 b_base = a_base + Int32(a_slot_b)
-                if cutlass.const_expr(not is_q):
-                    if tid < Int32(eff_m):
-                        su_z, ru_z = ld_shared_v2_u32(
-                            a_base + Int32(eff_m * 128) + tid * Int32(8)
-                        )
-                        prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + tid * Int32(4))))
-                        st_shared_i32(
-                            zr_smem + tid * Int32(4),
-                            Int32(_f32_as_u32(prev_z + _s32_bits_to_f32_rn(ru_z) * u32_as_f32(su_z))),
-                        )
 
-                if cutlass.const_expr(is_q):
-                    a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                        b_base + t_off0, b_base + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
-                    )
-                else:
-                    a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                        cross, b_base, b_base + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
-                    )
+                a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                    b_base + t_off0, b_base + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                )
                 has_hi = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
                 for ks in cutlass.range_constexpr(4):
                     ra0 = b_base + Int32((2 * ks) * b_row_bytes)
                     ra1 = ra0 + Int32(b_row_bytes)
-                    if cutlass.const_expr(is_q):
-                        b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                        b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                        t_off1 = t_off0 + Int32(tile_bytes)
-                        a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                            ra0 + t_off1, ra1 + t_off1, w0_b, w1_b, w2_b
-                        )
-                        c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                        c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                    else:
-                        x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                        x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                        b0_0, b1_0, b0_1, b1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                            x0_0, x1_0, x0_1, x1_1, k0, k1
-                        )
-                        a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                            cross, ra0, ra1, t_off0 + Int32(tile_bytes), w0_b, w1_b, w2_b
-                        )
-                        x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                        x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                        c0_0, c1_0, c0_1, c1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                            x0_0, x1_0, x0_1, x1_1, k0, k1
-                        )
+                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                    t_off1 = t_off0 + Int32(tile_bytes)
+                    a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                        ra0 + t_off1, ra1 + t_off1, w0_b, w1_b, w2_b
+                    )
+                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                     if cutlass.const_expr(ks == 3):
                         meta_base = a_base + Int32(eff_m * 128)
                         prev_s0 = Float32(0.0)
@@ -507,14 +451,9 @@ class CoopSM120SyAvA8Mixin:
                                             d0, d1, d2, d3
                                         )
                         nra0 = b_base + Int32((2 * (ks + 1)) * b_row_bytes)
-                        if cutlass.const_expr(is_q):
-                            a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                                nra0 + t_off0, nra0 + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
-                            )
-                        else:
-                            a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
-                                cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
-                            )
+                        a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
+                            nra0 + t_off0, nra0 + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                        )
 
             rem_next = Int32(n_kblocks - 2) - kb
             if rem_next >= Int32(0):
@@ -528,28 +467,6 @@ class CoopSM120SyAvA8Mixin:
                     cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
-        # Fold exact SyAv zero point once per tile from zr_smem (Q codes have none).
-        if cutlass.const_expr(not is_q):
-            if warp_has_rows != Int32(0):
-                has_hi_z = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
-                zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
-                for mb in cutlass.range_constexpr(mb_per_warp):
-                    if cutlass.const_expr(mb < 2) or has_hi_z != Int32(0):
-                        r0_z = Int32(16 * mb) + (lane >> Int32(2))
-                        z0 = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + r0_z * Int32(4)))) * zp
-                        z1 = (
-                            u32_as_f32(
-                                Uint32(ld_shared_i32_relaxed(zr_smem + (r0_z + Int32(8)) * Int32(4)))
-                            )
-                            * zp
-                        )
-                        for jj in cutlass.range_constexpr(2):
-                            for h in cutlass.range_constexpr(2):
-                                o = ((mb * 2 + jj) * 2 + h) * 4
-                                facc[o][0] = facc[o][0] + z0
-                                facc[o + 1][0] = facc[o + 1][0] + z0
-                                facc[o + 2][0] = facc[o + 2][0] + z1
-                                facc[o + 3][0] = facc[o + 3][0] + z1
 
     @cute.jit
     def _coop_fc2_claim_tile(
@@ -663,7 +580,7 @@ class CoopSM120SyAvA8Mixin:
         workspace,
         accum_shift: Int32,
     ):
-        from .fitq_ws_a8_syav_sm120 import _had128_quad_pair_unscaled_branchless
+        from .fitq_ws_a8_sm120 import _had128_quad_pair_unscaled_branchless
 
         lay = self._coop_fc2_layout
         eff_m = lay["eff_m"]
@@ -783,7 +700,7 @@ class CoopSM120SyAvA8Mixin:
                         Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d
                         + Int64(nt) * Int64(n16) * tu_d
                     ) * Int64(4)
-                    self._coop_fc2_kloop_syav_a8(
+                    self._coop_fc2_kloop_q_a8(
                         bits_d, lay, k_size, n_total, acc, iacc, base,
                         tid, w_n, lane, a_src, b_row0_d, warp_has_rows, accum_shift,
                     )
@@ -794,7 +711,7 @@ class CoopSM120SyAvA8Mixin:
                         Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
                         + Int64(nt) * Int64(n16) * tu_d1
                     ) * Int64(4)
-                    self._coop_fc2_kloop_syav_a8(
+                    self._coop_fc2_kloop_q_a8(
                         bits_d1, lay, k_size, n_total, acc, iacc, base,
                         tid, w_n, lane, a_src, b_row0_d1, warp_has_rows, accum_shift,
                     )

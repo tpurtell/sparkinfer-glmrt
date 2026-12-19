@@ -3056,7 +3056,7 @@ def compile_mixed_trellis(
             (tier0_bits, tier1_bits),
         )
     tier0_bits, tier1_bits = bits
-    # K2/K3 Q tiers plan as SyAv widths. Extended A16 markers stay
+    # K2/K3 Q tiers plan as Q widths. Extended A16 markers stay
     # intact so all address calculations can use the native tile size.
     fitq_keys: dict[int, int] = {}  # stored bits -> width key of the code id tiers
     flat_t4 = trellis_codebook == FITQ and bits == (4, 4)
@@ -3078,7 +3078,7 @@ def compile_mixed_trellis(
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
     if trellis_codebook == FITQ and any(value in FITQ_Q_WIDTHS for value in bits):
         if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
-            # Native half steps are four u32 words per tile. Legacy SyAv
+            # Native half steps are four u32 words per tile. Legacy Q
             # markers (including 25) cannot stand in for the Q codes.
             if (not set(bits) <= {4, *FITQ_Q_WIDTHS}
                     or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
@@ -3394,8 +3394,8 @@ def compile_mixed_trellis(
                 ):
                     target_cc = _resolve_target_cc()
                     if target_cc == (12, 0):
-                        from .fitq_ws_a8_syav_sm120 import (
-                            FitqMixedTrellisSM120SyAvWSA8Kernel as _FitqWSA8Cls,
+                        from .fitq_ws_a8_sm120 import (
+                            FitqMixedTrellisSM120WSA8Kernel as _FitqWSA8Cls,
                         )
                     else:
                         _FitqWSA8Cls = FitqMixedTrellisWSA8Kernel
@@ -3686,13 +3686,13 @@ def compile_mixed_trellis(
                     live_rows=live_rows,
                 )
         if (fitq_q or flat_t4) and is_gated and _k4_decode_override is not False:
-            from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
+            from .fitq_ws_a8 import _resolve_target_cc as _q_dec_target_cc
 
-            _syav_dec_cc = _syav_dec_target_cc()
-            _syav_dec_common = (
+            _q_dec_cc = _q_dec_target_cc()
+            _q_dec_common = (
                 (
                     (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3))
-                    or (_syav_dec_cc == (12, 0) and bits in ((2030, 4), (4, 2030), (4, 4)))
+                    or (_q_dec_cc == (12, 0) and bits in ((2030, 4), (4, 2030), (4, 4)))
                 )
                 and not compact_weights
                 and rotation_input_dtype == "bf16"
@@ -3723,16 +3723,16 @@ def compile_mixed_trellis(
                 and not _w4a16_small_m_splitk_enabled()
             )
             if (
-                _syav_dec_common
-                and _syav_dec_cc == (12, 0)
+                _q_dec_common
+                and _q_dec_cc == (12, 0)
                 and int(fc1_tile_k) in (64, 128)
                 and int(fc2_tile_k) == int(fc1_tile_k)
             ):
-                from .mixed_trellis_syav_decode_sm120 import (
-                    W4A16MixedTrellisSM120SyAvDecode,
+                from .mixed_trellis_fitq_decode_sm120 import (
+                    W4A16MixedTrellisSM120FitqDecode,
                 )
 
-                return W4A16MixedTrellisSM120SyAvDecode(
+                return W4A16MixedTrellisSM120FitqDecode(
                     driver=make_kernel(total_experts, tier0_bits, **common),
                     tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
@@ -3910,9 +3910,9 @@ def compile_mixed_trellis(
         )
     else:
         if use_v41_mul1_decode or fitq_ws_a16_af:
-            from .fitq_syav_topk_sum import compile_fitq_syav_topk_sum
+            from .routed_topk_sum import compile_routed_topk_sum
 
-            topk_sum = compile_fitq_syav_topk_sum(
+            topk_sum = compile_routed_topk_sum(
                 topk=top_k,
                 hidden_size=hidden_size,
                 num_experts=total_experts,
@@ -4061,13 +4061,13 @@ def compile_mixed_trellis(
                 make_ptr(cutlass.Int64, 16, cute.AddressSpace.gmem, assumed_align=16),
             )
     elif fitq_ws_a16_fused_out:
-        syav_out_dtype = (
+        q_out_dtype = (
             cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
         )
         compile_args = (
             *compile_args,
             make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(syav_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(q_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
         )
     if live_rows:
         compile_args = (

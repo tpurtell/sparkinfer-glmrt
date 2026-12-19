@@ -1,4 +1,4 @@
-"""SM120 M=128 shared-weight-decode FITQ/SyAv A8 prefill kernels.
+"""SM120 M=128 shared-weight-decode FITQ/Q A8 prefill kernels.
 
 Shares one decoded weight tile (cached in 32 registers ``b_reg[4, 4, 2]`` across K=128)
 across two consecutive 64-row route blocks of the same expert (M=128 logical tiles)
@@ -11,7 +11,7 @@ with graceful single-block (M=64) fallback for odd/tail blocks:
   in-place gate-slice reuse with zero dedicated ``up_tmp`` SMEM) and cross-tile producer
   overlap, unconditional dynamic claiming with middle-zone adaptive tail unpairing + 2-pass
   LPT, ``iacc[16]`` + software-pipelined ``LDSM`` + ``b_reg[32]`` (halving weight loads &
-  decode ALU), and keeps gate in SMEM (XOR-swizzled FP16 for SyAv K2/K3, exact per-32-col
+  decode ALU), and keeps gate in SMEM (XOR-swizzled FP16 for Q K2/K3, exact per-32-col
   s10 for FITQ K4/K6).
 - **FC2**: ``2-CTA/SM`` cooperative ``M=128, N=128`` (4 warps/CTA = 8 compute warps/SM,
   ``REG <= 255, STACK == 0, LOCAL == 0``) with unconditional dynamic claiming, ``2 x a64 +
@@ -60,22 +60,15 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_K1,
     FITQ_Q4K6,
     FITQ_Q4K6_CENTRE,
-    FITQ_T2,
-    FITQ_T3,
     FITQ_T4,
-    FITQ_T6,
     _q4k6_step_ptx,
-    _split_decode_step_ptx,
+    _t4_decode_step_ptx,
     fitq_lane_decode_consts,
     fitq_lane_words,
     fitq_q_lane_consts,
     fitq_q_lane_words,
     fitq_q_to_s8x4x2,
     fitq_split_to_s8x4x2_hoisted,
-    fitq_syav_lane_keys,
-    fitq_syav_lane_layout,
-    fitq_syav_windows,
-    fitq_syav_windows_to_s8x4x2_pair,
 )
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
@@ -225,18 +218,12 @@ def _fitq_split_to_s8x4x2_compact(
             lines += _q4k6_step_ptx(step, 128 - FITQ_Q4K6_CENTRE, "k0", "k1", "sh", "$2", "$3", "$4", True)
             lines.append(f"xor.b32 ${step}, r, 0x80808080;")
             continue
-        lines += _split_decode_step_ptx(step, t4, "k0", "k1", "sh", "$2", "$3", "$4")
-        if t4:
-            lines += [
-                "shl.b32 r, r, 1;",
-                "add.u32 r, r, 0x47474747;",
-                f"xor.b32 ${step}, r, 0x80808080;",
-            ]
-        else:
-            lines += [
-                "add.u32 r, r, 0x10101010;",
-                f"xor.b32 ${step}, r, 0x80808080;",
-            ]
+        lines += _t4_decode_step_ptx(step, "k0", "k1", "sh", "$2", "$3")
+        lines += [
+            "shl.b32 r, r, 1;",
+            "add.u32 r, r, 0x47474747;",
+            f"xor.b32 ${step}, r, 0x80808080;",
+        ]
     asm_inputs = [
         Uint32(coarse).ir_value(loc=loc, ip=ip),
         Uint32(previous).ir_value(loc=loc, ip=ip),
@@ -686,34 +673,6 @@ class CoopSM120M128A8Mixin:
         return k_cur, c_rb0, c_rb1, c_nt, c_comb, c_t0, c_l0, c_t1, c_l1
 
     @cute.jit
-    def _m128_accum_zr_q32(
-        self,
-        bits: cutlass.Constexpr,
-        a_meta_base: Int32,
-        zr_q_base: Int32,
-        tid: Int32,
-    ):
-        """Accumulate SyAv ZP (bits 2/3) or fitq_t6 row bias for 32 rows into SMEM."""
-        from .fitq_ws_a8 import _f32_as_u32, _s32_bits_to_f32_rn
-
-        if cutlass.const_expr(bits in (2, 3) and not self.ws_q):  # Q codes have no zero point
-            if tid < Int32(32):
-                su_z, ru_z = ld_shared_v2_u32(a_meta_base + tid * Int32(8))
-                prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_q_base + tid * Int32(4))))
-                st_shared_i32(
-                    zr_q_base + tid * Int32(4),
-                    Int32(_f32_as_u32(prev_z + _s32_bits_to_f32_rn(ru_z) * u32_as_f32(su_z))),
-                )
-        elif cutlass.const_expr(self.fitq_code_of(bits) == FITQ_T6):
-            if tid < Int32(32):
-                _su_z, bu_z = ld_shared_v2_u32(a_meta_base + tid * Int32(8))
-                prev_z = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_q_base + tid * Int32(4))))
-                st_shared_i32(
-                    zr_q_base + tid * Int32(4),
-                    Int32(_f32_as_u32(prev_z + u32_as_f32(bu_z))),
-                )
-
-    @cute.jit
     def _m128_q_unit(self, tier: Int32, t0_table: cute.Tensor, t1_table: cute.Tensor) -> Float32:
         """A Q code tier's row factor unit: ``fp32(unit) / 2`` from the four bytes before the bound
         row-scale table's first row."""
@@ -726,7 +685,7 @@ class CoopSM120M128A8Mixin:
         )
 
     @cute.jit
-    def _m128_load_syav_pair(
+    def _m128_load_q_pair(
         self,
         cross,
         row_addr0: Int32,
@@ -749,51 +708,6 @@ class CoopSM120M128A8Mixin:
         if cutlass.const_expr(cross is not None):
             c1 = ld_shared_u32(t1 + w2_b)
         return a0, b0, c0, a1, b1, c1
-
-    @cute.jit
-    def _m128_fold_zr_facc(
-        self,
-        bits: cutlass.Constexpr,
-        facc: cute.Tensor,
-        zr_smem: Int32,
-        lane: Int32,
-        has_hi0: Int32,
-        has_blk1: Int32,
-        has_hi1: Int32,
-    ):
-        """Fold SyAv zero point (bits 2/3) or fitq_t6 row bias into ``facc[8,4,4]``."""
-        from .fitq_ws_a8 import FITQ_WS_A8_SYAV_ZERO_POINT
-
-        if cutlass.const_expr((bits in (2, 3) and not self.ws_q) or self.fitq_code_of(bits) == FITQ_T6):
-            zp = Float32(FITQ_WS_A8_SYAV_ZERO_POINT)
-            for mb in cutlass.range_constexpr(8):
-                do_mb = Int32(1)
-                if cutlass.const_expr(mb in (2, 3)):
-                    do_mb = has_hi0
-                elif cutlass.const_expr(mb in (4, 5)):
-                    do_mb = has_blk1
-                elif cutlass.const_expr(mb in (6, 7)):
-                    do_mb = (has_blk1 != Int32(0) and has_hi1 != Int32(0)).to(Int32)
-                if cutlass.const_expr(mb < 2) or do_mb != Int32(0):
-                    r0_z = Int32(16 * mb) + (lane >> Int32(2))
-                    z0 = u32_as_f32(Uint32(ld_shared_i32_relaxed(zr_smem + r0_z * Int32(4))))
-                    z1 = u32_as_f32(
-                        Uint32(ld_shared_i32_relaxed(zr_smem + (r0_z + Int32(8)) * Int32(4)))
-                    )
-                    if cutlass.const_expr(bits in (2, 3)):
-                        z0 = z0 * zp
-                        z1 = z1 * zp
-                        for n in cutlass.range_constexpr(4):
-                            facc[mb, n, 0] = facc[mb, n, 0] + z0
-                            facc[mb, n, 1] = facc[mb, n, 1] + z0
-                            facc[mb, n, 2] = facc[mb, n, 2] + z1
-                            facc[mb, n, 3] = facc[mb, n, 3] + z1
-                    else:
-                        for n in cutlass.range_constexpr(4):
-                            facc[mb, n, 0] = facc[mb, n, 0] * Float32(2.0) + z0
-                            facc[mb, n, 1] = facc[mb, n, 1] * Float32(2.0) + z0
-                            facc[mb, n, 2] = facc[mb, n, 2] * Float32(2.0) + z1
-                            facc[mb, n, 3] = facc[mb, n, 3] * Float32(2.0) + z1
 
     # ------------------------------------------------------------------
     # Warp-Specialized M=128, N=256 FC1 (Producer + Consumer)
@@ -1047,7 +961,7 @@ class CoopSM120M128A8Mixin:
         lane: Int32,
     ):
         """Compute one 16-row M-block using local ``iacc[4,4]`` + software-pipelined ``ar``/``nr`` LDSM."""
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         iacc = cute.make_rmem_tensor((4, 4), Uint32)
         lrow = lane & Int32(15)
@@ -1125,7 +1039,7 @@ class CoopSM120M128A8Mixin:
         lane: Int32,
     ):
         """Consumer: compute mb=0 (using local 16-reg ``iacc[4,4]``) while decoding bc0/bc1 into ``b_reg[4,4,2]``."""
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         iacc = cute.make_rmem_tensor((4, 4), Uint32)
         nc = lay["bc_stages"]
@@ -1141,21 +1055,15 @@ class CoopSM120M128A8Mixin:
         meta_q = a_base + Int32(32 * 128)
 
         if cutlass.const_expr(bits in (2, 3)):
-            if cutlass.const_expr(self.ws_q):
-                # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
-                # INT8 fragments are the exact 2q - 2*centre (no zero point).
-                kind = self.ws_q_kinds[self.ws_bits.index(bits)]
-                wp, wc, wf = fitq_q_lane_words(lane, kind)
-                w0_b, w1_b = wp * Int32(4), wc * Int32(4)
-                w2_b = w1_b if wf is None else wf * Int32(4)
-                cross = None if wf is None else True
-                qc = fitq_q_lane_consts(lane, kind, lean=True)
-            else:
-                kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
-                w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-                w0_b, w1_b, w2_b = w0 * Int32(4), w1 * Int32(4), w2 * Int32(4)
-                k0, k1 = fitq_syav_lane_keys(lane)
-            a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+            # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
+            # INT8 fragments are the exact 2q - 2*centre (no zero point).
+            kind = self.ws_q_kinds[self.ws_bits.index(bits)]
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            w0_b, w1_b = wp * Int32(4), wc * Int32(4)
+            w2_b = w1_b if wf is None else wf * Int32(4)
+            cross = None if wf is None else True
+            qc = fitq_q_lane_consts(lane, kind, lean=True)
+            a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                 cross, bc0, bc0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
             )
             for ks in cutlass.range_constexpr(4):
@@ -1167,19 +1075,12 @@ class CoopSM120M128A8Mixin:
                     a_base + lrow * Int32(128) + ((c_k ^ lrow) & Int32(7)) * Int32(16)
                 )
 
-                if cutlass.const_expr(self.ws_q):
-                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                else:
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    b0_0, b1_0, b0_1, b1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
+                b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 b_reg[ks, 0, 0], b_reg[ks, 0, 1] = b0_0, b0_1
                 b_reg[ks, 1, 0], b_reg[ks, 1, 1] = b1_0, b1_1
 
-                a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+                a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                     cross, ra0, ra1, t_off1, w0_b, w1_b, w2_b
                 )
 
@@ -1195,15 +1096,8 @@ class CoopSM120M128A8Mixin:
                     )
                     iacc[h, 0], iacc[h, 1], iacc[h, 2], iacc[h, 3] = d0, d1, d2, d3
 
-                if cutlass.const_expr(self.ws_q):
-                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                else:
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    c0_0, c1_0, c0_1, c1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
+                c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 b_reg[ks, 2, 0], b_reg[ks, 2, 1] = c0_0, c0_1
                 b_reg[ks, 3, 0], b_reg[ks, 3, 1] = c1_0, c1_1
 
@@ -1217,7 +1111,7 @@ class CoopSM120M128A8Mixin:
                 if cutlass.const_expr(ks < 3):
                     nq0 = 2 * (ks + 1)
                     nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * b_row_bytes)
-                    a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+                    a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                         cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
                     )
                 else:
@@ -1376,7 +1270,6 @@ class CoopSM120M128A8Mixin:
             bc0 = base + Int32(bc_off) + slot0 * Int32(bc_slot)
             bc1 = base + Int32(bc_off) + slot1 * Int32(bc_slot)
 
-            self._m128_accum_zr_q32(bits, a0_base + Int32(32 * 128), zr_smem, tid)
             self._ws_m128_consume_mb0_decode(
                 bits, lay, facc, b_reg, base, a0_base, bc0, bc1, slot0, slot1, bc_step, w_n, lane
             )
@@ -1394,7 +1287,6 @@ class CoopSM120M128A8Mixin:
                     (a_step // Int32(na)) & Int32(1),
                 )
                 a1_base = base + Int32(a_off) + as1 * Int32(a32_slot)
-                self._m128_accum_zr_q32(bits, a1_base + Int32(32 * 128), zr_smem + Int32(32 * 4), tid)
                 self._ws_m128_consume_mb_cached(
                     2, 0, facc, b_reg, a1_base, a1_base + Int32(32 * 128), lane
                 )
@@ -1411,7 +1303,6 @@ class CoopSM120M128A8Mixin:
                     (a_step // Int32(na)) & Int32(1),
                 )
                 a2_base = base + Int32(a_off) + as2 * Int32(a32_slot)
-                self._m128_accum_zr_q32(bits, a2_base + Int32(32 * 128), zr_smem + Int32(64 * 4), tid)
                 self._ws_m128_consume_mb_cached(
                     4, 0, facc, b_reg, a2_base, a2_base + Int32(32 * 128), lane
                 )
@@ -1428,7 +1319,6 @@ class CoopSM120M128A8Mixin:
                         (a_step // Int32(na)) & Int32(1),
                     )
                     a3_base = base + Int32(a_off) + as3 * Int32(a32_slot)
-                    self._m128_accum_zr_q32(bits, a3_base + Int32(32 * 128), zr_smem + Int32(96 * 4), tid)
                     self._ws_m128_consume_mb_cached(
                         6, 0, facc, b_reg, a3_base, a3_base + Int32(32 * 128), lane
                     )
@@ -1440,7 +1330,6 @@ class CoopSM120M128A8Mixin:
 
         if cutlass.const_expr(bits in (2, 3, 6)):
             _consumer_bar_sync()
-        self._m128_fold_zr_facc(bits, facc, zr_smem, lane, has_hi0, has_blk1, has_hi1)
         return a_step
 
     @cute.jit
@@ -2262,7 +2151,7 @@ class CoopSM120M128A8Mixin:
         w_n: Int32,
         lane: Int32,
     ):
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         tile_bytes = 32 * bits
         b_row_bytes = n16 * tile_bytes
@@ -2273,24 +2162,17 @@ class CoopSM120M128A8Mixin:
         t_off1 = t_off0 + Int32(tile_bytes)
         meta_base = a_base + Int32(a_meta_off)
 
-        self._m128_accum_zr_q32(bits, meta_base, zr_smem, tid)
 
         if cutlass.const_expr(bits in (2, 3)):
-            if cutlass.const_expr(self.ws_q):
-                # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
-                # INT8 fragments are the exact 2q - 2*centre (no zero point).
-                kind = self.ws_q_kinds[self.ws_bits.index(bits)]
-                wp, wc, wf = fitq_q_lane_words(lane, kind)
-                w0_b, w1_b = wp * Int32(4), wc * Int32(4)
-                w2_b = w1_b if wf is None else wf * Int32(4)
-                cross = None if wf is None else True
-                qc = fitq_q_lane_consts(lane, kind, lean=True)
-            else:
-                kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
-                w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
-                w0_b, w1_b, w2_b = w0 * Int32(4), w1 * Int32(4), w2 * Int32(4)
-                k0, k1 = fitq_syav_lane_keys(lane)
-            a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+            # Q codes: w0_b / w1_b / w2_b are the lane's previous-coarse / coarse / fine words; the
+            # INT8 fragments are the exact 2q - 2*centre (no zero point).
+            kind = self.ws_q_kinds[self.ws_bits.index(bits)]
+            wp, wc, wf = fitq_q_lane_words(lane, kind)
+            w0_b, w1_b = wp * Int32(4), wc * Int32(4)
+            w2_b = w1_b if wf is None else wf * Int32(4)
+            cross = None if wf is None else True
+            qc = fitq_q_lane_consts(lane, kind, lean=True)
+            a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                 cross, b_base, b_base + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
             )
             for ks in cutlass.range_constexpr(4):
@@ -2305,19 +2187,12 @@ class CoopSM120M128A8Mixin:
                     a_base + row1 * Int32(128) + ((c_k ^ row1) & Int32(7)) * Int32(16)
                 )
 
-                if cutlass.const_expr(self.ws_q):
-                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                else:
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    b0_0, b1_0, b0_1, b1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
+                b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 b_reg[ks, 0, 0], b_reg[ks, 0, 1] = b0_0, b0_1
                 b_reg[ks, 1, 0], b_reg[ks, 1, 1] = b1_0, b1_1
 
-                a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+                a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                     cross, ra0, ra1, t_off1, w0_b, w1_b, w2_b
                 )
 
@@ -2338,21 +2213,14 @@ class CoopSM120M128A8Mixin:
                         )
                         iacc[m_loc, h, 0], iacc[m_loc, h, 1], iacc[m_loc, h, 2], iacc[m_loc, h, 3] = d0, d1, d2, d3
 
-                if cutlass.const_expr(self.ws_q):
-                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                else:
-                    x0_0, x1_0 = fitq_syav_windows(a0, b0, c0, o0, o1, cross, kind)
-                    x0_1, x1_1 = fitq_syav_windows(a1, b1, c1, o0, o1, cross, kind)
-                    c0_0, c1_0, c0_1, c1_1 = fitq_syav_windows_to_s8x4x2_pair(
-                        x0_0, x1_0, x0_1, x1_1, k0, k1
-                    )
+                c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
+                c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
                 b_reg[ks, 2, 0], b_reg[ks, 2, 1] = c0_0, c0_1
                 b_reg[ks, 3, 0], b_reg[ks, 3, 1] = c1_0, c1_1
 
                 if cutlass.const_expr(ks < 3):
                     nra0 = b_base + Int32((2 * (ks + 1)) * b_row_bytes)
-                    a0, b0, c0, a1, b1, c1 = self._m128_load_syav_pair(
+                    a0, b0, c0, a1, b1, c1 = self._m128_load_q_pair(
                         cross, nra0, nra0 + Int32(b_row_bytes), t_off0, w0_b, w1_b, w2_b
                     )
 
@@ -2560,7 +2428,7 @@ class CoopSM120M128A8Mixin:
         tid: Int32,
         lane: Int32,
     ):
-        from .fitq_ws_a8_syav_sm120 import _a8_rescale_x4
+        from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
@@ -2575,7 +2443,6 @@ class CoopSM120M128A8Mixin:
         br0, br1, br2, br3 = ldmatrix_m8n8x4_b16(
             a_base + row1 * Int32(128) + ((lchunk ^ row1) & Int32(7)) * Int32(16)
         )
-        self._m128_accum_zr_q32(bits, meta_q, zr_smem + Int32(zr_row0_c * 4), tid)
 
         r0_s = lane >> Int32(2)
         r1_s = Int32(16) + r0_s
@@ -2917,12 +2784,10 @@ class CoopSM120M128A8Mixin:
 
         if cutlass.const_expr(bits in (2, 3, 6)):
             cute.arch.sync_threads()
-        self._m128_fold_zr_facc(
-            bits, facc, zr_smem, lane,
-            ld_shared_i32_relaxed(base + Int32(meta_off + 32)),
-            has_blk1,
-            ld_shared_i32_relaxed(base + Int32(meta_off + 40)),
-        )
+        # These side-effecting header loads preserve the SM120 FC2 instruction
+        # schedule and register assignment even for centered fragments.
+        ld_shared_i32_relaxed(base + Int32(meta_off + 32))
+        ld_shared_i32_relaxed(base + Int32(meta_off + 40))
 
     @cute.kernel
     def m128_fc2_a8_kernel(
@@ -2952,7 +2817,7 @@ class CoopSM120M128A8Mixin:
             _had128_quad_unscaled_branchless,
             _warp_all_i32,
         )
-        from .fitq_ws_a8_syav_sm120 import _had128_quad_pair_unscaled_branchless
+        from .fitq_ws_a8_sm120 import _had128_quad_pair_unscaled_branchless
 
         lay = self._m128_fc2_layout
         tile_n = lay["tile_n"]

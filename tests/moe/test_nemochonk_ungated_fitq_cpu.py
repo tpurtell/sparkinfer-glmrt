@@ -24,8 +24,8 @@ from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import (
     FitqMixedTrellisWSA8Kernel,
     fitq_ws_a8_fused_eligibility,
 )
-from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav_sm120 import (
-    FitqMixedTrellisSM120SyAvWSA8Kernel,
+from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import (
+    FitqMixedTrellisSM120WSA8Kernel,
 )
 from b12x.moe._shared.kernels.w4a16.host import validate_activation as w4a16_validate_activation
 from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import resolve_k4_mul1_ws_policy
@@ -323,7 +323,7 @@ def test_fitq2_ungated_aot_dispatch_fp16_and_fp32_srow_distinct_cache_keys(
             assert kernel._layout_fc1["gate_hi_off"] == kernel._layout_fc1["gate_lo_off"]
             assert not kernel.ws_m128_fc1 and not kernel.ws_m128_fc2
             if target == "sm120" and (bits[0] == bits[1] or bits == (2020, 2030)):
-                assert type(kernel) is FitqMixedTrellisSM120SyAvWSA8Kernel
+                assert type(kernel) is FitqMixedTrellisSM120WSA8Kernel
             else:
                 assert type(kernel) is FitqMixedTrellisWSA8Kernel
         elif ws:
@@ -398,7 +398,7 @@ def test_ungated_native_ws_a8_layout_and_scratch_sm120_and_sm121(
     t0 = W4A16FusedMoeKernel(**{**common, "num_experts": 256, "trellis_bits": bits[0]})
     t1 = W4A16FusedMoeKernel(**{**common, "num_experts": 256, "trellis_bits": bits[1]})
     cls = (
-        FitqMixedTrellisSM120SyAvWSA8Kernel
+        FitqMixedTrellisSM120WSA8Kernel
         if (cc == (12, 0) and bits[0] == bits[1])
         else FitqMixedTrellisWSA8Kernel
     )
@@ -410,7 +410,7 @@ def test_ungated_native_ws_a8_layout_and_scratch_sm120_and_sm121(
         dynamic_tiles=True,
         route_num_experts=512,
     )
-    if cls is FitqMixedTrellisSM120SyAvWSA8Kernel:
+    if cls is FitqMixedTrellisSM120WSA8Kernel:
         assert a8.ws_fp16_gate is True
         assert a8.ws_store_matrix is False
     assert a8.ws_m128_fc1 is False
@@ -482,7 +482,7 @@ def test_ungated_unsupported_modes_and_retired_markers_fail_closed(monkeypatch) 
                 "fitq_srow_bytes": 4,
             }
         )
-    # Retired legacy SyAv / pre-2.0 markers must fail closed under FITQ 2.0.
+    # Retired legacy Q / pre-2.0 markers must fail closed under FITQ 2.0.
     for retired in ((2, 3), (1032, 1033), (1022, 1023), (4, 6)):
         with pytest.raises(ValueError, match="FITQ 2.0 marker"):
             compile_mixed_trellis(

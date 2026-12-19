@@ -4,7 +4,7 @@ Targets DeepSeek-V4.1-Flash (EXL3 MUL1 ``(25, 3)``) and cross-family SM120 MUL1
 routed decode (``m = 1..128``, arbitrary 128-aligned ``H``/``I``, ``top_k <= 32``,
 ``silu`` unclamped / clamped / ``silu_post_clamp`` / ``situ``, ``live_rows=False|True``,
 ``tier_bits`` in ``{2, 25, 3, 4, 5}``) on the exact production ``W4A16MixedTrellisKernel`` +
-2-kernel PDL ``compile_fitq_syav_topk_sum`` ABI.
+2-kernel PDL ``compile_routed_topk_sum`` ABI.
 
 Structural advantages over (tile_n=64, K128, 2wN x 2wK):
 1. Exact 128-byte DRAM/L2 cache-line alignment on every k16 B-row for ALL
@@ -18,7 +18,7 @@ Structural advantages over (tile_n=64, K128, 2wN x 2wK):
    single cp.async per thread even in g2 (16 rows x 64 FP16 = 128 x 16B).
 4. Zero-HFMA2 algebraic MUL1 decode across K=2/2.5/3/4/5 + split steady-state /
    drain K-loop + branchless L2 cache policy + 1-warp low-M inline route pack +
-   native ``live_rows_ptr`` (0..=128) + 2-kernel PDL ``fitq_syav_topk_sum``.
+   native ``live_rows_ptr`` (0..=128) + 2-kernel PDL ``routed_topk_sum``.
 5. 100% bitwise-identical across ``m = 1..128`` (exact) and ``0..=128``
    (``live_rows=True``): both tile_n=128 (high-M) and tile_n=64 (low-M)
    accumulate along the exact same linear k16=0..K/16-1 order.
