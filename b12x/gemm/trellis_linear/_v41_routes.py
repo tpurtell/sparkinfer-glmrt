@@ -7,7 +7,8 @@ zero again after every list. Pure Python: the export and the engine's port are c
 
 Routes of ``wo_a`` (eight 4096x1024 slices, BF16):
 
-- 1 to 128 rows: the fused decode program.
+- decode steps of 1 to 128 rows: the fused decode program. Prefill units never take it: it rounds differently from
+  the prefill GEMM, so a short prompt alone would not match the same prompt batched with others.
 - from 2048 rows, as long as the 256-row tiles of one slice fit one wave (5888 rows at 188 SMs): unpacked
   weights, two slices per launch or one.
 - everything else: the prefill GEMM in chunks of 768 rows.
@@ -116,10 +117,11 @@ def _wo_a_unpacked_slices(rows: int, sms: int) -> int:
     return next((s for s in (2, 1) if s * SLICES * _tiles(rows, 256) <= sms), 0)
 
 
-def wo_a_launches(bits: int, rows: int, sms: int) -> list[Launch]:
-    """``attn.wo_a`` with the inverse RoPE in front, 16-bit activations."""
+def wo_a_launches(bits: int, rows: int, sms: int, prefill: bool = False) -> list[Launch]:
+    """``attn.wo_a`` with the inverse RoPE in front, 16-bit activations: a decode step, or with ``prefill`` a prefill
+    unit, which runs the prefill GEMM at every row count."""
     limit = 4 * sms
-    if rows <= DECODE_ROWS:
+    if rows <= DECODE_ROWS and not prefill:
         program = f"v41_wo_a_decode_k{bits}_s8"
         if rows <= 16:
             scratch = {"rot": (0, 0), "partial": (0, 64 * 8 * rows * 128 * 4)}
@@ -254,8 +256,9 @@ def launch_scratch_bytes(launches: list[Launch]) -> int:
 
 
 def wo_a_scratch_bytes(bits: int, capacity: int, sms: int) -> int:
-    """Scratch that serves every row count from 1 to ``capacity``."""
-    return max(launch_scratch_bytes(wo_a_launches(bits, rows, sms)) for rows in range(1, capacity + 1))
+    """Scratch that serves every decode step and prefill unit from 1 to ``capacity`` rows."""
+    return max(launch_scratch_bytes(wo_a_launches(bits, rows, sms, prefill))
+               for rows in range(1, capacity + 1) for prefill in (False, True))
 
 
 def dense_scratch_bytes(k: int, n: int, bits: int, side: int, first: int, capacity: int, sms: int) -> int:

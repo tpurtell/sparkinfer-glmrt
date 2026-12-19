@@ -96,11 +96,11 @@ def _check_list(launches, sms):
 def test_wo_a_launches_cover_every_row_and_slice(sms):
     from b12x.gemm.trellis_linear import _v41_routes as routes
 
-    for rows in range(1, 8193):
-        launches = routes.wo_a_launches(5, rows, sms)
+    for rows, prefill in ((rows, prefill) for rows in range(1, 8193) for prefill in (False, True)):
+        launches = routes.wo_a_launches(5, rows, sms, prefill)
         _check_list(launches, sms)
         programs = [launch.program for launch in launches]
-        if rows <= 128:
+        if rows <= 128 and not prefill:
             assert programs == ["v41_wo_a_decode_k5_s8"]
         elif "v41_prefill_unpacked_bf16" in programs:
             assert rows >= 2048
