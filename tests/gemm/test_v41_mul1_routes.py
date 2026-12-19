@@ -637,17 +637,17 @@ def test_wo_a_routes_share_one_scratch_and_one_set_of_counters(bits):
         (3072, 3072, 6, 2, False, True),
         # ernie55_flash / glm5_flash K6 side=2 raw_f32
         (4096, 4096, 6, 2, False, True),
-        # ergo K8 side=2 raw_f32 (exercises 128x128 SK, 256x128 SK, and unpacked K8!)
+        # ergo K8 side=2 raw_f32 (tile modes 0 and 1, whole K per tile; unpacked K8 at 4096 rows)
         (4096, 8192, 8, 2, False, True),
         # qwen4_moe K6 side=1 bf16 (wide + narrow K)
         (2048, 8192, 6, 1, False, False),
         (512, 2048, 6, 1, False, False),
-        # K8 side=1 f32 (hy4 / ergo K8 lm_head prefill path; n=4096 exercises both A16 and unpacked K8 s=1)
+        # K8 side=1 f32 (hy4 / ergo K8 lm_head prefill path; A16 below 4096 rows, unpacked K8 s=1 at 4096)
         (2048, 4096, 8, 1, True, False),
     ],
 )
 def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f32, out_raw_f32):
-    """End-to-end dense_launches GPU verification (A16 modes 0/1 incl. Stream-K + unpacked K6/K8)
+    """End-to-end dense_launches GPU verification (A16 modes 0/1, whole K per tile, + unpacked K6/K8 at 4096 rows)
     against an independent FP64 Reference('mul1') oracle, plus post-reduce trellis_output check on raw_f32."""
     require_b12x()
     import numpy as np
@@ -669,7 +669,7 @@ def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f
         )
     }
 
-    row_list = (64, 130, 320, 768, 1050)
+    row_list = (64, 130, 320, 768, 1050, routes.UNPACKED_MIN_ROWS)
     capacity = max(row_list)
     rng = np.random.default_rng(91200 + k + n + bits * 13 + side * 7)
     gen = torch.Generator("cuda").manual_seed(91200 + k + n + bits * 13 + side * 7)
@@ -743,6 +743,4 @@ def test_dense_prefill_routes_raw_f32_and_k8_fp64_oracle(k, n, bits, side, out_f
             )
             assert rel_post <= 0.0025, f"raw_f32+trellis_output rows={r}: rel={rel_post:.6e}"
 
-    assert seen_a16
-    if n >= 3072:
-        assert seen_unpacked
+    assert seen_a16 and seen_unpacked

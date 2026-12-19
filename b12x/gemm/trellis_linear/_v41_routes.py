@@ -89,7 +89,7 @@ def _unsplit_sms(num_kb: int, n128: int, rows: int, tile: int, sms: int) -> int:
     fit one wave; else a last wave full enough (or no last wave) that the GEMM's Stream-K rule keeps it whole.
     """
     total = _tiles(rows, tile) * n128
-    return next(ctas for ctas in range(min(sms, total), 0, -1) if not _splits(num_kb, total, ctas))
+    return next((ctas for ctas in range(min(sms, total), 1, -1) if not _splits(num_kb, total, ctas)), 1)
 
 
 def _swizzle(n128: int, m_tiles: int, sms: int) -> int:

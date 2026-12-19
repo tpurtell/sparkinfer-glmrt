@@ -68,9 +68,9 @@ DENSE_CASES: tuple[DenseCase, ...] = (
     DenseCase("head_tp2_k6_f32_r65", 5120, 64640, 6, 1, True, 65),
     # tile_mode=0 (256x128_sk) and v41_prefill_unpacked (BF16 + F32, side=1 + side=2)
     DenseCase("shared_down_mode0_r1280", 2304, 5120, 5, 1, False, 1280),
-    DenseCase("shared_down_unpacked_r1024", 2304, 5120, 5, 1, False, 1024),
-    DenseCase("shared_down_tp2_unpacked_r1024", 1152, 5120, 5, 2, False, 1024),
-    DenseCase("q_proj_k6_f32_unpacked_r1024", 1280, 4096, 6, 1, True, 1024),
+    DenseCase("shared_down_unpacked_r4096", 2304, 5120, 5, 1, False, 4096),
+    DenseCase("shared_down_tp2_unpacked_r4096", 1152, 5120, 5, 2, False, 4096),
+    DenseCase("q_proj_k6_f32_unpacked_r4096", 1280, 4096, 6, 1, True, 4096),
 )
 
 # wo_a coverage: TMA-B decode (2 CTAs/SM), prefill_a16 modes 0 & 1 + out_m_off, and unpacked 2048
