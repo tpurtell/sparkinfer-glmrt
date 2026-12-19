@@ -354,15 +354,15 @@ def _make_multimodal_positions(rows: int, gen: torch.Generator) -> torch.Tensor:
 
 
 def _kda_prog(heads: int, max_rows: int, decode: bool, state_dtype: str = "float32",
-              seq_ctas: int = 1, live_rows: bool = False):
+              seq_ctas: int = 1, live_rows: bool = False, chunked_all_rows: bool = False):
     from b12x.integration.cuteafd.ling3_kda import LING3_KDA, LING3_KDA_TP2, compile_ling3_kda_core_aot
 
-    key = ("ling_kda_core", heads, max_rows, decode, state_dtype, seq_ctas, live_rows)
+    key = ("ling_kda_core", heads, max_rows, decode, state_dtype, seq_ctas, live_rows, chunked_all_rows)
     if key not in _CACHE:
         g = LING3_KDA if heads == 64 else LING3_KDA_TP2
         _CACHE[key] = compile_ling3_kda_core_aot(
             g, max_rows=max_rows, decode=decode, state_dtype=state_dtype,
-            seq_ctas=seq_ctas, live_rows=live_rows,
+            seq_ctas=seq_ctas, live_rows=live_rows, chunked_all_rows=chunked_all_rows,
         )
     return _CACHE[key]
 
@@ -549,6 +549,64 @@ def test_ling3_kda_l1b_oracle_and_switch_separation(heads, state_dtype):
         assert err_pre_out_bf16 * 1.5 < err_pre_out_f32, (
             f"prefill out must match kda_qk_round='bf16' ({err_pre_out_bf16:.4e}) >=1.5x closer than 'f32' ({err_pre_out_f32:.4e})"
         )
+
+
+@pytest.mark.parametrize("heads", [64, 32])
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+def test_ling3_kda_chunked_all_rows_unit_size_invariance(heads, state_dtype):
+    """#1023: with ``chunked_all_rows`` a prefill row's bits do not depend on its unit's size.
+
+    A prompt cut into calls at 16-row boundaries (pages and units always are) equals one call
+    bitwise: outputs, recurrent state and conv state, including tails of 64 rows or fewer that
+    the default program runs token-sequentially. Short units still match the L1b oracle, and
+    units above 64 rows keep the default program's bits. Cut identity is an FP32-state
+    property: the opt-in BF16 state rounds where each chunked window stores it, so a cut adds
+    a rounding point (as it already does for units above 64 rows)."""
+    from b12x.integration.cuteafd._glmf_kernels import kda_replay_layout
+
+    d, total = heads * 128, 176
+    fixed = _kda_prog(heads, 256, decode=False, state_dtype=state_dtype, chunked_all_rows=True)
+    base = _kda_prog(heads, 256, decode=False, state_dtype=state_dtype)
+    assert fixed.geometry["exact_row_cap"] == 256 and "exact_row_cap" not in base.geometry
+    inp = _make_kda_inputs(heads, total, seed=51023 + heads + (0 if state_dtype == "float32" else 3),
+                           state_dtype=state_dtype)
+    scratch = torch.empty(fixed.scratch_bytes(256)["scratch"], dtype=torch.uint8, device="cuda")
+    replay = torch.zeros(kda_replay_layout(heads, 3 * d, 64)[2] // 4, device="cuda")
+    names = ("q", "k", "v", "decay", "gate", "beta")
+
+    def run(prog, cuts, rows=total):
+        conv, state = inp["init_conv"].clone(), inp["init_state"].clone()
+        out = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+        for lo, hi in zip((0, *cuts), (*cuts, rows)):
+            n = hi - lo
+            idx = torch.zeros(n, dtype=torch.int32, device="cuda")
+            prog.launch(*(inp[name][lo:hi] for name in names), inp["conv_w"], inp["a_log"], inp["dt_bias"],
+                        inp["o_norm"], conv, state, idx, idx, out[lo:hi], replay, scratch, scalars=(n, 0))
+        torch.cuda.synchronize()
+        return out, state, conv
+
+    ref = run(fixed, ())
+    # 16 | 160, 112 | 64 (tail = 64), 128 | 48, 160 | 16, 64 | 64 | 48, and 16-row units throughout.
+    cut_sets = ((16,), (112,), (128,), (160,), (64, 128), tuple(range(16, total, 16)))
+    for cuts in cut_sets if state_dtype == "float32" else ():
+        got = run(fixed, cuts)
+        for part, a, b in zip(("out", "state", "conv"), got, ref):
+            assert torch.equal(a, b), f"cut at {cuts}: {part} differs from one call"
+
+    # Units above 64 rows: the same bits as the default program (only short units moved).
+    assert all(torch.equal(a, b) for a, b in zip(run(base, ()), ref))
+
+    # Short units: still the L1b recurrence (chunked tolerance), including partial tiles.
+    is_bf16 = state_dtype == "bfloat16"
+    for rows in (1, 15, 16, 17, 44, 64):
+        out, state, conv = run(fixed, (), rows)
+        ref_out, ref_state, ref_conv = _ling3_kda_l1b_oracle(
+            *(inp[name][:rows] for name in names), inp["conv_w"], inp["a_log"], inp["dt_bias"], inp["o_norm"],
+            inp["init_conv"], inp["init_state"], state_bf16=is_bf16)
+        assert torch.isfinite(out).all() and torch.count_nonzero(out) > 0
+        assert torch.equal(conv, ref_conv), rows
+        assert _rel_l2(state, ref_state) < (8e-3 if is_bf16 else 4.5e-3), rows
+        assert _rel_l2(out, ref_out) < (8e-3 if is_bf16 else 6e-3), rows
 
 
 @pytest.mark.parametrize("heads", [64, 32])

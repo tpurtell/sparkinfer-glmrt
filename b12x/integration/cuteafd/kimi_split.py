@@ -285,9 +285,10 @@ class _ProjectedKdaPack:
 
 
 class _ProjectedKdaCore:
-    def __init__(self, g, max_rows, decode, state_dtype, state_rounding, seq_ctas: int = 1):
-        self.core = _Kda(g, max_rows, state_dtype=state_dtype,
-                         state_rounding=state_rounding, decode=decode, seq_ctas=seq_ctas)
+    def __init__(self, g, max_rows, decode, state_dtype, state_rounding, seq_ctas: int = 1,
+                 chunked_all_rows: bool = False):
+        self.core = _Kda(g, max_rows, state_dtype=state_dtype, state_rounding=state_rounding,
+                         decode=decode, seq_ctas=seq_ctas, chunked_all_rows=chunked_all_rows)
         self.core.in_proj = _NoProjection()
         self.core.fg = _NoAuxProjection()
         self.core.output_norm = True
@@ -330,12 +331,18 @@ class _ProjectedKdaCoreLive:
 
 def compile_projected_kda_core_aot(g, *, max_rows=64, decode=True,
                                   state_dtype="float32", state_rounding="window",
-                                  live_rows: bool = False, seq_ctas: int = 1):
+                                  live_rows: bool = False, seq_ctas: int = 1,
+                                  chunked_all_rows: bool = False):
     """All six inputs are projected BF16 rows; no resident projection weights.
 
     decay=f_b(f_a(x)), gate=g_b(g_a(x)) (or the full-rank gate), beta=b(x).
     The caller owns their native GEMMs and rounding; this stage preserves the
     geometry's conv, recurrent/chunked, beta rounding, norm and replay rules.
+
+    ``chunked_all_rows`` (prefill capacities): the chunked recurrence at every
+    live row count. The program then attests ``exact_row_cap = max_rows``: one
+    route for every unit size. It runs one sequence per launch, as the chunked
+    route already does past 64 rows.
     """
     if live_rows and not decode:
         raise ValueError("live_rows is supported only for decode projected KDA core programs")
@@ -345,9 +352,8 @@ def compile_projected_kda_core_aot(g, *, max_rows=64, decode=True,
         raise ValueError("seq_ctas must be an integer between 1 and 65535")
     max_rows = _check_rows(max_rows)
     state_torch = _kda_state(state_dtype, state_rounding)[1]
-    launch = (_ProjectedKdaCore(g, max_rows, decode, state_dtype, state_rounding)
-              if seq_ctas == 1 else
-              _ProjectedKdaCore(g, max_rows, decode, state_dtype, state_rounding, seq_ctas=seq_ctas))
+    launch = _ProjectedKdaCore(g, max_rows, decode, state_dtype, state_rounding, seq_ctas=seq_ctas,
+                               chunked_all_rows=chunked_all_rows)
     d, heads = g.kda_width, g.kda_heads
     operands = (
         *(Operand(n, torch.bfloat16, f"[rows,{d}]") for n in ("q", "k", "v", "decay", "gate")),
@@ -369,13 +375,16 @@ def compile_projected_kda_core_aot(g, *, max_rows=64, decode=True,
     program_launch = _ProjectedKdaCoreLive(launch) if live_rows else launch
     seq_key = (("seq_ctas", seq_ctas),) if seq_ctas != 1 else ()
     seq_geom = {"seq_ctas": seq_ctas} if seq_ctas != 1 else {}
+    chunked_geom = {"chunked_all_rows": True, "exact_row_cap": max_rows} if chunked_all_rows else {}
     return compile_program(program_launch, name="projected_kda_core", operands=operands,
         scalars=(Scalar("rows"), Scalar("spec")),
-        key=(g, max_rows, decode, state_dtype, state_rounding) + seq_key + (("live_rows",) if live_rows else ()),
+        key=(g, max_rows, decode, state_dtype, state_rounding) + seq_key + (("live_rows",) if live_rows else ())
+        + launch.core.chunked_key,
         scratch={"scratch": lambda rows: kda_scratch_bytes(g, rows, launch.core.chunked_bytes)},
         geometry={**vars(g), "max_rows": max_rows, "decode": decode, "output_kind": "norm",
                   "projected_inputs": True, **_state_geometry(state_dtype, state_rounding),
-                  **_replay_geometry(launch.core), **seq_geom, **({"live_rows": True} if live_rows else {})})
+                  **_replay_geometry(launch.core), **seq_geom, **chunked_geom,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 class _RankPack:
