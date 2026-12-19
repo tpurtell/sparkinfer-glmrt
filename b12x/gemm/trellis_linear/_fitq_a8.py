@@ -58,7 +58,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 
 from ._fitq_srow import load_srow_pair
 from ._fitq import (
-    FITQ_BITS,
+    FITQ_BITS, FITQ_PLANAR, fitq_native_s8, fitq_tile_bytes,
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T6,
@@ -209,6 +209,8 @@ def _ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
 
 @cute.jit
 def _a8_fitq_lane_byte(lane: Int32, bits: cutlass.Constexpr):
+    if cutlass.const_expr(bits in FITQ_PLANAR.values()):
+        return Int32(0), Int64(0)
     if cutlass.const_expr(bits == 4):
         return (lane & Int32(30)) * Int32(4), Int64(0)
     if cutlass.const_expr(bits == 6):
@@ -217,7 +219,11 @@ def _a8_fitq_lane_byte(lane: Int32, bits: cutlass.Constexpr):
 
 
 @cute.jit
-def _a8_fitq_load_words(ptr: Int64, offset: cutlass.Constexpr, fine_delta: Int64, bits: cutlass.Constexpr):
+def _a8_fitq_load_words(ptr: Int64, offset: cutlass.Constexpr, fine_delta: Int64, bits: cutlass.Constexpr,
+                        fitq: cutlass.Constexpr = None, lane: Int32 = None):
+    if cutlass.const_expr(fitq in FITQ_PLANAR):
+        # Decode while prefetching. Each lane then holds exactly two packed IMMA words.
+        return fitq_native_s8(ptr + Int64(offset), lane, fitq, global_tile=True)
     if cutlass.const_expr(bits == 4 or bits == 8):
         return _ld_global_nc_v2_u32_offset(ptr, offset)
     return _ld_global_nc_u32_offset(ptr, offset), _ld_global_nc_u32_offset(ptr + fine_delta, offset)
@@ -230,6 +236,8 @@ def _a8_fitq_decode_s8(
     sh0: Int32, sh1: Int32, fsh: Int32,
     fitq: cutlass.Constexpr,
 ):
+    if cutlass.const_expr(fitq in FITQ_PLANAR):
+        return u0, u1
     if cutlass.const_expr(fitq == FITQ_PLAIN8):
         return fitq_plain8_to_s8x4x2(u0, u1)
     return fitq_cf_to_s8x4x2_hoisted(u0, u1, prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, fitq)
@@ -268,12 +276,14 @@ class FitqPrefillA8:
         self.n = int(n)
         self.bits = int(FITQ_BITS[codebook])
         self.fitq = str(codebook)
-        self.is_t6 = self.fitq == FITQ_T6
+        # Wide half-integer centres need 2 * (q - floor(centre)) - 1.
+        self.is_t6 = self.fitq in (FITQ_T6, "fitq_q3k5", "fitq_q3k5p5")
         self.input_units = int(sharded_side) == 2
         self.max_rows = int(max_rows)
         self.sk_splits = _a8_sk_splits(self.k)
         self.fitq_srow_bytes = fitq_srow_bytes
-        self.row_scale_offset = self.k * self.n * self.bits // 8
+        self.tile_bytes = fitq_tile_bytes(self.fitq)
+        self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.aq_off = 0
         self.asc_off = ((self.max_rows * self.k + 255) // 256) * 256
@@ -287,7 +297,7 @@ class FitqPrefillA8:
                                         a8_offsets=(self.aq_off, self.asc_off, self.bias_off))
         from ._sm120_decode import resolve_target_cc
         self.is_sm120 = resolve_target_cc() == (12, 0)
-        if self.is_sm120:
+        if self.is_sm120 and self.fitq not in FITQ_PLANAR:
             from ._sm120_a8 import Sm120PrefillA8
             self.sm120_a8 = Sm120PrefillA8(self)
         else:
@@ -553,7 +563,7 @@ class FitqPrefillA8:
         sz1 = ((m_row0 + Int32(32)) < rows).to(Int32) * Int32(16)
         sz2 = ((m_row0 + Int32(64)) < rows).to(Int32) * Int32(16)
         sz3 = ((m_row0 + Int32(96)) < rows).to(Int32) * Int32(16)
-        tile_bytes = 32 * self.bits
+        tile_bytes = self.tile_bytes
         kb_byte_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
         base_unit_tile = (
             nb * Int32(64)
@@ -570,7 +580,7 @@ class FitqPrefillA8:
         # Prefetch first K32 (dk=0,1 x j=0,1)
         for t in cutlass.range_constexpr(4):
             dk, j = t // 2, t % 2
-            u0, u1 = _a8_fitq_load_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits)
+            u0, u1 = _a8_fitq_load_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits, self.fitq, lane)
             raw_u0[t], raw_u1[t] = u0, u1
         num_kb = Int32(self.k // 128)
         for kb in cutlass.range(self.k // 128, unroll=1):
@@ -585,7 +595,7 @@ class FitqPrefillA8:
                 for t in cutlass.range_constexpr(4):
                     dk, j = t // 2, t % 2
                     u0, u1 = _a8_fitq_load_words(
-                        p0, ((4 * sub + 2 + dk) * 8 + j) * tile_bytes, fine_delta, self.bits
+                        p0, ((4 * sub + 2 + dk) * 8 + j) * tile_bytes, fine_delta, self.bits, self.fitq, lane
                     )
                     raw_u0[t], raw_u1[t] = u0, u1
                 _mbar_wait_ticks(bar_empty + stage * Int32(8), prod_parity)
@@ -612,7 +622,7 @@ class FitqPrefillA8:
                     for t in cutlass.range_constexpr(4):
                         dk, j = t // 2, t % 2
                         u0, u1 = _a8_fitq_load_words(
-                            p0, ((4 + dk) * 8 + j) * tile_bytes, fine_delta, self.bits
+                            p0, ((4 + dk) * 8 + j) * tile_bytes, fine_delta, self.bits, self.fitq, lane
                         )
                         raw_u0[t], raw_u1[t] = u0, u1
                 else:
@@ -620,7 +630,7 @@ class FitqPrefillA8:
                     if kb + Int32(1) < num_kb:
                         for t in cutlass.range_constexpr(4):
                             dk, j = t // 2, t % 2
-                            u0, u1 = _a8_fitq_load_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits)
+                            u0, u1 = _a8_fitq_load_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits, self.fitq, lane)
                             raw_u0[t], raw_u1[t] = u0, u1
                 # Decode k32=1 (dk=2,3) for j=0,1
                 for j in cutlass.range_constexpr(2):
@@ -918,7 +928,7 @@ class FitqPrefillA8:
         x1 = x0 + Int64(32 * self.k)
         sz0 = (m_row0 < rows).to(Int32) * Int32(16)
         sz1 = ((m_row0 + Int32(32)) < rows).to(Int32) * Int32(16)
-        tile_bytes = 32 * self.bits
+        tile_bytes = self.tile_bytes
         kb_byte_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
         nb128 = nb64 >> Int32(1)
         half_n = nb64 & Int32(1)
@@ -937,7 +947,7 @@ class FitqPrefillA8:
         cur_u1 = cute.make_rmem_tensor(4, Uint32)
         if kb_start < kb_end:
             for dk in cutlass.range_constexpr(4):
-                u0, u1 = _a8_fitq_load_words(p0, (dk * 8) * tile_bytes, fine_delta, self.bits)
+                u0, u1 = _a8_fitq_load_words(p0, (dk * 8) * tile_bytes, fine_delta, self.bits, self.fitq, lane)
                 w_u0[dk], w_u1[dk] = u0, u1
         kb = kb_start
         while kb < kb_end:
@@ -950,13 +960,13 @@ class FitqPrefillA8:
                     cur_u0[dk], cur_u1[dk] = w_u0[dk], w_u1[dk]
                 if cutlass.const_expr(sub == 0):
                     for dk in cutlass.range_constexpr(4):
-                        u0, u1 = _a8_fitq_load_words(p0, ((4 + dk) * 8) * tile_bytes, fine_delta, self.bits)
+                        u0, u1 = _a8_fitq_load_words(p0, ((4 + dk) * 8) * tile_bytes, fine_delta, self.bits, self.fitq, lane)
                         w_u0[dk], w_u1[dk] = u0, u1
                 else:
                     p0 = p0 + kb_byte_stride
                     if kb + Int32(1) < kb_end:
                         for dk in cutlass.range_constexpr(4):
-                            u0, u1 = _a8_fitq_load_words(p0, (dk * 8) * tile_bytes, fine_delta, self.bits)
+                            u0, u1 = _a8_fitq_load_words(p0, (dk * 8) * tile_bytes, fine_delta, self.bits, self.fitq, lane)
                             w_u0[dk], w_u1[dk] = u0, u1
                 _mbar_wait_ticks(bar_empty + stage * Int32(8), prod_parity)
                 _cp_async4_x2_commit(smem_a_base + s_off, 0, x0, x1, sub * 64, sz0, sz1)

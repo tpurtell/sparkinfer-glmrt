@@ -65,6 +65,10 @@ UNIT_BITS = {"fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
              "fitq_q3k4p5": 0x3DFCE181, "fitq_q3k5": 0x3D073D59,
              "fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
              "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, "fitq_q4k6": 0x3D116618, **Q_UNIT_BITS}
+DENSE_PLANAR = {"fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+A16_BITS["fitq_q3k5p5"] = BITS["fitq_q3k5p5"] = 5.5
+CENTRE["fitq_q3k5p5"] = 97.5
+UNIT_BITS["fitq_q3k5p5"] = 0x3D1DDC2B
 TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 
@@ -157,8 +161,8 @@ def decode_codes(data, codebook):
 def a16_codes(words, codebook):
     """GPTQModel layout sections 3.3 and 3.7, in stream and byte order."""
     width = A16_BITS[codebook]
-    step = {2.5: 10, 3.5: 6, 4.5: 10, 5: 8}[width]
-    window = 24 if width == 3.5 else 32
+    step = {2.5: 10, 3.5: 6, 4.5: 10, 5: 8, 5.5: 6}[width]
+    window = 24 if width in (3.5, 5.5) else 32
     coarse, fine = words[:, :2 * step], words[:, 2 * step:]
     stream = ((coarse[:, :, None] >> torch.arange(31, -1, -1)) & 1).flatten(1)
     end = (torch.arange(64) + 1) * step
@@ -172,6 +176,10 @@ def a16_codes(words, codebook):
     if width in (3.5, 4.5):
         for i in range(4):
             q[:, i::4] += 4 * ((f >> (2 * i)) & 3)
+    if width == 5.5:
+        q *= 3
+        q[:, 0::2] += 4 * (f & 15)
+        q[:, 1::2] += 4 * (f >> 4)
     if width == 5:
         q *= 4
         for i in range(6):

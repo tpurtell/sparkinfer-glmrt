@@ -30,7 +30,8 @@ from b12x._lib.intrinsics import (
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from ._fitq import (
-    FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_T4, fitq_cf_to_half2x4, fitq_lane_words,
+    FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_PLANAR, FITQ_T4,
+    fitq_a16_codes, fitq_q_codes_to_half2x4, fitq_tile_bytes, fitq_cf_to_half2x4, fitq_lane_words,
     fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
     fitq_k6_pair_words_to_half2x4, fitq_t4_own_word_to_half2x4, is_fitq,
 )
@@ -254,7 +255,7 @@ def decode_route_thresholds(g):
     bits, k, n, splits = (g[key] for key in ("bits", "input_features", "output_features", "splits"))
     if g.get("groups", 1) == 4:
         edges = [] if bits < 5 else [_GROUPED_DECODE_ROWS, _GROUPED_WIDE2_ROWS, 48]
-    elif is_fitq(g["codebook"]) and bits != 8:
+    elif is_fitq(g["codebook"]) and bits != 8 and g["codebook"] not in FITQ_PLANAR:
         # FitqTrellisLinear uses dedicated FitqDecode buckets (8, 16, 32, 48) for K4/K6.
         edges = [8, 16, 32, 48]
     elif bits == 6:
@@ -1095,6 +1096,10 @@ def _decode_fitq_from_base(base: Int64, lane: Int32, kind: cutlass.Constexpr, po
 def decode_tile_raw(address: Int64, tile: Int32, lane: Int32,
                     bits: cutlass.Constexpr, mul1: cutlass.Constexpr = False, policy=None):
     """Decode exact FP16 weights, retaining the caller's L2 payload policy."""
+    if cutlass.const_expr(mul1 in FITQ_PLANAR):
+        base = address + tile.to(Int64) * Int64(fitq_tile_bytes(mul1))
+        r0, r1 = fitq_a16_codes(base, lane, mul1, global_tile=True)
+        return fitq_q_codes_to_half2x4(r0, r1, mul1)
     base = address + tile.to(Int64) * Int64(32 * bits)
     if cutlass.const_expr(is_fitq(mul1)):
         return _decode_fitq_from_base(base, lane, mul1, policy)
@@ -2677,8 +2682,47 @@ class NativeTrellisLinear:
             return self._prefill_produce_tile_k8(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
         elif cutlass.const_expr(self.bits == 6):
             return self._prefill_produce_tile_k6(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
+        elif cutlass.const_expr(self.fitq in FITQ_PLANAR):
+            return self._prefill_produce_planar(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
         else:
             return self._prefill_produce_tile_generic(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
+
+    @cute.jit
+    def _prefill_produce_planar(self, p_tid: Int32, base: Int32, x_ptr: Int64, payload_ptr: Int64,
+                                rows: Int32, m0: Int32, nb64: Int32, stage_cnt: Int32) -> Int32:
+        """Feed the existing two-stage tensor-core consumer directly from planar Q tiles."""
+        a_bytes = _PREFILL_BM * 64 * 2
+        stage_bytes = a_bytes + 16 * 512
+        full = base + Int32(_PREFILL_STAGES * stage_bytes)
+        empty = full + Int32(8 * _PREFILL_STAGES)
+        lane, warp = p_tid & Int32(31), p_tid >> Int32(5)
+        r, c = p_tid >> Int32(3), p_tid & Int32(7)
+        a = base + r * Int32(128) + ((c ^ (r & Int32(7))) << Int32(4))
+        b = base + Int32(a_bytes) + warp * Int32(512) + lane * Int32(16)
+        x = x_ptr + (m0 + r).to(Int64) * Int64(self.k * 2) + c.to(Int64) * Int64(16)
+        tile = (nb64 >> Int32(1)) * Int32(64 if self.input_units else self.k // 2)
+        tile = tile + (nb64 & Int32(1)) * Int32(4) + warp
+        w = payload_ptr + tile.to(Int64) * Int64(self.tile_bytes)
+        stride = (self.n // 2 if self.input_units else 64) * self.tile_bytes
+        for kb in cutlass.range(self.k // 128, unroll=1):
+            phase = (stage_cnt & Int32(1)) ^ Int32(1)
+            for stage in cutlass.range_constexpr(2):
+                _mbar_wait(empty + Int32(8 * stage), phase)
+                for i in cutlass.range_constexpr(8):
+                    _cp_async4_zfill_offset(a, stage * stage_bytes + i * 2048,
+                                            x, stage * 128 + i * 32 * self.k, rows - (m0 + r), i * 16)
+                _cp_async_commit()
+                for dk in cutlass.range_constexpr(4):
+                    ptr = w + Int64((stage * 4 + dk) * 8 * self.tile_bytes)
+                    r0, r1 = fitq_a16_codes(ptr, lane, self.fitq, global_tile=True)
+                    b0, b1, b2, b3 = fitq_q_codes_to_half2x4(r0, r1, self.fitq)
+                    _st_shared_v4_u32_offset(b, stage * stage_bytes + dk * 2048, b0, b1, b2, b3)
+                _cp_async_wait_n(0)
+                _mbar_arrive(full + Int32(8 * stage))
+            x = x + Int64(256)
+            w = w + Int64(stride)
+            stage_cnt = stage_cnt + Int32(1)
+        return stage_cnt
 
     @cute.jit
     def _prefill_produce_tile_generic(self, p_tid: Int32, base: Int32,

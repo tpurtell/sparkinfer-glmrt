@@ -32,8 +32,7 @@ class Weight:
     """One random FITQ operand: tiles, row scales, and the oracle's rotated weight."""
 
     def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float16):
-        bits = ref.BITS[codebook]
-        self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
+        self.raw = rng.integers(0, 256, k * n // 256 * ref.TILE_WORDS[codebook] * 4, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
@@ -382,7 +381,7 @@ def _route_rows(geometry, max_rows):
     return sorted(r for r in {1, max_rows} | edges | {e + 1 for e in edges} if r <= max_rows)
 
 
-@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("live_rows", [False, True])
@@ -393,7 +392,7 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
 
     rng = np.random.default_rng(1212)
-    k, n, bits = 1152, 256, ref.BITS[codebook]
+    k, n, bits = 1152, 256, ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook])
     max_rows = 64 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
                   rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",

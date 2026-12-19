@@ -15,7 +15,7 @@ from cutlass import Float32, Int32, Int64
 from b12x._lib.intrinsics import ld_global_nc_u32, u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, FITQ_SPLIT_K6, is_fitq
+from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, FITQ_PLANAR, FITQ_SPLIT_K6, fitq_tile_bytes, is_fitq
 from ._fitq_decode import FitqDecode
 from ._native import (
     _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, _WS_CONSUMER_THREADS, _WS_PRODUCER_THREADS,
@@ -50,15 +50,17 @@ class FitqTrellisLinear(NativeTrellisLinear):
             raise ValueError("fitq codebooks have no compact head shard route")
         super().__init__(g)
         # Native row scales follow the tiles in every payload operand.
-        self.row_scale_offset = self.k * self.n * self.bits // 8
+        self.tile_bytes = fitq_tile_bytes(self.fitq)
+        self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
-        self.fitq_decode = FitqDecode(g)
+        self.planar = self.fitq in FITQ_PLANAR
+        self.fitq_decode = None if self.planar else FitqDecode(g)
         self.sm120_decode = None
         from ._sm120_decode import Sm120Decode, supports_sm120_decode
         if supports_sm120_decode(g):
             self.sm120_decode = Sm120Decode(g)
         self.fitq_wide_prefill_enabled = (
-            self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
+            not self.planar and self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
         self.fitq_wide = None
         self.fitq_p128x64 = None
@@ -479,8 +481,13 @@ class FitqTrellisLinear(NativeTrellisLinear):
                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                      live_rows_ptr: cute.Pointer | None = None):
-        # All routes below fuse fitq_srow scaling directly into output store/reduce.
-        if cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None and live_rows_ptr is None):
+        if cutlass.const_expr(self.planar):
+            self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                         live_rows_ptr=live_rows_ptr)
+            self.scale_rows(payload, output, rows, live_rows_ptr).launch(
+                grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+                block=(128, 1, 1), stream=stream)
+        elif cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None and live_rows_ptr is None):
             if cutlass.const_expr(self.glmf_k8.stock_narrow):
                 if rows <= Int32(8):
                     self.fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)

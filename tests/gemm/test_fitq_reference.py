@@ -179,7 +179,7 @@ def test_dense_srow_geometry_and_payload_size():
 
     k, n = 1152, 256
     for codebook, bits in FITQ_BITS.items():
-        tiles = k * n * bits // 8
+        tiles = k * n // 256 * ref.TILE_WORDS[codebook] * 4
         assert fitq_payload_bytes(k, n, codebook) == tiles + 2 * n
         assert fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=4) == tiles + 4 * n
         g = geometry(k, n, codebook=codebook, bits=bits, fitq_srow_bytes=4)
