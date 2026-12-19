@@ -800,9 +800,9 @@ def test_bf16_k4_live_payload_above_2gib(codebook):
 
 # Mirrors CuteAFD's `dense_trellis::TRELLIS_PARTIAL_ROWS` / `splits_every_row` contract:
 # - MCG/MUL1 (and non-FITQ) allocate at most 129 partial rows (`min(rows, 129) * splits * N * 4`).
-# - FITQ (`fitq_t4` K4, `fitq_t6` K6, `fitq_plain8` K8) allocates all `rows` only when `splits > 1`.
+# - FITQ (`fitq_t4` K4, `fitq_q4k6` K6, `fitq_plain8` K8) allocates all `rows` only when `splits > 1`.
 _CUTEAFD_TRELLIS_PARTIAL_ROWS = 129
-_CUTEAFD_FITQ_BITS = {"fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
+_CUTEAFD_FITQ_BITS = {"fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8}
 
 
 def _cuteafd_splits_every_row(codebook: str, bits: int, k: int) -> bool:
@@ -938,7 +938,7 @@ CUTEAFD_PARTIAL_GUARD_CASES = (
     # FITQ shapes: splits > 1 allocates full-row partial (native split-K mode=4 & tail_mode=4);
     # splits == 1 allocates at most 129 partial rows and must never touch partial at rows >= 130.
     ("qwen4_o_fitq_t4", 4096, 2048, 1, 4, "fitq_t4"),
-    ("wide6k_fitq_t6", 6144, 6144, 1, 6, "fitq_t6"),
+    ("wide6k_fitq_q4k6", 6144, 6144, 1, 6, "fitq_q4k6"),
     ("qwen4_sgu_fitq_plain8", 2048, 1024, 1, 8, "fitq_plain8"),
     ("fitq_single_split_plain8", 1024, 1536, 1, 8, "fitq_plain8"),
 )

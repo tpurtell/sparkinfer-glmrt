@@ -6,7 +6,7 @@ import torch
 
 from tests._reference import fitq_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8", *ref.DENSE_PLANAR)
+CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8", *ref.DENSE_PLANAR)
 
 
 def _sm12x_available() -> bool:

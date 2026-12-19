@@ -53,13 +53,11 @@ FITQ_T6 = "fitq_t6"
 FITQ_PLAIN8 = "fitq_plain8"
 FITQ_Q4K6 = "fitq_q4k6"
 # Dense-linear FITQ codes; the SyAv codes below are routed-expert-only.
-FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8, FITQ_Q4K6: 6}
+FITQ_BITS = {FITQ_T4: 4, FITQ_PLAIN8: 8, FITQ_Q4K6: 6}
 # The planar codes use marker keys. Addressing always uses the physical tile size.
 FITQ_PLANAR = {"fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 FITQ_BITS.update(FITQ_PLANAR)
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
-# The split-trellis K6 codes: one tile layout (``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``), two value functions.
-FITQ_SPLIT_K6 = (FITQ_T6, FITQ_Q4K6)
 FITQ_T2 = "fitq_t2"
 FITQ_T2P5 = "fitq_t2p5"
 FITQ_T3 = "fitq_t3"
@@ -113,6 +111,8 @@ def fitq_tile_bytes(codebook: str) -> int:
         return 4 * FITQ_A16_CODES[codebook].words
     if codebook in FITQ_Q_SPECS:
         return int(32 * FITQ_Q_SPECS[codebook][2])
+    if codebook == FITQ_T6:
+        return 192
     return 32 * FITQ_BITS[codebook]
 
 

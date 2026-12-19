@@ -82,7 +82,7 @@ def test_value_order_is_the_tensor_core_order():
         assert [int(matrix[row, col]) for row, col in positions] == list(range(8 * lane, 8 * lane + 8))
 
 
-@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4"), (4, "fitq_q4k6"),
+@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4"), (4, "fitq_q4k6"),
                                            (8, "fitq_q4k6")])
 def test_geometry_rejects_mismatched_fitq_bitrate(bits, codebook):
     pytest.importorskip("cutlass")

@@ -1,7 +1,7 @@
 """Unified SM120 (RTX PRO 6000) high-roofline dense trellis decode engine.
 
 Covers BF16 standalone projections (``N >= 512``, ``groups == 1``, non-compact-head)
-across all three codebooks (``mcg``, ``mul1``, and MC-FITQ ``fitq_t4`` / ``fitq_t6`` /
+across all three codebooks (``mcg``, ``mul1``, and MC-FITQ ``fitq_t4`` / ``fitq_q4k6`` /
 ``fitq_plain8``) and all three compact bit-widths (``K4``, ``K6``, ``K8``) for both
 exact and ``*d_live_rows`` decode (``rows = 1..64``).
 
@@ -56,11 +56,10 @@ from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
-    FITQ_BITS,
+    FITQ_BITS, FITQ_Q4K6,
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
-    FITQ_SPLIT_K6,
     fitq_cf_to_bf16x2x4_hoisted,
     fitq_lane_decode_consts,
     fitq_plain8_to_bf16x2x4,
@@ -121,7 +120,7 @@ def supports_sm120_decode(g: dict) -> bool:
         return False
     if bits not in (4, 6, 8) and not (bits == 5 and cb == "mul1"):
         return False
-    if cb not in ("mcg", "mul1", FITQ_T4, *FITQ_SPLIT_K6, FITQ_PLAIN8):
+    if cb not in ("mcg", "mul1", FITQ_T4, FITQ_Q4K6, FITQ_PLAIN8):
         return False
     if is_fitq(cb) and bits != FITQ_BITS[cb]:
         return False
@@ -346,7 +345,7 @@ class Sm120Decode:
             return False
         if self.k6_v2_override is not None:
             return bool(self.k6_v2_override)
-        if self.fitq in FITQ_SPLIT_K6:
+        if self.fitq == FITQ_Q4K6:
             return False
         return n16_pw == 1
 
@@ -464,14 +463,14 @@ class Sm120Decode:
             )
         prev_lane = (lane + Int32(31)) & Int32(31)
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
-        if cutlass.const_expr(self.fitq in (FITQ_T4, *FITQ_SPLIT_K6)):
+        if cutlass.const_expr(self.fitq in (FITQ_T4, FITQ_Q4K6)):
             prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
         else:
             k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
             sh0 = sh1 = fsh = Int32(0)
         lane_lt24 = (lane < Int32(24)).to(Int32)
         if cutlass.const_expr(use_k6_v2):
-            if cutlass.const_expr(self.fitq in FITQ_SPLIT_K6):
+            if cutlass.const_expr(self.fitq == FITQ_Q4K6):
                 g = lane >> Int32(1)
                 pg = (g + Int32(15)) & Int32(15)
                 p_mod3_eq0 = (lane % Int32(3) == Int32(0)).to(Int32)
@@ -1333,7 +1332,7 @@ class Sm120Decode:
             if (
                 eff_active * n16_pw <= 2
                 or (
-                    self.fitq in FITQ_SPLIT_K6
+                    self.fitq == FITQ_Q4K6
                     and eff_active == 4
                     and n16_pw == 1
                     and not serial_splits
@@ -1897,7 +1896,7 @@ class Sm120Decode:
             n_tiles = self.n // (16 * n_warps * n16_pw)
             tiles = Int32(n_tiles) if cutlass.const_expr(serial_splits) else Int32(n_tiles * self.splits)
             if cutlass.const_expr(n_warps == 4 and n16_pw == 1):
-                if cutlass.const_expr(active <= 1 or (active == 2 and self.fitq not in (FITQ_T4, *FITQ_SPLIT_K6))):
+                if cutlass.const_expr(active <= 1 or (active == 2 and self.fitq not in (FITQ_T4, FITQ_Q4K6))):
                     min_bmp = 4
                 else:
                     # active >= 3 (M48/M64) and FITQ_T4/T6 active >= 2 need >128 regs: avoid

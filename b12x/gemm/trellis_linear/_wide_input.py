@@ -6,7 +6,7 @@ of the 128 positions (scaled by ``1 / sqrt(m)``), then the normalized H128 insid
 F32; the first rounding is the epilogue's:
 
 - ``"bf16"`` / ``"f16"``: the rotated row, as ``trellis_input`` and the fused K8 ingress store it.
-- ``"a8"`` / ``"a8_t6"``: INT8 per ``(row, K128 block)`` in IMMA order with its scale (and the ``fitq_t6`` row bias),
+- ``"a8"`` / ``"a8_bias"``: INT8 per ``(row, K128 block)`` in IMMA order with its scale (and the half-centre row bias),
   as ``FitqPrefillA8.h128_quantize_a8_k128`` stores it. The INT8 blocks stay 128 wide.
 - ``"mix"``: BF16 of the butterfly alone, without H128. A kernel that applies H128 with signs of one to this row
   computes the ``R``-wide rotation, with this one extra BF16 rounding.
@@ -45,7 +45,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import f32x4_to_s8x4, prmt_b32
 
 BLOCK = 128
 MAX_ROTATION = 4096
-EPILOGUES = ("bf16", "f16", "a8", "a8_t6", "mix")
+EPILOGUES = ("bf16", "f16", "a8", "a8_bias", "mix")
 # ``cta_kernel`` rotates one row with at most 1024 threads of at least one quad.
 CTA_MAX_FEATURES = 4096
 # The largest row count of ``cta_kernel`` and ``stripe_mix_kernel``: every decode row count. Measured on an RTX PRO
@@ -147,8 +147,8 @@ class WideInput:
             raise ValueError(f"unsupported wide input epilogue {epilogue!r}")
         self.k, self.rotation, self.epilogue = features, rotation, epilogue
         self.mix, self.groups = rotation // BLOCK, features // rotation
-        self.a8 = epilogue in ("a8", "a8_t6")
-        self.t6 = epilogue == "a8_t6"
+        self.a8 = epilogue in ("a8", "a8_bias")
+        self.row_bias = epilogue == "a8_bias"
         self.f16 = epilogue == "f16"
         self.hadamard = epilogue != "mix"
         self.aq_off, self.asc_off, self.bias_off = a8_offsets
@@ -164,10 +164,10 @@ class WideInput:
         self.warps = self.groups * self.stripes
         # ``stripe_mix_kernel``: the same stripes, ``held`` adjacent blocks a thread.
         self.held = self.mix * MIX_STRIPE_LANES // 32
-        # Whether few rows have a kernel of their own. The ``fitq_t6`` row bias sums over a row's blocks in one
+        # Whether few rows have a kernel of their own. The half-centre row bias sums over a row's blocks in one
         # warp's order, which only ``row_kernel`` has.
         self.few = self.held > 0 if not self.hadamard else (
-            not self.t6 and features <= CTA_MAX_FEATURES and 1 <= self.chunk <= 4 and self.warps <= 32)
+            not self.row_bias and features <= CTA_MAX_FEATURES and 1 <= self.chunk <= 4 and self.warps <= 32)
 
     @cute.jit
     def launch(self, x: cute.Pointer, suh: cute.Pointer, out: cute.Pointer, block_scales: cute.Pointer,
@@ -211,7 +211,7 @@ class WideInput:
     @cute.jit
     def _store_a8(self, base: Int64, rows: Int32, row: Int32, kb: Int32, lane: Int32,
                   h0: Float32, h1: Float32, h2: Float32, h3: Float32) -> Float32:
-        """One block as ``FitqPrefillA8`` stores it; returns the block's share of the ``fitq_t6`` row bias."""
+        """One block as ``FitqPrefillA8`` stores it; returns the block's share of the half-centre row bias."""
         from ._fitq_a8 import _dp4a_s8_ones, _fmax_abs_f32, _fmax_f32
 
         amax = _fmax_abs_f32(Float32(0.0), h0)
@@ -234,12 +234,12 @@ class WideInput:
         st_global_u32(base + Int64(self.aq_off) + row.to(Int64) * Int64(self.k)
                       + (kb * Int32(BLOCK) + lane * Int32(4)).to(Int64), packed)
         a_scale = amax * Float32(1.0 / 127.0)
-        stored = a_scale * Float32(2.0) if cutlass.const_expr(self.t6) else a_scale
+        stored = a_scale * Float32(2.0) if cutlass.const_expr(self.row_bias) else a_scale
         if lane == Int32(0):
             st_global_f32(base + Int64(self.asc_off)
                           + (kb.to(Int64) * rows.to(Int64) + row.to(Int64)) * Int64(4), stored)
         share = Float32(0.0)
-        if cutlass.const_expr(self.t6):
+        if cutlass.const_expr(self.row_bias):
             s_sum = _dp4a_s8_ones(natural, Int32(0))
             for si in cutlass.range_constexpr(5):
                 s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
@@ -250,7 +250,7 @@ class WideInput:
     def _row_group(self, x_base: Int64, suh_base: Int64, out_base: Int64, scales: cute.Pointer, rows: Int32,
                    row: Int32, first: Int32, lane: Int32, bias: Float32,
                    mix_out: cute.Pointer | None = None) -> Float32:
-        """One warp rotates and stores one ``rotation``-wide group of a row; returns the running ``fitq_t6`` bias."""
+        """One warp rotates and stores one ``rotation``-wide group of a row; returns the running half-centre bias."""
         column = (first * Int32(BLOCK) + lane * Int32(4)).to(Int64)
         row_at = (row.to(Int64) * Int64(self.k) + column) * Int64(2)
         mixed = _mixed_quads(x_base + row_at, suh_base + column * Int64(2), self.mix)
@@ -263,7 +263,7 @@ class WideInput:
             kb = first + Int32(b)
             if cutlass.const_expr(self.a8):
                 share = self._store_a8(out_base, rows, row, kb, lane, v0, v1, v2, v3)
-                if cutlass.const_expr(self.t6):
+                if cutlass.const_expr(self.row_bias):
                     bias = bias - share
             else:
                 self._store_rotated(out_base, scales, row, kb, lane, v0, v1, v2, v3)
@@ -286,7 +286,7 @@ class WideInput:
                 bias = self._row_group(x_base, suh_base, out_base, block_scales, rows, row, group * Int32(self.mix),
                                        lane, bias, mix_out)
                 group += Int32(1)
-            if cutlass.const_expr(self.t6):
+            if cutlass.const_expr(self.row_bias):
                 if lane == Int32(0):
                     st_global_f32(out_base + Int64(self.bias_off) + row.to(Int64) * Int64(4), bias)
             row += step

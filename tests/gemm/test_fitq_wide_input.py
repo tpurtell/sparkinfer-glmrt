@@ -28,7 +28,7 @@ WIDTHS = [pytest.param(*w, id=f"{model}-{w[0]}r{w[1]}") for model, w in (
 SHAPES = [pytest.param(*s, id=f"{model}-{s[0]}x{s[1]}r{s[2]}") for model, s in (
     ("qwen", (2048, 512, 2048)), ("qwen", (2048, 640, 2048)), ("qwen", (2048, 4096, 2048)),
     ("qwen", (2048, 8192, 2048)), ("glm", (4096, 4096, 4096)), ("glm", (1536, 16384, 512)))]
-CODES = ("fitq_plain8", "fitq_q4k6", "fitq_t6")
+CODES = ("fitq_plain8", "fitq_q4k6", "fitq_q3k5")
 KINDS = ("normal", "hot", "tails")
 
 
@@ -133,7 +133,7 @@ class _Core:
     def __init__(self, k, n, rotation, codebook):
         self.rng = np.random.default_rng(k + 3 * n)
         self.k, self.n, self.rotation = k, n, rotation
-        self.codebook, self.bits = codebook, ref.BITS[codebook]
+        self.codebook, self.bits = codebook, ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook])
         self.w = Weight(self.rng, k, n, 1, codebook)
         self.weight = self.w.exact().cuda()
         self.suh, self.svh = _signs(self.rng, k), _signs(self.rng, n)
@@ -316,7 +316,7 @@ def _natural(stored):
 @pytest.mark.parametrize("codebook", CODES)
 @pytest.mark.parametrize("features,rotation", WIDTHS)
 def test_int8_rows_match_dense_oracle(features, rotation, codebook):
-    """INT8 codes, block scales and the ``fitq_t6`` row bias of the F64 rotated rows, at every row count."""
+    """INT8 codes, block scales and the ``fitq_q3k5`` row bias of the F64 rotated rows, at every row count."""
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_input_a8_aot
 
     program = compile_trellis_input_a8_aot(features=features, codebook=codebook, max_rows=MAX_ROWS, rotation=rotation)
@@ -340,18 +340,18 @@ def test_int8_rows_match_dense_oracle(features, rotation, codebook):
             assert (scratch[rows * features:scale_at] == 0xA5).all(), label
             if first is None:
                 first = got.clone(), stored.clone(), bias.clone()
-                factor = 2.0 if codebook == "fitq_t6" else 1.0
+                factor = 2.0 if codebook == "fitq_q3k5" else 1.0
                 torch.testing.assert_close(stored.double(), scale * factor, rtol=3e-6, atol=1e-30)
                 off = (got.double() - codes).abs()
                 # A code may differ only where the exact quotient is a rounding tie to F32 precision.
                 assert off.max() <= 1 and (kind == "unit" or (off > 0).double().mean() < 1e-4), label
-                if codebook == "fitq_t6":
+                if codebook == "fitq_q3k5":
                     sums = got.reshape(rows, -1, 128).double().sum(-1)
                     torch.testing.assert_close(bias.double(), -(sums * scale).sum(-1), rtol=0,
                                                atol=1e-5 * float((sums * scale).abs().sum(-1).max()))
             else:
                 assert torch.equal(got, first[0][:rows]) and torch.equal(stored, first[1][:rows]), label
-                if codebook == "fitq_t6":
+                if codebook == "fitq_q3k5":
                     assert torch.equal(bias, first[2][:rows]), label
 
 

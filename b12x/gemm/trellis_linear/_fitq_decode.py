@@ -1,10 +1,10 @@
-"""Dedicated high-throughput MC-FITQ decode kernels (``fitq_t4``, ``fitq_t6``, ``fitq_plain8``).
+"""Dedicated high-throughput MC-FITQ decode kernels (``fitq_t4``, ``fitq_q4k6``, ``fitq_plain8``).
 
 Provides cliff-free decode across ``rows = 1..64`` (exact and ``live_rows``; BF16 and FP16
 inputs) with:
 - Hoisted per-lane split-trellis decode constants and direct-to-BF16x2 / FP16x2 primitives.
 - 64-bit coalesced ``(coarse, fine)`` loads for ``fitq_t4`` / ``fitq_plain8`` and
-  2-load + 1-shuffle loads for ``fitq_t6`` with 8-tile K128 weight prefetch.
+  2-load + 1-shuffle loads for ``fitq_q4k6`` with 8-tile K128 weight prefetch.
 - In-CTA split-K fusion on narrow/low-M shapes and SMEM-staged N64 on medium/wide shapes.
 - Fused native ``fitq_srow`` row-scale multiplication at final store / split-K reduction,
   eliminating the standalone ``scale_rows`` kernel launch completely.

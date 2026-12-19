@@ -15,7 +15,7 @@ from cutlass import Float32, Int32, Int64
 from b12x._lib.intrinsics import ld_global_nc_u32, u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq import FITQ_BITS, dense_unit_bits, FITQ_PLANAR, FITQ_SPLIT_K6, fitq_tile_bytes, is_fitq
+from ._fitq import FITQ_BITS, dense_unit_bits, FITQ_PLANAR, FITQ_Q4K6, fitq_tile_bytes, is_fitq
 from ._fitq_decode import FitqDecode
 from ._native import (
     _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, _WS_CONSUMER_THREADS, _WS_PRODUCER_THREADS,
@@ -496,7 +496,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
             else:
                 self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
         elif cutlass.const_expr(self.sm120_decode is not None):
-            if cutlass.const_expr(self.fitq in FITQ_SPLIT_K6 and 2048 < self.n <= 12288 and live_rows_ptr is None):
+            if cutlass.const_expr(self.fitq == FITQ_Q4K6 and 2048 < self.n <= 12288 and live_rows_ptr is None):
                 if rows > Int32(48):
                     self.fitq_decode._launch_bucket(
                         inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,

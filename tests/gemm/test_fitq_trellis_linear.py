@@ -5,7 +5,7 @@ import torch
 
 from tests._reference import fitq_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8")
+CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8")
 
 
 def _sm12x_available() -> bool:
@@ -141,7 +141,7 @@ def test_decoded_fragments_bitwise_equal_reference(codebook, staged):
     assert torch.equal(values.view(torch.int16), expected.to(torch.float16).view(torch.int16))
     # The whole code range of the code type is exercised.
     codes = ref.decode_codes(raw.tobytes(), codebook)
-    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_t6": 225, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
+    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
@@ -338,7 +338,6 @@ def test_grouped_live_rows_match_exact_rows(codebook):
 
 @pytest.mark.parametrize("codebook,k,n,side", [
     ("fitq_t4", 2048, 1536, 1), ("fitq_t4", 1536, 2048, 2),      # routed-expert K4 shapes
-    ("fitq_t6", 2048, 6144, 1), ("fitq_t6", 6144, 2048, 2),      # K6 core projections
     ("fitq_q4k6", 2048, 6144, 1), ("fitq_q4k6", 6144, 2048, 2),
     ("fitq_plain8", 2048, 6144, 1), ("fitq_plain8", 6144, 2048, 2),  # K8 core projections
 ])
