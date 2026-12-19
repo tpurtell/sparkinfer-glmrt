@@ -41,7 +41,7 @@ def _is_sm120() -> bool:
 
 
 def _scale(proj, bits: int, unit: float):
-    """The kernel's row factor for a non-default unit: fp32(srow) * (fp32(unit) / 2)."""
+    """The kernel's row factor for the canonical marker unit: fp32(srow) * (fp32(unit) / 2)."""
     half = torch.tensor(unit, dtype=torch.float32) * torch.tensor(0.5, dtype=torch.float32)
     return (proj.srow.to(torch.float32) * half.to(proj.srow.device)).to(proj.srow.device)
 
@@ -373,9 +373,9 @@ _A8_CASES = [
 @pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize(("capacity", "block_m", "ws_dynamic", "prerotate", "shape"), _A8_CASES)
 def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits):
-    """Every Q code in the INT8 prefill kernels: within the shipped t4/t6 INT8 bounds of the A16 result
-    (itself bitwise equal to the oracle), at several live row counts of one compiled capacity, with a
-    non-default unit, and stable under CUDA graph replay with no allocation."""
+    """Every Q code in the INT8 prefill kernels: within the shipped t4/q4k6 INT8 bounds of the A16 result
+    (itself bitwise equal to the oracle), at several live row counts of one compiled capacity, with
+    canonical marker units, and stable under CUDA graph replay with no allocation."""
     units = tuple(fitq_q_default_unit(base.CODES[b]) for b in bits)
     _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float16)
 
@@ -514,7 +514,7 @@ def test_fitq_q_uniform_layer_ws_a8(capacity, block_m, shape, prerotate, code, s
 def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
     """The SM120 M128 INT8 kernels (one weight decode shared by two 64-row blocks of an expert) with Q
     codes: within the INT8 bounds of the A16 result and bitwise equal to the M64 INT8 kernels, with
-    paired, odd and partial blocks, a non-default unit, and stable under graph replay."""
+    paired, odd and partial blocks, canonical marker units, and stable under graph replay."""
     from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8
 
     built = []

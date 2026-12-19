@@ -184,11 +184,8 @@ _RS_H128_DIV_127 = _RS_H128 / 127.0
 _INV_511 = 1.0 / 511.0
 _FITQ_TOPK_SUM_A8_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {}
 
-# Exact centered FITQ code magnitude multiplied by the output unit factor (unit / 2)
-# actually applied per column in FC2:
-#   T4: 57  * fp32(0x3D762ACF) = 3.4256668948...
-#   T6: 225 * fp32(0x3C96A4F8) = 4.1375722736...
-# Keyed by width key: the stored bits, or the code id of fitq_q4k6, whose fragments are q - 120 at the whole unit.
+# FC2 magnitude bounds use 57 times the T4 output factor or 120 times
+# the whole Q4K6 unit for q - 120 fragments. Keys are the FITQ markers.
 FITQ_WS_A8_OUTPUT_UNIT = {
     4: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T4]))[0],
     FITQ_Q4K6_KEY: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6]))[0],
@@ -1332,7 +1329,7 @@ def compute_fitq_w2_scale_bound(
       - ``B_eff = max_{t in {0, 1}} (C_t * u_t * B_w2_t)``
     with ``svh_e = 0`` when ``broadcast_svh=True`` else combined expert ``e``, and
     ``C_t * u_t`` the exact centered FITQ code max magnitude times output unit factor
-    (``57 * u4`` for T4, ``225 * u6`` for T6). Handles all-zero ``B_w2 == 0.0`` cleanly.
+    (``57 * u4`` for T4, ``120 * u6`` for Q4K6). Handles all-zero ``B_w2 == 0.0`` cleanly.
     """
     hidden = int(hidden_size)
     if hidden <= 0 or hidden % 128 != 0:
@@ -1454,7 +1451,7 @@ def compute_fitq_ws_a8_accum_shift(
         nonzero subnormals with exponent bits ``0`` are lifted to ``1`` in device code).
 
     Closed-form worst-case coherent absolute-sum bound on ``Sum_{r=0}^{top_k-1} |cvt.rni(y_r)|``:
-      1. Centered FITQ max code * applied output unit factor: ``C_t * u_t`` (57*u4 or 225*u6),
+      1. Centered FITQ max code * applied output unit factor: ``C_t * u_t`` (57*u4 or 120*u6),
          folded with exact immutable block-coupled ``B_w2`` into ``B_eff = max_t(C_t * u_t * B_w2_t)``.
       2. Coherent K-sum with ``|q_a| <= 127``: ``I * 127``.
       3. Coherent unscaled H128 gain divided by ``sqrt(128)``: ``128 / sqrt(128) = sqrt(128)``.
@@ -1951,7 +1948,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_flat_t4 = self.ws_bits == (4, 4)
         # FITQ SyAv (t2/t3) tiers: metadata word 1 is the block's exact INT32 row sum.
         self.ws_has_syav = all(b in FITQ_WS_A8_SYAV_BITS for b in self.ws_bits)
-        # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
+        # Q code tiers share the SyAv structure (tile sizes, rings, metadata), with
         # the unit read from the bound table. Wide tiers need the activation row sum for parity.
         self.ws_q = bool(tier0.fc1.fitq_q or tier1.fc1.fitq_q)
         self.ws_launch_geometry = self.ws_q or self.ws_flat_t4

@@ -33,7 +33,7 @@ def curve(shape, precision, distribution, repeats, device):
         tier = _prepared(experts=slots, hidden=h, intermediate=i, bits=bits,
                          seed=623 + bits, device=device, tile_config=TILE, codebook="mul1")
         scales = (torch.rand(slots * (2 * i + h), device=device, generator=rng) * 3.75 + 0.25).half()
-        tiers.append(replace(tier, trellis=replace(tier.trellis, codebook="fitq"),
+        tiers.append(replace(tier, trellis=replace(tier.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),
                              w13_global_scale=scales[:slots * 2 * i], w2_global_scale=scales[slots * 2 * i:]))
     mapping, descriptor = mix.build_ordered_maps(*counts, device=device)
     rotations = mix.combine_trellis_rotations(*tiers)
@@ -46,7 +46,7 @@ def curve(shape, precision, distribution, repeats, device):
         _, _, blocks = route_pack_capacity(capacity * k, 64, sum(counts), topk=k)
         launch = mix.compile_mixed_trellis(
             size_m=capacity, hidden_size=h, intermediate_size=i, top_k=k, route_num_experts=sum(counts),
-            tier0_num_experts=counts[0], tier1_num_experts=counts[1], tier0_bits=4, tier1_bits=6,
+            tier0_num_experts=counts[0], tier1_num_experts=counts[1], tier0_bits=4, tier1_bits=1046,
             trellis_codebook="fitq", moe_block_size=64, max_m_blocks=blocks, force_tile_config=TILE,
             sms=sms, max_shared_mem=props.shared_memory_per_block_optin, warp_specialized=True,
             ws_dynamic_tiles=True, row_addresses=addressed, rotation_input_dtype="bf16",

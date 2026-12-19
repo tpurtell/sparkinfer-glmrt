@@ -41,7 +41,7 @@ EXPERTS, TOP_K, BLOCK = 4, 2, 64
 
 
 def _launch(props, *, capacity, hidden, intermediate, tile, activations, row_addresses, shared,
-            mode="shared", k6=6):
+            mode="shared", k6=1046):
     slots = max_packed_route_slots(capacity * TOP_K, BLOCK, EXPERTS)
     options = dict(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
@@ -254,7 +254,7 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
 def test_fitq_a8_row_addresses_refusals():
     base = dict(size_m=512, hidden_size=512, intermediate_size=512, tier0_num_experts=2,
                 tier1_num_experts=2, top_k=2, max_m_blocks=20, sms=48, max_shared_mem=101376,
-                force_tile_config=(64, 256, 64, 256), tier0_bits=4, tier1_bits=6,
+                force_tile_config=(64, 256, 64, 256), tier0_bits=4, tier1_bits=1046,
                 trellis_codebook="fitq", moe_block_size=64, warp_specialized=True,
                 activations="a8", row_addresses=True, full_rotation_output_dtype="bf16")
     with pytest.raises(ValueError, match="row addresses require"):

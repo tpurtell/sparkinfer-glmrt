@@ -405,7 +405,7 @@ def test_fitq_refuses_unsupported_mixed_variants(option):
         compile_mixed_trellis(**{**_BASE, **option})
 
 
-def test_fitq_routed_experts_are_k2_k3_k4_and_k6_only():
+def test_fitq_routed_experts_reject_retired_t6_marker():
     with pytest.raises(ValueError, match="FITQ 2.0"):
         compile_mixed_trellis(**{**_BASE, "tier0_bits": 5, "tier1_bits": 6})
 

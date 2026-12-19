@@ -739,7 +739,7 @@ def _build_moe_fixture(
             srow_fc2 = [torch.empty(hidden, dtype=torch.float16, device=device).uniform_(0.5, 2.0) for _ in range(count)]
             prepared = replace(
                 prepared,
-                trellis=replace(prepared.trellis, codebook="fitq"),
+                trellis=replace(prepared.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),
                 w13_global_scale=fitq_row_scale_table(srow_fc1, device=device),
                 w2_global_scale=fitq_row_scale_table(srow_fc2, device=device),
             )
@@ -810,12 +810,15 @@ def bench_moe_surface(
             tier0_num_experts=num_experts // 2, tier1_num_experts=num_experts // 2,
             route_num_experts=num_experts, top_k=top_k, max_m_blocks=max_m_blocks,
             sms=sms, max_shared_mem=optin, force_tile_config=tc,
-            tier0_bits=4, tier1_bits=6, moe_block_size=block_m,
+            tier0_bits=4, moe_block_size=block_m,
             activation="silu", swiglu_limit=10.0,
             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
             warp_specialized=ws,
         )
-        launches = {arm: compile_mixed_trellis(**common, trellis_codebook=arm) for arm in arms}
+        launches = {
+            arm: compile_mixed_trellis(**common, trellis_codebook=arm, tier1_bits=1046 if arm == "fitq" else 6)
+            for arm in arms
+        }
 
         bindings = {}
         buffers = {}

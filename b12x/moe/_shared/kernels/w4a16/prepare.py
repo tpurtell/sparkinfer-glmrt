@@ -1754,7 +1754,7 @@ def prepare_trellis256_moe_weights(
     requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
     if requested_trellis_bits is not None and requested_trellis_bits not in native_bits:
         raise ValueError(
-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
+            f"trellis_t256 bits must be one of {native_bits}, "
             f"got {requested_trellis_bits}"
         )
     if num_experts <= 0:
@@ -1885,8 +1885,7 @@ def prepare_trellis256_moe_weights(
         resolved_trellis_bits = w13_bits
         if resolved_trellis_bits not in native_bits:
             raise ValueError(
-                "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
+                f"trellis_t256 tensors must encode one of {native_bits}, got {resolved_trellis_bits}"
             )
         if (
             requested_trellis_bits is not None
