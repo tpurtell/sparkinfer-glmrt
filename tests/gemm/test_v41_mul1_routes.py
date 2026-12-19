@@ -76,17 +76,20 @@ def _check_list(launches, sms):
         assert all(at % routes.SCRATCH_ALIGN == 0 for at, _ in spans)
         assert all(a + size <= b for (a, size), (b, _) in zip(spans, spans[1:])), launch
         if launch.program.startswith(("v41_prefill_a16", "v41_prefill_a8")):
-            rows, k, n, *_, mode, _ = launch.scalars
+            # The GEMM runs whole K per tile at every row count: no split, so no split-K slot or counter, and a
+            # row's result never depends on the rows that share the launch.
+            rows, k, n, _, ctas, limit, mode, _ = launch.scalars
+            assert 0 < ctas <= sms and limit == 4 * sms, launch
             if "_a8_" in launch.program:
                 assert mode in (0, 1, 2), launch
                 tile = (192, 128, 64)[mode]
-                slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, sms)
+                slots, counters = (0, 0) if mode == 2 else _split_slots(k // 128, n // 128, rows, tile, ctas)
             else:
                 assert mode in (0, 1), launch
                 tile = routes.TILE_ROWS[mode]
-                slots, counters = _split_slots(k // 128, n // 128, rows, tile, sms)
-            assert launch.scratch["partial"][1] >= slots * tile * 128 * 4, launch
-            assert counters <= routes.counter_words(sms)
+                slots, counters = _split_slots(k // 128, n // 128, rows, tile, ctas)
+            assert (slots, counters) == (0, 0), launch
+            assert launch.scratch["partial"][1] == 0, launch
 
 
 @pytest.mark.parametrize("sms", SMS)
@@ -160,7 +163,8 @@ def test_wo_a_scratch_at_the_engine_capacities():
 
     assert routes.counter_words(188) == 188 and routes.counter_words(100) == 128
     got = {rows: routes.wo_a_scratch_bytes(5, rows, 188) for rows in (16, 64, 128, 2048, 2752, 4096)}
-    assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 66519040, 2752: 78659584, 4096: 78659584}
+    # From 129 rows on, the prefill GEMM keeps no split-K slots: the 768-row chunks hold the rotated rows only.
+    assert got == {16: 4 << 20, 64: 12 << 20, 128: 24 << 20, 2048: 62930944, 2752: 78659584, 4096: 78659584}
 
 
 def test_prefill_a16_only_selects_tile_modes_0_and_1_and_rejects_removed_mode_2(monkeypatch):
