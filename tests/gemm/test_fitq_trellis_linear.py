@@ -418,7 +418,7 @@ def test_k6_decode_buckets_of_three_and_four_splits(k, n, side):
 def _route_rows(geometry, max_rows):
     """Both sides of every arithmetic edge of a program, plus the prefill edge."""
     from b12x.gemm.trellis_linear._native import decode_route_thresholds
-    edges = set(decode_route_thresholds(geometry)) | {8, 16, 32, 48, 64, 129}
+    edges = set(decode_route_thresholds(geometry)) | {8, 16, 32, 48, 64, 65, 96, 127, 129}
     return sorted(r for r in {1, max_rows} | edges | {e + 1 for e in edges} if r <= max_rows)
 
 
@@ -434,7 +434,7 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
 
     rng = np.random.default_rng(1212)
     k, n, bits = 1152, 256, ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook])
-    max_rows = 64 if live_rows else 256
+    max_rows = 128 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
                   rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",
                   fitq_srow_bytes=4 if srow_dtype == torch.float32 else 2)
