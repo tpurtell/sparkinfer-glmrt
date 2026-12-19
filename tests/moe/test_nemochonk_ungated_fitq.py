@@ -227,6 +227,7 @@ def _make_ungated_fitq_fixture(
     ones_suh: bool = False,
     down_srow_scale: float = 1.0,
     srow_dtype: torch.dtype = torch.float16,
+    empty_w2_header_only: bool = False,
 ):
     if up_tiers is None:
         up_tiers = tuple(i % 2 for i in range(num_experts))
@@ -255,8 +256,7 @@ def _make_ungated_fitq_fixture(
             p.suh = torch.ones_like(p.suh)
 
     up_counts = (sum(1 for t in up_tiers if t == 0), sum(1 for t in up_tiers if t == 1))
-    down_counts = (sum(1 for t in down_tiers if t == 0), sum(1 for t in down_tiers if t == 1))
-    tier_slots = (max(up_counts[0], down_counts[0], 1), max(up_counts[1], down_counts[1], 1))
+    tier_slots = (max(up_counts[0], 1), max(up_counts[1], 1))
     total_slots = sum(tier_slots)
 
     g2c, desc = build_projection_tiered_maps(
@@ -283,6 +283,9 @@ def _make_ungated_fitq_fixture(
         if dn_list:
             w2 = torch.stack([p.trellis for p in dn_list]).contiguous().view(torch.int32).reshape(-1)
             w2_srow = fitq_row_scale_table([p.srow for p in dn_list], device=device, dtype=srow_dtype)
+        elif empty_w2_header_only:
+            w2 = torch.zeros(4, dtype=torch.int32, device=device)
+            w2_srow = fitq_row_scale_table([], device=device, dtype=srow_dtype)
         else:
             w2 = torch.zeros(
                 (intermediate // 16) * (hidden // 16) * tile_u32,
@@ -928,6 +931,11 @@ def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: 
                 tiers[0], tiers[1], g2c, desc, rotations, launch,
                 gate_experts=(0, 0), up_experts=up_counts, fitq_units=fitq_units,
             )
+            expected_fc2 = (
+                max(sum(1 for t in down_tiers if t == 0), 1),
+                max(sum(1 for t in down_tiers if t == 1), 1),
+            )
+            assert binding.fc2_counts == expected_fc2
             buffers = make_mixed_trellis_buffers(launch, device=device, sms=sms)
             rng = torch.Generator(device="cpu").manual_seed(993_950)
             x = (torch.randn((cap, hidden), generator=rng) * 0.3).to(device=device, dtype=torch.bfloat16)
@@ -1024,3 +1032,225 @@ def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: 
             assert torch.isfinite(outs[act]).all()
         assert not torch.equal(outs[CLAMPED_RELU2], outs["relu2"]), "clamped_relu2 must differ from unclamped relu2"
         assert float(outs[CLAMPED_RELU2].float().norm().item()) < float(outs["relu2"].float().norm().item())
+
+
+def _make_gated_fitq_uneven_fixture(
+    hidden: int,
+    intermediate: int,
+    bits: tuple[int, int],
+    device: torch.device,
+    *,
+    seed: int,
+    gate_tiers: tuple[int, ...],
+    up_tiers: tuple[int, ...],
+    down_tiers: tuple[int, ...],
+    srow_dtype: torch.dtype,
+    empty_w2_header_only: bool = True,
+):
+    num_experts = len(up_tiers)
+    gate = [
+        base.FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 50 + e, device, srow_dtype=srow_dtype)
+        for e in range(num_experts)
+    ]
+    up = [
+        base.FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 100 + e, device, srow_dtype=srow_dtype)
+        for e in range(num_experts)
+    ]
+    down = [
+        base.FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 200 + e, device, srow_dtype=srow_dtype)
+        for e in range(num_experts)
+    ]
+    gate_counts = (sum(t == 0 for t in gate_tiers), sum(t == 1 for t in gate_tiers))
+    up_counts = (sum(t == 0 for t in up_tiers), sum(t == 1 for t in up_tiers))
+    tier_slots = (max(gate_counts[0], up_counts[0], 1), max(gate_counts[1], up_counts[1], 1))
+    total_slots = sum(tier_slots)
+    g2c, desc = build_projection_tiered_maps(
+        gate_tiers, up_tiers, down_tiers, tier_slots=tier_slots, device=device
+    )
+    dummy_u8 = torch.zeros(4, dtype=torch.uint8, device=device)
+    tiers = []
+    for tid in (0, 1):
+        tile_u32 = trellis_tile_u32(bits[tid])
+        g_list = [gate[e] for e in range(num_experts) if gate_tiers[e] == tid]
+        u_list = [up[e] for e in range(num_experts) if up_tiers[e] == tid]
+        d_list = [down[e] for e in range(num_experts) if down_tiers[e] == tid]
+        planes = [p.trellis for p in g_list] + [p.trellis for p in u_list]
+        if planes:
+            w13 = torch.stack(planes).contiguous().view(torch.int32).reshape(-1)
+            w13_srow = fitq_row_scale_table(
+                [p.srow for p in g_list] + [p.srow for p in u_list], device=device, dtype=srow_dtype
+            )
+        else:
+            w13 = torch.zeros((hidden // 16) * (intermediate // 16) * tile_u32, dtype=torch.int32, device=device)
+            w13_srow = fitq_row_scale_table([], device=device, dtype=srow_dtype)
+        if d_list:
+            w2 = torch.stack([p.trellis for p in d_list]).contiguous().view(torch.int32).reshape(-1)
+            w2_srow = fitq_row_scale_table([p.srow for p in d_list], device=device, dtype=srow_dtype)
+        elif empty_w2_header_only:
+            w2 = torch.zeros(4, dtype=torch.int32, device=device)
+            w2_srow = fitq_row_scale_table([], device=device, dtype=srow_dtype)
+        else:
+            w2 = torch.zeros((intermediate // 16) * (hidden // 16) * tile_u32, dtype=torch.int32, device=device)
+            w2_srow = fitq_row_scale_table(
+                [torch.ones(hidden, dtype=srow_dtype, device=device)], device=device, dtype=srow_dtype
+            )
+        tiers.append(
+            SimpleNamespace(
+                num_experts=tier_slots[tid],
+                trellis_codebook=FITQ,
+                w13=w13,
+                w2=w2,
+                w13_scale=dummy_u8,
+                w2_scale=dummy_u8,
+                w13_global_scale=w13_srow,
+                w2_global_scale=w2_srow,
+            )
+        )
+    inter_rot = torch.ones((total_slots, 3 * intermediate), dtype=torch.float16, device=device)
+    gate_suh = torch.ones((total_slots, hidden), dtype=torch.float16, device=device)
+    up_suh = torch.ones((total_slots, hidden), dtype=torch.float16, device=device)
+    down_svh = torch.ones((total_slots, hidden), dtype=torch.float16, device=device)
+    for e in range(num_experts):
+        inter_rot[e, :intermediate] = gate[e].svh
+        inter_rot[e, intermediate : 2 * intermediate] = up[e].svh
+        inter_rot[e, 2 * intermediate :] = down[e].suh
+        gate_suh[e] = gate[e].suh
+        up_suh[e] = up[e].suh
+        down_svh[e] = down[e].svh
+    rotations = MixedTrellisRotations(
+        intermediate=inter_rot.contiguous(),
+        gate_suh=gate_suh.contiguous(),
+        up_suh=up_suh.contiguous(),
+        down_svh=down_svh.contiguous(),
+    )
+    return tuple(tiers), g2c, desc, rotations, gate, up, down, tier_slots, gate_counts, up_counts
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32], ids=["fp16_srow", "fp32_srow"])
+def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
+    gated: bool, srow_dtype: torch.dtype
+) -> None:
+    """Live GPU verification for uneven W2 counts (3,1) and header-only empty W2 tiers (4,0)/(0,4)
+    across A16 decode, WS A16 prefill, and WS A8 prefill, plus fail-closed out-of-range down locals."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    hidden, inter, experts, top_k, cap, block_m = 512, 512, 4, 2, 16, 8
+    tile = (64, 256, 64, 256)
+    bits = (10325, 10235)
+    act = "silu" if gated else CLAMPED_RELU2
+
+    rng = torch.Generator(device="cpu").manual_seed(993_980 + int(gated) * 17 + srow_dtype.itemsize)
+    x = (torch.randn((cap, hidden), generator=rng) * 0.25).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]).to(
+        device=device, dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn((cap, top_k), generator=rng), dim=-1).to(device)
+
+    for case_idx, (down_tiers, expected_fc2) in enumerate(
+        (
+            ((0, 0, 0, 1), (3, 1)),  # uneven: tier0 W2 count (3) > FC1 slots (2)
+            ((0, 0, 0, 0), (4, 0)),  # empty tier1 W2 (header-only, 0 down experts)
+            ((1, 1, 1, 1), (0, 4)),  # empty tier0 W2 (header-only, 0 down experts)
+        )
+    ):
+        fc1_tiers = (0, 1, 0, 1)
+        seed = 993_990 + case_idx * 100 + int(gated) * 1000 + srow_dtype.itemsize
+        if gated:
+            tiers, g2c, desc, rotations, gate, up, down, tier_slots, g_cnt, u_cnt = (
+                _make_gated_fitq_uneven_fixture(
+                    hidden,
+                    inter,
+                    bits,
+                    device,
+                    seed=seed,
+                    gate_tiers=fc1_tiers,
+                    up_tiers=fc1_tiers,
+                    down_tiers=down_tiers,
+                    srow_dtype=srow_dtype,
+                    empty_w2_header_only=True,
+                )
+            )
+        else:
+            tiers, g2c, desc, rotations, up, down, tier_slots, u_cnt = _make_ungated_fitq_fixture(
+                hidden,
+                inter,
+                bits,
+                device,
+                seed=seed,
+                up_tiers=fc1_tiers,
+                down_tiers=down_tiers,
+                srow_dtype=srow_dtype,
+                empty_w2_header_only=True,
+            )
+            gate = None
+            g_cnt = (0, 0)
+
+        a16_ref = None
+        for ws, act_mode in ((False, "a16"), (True, "a16"), (True, "a8")):
+            bm = 64 if ws else block_m
+            sl = max_packed_route_slots(cap * top_k, bm, experts)
+            launch = compile_mixed_trellis(
+                size_m=cap,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                tier0_num_experts=tier_slots[0],
+                tier1_num_experts=tier_slots[1],
+                route_num_experts=experts,
+                top_k=top_k,
+                max_m_blocks=(sl + bm - 1) // bm,
+                sms=sms,
+                max_shared_mem=int(props.shared_memory_per_block_optin),
+                force_tile_config=tile,
+                tier0_bits=bits[0],
+                tier1_bits=bits[1],
+                trellis_codebook=FITQ,
+                fitq_srow_bytes=srow_dtype.itemsize,
+                activation=act,
+                moe_block_size=bm,
+                rotation_input_dtype="bf16",
+                full_rotation_output_dtype="bf16",
+                warp_specialized=ws,
+                ws_dynamic_tiles=ws,
+                activations=act_mode,
+            )
+            binding = bind_mixed_trellis(
+                tiers[0], tiers[1], g2c, desc, rotations, launch,
+                gate_experts=g_cnt, up_experts=u_cnt,
+            )
+            assert binding.fc2_counts == expected_fc2
+
+            # Out-of-range down local in either tier fails closed at bind time on CUDA.
+            bad_desc = desc.clone().view(3, -1)
+            bad_tier = 1 if expected_fc2[1] == 0 else 0
+            bad_desc[2, 0] = (bad_tier << 9) | expected_fc2[bad_tier]
+            with pytest.raises(ValueError, match="down-projection descriptor locals"):
+                bind_mixed_trellis(
+                    tiers[0], tiers[1], g2c, bad_desc.reshape(-1), rotations, launch,
+                    gate_experts=g_cnt, up_experts=u_cnt,
+                )
+
+            buffers = make_mixed_trellis_buffers(launch, device=device, sms=sms)
+            got = run_bound_mixed_trellis(x, weights, ids, binding, buffers).clone()
+            torch.cuda.synchronize(device)
+            label = f"gated={gated} dn={down_tiers} ws={ws} mode={act_mode} {srow_dtype}"
+            if act_mode == "a16":
+                if gated:
+                    expected = base.reference_fitq_routed_moe(
+                        x, ids, weights, gate, up, down, rotations,
+                        activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16,
+                        tile_k=tile[0],
+                    )
+                else:
+                    expected = reference_ungated_fitq_routed_moe(
+                        x, ids, weights, up, down, rotations,
+                        activation=CLAMPED_RELU2, swiglu_limit=16.0, output_dtype=torch.bfloat16,
+                        tile_k=tile[0],
+                    )
+                assert_bitwise_equal(got, expected, label)
+                if a16_ref is None:
+                    a16_ref = expected.double()
+            else:
+                assert a16_ref is not None
+                _assert_a8_oracle(got, a16_ref, label=label)

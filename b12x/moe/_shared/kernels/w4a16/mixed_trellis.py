@@ -4813,11 +4813,13 @@ def build_tiered_maps(
     # Per-expert tiering is the degenerate case where all three rows are
     # identical, reproducing single-row behaviour bit-for-bit.
     descriptor = descriptor_row.repeat(3).contiguous()
-    # Preserve the per-tier gate/up counts encoded by the descriptor so binding
-    # can reject a mismatched storage contract without a device synchronization.
-    # Per-expert tiering has gate == up == the tier partition.
+    # Preserve the per-tier gate/up counts and down-local limits encoded by the
+    # descriptor so binding can reject a mismatched storage contract without a
+    # device synchronization. Per-expert tiering has gate == up == down == the
+    # tier partition.
     counts = (len(tier0_ids), len(tier1_ids))
     descriptor._mt_projection_counts = (counts, counts)
+    descriptor._mt_fc2_limits = counts
     return global_to_combined, descriptor
 
 
@@ -4921,12 +4923,14 @@ def build_projection_tiered_maps(
                 rows[base : base + num_experts], dtype=torch.int32, device=device
             )
         )
-    # Preserve the gate/up counts encoded by the descriptor so binding can
-    # reject a mismatched storage contract without a device synchronization.
+    # Preserve the gate/up counts and down-local limits encoded by the
+    # descriptor so binding can reject a mismatched storage contract without a
+    # device synchronization.
     descriptor._mt_projection_counts = (
         projection_counts[0],
         projection_counts[1],
     )
+    descriptor._mt_fc2_limits = projection_counts[2]
     return global_to_combined, descriptor
 
 
@@ -4936,36 +4940,67 @@ def _check_descriptor_projection_counts(
     *,
     gate_counts: tuple[int, ...],
     up_counts: tuple[int, ...],
+    fc2_counts: tuple[int, ...] | None = None,
     descriptor_bits: int = 9,
 ) -> None:
     """Fail closed when launch counts disagree with the descriptor map.
 
-    The device dispatch bounds gate/up locals by the launch counts, so a
+    The device dispatch bounds gate/up/down locals by the launch counts, so a
     descriptor entry at or beyond its projection's count is silently skipped
-    and the corresponding FC1 half stays zero. The in-tree builders publish
-    the counts their descriptor encodes; descriptors from other producers pay
-    one host copy here, memoized on the tensor, so steady-state launches
-    never synchronize.
+    and the corresponding projection output stays zero (or, if bounds were
+    inflated, would address past physical storage). The in-tree builders
+    publish the counts and down-local limits their descriptor encodes;
+    descriptors from other producers pay one host copy here, memoized on the
+    tensor, so steady-state launches never synchronize.
     """
 
+    tier_count = len(gate_counts)
     encoded = getattr(descriptor_map, "_mt_projection_counts", None)
-    if encoded is None:
-        rows = descriptor_map.detach().cpu().reshape(-1)[:3 * total_experts].view(3, total_experts)
-        derived = []
-        tier_count = len(gate_counts)
-        for row in rows[:2]:
-            live = row[row >= 0]
-            encoded_tiers = live >> descriptor_bits
-            if bool((encoded_tiers >= tier_count).any()):
+    down_limits = getattr(descriptor_map, "_mt_fc2_limits", None)
+    need_gate_up = encoded is None
+    need_down = fc2_counts is not None and down_limits is None
+    if need_gate_up or need_down:
+        rows = (
+            descriptor_map.detach()
+            .cpu()
+            .reshape(-1)[: 3 * total_experts]
+            .view(3, total_experts)
+        )
+        local_mask = (1 << descriptor_bits) - 1
+        if need_gate_up:
+            derived = []
+            for row in rows[:2]:
+                live = row[row >= 0]
+                encoded_tiers = live >> descriptor_bits
+                if bool((encoded_tiers >= tier_count).any()):
+                    raise ValueError(
+                        "mixed Trellis descriptor contains a tier outside the "
+                        f"launch range [0, {tier_count})"
+                    )
+                derived.append(
+                    tuple(
+                        int((encoded_tiers == tier).sum())
+                        for tier in range(tier_count)
+                    )
+                )
+            encoded = (tuple(derived[0]), tuple(derived[1]))
+            descriptor_map._mt_projection_counts = encoded
+        if down_limits is None:
+            live_down = rows[2][rows[2] >= 0]
+            down_tiers = live_down >> descriptor_bits
+            if bool((down_tiers >= tier_count).any()):
                 raise ValueError(
                     "mixed Trellis descriptor contains a tier outside the "
                     f"launch range [0, {tier_count})"
                 )
-            derived.append(
-                tuple(int((encoded_tiers == tier).sum()) for tier in range(tier_count))
+            down_locals = live_down & local_mask
+            down_limits = tuple(
+                int(down_locals[down_tiers == tier].max().item()) + 1
+                if bool((down_tiers == tier).any())
+                else 0
+                for tier in range(tier_count)
             )
-        encoded = (tuple(derived[0]), tuple(derived[1]))
-        descriptor_map._mt_projection_counts = encoded
+            descriptor_map._mt_fc2_limits = down_limits
     expected_gate = tuple(int(value) for value in encoded[0])
     expected_up = tuple(int(value) for value in encoded[1])
     got_gate = tuple(int(value) for value in gate_counts)
@@ -4976,14 +5011,31 @@ def _check_descriptor_projection_counts(
             f"map: gate {got_gate} vs encoded {expected_gate}, up {got_up} "
             f"vs encoded {expected_up}"
         )
+    if fc2_counts is not None:
+        got_fc2 = tuple(int(value) for value in fc2_counts)
+        if len(got_fc2) != tier_count:
+            raise ValueError(
+                f"mixed Trellis fc2_counts must contain {tier_count} counts, got {got_fc2}"
+            )
+        expected_down_limits = tuple(int(value) for value in down_limits)
+        if len(expected_down_limits) != tier_count or any(
+            limit < 0 or limit > count
+            for limit, count in zip(expected_down_limits, got_fc2, strict=True)
+        ):
+            raise ValueError(
+                "mixed Trellis down-projection descriptor locals exceed "
+                f"physical W2 expert counts: required {expected_down_limits} "
+                f"vs physical {got_fc2}"
+            )
 
 
 def _require_capture_safe_descriptor_metadata(
     descriptor_map: torch.Tensor,
 ) -> None:
-    if torch.cuda.is_current_stream_capturing() and getattr(
-        descriptor_map, "_mt_projection_counts", None
-    ) is None:
+    if torch.cuda.is_current_stream_capturing() and (
+        getattr(descriptor_map, "_mt_projection_counts", None) is None
+        or getattr(descriptor_map, "_mt_fc2_limits", None) is None
+    ):
         raise RuntimeError(
             "mixed Trellis capture-time binding requires descriptor projection "
             "counts prepared on the host"
@@ -5175,11 +5227,12 @@ def build_compact_trellis_descriptor(descriptor_map, widths, *, hidden_size, int
         raise ValueError("compact source descriptor must have three int32 rows")
     rows = descriptor_map.detach().cpu().reshape(3, -1).tolist()
     rows.append(list(widths))
-    packed, _, _ = _compact_trellis_layout(rows, hidden_size=hidden_size,
+    packed, _, counts = _compact_trellis_layout(rows, hidden_size=hidden_size,
         intermediate_size=intermediate_size, bits=bits, descriptor_bits=descriptor_bits)
     result = torch.tensor(packed, dtype=torch.int32, device=descriptor_map.device).flatten()
     if hasattr(descriptor_map, "_mt_projection_counts"):
         result._mt_projection_counts = descriptor_map._mt_projection_counts
+    result._mt_fc2_limits = tuple(tier_counts[2] for tier_counts in counts)
     return result
 
 
@@ -5197,8 +5250,10 @@ def _validate_mixed_trellis_tier_storage(
     compact_payload: tuple[int, int, int] | None = None,
     fitq: bool = False,
     fitq_srow_bytes: int = 2,
-) -> None:
+) -> int:
     """Fail closed before binding expert-sized storage as raw CuTe pointers.
+
+    Returns the validated physical FC2 (W2) expert count for ``tier``.
 
     A ``fitq`` tier's global scales are ``fitq_srow`` tables: one value per
     FC1 output column of every gate then up plane, and one per FC2 output
@@ -5218,18 +5273,34 @@ def _validate_mixed_trellis_tier_storage(
     w2_elements = int(tier.w2.numel())
     # The FC2 expert count is independent of the FC1 gate/up slot counts.
     # The widest descriptor supports 1024 tier-local experts.
-    if compact_payload is None and (
-        tier.w2.dtype != torch.int32
-        or w2_expert_stride <= 0
-        or w2_elements % w2_expert_stride != 0
-        or not 1 <= w2_elements // w2_expert_stride <= _MAX_TIER_EXPERTS
+    if compact_payload is not None:
+        fc2_experts = int(compact_payload[2])
+        expected_w2_elements = max(compact_payload[1], 4)
+    elif (
+        fitq
+        and int(tier.w2_global_scale.numel()) == 0
+        and tier.w2.dtype == torch.int32
+        and w2_expert_stride > 0
+        and w2_elements in (4, w2_expert_stride)
     ):
-        raise ValueError(
-            f"mixed Trellis {name}.w2 must be torch.int32 holding "
-            f"1..{_MAX_TIER_EXPERTS} whole FC2 experts of "
-            f"{w2_expert_stride} elements, got {w2_elements}"
-        )
-    fc2_experts = w2_elements // w2_expert_stride if compact_payload is None else compact_payload[2]
+        # Empty FITQ down tier: an empty (or Q-header-only) w2_global_scale
+        # paired with either one dummy W2 expert or a 16-byte aligned stub.
+        fc2_experts = 0
+        expected_w2_elements = w2_elements
+    else:
+        if (
+            tier.w2.dtype != torch.int32
+            or w2_expert_stride <= 0
+            or w2_elements % w2_expert_stride != 0
+            or not 1 <= w2_elements // w2_expert_stride <= _MAX_TIER_EXPERTS
+        ):
+            raise ValueError(
+                f"mixed Trellis {name}.w2 must be torch.int32 holding "
+                f"1..{_MAX_TIER_EXPERTS} whole FC2 experts of "
+                f"{w2_expert_stride} elements, got {w2_elements}"
+            )
+        fc2_experts = w2_elements // w2_expert_stride
+        expected_w2_elements = fc2_experts * w2_expert_stride
     if gate_experts is None and up_experts is None:
         gate_experts = expected_experts
         up_experts = expected_experts
@@ -5276,10 +5347,7 @@ def _validate_mixed_trellis_tier_storage(
             "w2",
             tier.w2,
             torch.int32,
-            (fc2_experts
-            * (int(intermediate_size) // 16)
-            * (int(hidden_size) // 16)
-            * tile_u32) if compact_payload is None else max(compact_payload[1], 4),
+            expected_w2_elements,
         ),
         # Native Trellis decodes its codebook tiles directly. These scale
         # pointers retain the prepared four-byte dummy ABI and are not the
@@ -5312,6 +5380,7 @@ def _validate_mixed_trellis_tier_storage(
                 f"{expected_dtype} on {device} with {int(expected_elements)} "
                 "elements and at least 16-byte alignment"
             )
+    return fc2_experts
 
 
 def _mixed_trellis_projection_counts(
@@ -5442,6 +5511,7 @@ def bind_mixed_trellis(
             raise ValueError("compact descriptor projection offsets are not canonical")
         if not launch.warp_specialized and any(width > 0 and width % launch.fc1_tile_n for width in host_rows[3]):
             raise ValueError("compact live widths must align to the FC1 N tile")
+    fc2_counts_list: list[int] = []
     for tier_id, (tier, expected_experts, tier_bits) in enumerate(
         zip(tiers, counts, bits, strict=True)
     ):
@@ -5462,21 +5532,24 @@ def bind_mixed_trellis(
                 f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
                 f"expected the launch-plan codebook {launch.trellis_codebook!r}"
             )
-        _validate_mixed_trellis_tier_storage(
-            name=f"tier{tier_id}",
-            tier=tier,
-            expected_experts=expected_experts,
-            bits=tier_bits,
-            hidden_size=launch.hidden_size,
-            intermediate_size=launch.intermediate_size,
-            device=device,
-            gate_experts=gate_counts[tier_id],
-            up_experts=up_counts[tier_id],
-            compact_payload=None if compact_payloads is None else (
-                *compact_payloads[tier_id], compact_counts[tier_id][2]),
-            fitq=launch.trellis_codebook == FITQ,
-            fitq_srow_bytes=launch.fitq_srow_bytes,
+        fc2_counts_list.append(
+            _validate_mixed_trellis_tier_storage(
+                name=f"tier{tier_id}",
+                tier=tier,
+                expected_experts=expected_experts,
+                bits=tier_bits,
+                hidden_size=launch.hidden_size,
+                intermediate_size=launch.intermediate_size,
+                device=device,
+                gate_experts=gate_counts[tier_id],
+                up_experts=up_counts[tier_id],
+                compact_payload=None if compact_payloads is None else (
+                    *compact_payloads[tier_id], compact_counts[tier_id][2]),
+                fitq=launch.trellis_codebook == FITQ,
+                fitq_srow_bytes=launch.fitq_srow_bytes,
+            )
         )
+    fc2_counts = (fc2_counts_list[0], fc2_counts_list[1])
 
     total_experts = sum(counts)
     route_num_experts = _mixed_route_num_experts(
@@ -5501,6 +5574,7 @@ def bind_mixed_trellis(
         total_experts,
         gate_counts=gate_counts,
         up_counts=up_counts,
+        fc2_counts=fc2_counts,
         descriptor_bits=_descriptor_bits(route_num_experts),
     )
     rotation_checks: list[tuple[str, torch.Tensor, int]] = [
@@ -5605,7 +5679,7 @@ def bind_mixed_trellis(
         rotations=rotations,
         gate_counts=gate_counts,
         up_counts=up_counts,
-        fc2_counts=tuple(int(tier.w2_global_scale.numel()) for tier in tiers),
+        fc2_counts=fc2_counts,
         total_experts=total_experts,
         route_num_experts=route_num_experts,
         device=device,
@@ -6385,6 +6459,7 @@ def bind_mixed_trellis3(
     tiers = (tier0, tier1, tier2)
     bits = (launch.tier0_bits, launch.tier1_bits, launch.tier2_bits)
     device = tier0.w13.device
+    fc2_counts_list: list[int] = []
     for tier_id, (tier, expected_experts, tier_bits) in enumerate(
         zip(tiers, counts, bits, strict=True)
     ):
@@ -6405,17 +6480,20 @@ def bind_mixed_trellis3(
                 f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
                 f"expected the launch-plan codebook {launch.trellis_codebook!r}"
             )
-        _validate_mixed_trellis_tier_storage(
-            name=f"tier{tier_id}",
-            tier=tier,
-            expected_experts=expected_experts,
-            bits=tier_bits,
-            hidden_size=launch.hidden_size,
-            intermediate_size=launch.intermediate_size,
-            device=device,
-            gate_experts=gate_counts[tier_id],
-            up_experts=up_counts[tier_id],
+        fc2_counts_list.append(
+            _validate_mixed_trellis_tier_storage(
+                name=f"tier{tier_id}",
+                tier=tier,
+                expected_experts=expected_experts,
+                bits=tier_bits,
+                hidden_size=launch.hidden_size,
+                intermediate_size=launch.intermediate_size,
+                device=device,
+                gate_experts=gate_counts[tier_id],
+                up_experts=up_counts[tier_id],
+            )
         )
+    fc2_counts = (fc2_counts_list[0], fc2_counts_list[1], fc2_counts_list[2])
 
     total_experts = sum(counts)
     route_num_experts = _mixed_route_num_experts(
@@ -6440,6 +6518,7 @@ def bind_mixed_trellis3(
         total_experts,
         gate_counts=gate_counts,
         up_counts=up_counts,
+        fc2_counts=fc2_counts,
         descriptor_bits=_descriptor_bits(route_num_experts),
     )
     if rotations.gate_suh is None:
@@ -6486,7 +6565,7 @@ def bind_mixed_trellis3(
         rotations=rotations,
         gate_counts=gate_counts,
         up_counts=up_counts,
-        fc2_counts=tuple(int(tier.w2_global_scale.numel()) for tier in tiers),
+        fc2_counts=fc2_counts,
         total_experts=total_experts,
         route_num_experts=route_num_experts,
         device=device,

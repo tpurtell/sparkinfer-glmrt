@@ -1704,12 +1704,37 @@ def test_descriptor_projection_count_check_fails_closed() -> None:
     )
     total = 257
     assert descriptor._mt_projection_counts == ((129, 127), (128, 128))
+    assert descriptor._mt_fc2_limits == (77, 179)
     _check_descriptor_projection_counts(
         descriptor,
         total,
         gate_counts=(129, 127),
         up_counts=(128, 128),
+        fc2_counts=(77, 179),
     )
+    _check_descriptor_projection_counts(
+        descriptor,
+        total,
+        gate_counts=(129, 127),
+        up_counts=(128, 128),
+        fc2_counts=(80, 180),
+    )
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        _check_descriptor_projection_counts(
+            descriptor,
+            total,
+            gate_counts=(129, 127),
+            up_counts=(128, 128),
+            fc2_counts=(77, 178),
+        )
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        _check_descriptor_projection_counts(
+            descriptor,
+            total,
+            gate_counts=(129, 127),
+            up_counts=(128, 128),
+            fc2_counts=(76, 179),
+        )
     with pytest.raises(ValueError, match="disagree with the descriptor"):
         _check_descriptor_projection_counts(
             descriptor,
@@ -1720,6 +1745,7 @@ def test_descriptor_projection_count_check_fails_closed() -> None:
 
     stripped = descriptor.clone()
     assert not hasattr(stripped, "_mt_projection_counts")
+    assert not hasattr(stripped, "_mt_fc2_limits")
     with pytest.raises(ValueError, match="disagree with the descriptor"):
         _check_descriptor_projection_counts(
             stripped,
@@ -1728,12 +1754,79 @@ def test_descriptor_projection_count_check_fails_closed() -> None:
             up_counts=(128, 128),
         )
     assert stripped._mt_projection_counts == ((129, 127), (128, 128))
+    assert stripped._mt_fc2_limits == (77, 179)
     _check_descriptor_projection_counts(
         stripped,
         total,
         gate_counts=(129, 127),
         up_counts=(128, 128),
+        fc2_counts=(77, 179),
     )
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        _check_descriptor_projection_counts(
+            stripped,
+            total,
+            gate_counts=(129, 127),
+            up_counts=(128, 128),
+            fc2_counts=(77, 178),
+        )
+
+    # Sparse out-of-range down local (count is 1 <= 2, but local=3 >= 2) must fail closed,
+    # even when _mt_projection_counts is already attached without _mt_fc2_limits.
+    sparse = torch.tensor(
+        [
+            [0, 1 << 9, -1, -1],
+            [0, 1 << 9, -1, -1],
+            [3, -1, -1, -1],
+        ],
+        dtype=torch.int32,
+    ).flatten()
+    sparse._mt_projection_counts = ((1, 1), (1, 1))
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        _check_descriptor_projection_counts(
+            sparse,
+            4,
+            gate_counts=(1, 1),
+            up_counts=(1, 1),
+            fc2_counts=(2, 2),
+        )
+    assert sparse._mt_fc2_limits == (4, 0)
+
+    # Empty down tier (fc2_counts=(4, 0)) rejects any down local in tier 1.
+    empty_down_bad = torch.tensor(
+        [
+            [0, 1, 1 << 9, (1 << 9) | 1],
+            [0, 1, 1 << 9, (1 << 9) | 1],
+            [0, 1, 2, 1 << 9],
+        ],
+        dtype=torch.int32,
+    ).flatten()
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        _check_descriptor_projection_counts(
+            empty_down_bad,
+            4,
+            gate_counts=(2, 2),
+            up_counts=(2, 2),
+            fc2_counts=(4, 0),
+        )
+
+    # Out-of-range down tier id fails closed.
+    bad_down_tier = torch.tensor(
+        [
+            [0, 1 << 9],
+            [0, 1 << 9],
+            [0, 2 << 9],
+        ],
+        dtype=torch.int32,
+    ).flatten()
+    with pytest.raises(ValueError, match="outside the launch range"):
+        _check_descriptor_projection_counts(
+            bad_down_tier,
+            2,
+            gate_counts=(1, 1),
+            up_counts=(1, 1),
+            fc2_counts=(1, 1),
+        )
 
 
 def test_projection_tiered_maps_support_an_empty_tier() -> None:
@@ -1797,6 +1890,7 @@ def test_projection_tiered_maps_encode_gate_up_and_down_independently() -> None:
         [2 << 9, 0, (2 << 9) | 1, 1 << 9, -1, -1],
     ]
     assert descriptor._mt_projection_counts == ((2, 1, 1), (1, 2, 1))
+    assert descriptor._mt_fc2_limits == (1, 1, 2)
 
     with pytest.raises(ValueError, match="cannot address all gate/up locals"):
         build_projection_tiered_maps(
@@ -1823,6 +1917,75 @@ def test_capture_binding_requires_host_prepared_projection_counts(
     _require_capture_safe_descriptor_metadata(descriptor)
     with pytest.raises(RuntimeError, match="prepared on the host"):
         _require_capture_safe_descriptor_metadata(descriptor.clone())
+    partial = descriptor.clone()
+    partial._mt_projection_counts = descriptor._mt_projection_counts
+    with pytest.raises(RuntimeError, match="prepared on the host"):
+        _require_capture_safe_descriptor_metadata(partial)
+
+
+def test_bind_mixed_trellis3_validates_down_locals_against_physical_w2_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    device = torch.device("cpu")
+    hidden, inter = 128, 128
+    bits = (3, 4, 5)
+    gate_tiers = (0, 1, 2, 0, 1, 2)
+    up_tiers = (0, 1, 2, 0, 1, 2)
+    down_tiers = (0, 0, 0, 1, 2, 2)  # uneven physical W2 counts: (3, 1, 2)
+    tier_slots = (2, 2, 2)
+    g2c, desc = build_projection_tiered_maps(
+        gate_tiers, up_tiers, down_tiers, tier_slots=tier_slots, device=device
+    )
+    dummy_u8 = torch.zeros(4, dtype=torch.uint8, device=device)
+
+    def make_tier(b: int, fc1_slots: int, fc2_e: int) -> SimpleNamespace:
+        stride = (hidden // 16) * (inter // 16) * (8 * b)
+        return SimpleNamespace(
+            num_experts=fc1_slots,
+            trellis_codebook="mcg",
+            w13=torch.zeros(2 * fc1_slots * stride, dtype=torch.int32, device=device),
+            w2=torch.zeros(fc2_e * stride, dtype=torch.int32, device=device),
+            w13_scale=dummy_u8,
+            w2_scale=dummy_u8,
+            w13_global_scale=torch.ones(fc1_slots, dtype=torch.float32, device=device),
+            w2_global_scale=torch.ones(fc2_e, dtype=torch.float32, device=device),
+        )
+
+    rotations = MixedTrellisRotations(
+        intermediate=torch.ones((6, 3 * inter), dtype=torch.float16, device=device),
+        gate_suh=torch.ones((6, hidden), dtype=torch.float16, device=device),
+        up_suh=torch.ones((6, hidden), dtype=torch.float16, device=device),
+        down_svh=torch.ones((6, hidden), dtype=torch.float16, device=device),
+    )
+    launch = SimpleNamespace(
+        tier0_num_experts=2,
+        tier1_num_experts=2,
+        tier2_num_experts=2,
+        tier0_bits=bits[0],
+        tier1_bits=bits[1],
+        tier2_bits=bits[2],
+        trellis_codebook="mcg",
+        hidden_size=hidden,
+        intermediate_size=inter,
+        broadcast_suh=False,
+        broadcast_svh=False,
+        topk_sum=SimpleNamespace(route_num_experts=6),
+    )
+    tiers = tuple(make_tier(b, 2, n_dn) for b, n_dn in zip(bits, (3, 1, 2), strict=True))
+    binding = bind_mixed_trellis3(
+        tiers[0], tiers[1], tiers[2], g2c, desc, rotations, launch,
+        gate_experts=(2, 2, 2), up_experts=(2, 2, 2),
+    )
+    assert binding.fc2_counts == (3, 1, 2)
+
+    # Shrinking tier0 W2 to 2 experts fails closed against down local 2.
+    short_tiers = (make_tier(bits[0], 2, 2), tiers[1], tiers[2])
+    with pytest.raises(ValueError, match="down-projection descriptor locals"):
+        bind_mixed_trellis3(
+            short_tiers[0], short_tiers[1], short_tiers[2], g2c, desc, rotations, launch,
+            gate_experts=(2, 2, 2), up_experts=(2, 2, 2),
+        )
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
