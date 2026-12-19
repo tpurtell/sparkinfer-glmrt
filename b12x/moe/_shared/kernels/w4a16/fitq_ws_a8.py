@@ -1258,7 +1258,7 @@ def fitq_ws_a8_fused_eligibility(
     if not ({t0_b, t1_b} <= {4, 6} or syav_tiers or native or (t0_b == t1_b and t0_b in FITQ_A16_LAYOUTS)):
         return (
             False,
-            f"requires FITQ tier bits both in (4, 6) or both SyAv (2, 3), got ({t0_b}, {t1_b})",
+            f"requires FITQ tier bits both in (4, 6) or both SyAv (2, 3), a native pair or a flat native tier, got ({t0_b}, {t1_b})",
         )
     block = int(moe_block_size)
     if block not in (16, 32, 64):
@@ -1963,7 +1963,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # FITQ SyAv (t2/t3) tiers: metadata word 1 is the block's exact INT32 row sum.
         self.ws_has_syav = all(b in FITQ_WS_A8_SYAV_BITS for b in self.ws_bits)
         # Q code tiers (fitq_q2k2 ...) ride the SyAv structure (tile sizes, rings, metadata), with
-        # exact INT8 fragments 2q - 2*centre: no zero point, and the unit read from the bound table.
+        # the unit read from the bound table. Wide tiers need the activation row sum for parity.
         self.ws_q = bool(tier0.fc1.fitq_q or tier1.fc1.fitq_q)
         self.ws_launch_geometry = self.ws_q or self.ws_flat_t4
         self.ws_wide = any(b in FITQ_A16_LAYOUTS and FITQ_A16_LAYOUTS[b].centre2 > 127 for b in self.ws_bits)
@@ -3027,7 +3027,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 cvt_bf16x2_to_f16x2(x7),
             )
             q, a_sc, bias = _a8_rot16_h2(
-                xh, (s0, s1, s2, s3, s4, s5, s6, s7), lane, bool(self.ws_has_t6)
+                xh, (s0, s1, s2, s3, s4, s5, s6, s7), lane, bool(self.ws_has_t6), self.ws_needs_row_sum
             )
             if live:
                 st_global_v4_u32(q_base + Int64(tok) * h_i64 + col, q[0], q[1], q[2], q[3])
@@ -4622,8 +4622,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         ``rowsum[b]`` is the exact INT32 sum of the row's INT8 activations
         (metadata word 1), added after the K loop.
 
-        Q code tiers run the same schedule: their fragments ``2q - 2*centre`` are exact
-        INT8 with no zero point, so the row sum is neither read nor added."""
+        Narrow native tiers use exact INT8 fragments ``2q - 2*centre`` without a row sum.
+        Wide tiers such as fitq_q3k5 (1035) recover the odd centre per K128
+        block via ``2 * dot - row_sum`` before applying the activation scale."""
         bits = self.ws_bits[tier_idx]
         kind = self.ws_codes[tier_idx]
         is_q = self.ws_q

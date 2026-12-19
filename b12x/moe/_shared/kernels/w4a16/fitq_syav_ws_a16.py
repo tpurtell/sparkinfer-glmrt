@@ -1768,12 +1768,12 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
         u_ld_base = base + Int32(self.ws_up_tmp_off) + warp_row * Int32(row_bytes) + col_in_tile * Int32(2)
         store_policy = create_l2_evict_first_policy()
 
-        # Keep all 8 row-scale half2 words packed in 8 u32 regs to minimize reg pressure.
-        sc_u32 = []
+        # The width-specific loader returns FP32 pairs for both row-scale formats.
+        fitq_pairs = []
         for half_jj in cutlass.range_constexpr(2):
             sc_base = cw * Int32(64) + Int32(32 * half_jj) + Int32(2) * q
             for w_idx in cutlass.range_constexpr(4):
-                sc_u32.append(
+                fitq_pairs.append(
                     self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                 )
 
@@ -1787,7 +1787,7 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
                             o1 = (((1 * 2 + mb) * 4 + j_loc) * 2 + h) * 4 + 2 * rh
                             v0 = acc[o0][0] + acc[o1][0]
                             v1 = acc[o0 + 1][0] + acc[o1 + 1][0]
-                            rs0, rs1 = f16x2_to_f32x2(sc_u32[2 * j_loc + h])
+                            rs0, rs1 = fitq_pairs[2 * j_loc + h]
                             w_lo.append(Int32(pack_f32x2_to_f16x2(v0 * (rs0 * scale), v1 * (rs1 * scale))))
                     w_lo = self._ws_transpose_4_f16x2(w_lo, b0, b1)
 
@@ -1799,7 +1799,7 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
                             o1 = (((1 * 2 + mb) * 4 + jj) * 2 + h) * 4 + 2 * rh
                             v0 = acc[o0][0] + acc[o1][0]
                             v1 = acc[o0 + 1][0] + acc[o1 + 1][0]
-                            rs0, rs1 = f16x2_to_f32x2(sc_u32[4 + 2 * j_loc + h])
+                            rs0, rs1 = fitq_pairs[4 + 2 * j_loc + h]
                             w_hi.append(Int32(pack_f32x2_to_f16x2(v0 * (rs0 * scale), v1 * (rs1 * scale))))
                     w_hi = self._ws_transpose_4_f16x2(w_hi, b0, b1)
 

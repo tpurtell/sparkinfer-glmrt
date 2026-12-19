@@ -425,7 +425,7 @@ def _a8_metrics(got, want):
 
 
 def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, units=None, seed=0, experts=4, top_k=2,
-             assign=None, m128=None, srow_dtype=torch.float16):
+             assign=None, m128=None, srow_dtype=torch.float16, compare_in_tile=False):
     """A16 and INT8 launches of one fixture, bound, with buffers and inputs. ``m128`` forces the SM120 M128
     INT8 kernels on or off (None: the kernel's own static choice). ``prerotate="shared"`` gives every
     expert one gate/up SUH and the INT8 kernel one input row per token (the Spark export)."""
@@ -457,6 +457,10 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
     with sm120_m128_a8_override(None if m128 is None else {"m128_fc1": m128, "m128_fc2": m128}):
         launches = (compile_mixed_trellis(**common, activations="a16"),
                     compile_mixed_trellis(**common, activations="a8", **a8_options))
+    if compare_in_tile:
+        assert prerotate == "shared" and launches[1].fitq_ws_a8_shared_rotation
+        launches += (compile_mixed_trellis(**common, activations="a8", ws_prerotate=False),)
+        assert not launches[2].fitq_ws_a8_prerotate
     assert launches[1].fitq_ws_a8_fused_reduce
     assert launches[1].fitq_q_codes == tuple(None if b == 4 else base.CODES[b] for b in bits)
     if units is not None:
@@ -467,7 +471,7 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
                     proj.scale = _scale(proj, bits[tier], units[tier])
     bound = [bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotation, launch,
                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
-                                fitq_units=units) for launch, rotation in zip(launches, (rotations, a8_rotations))]
+                                fitq_units=units) for launch, rotation in zip(launches, (rotations, a8_rotations, rotations))]
     buffers = [make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
                for launch in launches]
     rng = torch.Generator(device="cpu").manual_seed(7521 + hidden + seed)
@@ -508,6 +512,23 @@ def test_fitq2_mixed_a8_replay(bits):
     units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
     _check_a8_replay(256, 64, True, None if _is_sm120() else "shared",
                      (512, 256, (64, 256, 64, 256)), bits, units, torch.float32)
+
+
+@pytest.mark.parametrize("bits", [(4, 1035), (10345, 1035)])
+def test_fitq2_shared_a8_row_sum(bits):
+    """An offset at each H128 origin produces a large nonzero sum after rotation."""
+    units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
+    _, bound, buffers, (x, weights, ids), _ = _a8_pair(
+        256, 64, True, (512, 256, (64, 256, 64, 256)), bits, prerotate="shared",
+        units=units, srow_dtype=torch.float32, compare_in_tile=True)
+    x[:, ::128] += 1.0
+    a16, shared, in_tile = [
+        run_bound_mixed_trellis(x, weights, ids, binding, buf).clone()
+        for binding, buf in zip(bound, buffers)
+    ]
+    assert_bitwise_equal(shared, in_tile, f"shared vs in-tile A8 {bits}")
+    rel_l2, cos, _ = _a8_metrics(shared, a16)
+    assert rel_l2 < 2.5e-2 and cos > 0.9995, (bits, rel_l2, cos)
 
 
 def _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, srow_dtype):

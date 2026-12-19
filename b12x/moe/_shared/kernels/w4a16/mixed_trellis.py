@@ -2989,9 +2989,11 @@ def compile_mixed_trellis(
         int(value) for value in force_tile_config
     )
     _raw_bits = (int(tier0_bits), int(tier1_bits))
-    if fitq_srow_bytes not in (2, 4):
+    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
         raise ValueError("fitq_srow_bytes must be 2 or 4")
     _norm_cb = normalize_mixed_codebook(trellis_codebook)
+    if _norm_cb != FITQ and fitq_srow_bytes != 2:
+        raise ValueError("fitq_srow_bytes=4 requires a FITQ codebook")
     _sm121_ungated_decode_eligible = (
         not is_gated
         and activation == "relu2"
@@ -4158,7 +4160,7 @@ def compile_mixed_trellis(
         tier0_bits=int(tier0_bits),
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
-        fitq_srow_bytes=fitq_srow_bytes,
+        fitq_srow_bytes=kernel.fitq_srow_bytes,
         fc1_tile_k=fc1_tile_k,
         fc1_tile_n=kernel.ws_tiles[0] if warp_specialized else fc1_tile_n,
         fc2_tile_k=fc2_tile_k,

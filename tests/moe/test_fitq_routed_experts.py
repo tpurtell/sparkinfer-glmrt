@@ -211,9 +211,9 @@ GATE_TIERS, UP_TIERS, DOWN_TIERS = (0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 1, 0)
 UNIFORM_TIERS = ((0, 0, 0, 0),) * 3
 
 
-def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6)):
+def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), srow_dtype=torch.float16):
     """Four experts over two tiers, two slots each (see :func:`_tiered_fixture`)."""
-    return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits)[:7]
+    return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits, srow_dtype=srow_dtype)[:7]
 
 
 def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None,
@@ -2125,7 +2125,8 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static(k6):
 
 @pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
 @pytest.mark.parametrize("broadcast_suh", [False, True])
-def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh, srow_dtype):
     """SM120 M=128 shared weight decode is bitwise identical to Base M=64 across 1..5-block runs,
     partial tails, empty experts, heterogeneous tiers, live row counts, and frozen CUDA graphs."""
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -2141,7 +2142,7 @@ def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_su
     # Build 16 experts (8 tier0 + 8 tier1) by repeating the 4-expert heterogeneous fixture.
     # avg_routes = 1024 * 4 // 16 = 256 -> engages BOTH ws_m128_fc1 and ws_m128_fc2 by default!
     tiers_4, _m4, _d4, rot_4, g4, u4, d4 = _fixture(
-        hidden, inter, tile, "silu", device, seed=697_200 + bits[0], bits=bits
+        hidden, inter, tile, "silu", device, seed=697_200 + bits[0], bits=bits, srow_dtype=srow_dtype
     )
     tiers = []
     for t in tiers_4:
@@ -2200,7 +2201,7 @@ def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_su
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=64,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8",
+        broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8", fitq_srow_bytes=srow_dtype.itemsize,
     )
     launch_m128 = compile_mixed_trellis(**common)
     with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
@@ -2390,7 +2391,27 @@ def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
     )
 
 
-@pytest.mark.parametrize("bits", [(10325, 10235), (4, 1046)])
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_fitq2_syav_fused_a16_scales(monkeypatch, srow_dtype):
+    from b12x.moe._shared.kernels.w4a16.fitq_syav_ws_a16 import W4A16MixedTrellisSyAvWSKernel
+
+    modes = []
+    init = W4A16MixedTrellisSyAvWSKernel.__init__
+
+    def record(kernel, *args, **kwargs):
+        init(kernel, *args, **kwargs)
+        modes.append(kernel.ws_fc1_wide512)
+
+    monkeypatch.setattr(W4A16MixedTrellisSyAvWSKernel, "__init__", record)
+    _check_bitwise_against_oracle(
+        1024, 64, False, "dynamic", (2048, 512, (64, 256, 64, 256)), (2, 3),
+        srow_dtype=srow_dtype,
+    )
+    if torch.cuda.get_device_capability() == (12, 1):
+        assert True in modes
+
+
+@pytest.mark.parametrize("bits", [(10325, 10235), (4, 1046), (2, 3)])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
     units = tuple(float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits) if bits[0] == 10325 else None

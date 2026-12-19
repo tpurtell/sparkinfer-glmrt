@@ -786,6 +786,19 @@ def _aot_dispatcher(monkeypatch):
     return _dispatch, mt, sm90_target
 
 
+@pytest.mark.parametrize("codebook,width", [
+    ("fitq", 2.0), ("fitq", 4.0), ("fitq", True), ("fitq", 3),
+    ("mcg", 4), ("mul1", 4), ("sqg_e4m3", 4), ("sqg_fp16", 4),
+])
+def test_fitq_srow_width_rejected_before_cache(monkeypatch, codebook, width):
+    from b12x._lib import aot_target
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    with pytest.raises(ValueError, match="fitq_srow_bytes"):
+        dispatch(aot_target.TARGETS["sm120"], trellis_codebook=codebook, fitq_srow_bytes=width)
+    assert not mt._CACHE
+
+
 def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
     """CPU-only AOT dispatch test covering SM120, SM121, and non-SM12x SyAv selection."""
     from b12x._lib import aot_target
