@@ -745,7 +745,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             tier0.fc1.fitq_code == tier1.fc1.fitq_code
             or any(moe.trellis_bits not in (2, 3) for moe in (tier0, tier1))
         )
-        # Keep one packed scale per lane live across the mixed K loop.
+        # Keep one scale pair per lane live across the mixed K loop.
         if separate_act and tier0.fc1.fitq_code != tier1.fc1.fitq_code:
             self.ws_gather_scales = True
         self.ws_syav = self.ws_q or any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))

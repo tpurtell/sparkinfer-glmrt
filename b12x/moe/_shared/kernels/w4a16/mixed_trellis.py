@@ -494,7 +494,7 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
         self.compact_weights = bool(compact_weights)
         self.paired_boundary = paired_boundary
         self._token_major_rotation = bool(token_major_rotation)
-        self.fitq_srow_bytes = driver.fitq_srow_bytes
+        self.fitq_srow_bytes = driver.fitq_srow_bytes if driver.trellis_codebook == FITQ else 2
         self.driver = driver
         self.tier0 = tier0
         self.tier1 = tier1

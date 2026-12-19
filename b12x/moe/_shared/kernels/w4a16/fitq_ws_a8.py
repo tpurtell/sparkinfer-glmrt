@@ -923,8 +923,8 @@ def _tok_exp_to_int_scales(e_max: Uint32, accum_shift: Int32):
     or ``0`` when all route contributions are zero) and runtime-certified ``accum_shift``:
       - ``q_shift = accum_shift + 127 - e_max``
       - Clamped to ``[-252, +126]``: clamping DOWN at ``+126`` only shrinks values (never
-        violates the overflow bound); ``-252`` spans 100% of finite FP16 weights
-        (``srow * svh <= 65504^2``) across all finite FP32 activations (``e_max <= 254``).
+        violates the overflow bound). The bind-time check rejects shifts below
+        -125, so even at ``e_max = 254`` the lower clamp never raises the exponent.
       - When ``q_shift >= -126``: single factor ``(2^{q_shift}, 1.0, q_shift, 0)``.
       - When ``q_shift < -126``: balanced two-factor split into two normal FP32 powers of 2
         ``q0, q1 in [-126, -63]`` with ``q0 + q1 == q_shift`` (NEVER clamped upward to -120!).

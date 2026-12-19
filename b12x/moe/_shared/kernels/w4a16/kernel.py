@@ -1682,7 +1682,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
     @property
     def __cache_key__(self) -> tuple[object, ...]:
         return (
-            self.fitq_srow_bytes,
             self.size_n,
             self.size_k,
             self.covered_size_n,
@@ -1732,6 +1731,8 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             () if self.fc1_is_gated else (("fc1_is_gated", False),)
         ) + (
             () if self.output_dtype is None else (("output_dtype", self.output_dtype),)
+        ) + (
+            (("fitq_srow_bytes", 4),) if self.fitq and self.fitq_srow_bytes == 4 else ()
         ) + (
             (("fitq_q", self.fitq_code),) if getattr(self, "fitq_q", False) else ()
         ) + (
