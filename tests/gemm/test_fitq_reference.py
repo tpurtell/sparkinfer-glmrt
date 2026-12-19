@@ -170,3 +170,25 @@ def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
         assert hasattr(NativeTrellisLinear, name), name
         with pytest.raises(ValueError, match="no FITQ decode"):
             getattr(FitqTrellisLinear, name)(None)
+
+
+def test_dense_srow_geometry_and_payload_size():
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, fitq_payload_bytes
+    from b12x.integration.cuteafd.trellis_linear import fused_geometry, geometry
+
+    k, n = 1152, 256
+    for codebook, bits in FITQ_BITS.items():
+        tiles = k * n * bits // 8
+        assert fitq_payload_bytes(k, n, codebook) == tiles + 2 * n
+        assert fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=4) == tiles + 4 * n
+        g = geometry(k, n, codebook=codebook, bits=bits, fitq_srow_bytes=4)
+        assert g["fitq_srow_bytes"] == 4
+        grouped = geometry(k, n, codebook=codebook, bits=bits, groups=4)
+        assert tuple(g.values()) != tuple(grouped.values())
+    for build in (geometry, fused_geometry):
+        for invalid in (1, 3, 4.0, None):
+            with pytest.raises(ValueError, match="fitq_srow_bytes"):
+                build(k, n, bits=8, codebook="fitq_plain8", fitq_srow_bytes=invalid)
+        with pytest.raises(ValueError, match="FITQ"):
+            build(k, n, bits=8, codebook="mul1", fitq_srow_bytes=4)

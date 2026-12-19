@@ -120,3 +120,34 @@ assert not torch.cuda.is_initialized()
     result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True,
                             timeout=900)
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+def test_fp32_srow_offline_export(tmp_path: Path, arch: int):
+    """Exercise native FP32 fused, A16 prefill/decode, and A8 programs without a GPU."""
+    code = f"""
+from b12x._lib.aot_target import describe_target
+describe_target({arch})
+from b12x.integration.cuteafd import exportable_compilation
+from b12x.integration.cuteafd import trellis_linear as tl
+
+k, n = 1152, 256
+with exportable_compilation():
+    for build, bits, codebook, rows in (
+        (tl.compile_trellis_linear_aot, 6, "fitq_q4k6", 256),
+        (tl.compile_trellis_linear_fused_aot, 8, "fitq_plain8", 64),
+        (tl.compile_trellis_linear_a8_aot, 4, "fitq_t4", 256),
+        (tl.compile_trellis_linear_h128_a8_aot, 6, "fitq_t6", 256),
+        (tl.compile_trellis_linear_a8_prequant_aot, 8, "fitq_plain8", 256),
+    ):
+        program = build(input_features=k, output_features=n, bits=bits, codebook=codebook,
+                        input_dtype="bf16", fitq_srow_bytes=4, max_rows=rows)
+        assert program.geometry["fitq_srow_bytes"] == 4
+        payload = next(o for o in program.operands if o.name == "payload")
+        assert payload.shape == f"[{{k * n * bits // 8 + 4 * n}}]"
+        program.export_to_c({str(tmp_path)!r}, build.__name__, "cuteafd_" + build.__name__)
+"""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True,
+                            timeout=900)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]

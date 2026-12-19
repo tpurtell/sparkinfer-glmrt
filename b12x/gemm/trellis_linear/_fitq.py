@@ -20,8 +20,8 @@ word, the previous group's coarse word and one fine word.
 Decoded fragments are the exact integers ``2*q - 2*centre`` (``u - 128`` for
 plain8) in FP16; they are also exact in BF16. The per-output row scale and the
 code unit multiply the FP32 GEMM output, before the caller's output Hadamard:
-``output[n] *= fp32(srow[n]) * unit / 2``. The FP16 ``srow`` vector follows the
-tile payload: ``payload[tiles * fitq_tile_bytes(code) + 2 * n]``.
+``output[n] *= fp32(srow[n]) * unit / 2``. The FP32 (legacy FP16) ``srow`` vector follows the
+tile payload: ``payload[tiles * fitq_tile_bytes(code) + fitq_srow_bytes * n]``.
 
 The SyAv centre ``32347/256`` is not a half-integer, so its codes have no exact
 ``2q - 2c`` fragment: SyAv fragments are the exact integers ``q - 128`` and the
@@ -100,14 +100,16 @@ def fitq_tile_bytes(codebook: str) -> int:
     return 32 * FITQ_BITS[codebook]
 
 
-def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
-    """Tile bytes plus the trailing FP16 row scales."""
+def fitq_payload_bytes(input_features: int, output_features: int, codebook: str, *, fitq_srow_bytes: int = 2) -> int:
+    """Tile bytes plus the trailing native row scales."""
+    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
     if input_features <= 0 or output_features <= 0 or (input_features % 16) != 0 or (output_features % 16) != 0:
         raise ValueError(
             f"FITQ payload dimensions must be positive multiples of 16, got ({input_features}, {output_features})"
         )
     tiles = (input_features // 16) * (output_features // 16)
-    return tiles * fitq_tile_bytes(codebook) + 2 * output_features
+    return tiles * fitq_tile_bytes(codebook) + fitq_srow_bytes * output_features
 
 
 def fitq_lane_words(lane: Int32, kind: str):

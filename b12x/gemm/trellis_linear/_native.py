@@ -1235,6 +1235,7 @@ class NativeTrellisLinear:
         self.mul1 = g["codebook"] == "mul1"
         # Decode selector of the FITQ-capable routes: the fitq id, else the mul1 flag.
         self.fitq = g["codebook"] if is_fitq(g["codebook"]) else None
+        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.codec = self.fitq or self.mul1
         self.input_bf16 = g.get("input_dtype", "f16") == "bf16"
         self.decode_rows = decode_rows(g)

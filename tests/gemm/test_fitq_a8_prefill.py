@@ -30,10 +30,10 @@ def _fragments(raw: np.ndarray, codebook: str, k: int, n: int, side: int) -> tor
 
 
 class _FitqWeight:
-    def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str):
+    def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str, srow_dtype=torch.float16):
         bits = ref.BITS[codebook]
         self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
-        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
         self.fragments = _fragments(self.raw, codebook, k, n, side)
@@ -109,12 +109,13 @@ def test_a8_s8_decoders_exact_reference(codebook: str):
         (1024, 512, 2, 256, 4 * 4),
     ],
 )
-def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: int, rows: int, cta_limit: int):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: int, rows: int, cta_limit: int, srow_dtype):
     """When BF16 inputs already lie on the per-(row, K128) int8 grid, A8 IMMA matches FP64 oracle to FP32 precision."""
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_aot
 
     rng = np.random.default_rng(4470 + k + n + side)
-    w = _FitqWeight(rng, k, n, side, codebook)
+    w = _FitqWeight(rng, k, n, side, codebook, srow_dtype)
     # Build BF16 inputs that are exact integer multiples in [-127, 127] with max |x|=127 per (row, K128)
     # so dynamic quantization incurs ZERO rounding error.
     x_int = rng.integers(-64, 65, (rows, k // 128, 128), dtype=np.int32)
@@ -126,6 +127,7 @@ def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: 
 
     prog = compile_trellis_linear_a8_aot(
         input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, rotation_count=2, max_rows=512, input_dtype="bf16",
     )
     scratch = torch.empty(prog.scratch["scratch"](512), dtype=torch.uint8, device="cuda")
@@ -206,7 +208,8 @@ def _had128_cpu_double(x: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("k,n,side", [(1024, 1536, 1), (1024, 512, 2)])
-def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k: int, n: int, side: int):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k: int, n: int, side: int, srow_dtype):
     """Fused H128+A8 and split ingress+prequant match bit-identically, meet accuracy bounds, and graph-replay."""
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_input_a8_aot,
@@ -216,12 +219,13 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
 
     max_rows = 512
     rng = np.random.default_rng(4477 + k + n + side)
-    w = _FitqWeight(rng, k, n, side, codebook)
+    w = _FitqWeight(rng, k, n, side, codebook, srow_dtype)
     x_raw = torch.tensor(rng.normal(0.0, 0.25, (max_rows, k)), dtype=torch.bfloat16, device="cuda")
     suh = torch.tensor(rng.choice([-1.0, 1.0], k).astype(np.float16), dtype=torch.float16, device="cuda")
 
     fused = compile_trellis_linear_h128_a8_aot(
         input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
     ingress = compile_trellis_input_a8_aot(
@@ -229,6 +233,7 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
     )
     preq = compile_trellis_linear_a8_prequant_aot(
         input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
 

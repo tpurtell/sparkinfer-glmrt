@@ -12,7 +12,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
-from b12x._lib.intrinsics import u32_as_f32
+from b12x._lib.intrinsics import ld_global_nc_u32, u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, FITQ_SPLIT_K6, is_fitq
@@ -24,12 +24,16 @@ from ._native import (
 
 
 @cute.jit
-def fitq_row_scale(row_scales: Int64, col: Int32, unit_bits: cutlass.Constexpr) -> Float32:
+def fitq_row_scale(row_scales: Int64, col: Int32, unit_bits: cutlass.Constexpr,
+                   width: cutlass.Constexpr) -> Float32:
     """FP32 factor of output feature ``col``: ``fp32(srow[col]) * unit``.
 
-    ``row_scales`` addresses the FP16 vector after the payload tiles. The
+    ``row_scales`` addresses the native scale vector after the payload tiles. The
     unfused ``scale_rows`` and the fused K8 egress share it bit for bit.
     """
+    if cutlass.const_expr(width == 4):
+        scale = u32_as_f32(ld_global_nc_u32(row_scales + col.to(Int64) * Int64(4)))
+        return scale * u32_as_f32(cutlass.Uint32(unit_bits))
     return _side_value(row_scales, col) * u32_as_f32(cutlass.Uint32(unit_bits))
 
 
@@ -45,7 +49,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if g.get("compact_head_shard"):
             raise ValueError("fitq codebooks have no compact head shard route")
         super().__init__(g)
-        # FP16 row scales follow the tiles in every payload operand.
+        # Native row scales follow the tiles in every payload operand.
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.fitq_decode = FitqDecode(g)
@@ -475,7 +479,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                      live_rows_ptr: cute.Pointer | None = None):
-        # All routes below fuse FP16 fitq_srow scaling directly into output store/reduce.
+        # All routes below fuse fitq_srow scaling directly into output store/reduce.
         if cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None and live_rows_ptr is None):
             if cutlass.const_expr(self.glmf_k8.stock_narrow):
                 if rows <= Int32(8):
@@ -525,7 +529,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
 
     @cute.jit
     def _row_scale(self, payload_ptr: Int64, col: Int32) -> Float32:
-        return fitq_row_scale(payload_ptr + Int64(self.row_scale_offset), col, self.output_unit_bits)
+        return fitq_row_scale(payload_ptr + Int64(self.row_scale_offset), col, self.output_unit_bits, self.fitq_srow_bytes)
 
     @cute.kernel
     def scale_rows(self, payload: cute.Tensor, output: cute.Tensor, rows: Int32,

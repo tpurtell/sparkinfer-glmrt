@@ -31,10 +31,10 @@ def _fragments(raw, codebook, k, n, side):
 class Weight:
     """One random FITQ operand: tiles, row scales, and the oracle's rotated weight."""
 
-    def __init__(self, rng, k, n, side, codebook):
+    def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float16):
         bits = ref.BITS[codebook]
         self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
-        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
         self.fragments = _fragments(self.raw, codebook, k, n, side)
@@ -386,7 +386,8 @@ def _route_rows(geometry, max_rows):
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("live_rows", [False, True])
-def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows):
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows, srow_dtype):
     """Each program route (narrow, wide, prefill; grouped; live) against the oracle's weights."""
     from b12x.gemm.trellis_linear._native import live_rows_unsupported
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
@@ -395,14 +396,15 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
     k, n, bits = 1152, 256, ref.BITS[codebook]
     max_rows = 64 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
-                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16")
+                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",
+                  fitq_srow_bytes=4 if srow_dtype == torch.float32 else 2)
     g = geometry(**{key: value for key, value in common.items()})
     if live_rows and live_rows_unsupported(g) is not None:
         with pytest.raises(ValueError):
             compile_trellis_linear_aot(live_rows=True, **common)
         return
     program = compile_trellis_linear_aot(live_rows=live_rows, **common)
-    weights = [Weight(rng, k, n, side, codebook) for _ in range(groups)]
+    weights = [Weight(rng, k, n, side, codebook, srow_dtype) for _ in range(groups)]
     picks = [torch.randperm(k, generator=torch.Generator().manual_seed(7 + i))[:max_rows] for i in range(4)]
     xs = []
     for pick in picks:

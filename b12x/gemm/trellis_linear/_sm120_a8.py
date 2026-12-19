@@ -39,7 +39,6 @@ from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
     f16x2_to_f32x2,
     ld_global_nc_f32,
-    ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_f32,
@@ -65,6 +64,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
+from ._fitq_srow import load_srow_pair
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
@@ -241,6 +241,7 @@ class Sm120PrefillA8:
         self.input_units = parent.input_units
         self.max_rows = parent.max_rows
         self.sk_splits = parent.sk_splits
+        self.fitq_srow_bytes = parent.fitq_srow_bytes
         self.row_scale_offset = parent.row_scale_offset
         self.output_unit_bits = parent.output_unit_bits
         self.aq_off = parent.aq_off
@@ -868,8 +869,8 @@ class Sm120PrefillA8:
                 col_base = nb128 * Int32(128) + cw * Int32(16) + (lane & Int32(3)) * Int32(2)
                 srow_ptr = payload_ptr + Int64(self.row_scale_offset)
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
-                rs00, rs01 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col_base.to(Int64) * Int64(2)))
-                rs10, rs11 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + (col_base + Int32(8)).to(Int64) * Int64(2)))
+                rs00, rs01 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
+                rs10, rs11 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
                 sc00, sc01 = (rs00, rs01) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs00 * unit, rs01 * unit)
                 sc10, sc11 = (rs10, rs11) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs10 * unit, rs11 * unit)
 
@@ -1134,9 +1135,7 @@ class Sm120PrefillA8:
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((4, 2), Float32)
             for n in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                 sc[n, 0], sc[n, 1] = (
                     (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                 )
@@ -1269,7 +1268,7 @@ class Sm120PrefillA8:
         row_grp = tid >> Int32(6)
         col = nb128 * Int32(128) + col_pair * Int32(2)
         srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-        rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col.to(Int64) * Int64(2)))
+        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
         sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit

@@ -36,7 +36,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     f16x2_to_f32x2,
     ld_global_nc_f32,
-    ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     shared_ptr_to_u32,
@@ -57,6 +56,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
     prmt_b32,
 )
 
+from ._fitq_srow import load_srow_pair
 from ._fitq import (
     FITQ_BITS,
     FITQ_OUTPUT_UNIT_BITS,
@@ -261,7 +261,7 @@ class FitqPrefillA8:
     """Opt-in CuTe DSL INT8 IMMA prefill engine for FITQ (plain8, t6, q4k6, t4)."""
 
     def __init__(self, k: int, n: int, codebook: str, sharded_side: int = 1, max_rows: int = 4096,
-                 rotation: int = 128):
+                 rotation: int = 128, fitq_srow_bytes: int = 2):
         if codebook not in FITQ_BITS:
             raise ValueError(f"FitqPrefillA8 requires a FITQ codebook, got {codebook!r}")
         self.k = int(k)
@@ -272,6 +272,7 @@ class FitqPrefillA8:
         self.input_units = int(sharded_side) == 2
         self.max_rows = int(max_rows)
         self.sk_splits = _a8_sk_splits(self.k)
+        self.fitq_srow_bytes = fitq_srow_bytes
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.aq_off = 0
@@ -805,9 +806,7 @@ class FitqPrefillA8:
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc = cute.make_rmem_tensor((4, 2), Float32)
         for n in cutlass.range_constexpr(4):
-            rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-            )
+            rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
             sc[n, 0], sc[n, 1] = (
                 (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
             )
@@ -1188,9 +1187,7 @@ class FitqPrefillA8:
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((4, 2), Float32)
             for n in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                 sc[n, 0], sc[n, 1] = (
                     (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                 )
@@ -1395,7 +1392,7 @@ class FitqPrefillA8:
         row_grp = tid >> Int32(5)
         col = nb64 * Int32(64) + col_pair * Int32(2)
         srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-        rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col.to(Int64) * Int64(2)))
+        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
         sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit

@@ -37,9 +37,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     _f16x2_to_bf16x2,
     bf16_mma_m16n8k16_f32,
-    f16x2_to_f32x2,
-    ld_global_nc_u32,
-    ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_u32,
     packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
@@ -57,6 +54,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_BITS,
     FITQ_OUTPUT_UNIT_BITS,
@@ -328,6 +326,7 @@ class Sm120Decode:
         self.input_units = int(g["sharded_side"]) == 2
         self.tile_bytes = 32 * self.bits
         self.k16_byte_stride = 8 * self.tile_bytes
+        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
@@ -570,9 +569,7 @@ class Sm120Decode:
             srow_ptr = payload_ptr + Int64(self.row_scale_offset)
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             for n in cutlass.range_constexpr(2):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
                 sc[n, 0], sc[n, 1] = (
                     (rs0, rs1)
                     if cutlass.const_expr(self.fitq == FITQ_PLAIN8)
@@ -613,7 +610,7 @@ class Sm120Decode:
                     s0 = add_rn_f32(s0, v0)
                     s1 = add_rn_f32(s1, v1)
                 if cutlass.const_expr(self.fitq is not None):
-                    rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col.to(Int64) * Int64(2)))
+                    rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
                     if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
                         rs0, rs1 = rs0 * unit, rs1 * unit
                     s0, s1 = s0 * rs0, s1 * rs1
@@ -649,7 +646,7 @@ class Sm120Decode:
                     s0 = add_rn_f32(s0, v0)
                     s1 = add_rn_f32(s1, v1)
                 if cutlass.const_expr(self.fitq is not None):
-                    rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col.to(Int64) * Int64(2)))
+                    rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
                     if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
                         rs0, rs1 = rs0 * unit, rs1 * unit
                     s0, s1 = s0 * rs0, s1 * rs1
@@ -1766,9 +1763,7 @@ class Sm120Decode:
                 t3 = add_rn_f32(t3, u32_as_f32(v3))
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
-                sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
-                rs0, rs1 = f16x2_to_f32x2(sr01)
-                rs2, rs3 = f16x2_to_f32x2(sr23)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
                 if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                     st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
                 else:
@@ -1807,9 +1802,7 @@ class Sm120Decode:
                 t3 = add_rn_f32(t3, u32_as_f32(v3))
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
-                sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
-                rs0, rs1 = f16x2_to_f32x2(sr01)
-                rs2, rs3 = f16x2_to_f32x2(sr23)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
                 if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                     st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
                 else:
