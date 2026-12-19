@@ -45,11 +45,11 @@ class Weight:
 
 class Case:
     def __init__(self, codebook, k=1152, n=256, side=1, rows=512, input_dtype="bf16",
-                 live_rows=False, block_scales=True):
+                 live_rows=False, block_scales=True, srow_dtype=torch.float16):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         rng = np.random.default_rng(444)
         self.k, self.n, self.live = k, n, live_rows
-        self.w = Weight(rng, k, n, side, codebook)
+        self.w = Weight(rng, k, n, side, codebook, srow_dtype)
         dtype = torch.bfloat16 if input_dtype == "bf16" else torch.float16
         self.x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
         self.other_x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
@@ -63,7 +63,7 @@ class Case:
             input_features=k, output_features=n, sharded_side=side,
             bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]),
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
-            live_rows=live_rows)
+            live_rows=live_rows, fitq_srow_bytes=self.w.srow.element_size())
 
     def reference(self, x):
         weight = self.w.exact() * self.scales.cpu().double().repeat_interleave(128)[:, None]
@@ -213,6 +213,47 @@ def test_graph_replay_and_invalid_launch(codebook):
         c.output.fill_(float("nan"))
         c.launch(rows, limit, rotation)
         assert torch.isnan(c.output).all()
+
+
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
+@pytest.mark.parametrize("side", [1, 2])
+def test_live_128_graph_matches_single_rows(codebook, side):
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    exact = Case(codebook, rows=128, side=side, srow_dtype=torch.float32)
+    live = Case(codebook, rows=128, side=side, srow_dtype=torch.float32, live_rows=True)
+    expected = torch.empty_like(exact.output)
+    original = exact.x.clone()
+    for i in range(128):
+        exact.x[0].copy_(original[i])
+        exact.launch(1)
+        expected[i].copy_(exact.output[0])
+    exact.x.copy_(original)
+    assert torch.isfinite(expected).all() and expected.count_nonzero()
+    live.launch(128)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with kernel_resolution_guard("FITQ live count reuses one compiled program"):
+        with torch.cuda.graph(graph):
+            # Keep the count write outside capture so replay sees each update.
+            live.program.launch(live.inputs, live.w.payload, live.scales, live.partial.flatten(),
+                                live.output.flatten(), live.live_rows, scalars=(128, 1, 188 * 4))
+        for count in range(129):
+            live.live_rows.fill_(count)
+            for case in (exact, live):
+                case.output.fill_(float("nan"))
+                case.partial.fill_(float("nan"))
+                if case is live:
+                    graph.replay()
+                else:
+                    exact.launch(count)
+                assert torch.equal(case.output[:count].view(torch.int32), expected[:count].view(torch.int32)), count
+                assert torch.isnan(case.output[count:]).all(), count
+        for bucket in (65, 96, 127, 128):
+            live.output.fill_(float("nan"))
+            live.launch(bucket, limit=1, live=bucket + 1)
+            assert torch.equal(live.output[:bucket].view(torch.int32), expected[:bucket].view(torch.int32))
+            assert torch.isnan(live.output[bucket:]).all()
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)

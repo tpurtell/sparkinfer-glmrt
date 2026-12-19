@@ -156,3 +156,17 @@ with exportable_compilation():
     result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True,
                             timeout=900)
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+def test_live_128_only_for_fitq_decode():
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS
+    from b12x.gemm.trellis_linear._native import live_rows_unsupported
+    from b12x.integration.cuteafd.trellis_linear import geometry
+
+    for codebook, bits in {**FITQ_BITS, "mcg": 6, "mul1": 8}.items():
+        limit = 128 if codebook in FITQ_BITS else 64
+        for groups in (1, 4):
+            g = geometry(1152, 256, codebook=codebook, bits=bits, max_rows=limit, groups=groups)
+            assert live_rows_unsupported(g) is None
+            reason = live_rows_unsupported(dict(g, max_rows=limit + 1))
+            assert f"max_rows <= {limit}" in reason
