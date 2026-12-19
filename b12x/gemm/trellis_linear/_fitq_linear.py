@@ -15,7 +15,7 @@ from cutlass import Float32, Int32, Int64
 from b12x._lib.intrinsics import ld_global_nc_u32, u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, FITQ_PLANAR, FITQ_SPLIT_K6, fitq_tile_bytes, is_fitq
+from ._fitq import FITQ_BITS, dense_unit_bits, FITQ_PLANAR, FITQ_SPLIT_K6, fitq_tile_bytes, is_fitq
 from ._fitq_decode import FitqDecode
 from ._native import (
     _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, _WS_CONSUMER_THREADS, _WS_PRODUCER_THREADS,
@@ -52,7 +52,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
         # Native row scales follow the tiles in every payload operand.
         self.tile_bytes = fitq_tile_bytes(self.fitq)
         self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
-        self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
+        self.output_unit_bits = dense_unit_bits(self.fitq)
         self.planar = self.fitq in FITQ_PLANAR
         self.fitq_decode = None if self.planar else FitqDecode(g)
         self.sm120_decode = None

@@ -174,7 +174,7 @@ def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
 
 def test_dense_srow_geometry_and_payload_size():
     pytest.importorskip("cutlass")
-    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, fitq_payload_bytes
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, dense_unit_bits, fitq_payload_bytes
     from b12x.integration.cuteafd.trellis_linear import fused_geometry, geometry
 
     k, n = 1152, 256
@@ -184,6 +184,11 @@ def test_dense_srow_geometry_and_payload_size():
         assert fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=4) == tiles + 4 * n
         g = geometry(k, n, codebook=codebook, bits=bits, fitq_srow_bytes=4)
         assert g["fitq_srow_bytes"] == 4
+        if codebook in ref.DENSE_PLANAR:
+            assert g["bits"] == ref.DENSE_PLANAR[codebook]
+            assert dense_unit_bits(codebook) == ref.UNIT_BITS[codebook] - (1 << 23)
+            with pytest.raises(ValueError):
+                geometry(k, n, codebook=codebook, bits=5)
         grouped = geometry(k, n, codebook=codebook, bits=bits, groups=4)
         assert tuple(g.values()) != tuple(grouped.values())
     for build in (geometry, fused_geometry):

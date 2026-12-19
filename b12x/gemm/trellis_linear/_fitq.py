@@ -84,8 +84,15 @@ FITQ_Q4K6_SC = 3
 FITQ_Q4K6_DELTA = 4
 FITQ_Q4K6_CENTRE = 120
 # Canonical FITQ 2.0 units divided by two for the 2*q - 2*centre fragments.
-FITQ_OUTPUT_UNIT_BITS.update({"fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B})
+FITQ_PLANAR_UNIT_BITS = {"fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B}
 FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6] = 0x3D116618  # unit, not halved: fragments are q - centre
+
+
+def dense_unit_bits(codebook: str) -> int:
+    # The routed producer binds units with the row table. Dense payloads store scales only.
+    if codebook in FITQ_PLANAR:
+        return FITQ_PLANAR_UNIT_BITS[codebook]
+    return FITQ_OUTPUT_UNIT_BITS[codebook]
 
 
 def is_fitq(codebook) -> bool:

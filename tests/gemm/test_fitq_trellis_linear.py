@@ -60,7 +60,8 @@ class Case:
         self.output = torch.empty((rows, n), dtype=torch.float32, device="cuda")
         self.live_rows = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.program = compile_trellis_linear_aot(
-            input_features=k, output_features=n, sharded_side=side, bits=ref.BITS[codebook],
+            input_features=k, output_features=n, sharded_side=side,
+            bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]),
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
             live_rows=live_rows)
 
@@ -160,7 +161,7 @@ def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype):
         assert torch.isnan(c.output[rows:]).all()
 
 
-@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype):

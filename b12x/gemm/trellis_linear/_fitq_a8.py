@@ -59,7 +59,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 from ._fitq_srow import load_srow_pair
 from ._fitq import (
     FITQ_BITS, FITQ_PLANAR, fitq_native_s8, fitq_tile_bytes,
-    FITQ_OUTPUT_UNIT_BITS,
+    dense_unit_bits,
     FITQ_PLAIN8,
     FITQ_T6,
     fitq_cf_to_s8x4x2_hoisted,
@@ -284,7 +284,7 @@ class FitqPrefillA8:
         self.fitq_srow_bytes = fitq_srow_bytes
         self.tile_bytes = fitq_tile_bytes(self.fitq)
         self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
-        self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
+        self.output_unit_bits = dense_unit_bits(self.fitq)
         self.aq_off = 0
         self.asc_off = ((self.max_rows * self.k + 255) // 256) * 256
         self.bias_off = self.asc_off + ((self.max_rows * (self.k // 128) * 4 + 255) // 256) * 256
@@ -296,6 +296,8 @@ class FitqPrefillA8:
             self.wide_input = WideInput(self.k, rotation, "a8_t6" if self.is_t6 else "a8",
                                         a8_offsets=(self.aq_off, self.asc_off, self.bias_off))
         from ._sm120_decode import resolve_target_cc
+        # Planar ring extraction needs more producer registers. Keep one CTA in 64K.
+        self.p128_producer_regs = 80 if self.fitq in FITQ_PLANAR else _A8_P128_PRODUCER_REGS
         self.is_sm120 = resolve_target_cc() == (12, 0)
         if self.is_sm120 and self.fitq not in FITQ_PLANAR:
             from ._sm120_a8 import Sm120PrefillA8
@@ -573,6 +575,36 @@ class FitqPrefillA8:
         lane_byte, fine_delta = _a8_fitq_lane_byte(lane, self.bits)
         prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
         p0 = payload_ptr + (base_unit_tile + pw * Int32(2)).to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)
+        if cutlass.const_expr(self.fitq in FITQ_PLANAR):
+            # Decode two neighbouring K16 tiles per IMMA store. The split-trellis
+            # pipeline below would keep two full sets of planar windows live.
+            for kb in cutlass.range(self.k // 128, unroll=1):
+                parity = ((step_k128 >> Int32(1)) & Int32(1)) ^ Int32(1)
+                for sub in cutlass.range_constexpr(2):
+                    stage = (step_k128 & Int32(1)) * Int32(2) + Int32(sub)
+                    s_off = stage * Int32(_A8_P128_STAGE_BYTES)
+                    _mbar_wait_ticks(bar_empty + stage * Int32(8), parity)
+                    _cp_async4_x4_commit(
+                        smem_a_base + s_off, 0,
+                        x0, x0 + Int64(32 * self.k), x0 + Int64(64 * self.k), x0 + Int64(96 * self.k),
+                        sub * 64, sz0, sz1, sz2, sz3,
+                    )
+                    for t in cutlass.range(4, unroll=1):
+                        k32, j = t >> Int32(1), t & Int32(1)
+                        tile = Int32(sub * 32) + k32 * Int32(16) + j
+                        ptr = p0 + tile.to(Int64) * Int64(tile_bytes)
+                        a, b = fitq_native_s8(ptr, lane, self.fitq, global_tile=True)
+                        c, d = fitq_native_s8(ptr + Int64(8 * tile_bytes), lane, self.fitq, global_tile=True)
+                        dst = prod_b_base + s_off + k32 * Int32(4096) + j * Int32(512)
+                        _st_shared_v4_u32_offset(dst, 0, a, c, b, d)
+                    if started > Int32(0):
+                        _cp_async_wait_n(1)
+                        _mbar_arrive(bar_full + ((stage + Int32(3)) & Int32(3)) * Int32(8))
+                    started = Int32(1)
+                x0 = x0 + Int64(128)
+                p0 = p0 + kb_byte_stride
+                step_k128 += Int32(1)
+            return step_k128, started
         raw_u0 = cute.make_rmem_tensor(4, Uint32)
         raw_u1 = cute.make_rmem_tensor(4, Uint32)
         cur_u0 = cute.make_rmem_tensor(4, Uint32)
@@ -866,7 +898,7 @@ class FitqPrefillA8:
         aq_ptr = sc_base + Int64(self.aq_off)
         step = Int32(cute.arch.grid_dim()[0])
         if tid >= Int32(_WS_CONSUMER_THREADS):
-            cute.arch.warpgroup_reg_dealloc(_A8_P128_PRODUCER_REGS)
+            cute.arch.warpgroup_reg_dealloc(self.p128_producer_regs)
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
             pw = ptid >> Int32(5)
             lane = ptid & Int32(31)

@@ -2511,6 +2511,7 @@ class NativeTrellisLinear:
         # holds no live bound; stores re-read it.
         bucket_rows = rows
         rows = _kernel_rows(rows, live_rows_ptr)
+        unroll_k16 = 4 if self.fitq in FITQ_PLANAR else unroll_k16
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2555,7 +2556,7 @@ class NativeTrellisLinear:
                                     x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
                     cute.arch.sync_threads()
-                    if cutlass.const_expr(active <= 2):
+                    if cutlass.const_expr(active <= 2 and self.fitq not in FITQ_PLANAR):
                         acc = cute.make_rmem_tensor((active, 4, 4), Float32)
                         acc.fill(Float32(0.0))
                         for k16 in cutlass.range_constexpr(8):
@@ -2584,7 +2585,7 @@ class NativeTrellisLinear:
                             for n in cutlass.range_constexpr(4):
                                 for v in cutlass.range_constexpr(4):
                                     total[mb, n, v] = total[mb, n, v] + acc[mb, n, v] * scale
-                    elif cutlass.const_expr(active == 3):
+                    elif cutlass.const_expr(active == 3 and self.fitq not in FITQ_PLANAR):
                         scale = _side_value(scales.iterator.toint(), kb)
                         for n16 in cutlass.range_constexpr(2):
                             acc = cute.make_rmem_tensor((active, 2, 4), Float32)
@@ -3019,7 +3020,8 @@ class NativeTrellisLinear:
         cute.arch.sync_threads()
         n_tiles = Int32(self.n // _PREFILL_BN)
         m_tiles = (rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)
-        band_major = self.k * self.n * self.bits > 256 * 1024 * 1024 * 8
+        tile_bytes = fitq_tile_bytes(self.fitq) if self.fitq in FITQ_PLANAR else 32 * self.bits
+        band_major = (self.k * self.n // 256) * tile_bytes > 256 * 1024 * 1024
         x_ptr = inputs[rotation_id]
         payload_ptr = payload.iterator.toint()
         scales_ptr = scales.iterator.toint()
