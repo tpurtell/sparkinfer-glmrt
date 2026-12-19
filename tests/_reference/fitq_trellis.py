@@ -33,11 +33,12 @@ import numpy as np
 import torch
 
 A16_BITS = {"fitq_q3k2p5": 2.5, "fitq_q2k3p5": 3.5, "fitq_q3k4p5": 4.5, "fitq_q3k5": 5}
-BITS = {**A16_BITS, "fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
+BITS = {**A16_BITS, "fitq_fq2": 2, "fitq_fq3": 3, "fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8,
         "fitq_q2k2": 2, "fitq_q2k3": 3, "fitq_q3k2": 2, "fitq_q3k3": 3, "fitq_q4k6": 6}
 # Q codes: (marker, uses the second multiply, delta); FORMAT.md section 1.
 Q_CODES = {"fitq_q2k2": (1022, False, 0), "fitq_q2k3": (1023, False, 6),
            "fitq_q3k2": (1032, True, 0), "fitq_q3k3": (1033, True, 8)}
+FQ_CODES = {"fitq_fq2": (2020, True, 0), "fitq_fq3": (2030, False, 8)}
 # The final codes.json units (fp32 bits; the file is data/fitq_q_codes.json), those of the quantizer's code table. An
 # earlier format folder had 2-bit units about 5% smaller under the same code ids. A codes.json named by
 # B12X_FITQ_CODES_JSON replaces the units of the Q codes it lists; an artifact may list only some of them.
@@ -55,13 +56,15 @@ SYAV_CODE_IDS = {"fitq_t2": 2, "fitq_t2p5": 25, "fitq_t3": 3}
 SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 SYAV_M = 0x87878787
 SYAV_CENTRE = 32347 / 256
-CENTRE = {"fitq_q3k2p5": 22.5, "fitq_q2k3p5": 21, "fitq_q3k4p5": 28.5, "fitq_q3k5": 114.5,
+CENTRE = {"fitq_fq2": 22.5, "fitq_fq3": 19,
+          "fitq_q3k2p5": 22.5, "fitq_q2k3p5": 21, "fitq_q3k4p5": 28.5, "fitq_q3k5": 114.5,
           "fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
           "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0,
           "fitq_q2k2": 15.0, "fitq_q2k3": 18.0, "fitq_q3k2": 22.5, "fitq_q3k3": 26.5,
           "fitq_q4k6": 120.0}
 # FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
-UNIT_BITS = {"fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
+UNIT_BITS = {"fitq_fq2": 0x3E004030, "fitq_fq3": 0x3E18A01C,
+             "fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
              "fitq_q3k4p5": 0x3DFCE181, "fitq_q3k5": 0x3D073D59,
              "fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
              "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8, "fitq_q4k6": 0x3D116618, **Q_UNIT_BITS}
@@ -131,7 +134,7 @@ def decode_codes(data, codebook):
         return torch.from_numpy(np.frombuffer(bytes(data), dtype=np.uint8).astype(np.int64)).reshape(tiles, 256)
     if codebook in A16_BITS:
         return a16_codes(words, codebook)
-    if codebook in Q_CODES:
+    if codebook in Q_CODES or codebook in FQ_CODES:
         return q_codes(words, codebook)
     width = 2 if codebook == "fitq_t4" else 3
     coarse = words[:, 0::width]
@@ -192,10 +195,12 @@ def a16_codes(words, codebook):
 def q_codes(words, codebook):
     """Q codes (FORMAT.md section 2): the coarse stream is read bit by bit, as for t4 / t6; K = 3 tiles
     interleave it with the fine words as ``C[2g], F[g], C[2g+1]``."""
-    _, q3, delta = Q_CODES[codebook]
+    _, q3, delta = (Q_CODES | FQ_CODES)[codebook]
     tiles = words.shape[0]
     if BITS[codebook] == 2:
         coarse, fine = words, None
+    elif codebook == "fitq_fq3":
+        coarse, fine = words[:, :16], words[:, 16:]
     else:
         coarse = torch.stack((words[:, 0::3], words[:, 2::3]), dim=2).reshape(tiles, 16)
         fine = words[:, 1::3]

@@ -507,7 +507,8 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
     _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float16)
 
 
-@pytest.mark.parametrize("bits", [(10325, 10235), (10235, 4), (4, 1035), (10345, 1035)])
+@pytest.mark.parametrize("bits", [(10325, 10235), (10235, 4), (4, 1035), (10345, 1035),
+                                  (2020, 10325), (10325, 2030), (2030, 10235), (2020, 2030), (2030, 4)])
 def test_fitq2_mixed_a8_replay(bits):
     units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
     _check_a8_replay(256, 64, True, None if _is_sm120() else "shared",

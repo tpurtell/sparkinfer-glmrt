@@ -50,7 +50,8 @@ from tests.moe.test_mul1_routed_experts import (
     assert_bitwise_equal,
 )
 
-CODES = {10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
+CODES = {2020: "fitq_fq2", 2030: "fitq_fq3",
+         10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
          2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
          1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3", 1046: "fitq_q4k6"}
 K6_KEYS = (6, 1046)  # fitq_t6 and fitq_q4k6: one tile layout, two decodes
@@ -2411,10 +2412,12 @@ def test_fitq2_syav_fused_a16_scales(monkeypatch, srow_dtype):
         assert True in modes
 
 
-@pytest.mark.parametrize("bits", [(10325, 10235), (4, 1046), (2, 3)])
+@pytest.mark.parametrize("bits", [(2020, 10325), (10325, 2030), (2030, 10235), (2020, 2030), (2030, 4),
+                                  (10325, 10235), (4, 1046), (2, 3)])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
-    units = tuple(float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits) if bits[0] == 10325 else None
+    units = None if 1046 in bits or bits == (2, 3) else tuple(
+        None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits,
         units=units, srow_dtype=torch.float32,

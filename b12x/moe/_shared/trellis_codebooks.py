@@ -56,9 +56,11 @@ FITQ_SYAV_WIDTHS = frozenset({2, FITQ_T2P5_BITS, 3})
 # width key is the ``fitq`` marker (code id ``10vk``); a kernel takes the code
 # from that id, never from the tile width (which equals t2's / t3's).
 FITQ_Q_WIDTHS = {
-    1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3"}
+    1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3",
+    2020: "fitq_fq2", 2030: "fitq_fq3",
+}
 # Stored bits per weight K of each Q code id (its tile holds 8 * K words).
-FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3}
+FITQ_Q_STREAM_BITS: dict[int, int] = {1022: 2, 1023: 3, 1032: 2, 1033: 3, 2020: 2, 2030: 3}
 
 
 class FitqA16Layout(NamedTuple):

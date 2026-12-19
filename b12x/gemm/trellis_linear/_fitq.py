@@ -1141,8 +1141,12 @@ FITQ_Q2K2 = "fitq_q2k2"
 FITQ_Q2K3 = "fitq_q2k3"
 FITQ_Q3K2 = "fitq_q3k2"
 FITQ_Q3K3 = "fitq_q3k3"
+FITQ_FQ2 = "fitq_fq2"
+FITQ_FQ3 = "fitq_fq3"
 # code -> (code id, uses the second multiply (Q3), K, delta, 2 * centre)
 FITQ_Q_SPECS = {
+    FITQ_FQ2: (2020, True, 2, 0, 45),
+    FITQ_FQ3: (2030, False, 3, 8, 38),
     FITQ_Q2K2: (1022, False, 2, 0, 30),
     FITQ_Q2K3: (1023, False, 3, 6, 36),
     FITQ_Q3K2: (1032, True, 2, 0, 45),
@@ -1236,11 +1240,14 @@ def is_fitq_q(codebook) -> bool:
 def fitq_q_lane_words(lane: Int32, kind: str):
     """Tile word indices ``(previous coarse, coarse, fine)`` of one lane (``fine`` is None at K = 2).
 
-    At K = 3 the three words are consecutive in the tile, cyclically: ``T[3g-1], T[3g], T[3g+1]`` for an
+    FITQ 2.0 fq3 appends eight fine words after the sixteen coarse words.
+    In the earlier K = 3 layout the three words are consecutive in the tile, cyclically: ``T[3g-1], T[3g], T[3g+1]`` for an
     even group ``j = 2g`` and ``T[3g], T[3g+1], T[3g+2]`` (coarse last) for an odd one."""
     group = lane >> Int32(1)
     if FITQ_Q_SPECS[kind][2] == 2:
         return (group + Int32(15)) & Int32(15), group, None
+    if kind == FITQ_FQ3:
+        return (group + Int32(15)) & Int32(15), group, Int32(16) + (lane >> Int32(2))
     g3 = (lane >> Int32(2)) * Int32(3)
     odd_group = group & Int32(1)
     previous = g3 + odd_group - Int32(1)

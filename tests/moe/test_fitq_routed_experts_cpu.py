@@ -1048,7 +1048,8 @@ def test_fitq_q4k6_is_the_k6_tile_with_its_own_decode(monkeypatch):
             _dispatch(aot_target.TARGETS[name], tier0_bits=6, tier1_bits=1046)
 
 
-Q_CODES = {1022: ("fitq_q2k2", 30), 1023: ("fitq_q2k3", 36), 1032: ("fitq_q3k2", 45), 1033: ("fitq_q3k3", 53)}
+Q_CODES = {2020: ("fitq_fq2", 45), 2030: ("fitq_fq3", 38),
+           1022: ("fitq_q2k2", 30), 1023: ("fitq_q2k3", 36), 1032: ("fitq_q3k2", 45), 1033: ("fitq_q3k3", 53)}
 
 
 def test_fitq_q_tables_and_tile_geometry():
@@ -1064,7 +1065,7 @@ def test_fitq_q_tables_and_tile_geometry():
         10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
     }
     for key, (code, qmax) in Q_CODES.items():
-        k = key % 10
+        k = ref.BITS[code]
         assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code) and not _fitq.is_fitq_syav(code)
         assert tc.trellis_tile_u32(key) == 8 * k and tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 32 * k
         assert _fitq.FITQ_Q_SPECS[code][0] == key and _fitq.FITQ_Q_SPECS[code][2] == k
@@ -1080,12 +1081,14 @@ def test_fitq_q_tables_and_tile_geometry():
             tc.validate_codebook_bits(codebook, 1032)
 
 
-def _q_decode_by_words(words, value, delta):
+def _q_decode_by_words(words, value, delta, planar):
     """The layout's word-level decode (docs/exl3-fitq-layout.md 3.2 / 3.5), independent of the oracle's bit stream."""
     from tests._reference import fitq_trellis as ref
 
     m32 = 0xFFFFFFFF
-    if delta:
+    if planar:
+        coarse = words[:16]
+    elif delta:
         coarse = [words[3 * (j >> 1) + 2 * (j & 1)] for j in range(16)]
     else:
         coarse = list(words)
@@ -1096,7 +1099,7 @@ def _q_decode_by_words(words, value, delta):
         a, b = (x * ref.K0[i]) & m32, (x * ref.K1[i]) & m32
         c = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + ((b & 0x0F0F0F0F) if value == 3 else 0)
         if delta:
-            c += delta * ((words[3 * (t >> 3) + 1] >> (t & 7)) & 0x01010101)
+            c += delta * ((words[16 + (t >> 3) if planar else 3 * (t >> 3) + 1] >> (t & 7)) & 0x01010101)
         q += [(c >> (8 * v)) & 255 for v in range(4)]
     return q
 
@@ -1106,8 +1109,8 @@ def test_fitq_q_oracle_matches_the_word_level_decode(key):
     from tests._reference import fitq_trellis as ref
 
     code = Q_CODES[key][0]
-    _, q3, delta = ref.Q_CODES[code]
-    value, k = 3 if q3 else 2, key % 10
+    _, q3, delta = (ref.Q_CODES | ref.FQ_CODES)[code]
+    value, k = 3 if q3 else 2, ref.BITS[code]
     rng = np.random.default_rng(key)
     words = rng.integers(0, 1 << 32, size=(5, 8 * k), dtype=np.uint64)
     words[0] = 0
@@ -1115,7 +1118,8 @@ def test_fitq_q_oracle_matches_the_word_level_decode(key):
     data = words.astype("<u4").tobytes()
     decoded = ref.decode_codes(data, code)
     for tile in range(5):
-        assert decoded[tile].tolist() == _q_decode_by_words([int(w) for w in words[tile]], value, delta)
+        assert decoded[tile].tolist() == _q_decode_by_words(
+            [int(w) for w in words[tile]], value, delta, key == 2030)
     assert int(decoded.max()) <= Q_CODES[key][1]
 
 

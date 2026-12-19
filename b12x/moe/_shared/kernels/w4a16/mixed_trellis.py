@@ -3065,7 +3065,7 @@ def compile_mixed_trellis(
         if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
             # Native half steps are four u32 words per tile. Legacy SyAv
             # markers (including 25) cannot stand in for the Q codes.
-            if (not set(bits) <= {1032, 1033, 4, *FITQ_A16_LAYOUTS}
+            if (not set(bits) <= {1032, 1033, 2020, 2030, 4, *FITQ_A16_LAYOUTS}
                     or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
                 raise ValueError("expected a FITQ pair at most one bit apart")
         elif not all(value in FITQ_Q_WIDTHS for value in bits):
@@ -3721,7 +3721,8 @@ def compile_mixed_trellis(
             _syav_dec_common = (
                 (
                     (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3))
-                    or (_syav_dec_cc == (12, 0) and bits in ((1033, 4), (4, 1033), (4, 4)))
+                    or (_syav_dec_cc == (12, 0) and bits in ((1033, 4), (4, 1033), (4, 4),
+                                                                  (2030, 4), (4, 2030)))
                 )
                 and not compact_weights
                 and rotation_input_dtype == "bf16"
