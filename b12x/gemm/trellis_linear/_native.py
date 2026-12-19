@@ -65,10 +65,10 @@ _GROUPED_DECODE_ROWS = 16
 _GROUPED_WIDE2_ROWS = 32
 
 
-# Zero-waste ``*live_rows_ptr`` decode capacity: every decode route through 64
-# rows. Wider buckets enter the K6/K8 wide-prefill planner, whose schedule is
-# picked from the bucket rows, so live programs stop at this capacity.
+# FITQ can keep decoding a second 64-row tile with live masks. The other
+# codebooks enter an unmasked wide-prefill planner above 64 rows.
 LIVE_DECODE_MAX_ROWS = 64
+FITQ_LIVE_DECODE_MAX_ROWS = 128
 
 
 def live_rows_unsupported(g):
@@ -78,8 +78,9 @@ def live_rows_unsupported(g):
         return "grouped live trellis decode requires sharded_side == 1"
     if g["codebook"] not in ("mcg", "mul1", *FITQ_CODEBOOKS):
         return "live trellis decode requires the mcg, mul1 or a fitq codebook"
-    if g["max_rows"] > LIVE_DECODE_MAX_ROWS:
-        return f"live trellis decode supports max_rows <= {LIVE_DECODE_MAX_ROWS}"
+    limit = FITQ_LIVE_DECODE_MAX_ROWS if is_fitq(g["codebook"]) else LIVE_DECODE_MAX_ROWS
+    if g["max_rows"] > limit:
+        return f"live trellis decode supports max_rows <= {limit}"
     if g.get("compact_head_shard") or (
             (g["input_features"], g["output_features"], g["sharded_side"]) == (4608, 201088, 1)
             and g["bits"] in (6, 8) and g.get("input_dtype") == "bf16" and g["codebook"] == "mcg"):

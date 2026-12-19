@@ -424,7 +424,9 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
             raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.fitq_wide_prefill_enabled):
+            # Wide prefill has no live mask. For buckets above 64 the decode
+            # path below tiles the rows and masks multiply, reduction and scale.
+            if cutlass.const_expr(self.fitq_wide_prefill_enabled and live_rows_ptr is None):
                 if rows > Int32(64):
                     self._fitq_wide_prefill(
                         inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
