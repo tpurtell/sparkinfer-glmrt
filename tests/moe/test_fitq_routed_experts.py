@@ -73,19 +73,13 @@ class FitqProjection:
             tiles.reshape(k // 16, n // 16, 16, 16).permute(0, 2, 1, 3).reshape(k, n).to(torch.float16)
         )
         self.scale = ref.engine_scale(self.srow.cpu(), code).to(device)
-        self.zero_point = ref.engine_zero_point(code)
 
 
 _GEMM_CACHE: dict[tuple[int, int, int, int], object] = {}
 
 
-def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 64,
-                    zero_point: float | None = None) -> torch.Tensor:
-    """The MCG/MUL1 oracle's ``m16n8k16`` chain GEMM, returning its FP32 sums.
-
-    ``zero_point`` (SyAv): each chain also accumulates its activations against
-    that constant FP16 weight and adds the sum to its partial before the
-    chains reduce, as the kernel's warps do."""
+def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 64) -> torch.Tensor:
+    """The MCG/MUL1 oracle's m16n8k16 chain GEMM, returning FP32 sums."""
     m, k = a_f16.shape
     _, n = b_f16.shape
     chains = tile_k // 32
@@ -95,8 +89,7 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
     b_work = b_f16.contiguous()
     c_work = torch.empty((rows, n), dtype=torch.float32, device=a_f16.device)
     a_flat, b_flat, c_flat = a_work.reshape(-1), b_work.reshape(-1), c_work.reshape(-1)
-    key = (k, n, chains, rows, zero_point)
-    zp_word = 0 if zero_point is None else int(np.array([zero_point, zero_point], dtype=np.float16).view(np.uint32)[0])
+    key = (k, n, chains, rows)
     if key not in _GEMM_CACHE:
         k_iters = k // tile_k
 
@@ -110,11 +103,9 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
             n_col0 = n_tile * Int32(16) + c
             n_col1 = n_col0 + Int32(8)
             acc = cute.make_rmem_tensor((chains, 4), Float32)
-            zacc = cute.make_rmem_tensor((chains, 4), Float32)
             for ch in cutlass.range_constexpr(chains):
                 for j in cutlass.range_constexpr(4):
                     acc[ch, j] = Float32(0.0)
-                    zacc[ch, j] = Float32(0.0)
             for kt in range(k_iters):
                 for ch in cutlass.range_constexpr(chains):
                     for sub in cutlass.range_constexpr(2):
@@ -132,18 +123,6 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
                         acc[ch, 1] = d1
                         acc[ch, 2] = d2
                         acc[ch, 3] = d3
-                        if cutlass.const_expr(zero_point is not None):
-                            zp = cutlass.Uint32(zp_word)
-                            z0, z1, z2, z3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                zacc[ch, 0], zacc[ch, 1], zacc[ch, 2], zacc[ch, 3], zp, zp, zp, zp, a0, a1)
-                            zacc[ch, 0] = z0
-                            zacc[ch, 1] = z1
-                            zacc[ch, 2] = z2
-                            zacc[ch, 3] = z3
-            if cutlass.const_expr(zero_point is not None):
-                for ch in cutlass.range_constexpr(chains):
-                    for j in cutlass.range_constexpr(4):
-                        acc[ch, j] = acc[ch, j] + zacc[ch, j]
             if cutlass.const_expr(chains == 4):
                 s = [acc[0, j] + ((acc[1, j] + acc[3, j]) + acc[2, j]) for j in range(4)]
             else:
@@ -169,7 +148,7 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
 
 def _fitq_gemm(a_f16: torch.Tensor, proj: FitqProjection, tile_k: int) -> torch.Tensor:
     """FP16(acc * row factor): the kernel's FITQ store before the output Hadamard."""
-    acc = _exact_gemm_f32(a_f16, proj.fragments.to(a_f16.device), tile_k=tile_k, zero_point=proj.zero_point)
+    acc = _exact_gemm_f32(a_f16, proj.fragments.to(a_f16.device), tile_k=tile_k)
     return (acc * proj.scale[None, :]).to(torch.float16)
 
 

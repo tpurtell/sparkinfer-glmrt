@@ -3649,8 +3649,6 @@ def compile_mixed_trellis(
             from .fitq_ws_a8 import _resolve_target_cc as _syav_dec_target_cc
 
             _syav_dec_cc = _syav_dec_target_cc()
-            if fitq_q and _syav_dec_cc != (12, 0):
-                _syav_dec_cc = None  # Q codes: SM120 decode kernel only; else cooperative
             _syav_dec_common = (
                 (
                     (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3))
@@ -3684,21 +3682,6 @@ def compile_mixed_trellis(
                 )
                 and not _w4a16_small_m_splitk_enabled()
             )
-            if (
-                _syav_dec_common
-                and _syav_dec_cc == (12, 1)
-                and int(fc1_tile_k) == 64
-                and int(fc2_tile_k) == 64
-            ):
-                from .mixed_trellis_syav_decode_sm121 import W4A16MixedTrellisSyAvDecode
-
-                return W4A16MixedTrellisSyAvDecode(
-                    driver=make_kernel(total_experts, tier0_bits, **common),
-                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
-                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
-                    descriptor_bits=descriptor_bits,
-                    compact_weights=compact_weights,
-                )
             if (
                 _syav_dec_common
                 and _syav_dec_cc == (12, 0)

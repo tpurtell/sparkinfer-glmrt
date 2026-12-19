@@ -639,7 +639,6 @@ def _aot_dispatcher(monkeypatch):
         fitq_ws_a8_syav_sm120,
         mixed_trellis as mt,
         mixed_trellis_syav_decode_sm120,
-        mixed_trellis_syav_decode_sm121,
         mixed_trellis_ws,
     )
     from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
@@ -778,6 +777,16 @@ def test_retired_fitq_markers_are_rejected(key):
 
 
 Q_CODES = {2020: ("fitq_fq2", 45), 2030: ("fitq_fq3", 38)}
+
+
+@pytest.mark.parametrize("code", ["fitq_t2", "fitq_t2p5", "fitq_t3", "fitq_t6",
+                                  "fitq_q2k2", "fitq_q2k3", "fitq_q3k2", "fitq_q3k3"])
+def test_retired_fitq_tile_sizes_are_rejected(code):
+    from b12x.gemm.trellis_linear import _fitq
+
+    assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
+    with pytest.raises(ValueError, match="FITQ 2.0"):
+        _fitq.fitq_tile_bytes(code)
 
 
 def test_fitq2_default_units():

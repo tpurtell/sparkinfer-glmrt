@@ -6,14 +6,12 @@ is ported here. Tiles keep the MCG/MUL1 tensor, tile order and tensor-core
 value order; the storage contract is GPTQModel ``docs/exl3-fitq-layout.md``:
 
 - ``fitq_t4`` (K4, 32 words): ``T[2j] = C[j]``, ``T[2j+1] = F[j]``.
-- ``fitq_t6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
-- ``fitq_q4k6`` (K6, 48 words): the ``fitq_t6`` tile with its own value function (below).
+- ``fitq_q4k6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
 - Planar ``fitq_q3k4p5``, ``fitq_q3k5``, ``fitq_q3k5p5`` store 20/16/12 coarse
   words followed by 16/24/32 fine words per tile.
 - ``fitq_plain8`` (K8): byte ``p`` of the tile is value ``p``; ``q = u - 128``.
-- ``fitq_t2`` (K2, 16 words), ``fitq_t2p5`` (2.5 bpw, width key 25, 20 words) and
-  ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream (``FORMAT.md`` 6.1/6.2, layout
-  section 3.3) stored as is, ``kS`` = 8 / 10 / 12 bits per step.
+- Routed ``fitq_fq2`` and ``fitq_fq3`` store 16 coarse words. The latter
+  appends eight fine words. Routed half steps keep their native tile widths.
 
 Lane ``l`` holds steps ``2l`` and ``2l+1`` (group ``j = l >> 1``, phases
 ``2*(l & 1)`` and ``2*(l & 1) + 1``), so a lane decodes from its group's coarse
@@ -24,13 +22,6 @@ plain8) in FP16; they are also exact in BF16. The per-output row scale and the
 code unit multiply the FP32 GEMM output, before the caller's output Hadamard:
 ``output[n] *= fp32(srow[n]) * unit / 2``. The FP32 (legacy FP16) ``srow`` vector follows the
 tile payload: ``payload[tiles * fitq_tile_bytes(code) + fitq_srow_bytes * n]``.
-
-The SyAv centre ``32347/256`` is not a half-integer, so its codes have no exact
-``2q - 2c`` fragment: SyAv fragments are the exact integers ``q - 128`` and the
-GEMM adds the zero point ``(128 - centre) * sum_k x[m, k]`` per row in FP32 (an
-MMA of the activation fragment against the constant :data:`FITQ_SYAV_ZERO_POINT`
-in a separate accumulator, folded in before the row factor). The row factor is
-``fp32(srow[n]) * unit`` (no halving).
 
 The ``fitq_q4k6`` centre is an integer: its fragments are ``q - 120`` in FP16, BF16
 and INT8 (zero point exactly zero), and the row factor is ``fp32(srow[n]) * unit``.
@@ -61,10 +52,9 @@ FITQ_BITS = {
 FITQ_PLANAR = {name: key for name, key in FITQ_BITS.items() if key > 8}
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
 FITQ_T2 = "fitq_t2"
-FITQ_T2P5 = "fitq_t2p5"
 FITQ_T3 = "fitq_t3"
 # SyAv step width kS per code (FORMAT.md 6.2): a tile is 64 steps, 2*kS words.
-FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T2P5: 10, FITQ_T3: 12}
+FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T3: 12}
 FITQ_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 FITQ_SYAV_MASK = 0x87878787
 # FP16 bits of 128 - 32347/256 = 421/256, exact in FP16 (and the fragment is q - 128).
@@ -73,10 +63,9 @@ FITQ_SYAV_ZERO_POINT = 0x3E94
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # Twice the centre: fragments hold 2*q - FITQ_CENTRE2 (plain8: q - 128).
-FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
+FITQ_CENTRE2 = {FITQ_T4: 57}
 # FP32 bits of the factor applied with the row scale: unit / 2, or one.
-FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
-                         FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
+FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_PLAIN8: 0x3F800000}
 
 # fitq_q4k6 (marker 1046): A = x*K0, B = x*K1, q = SC * (nib(A) + nib(B)) + DELTA * f with
 # nib(a) = (a & m) + ((a >> 4) & m), m = 0x0F0F0F0F; q in [0, 240].
@@ -106,15 +95,13 @@ def is_fitq_syav(codebook) -> bool:
 
 
 def fitq_tile_bytes(codebook: str) -> int:
-    """Bytes of one 16x16 tile of ``codebook``: ``8 * kS`` for SyAv (80 for ``fitq_t2p5``), else ``32 * K``."""
-    if codebook in FITQ_SYAV_KS:
-        return 8 * FITQ_SYAV_KS[codebook]
+    """Bytes of one native 16x16 FITQ 2.0 tile."""
     if codebook in FITQ_PLANAR:
         return 4 * FITQ_A16_CODES[codebook].words
     if codebook in FITQ_Q_SPECS:
         return int(32 * FITQ_Q_SPECS[codebook][2])
-    if codebook == FITQ_T6:
-        return 192
+    if codebook not in FITQ_BITS:
+        raise ValueError(f"unknown FITQ 2.0 code {codebook!r}")
     return 32 * FITQ_BITS[codebook]
 
 
