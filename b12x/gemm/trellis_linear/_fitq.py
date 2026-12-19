@@ -1119,16 +1119,10 @@ def fitq_syav_windows_to_s8x4x2_pair(
 
 
 # ---------------------------------------------------------------------------
-# Experimental Q codes (#751 / #752): Q2 and Q3 value functions at 2 and 3 bits
-# ---------------------------------------------------------------------------
-#
-# Format contract: ``fitq-q2-k2/format/FORMAT.md`` (frozen: bit layout, constants,
-# value functions, code ids, delta, centre; ``unit`` is NOT frozen and never
-# appears in a kernel: it rides the bound row-scale table, see
-# ``mixed_trellis.fitq_q_bound_row_scales``).
-#
-#   K = 2 tile (16 words):  T[j] = C[j]                               (the t2 layout)
-#   K = 3 tile (24 words):  T[3g] = C[2g], T[3g+1] = F[g], T[3g+2] = C[2g+1]
+# FITQ 2.0 routed fq2 and fq3. The marker determines the unit stored in
+# the engine-generated row-scale table header.
+#   K = 2 tile (16 words):  T[j] = C[j]
+#   K = 3 tile (24 words):  T[j] = C[j], T[16+g] = F[g]
 #   x_t = low32((C[j-1]:C[j]) >> 8*(3 - i)),  j = t >> 2,  i = t & 3
 #   A = x*K0[i]; c = (A & m) + ((A >> 4) & m)  [+ (x*K1[i] & m) for Q3],  m = 0x0F0F0F0F
 #   f = (F[t >> 3] >> (t & 7)) & 0x01010101;  q = c + delta*f
@@ -1137,20 +1131,12 @@ def fitq_syav_windows_to_s8x4x2_pair(
 # ``2q - 2*centre`` (as fitq_t4): |fragment| <= 53, so they are exact in FP16
 # and fit INT8 with a zero point of exactly zero. The row factor is
 # ``fp32(srow) * unit / 2``.
-FITQ_Q2K2 = "fitq_q2k2"
-FITQ_Q2K3 = "fitq_q2k3"
-FITQ_Q3K2 = "fitq_q3k2"
-FITQ_Q3K3 = "fitq_q3k3"
 FITQ_FQ2 = "fitq_fq2"
 FITQ_FQ3 = "fitq_fq3"
 # code -> (code id, uses the second multiply (Q3), K, delta, 2 * centre)
 FITQ_Q_SPECS = {
     FITQ_FQ2: (2020, True, 2, 0, 45),
     FITQ_FQ3: (2030, False, 3, 8, 38),
-    FITQ_Q2K2: (1022, False, 2, 0, 30),
-    FITQ_Q2K3: (1023, False, 3, 6, 36),
-    FITQ_Q3K2: (1032, True, 2, 0, 45),
-    FITQ_Q3K3: (1033, True, 3, 8, 53),
 }
 
 
@@ -1241,18 +1227,10 @@ def fitq_q_lane_words(lane: Int32, kind: str):
     """Tile word indices ``(previous coarse, coarse, fine)`` of one lane (``fine`` is None at K = 2).
 
     FITQ 2.0 fq3 appends eight fine words after the sixteen coarse words.
-    In the earlier K = 3 layout the three words are consecutive in the tile, cyclically: ``T[3g-1], T[3g], T[3g+1]`` for an
-    even group ``j = 2g`` and ``T[3g], T[3g+1], T[3g+2]`` (coarse last) for an odd one."""
+    fq2 has no fine words."""
     group = lane >> Int32(1)
-    if FITQ_Q_SPECS[kind][2] == 2:
-        return (group + Int32(15)) & Int32(15), group, None
-    if kind == FITQ_FQ3:
-        return (group + Int32(15)) & Int32(15), group, Int32(16) + (lane >> Int32(2))
-    g3 = (lane >> Int32(2)) * Int32(3)
-    odd_group = group & Int32(1)
-    previous = g3 + odd_group - Int32(1)
-    previous = previous + Int32(24) * (previous < Int32(0)).to(Int32)
-    return previous, g3 + odd_group * Int32(2), g3 + Int32(1)
+    fine = Int32(16) + (lane >> Int32(2)) if kind == FITQ_FQ3 else None
+    return (group + Int32(15)) & Int32(15), group, fine
 
 
 def fitq_q_lane_consts(lane: Int32, kind: str, lean: bool = False):

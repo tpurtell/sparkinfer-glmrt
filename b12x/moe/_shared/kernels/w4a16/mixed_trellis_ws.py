@@ -133,7 +133,7 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_syav_windows_to_half2x4,
     fitq_syav_windows_to_half2x4_interleaved,
 )
-from b12x.moe._shared.trellis_codebooks import FITQ_T2P5_BITS, MUL1_K2P5_BITS, trellis_tile_bytes, trellis_tile_u32
+from b12x.moe._shared.trellis_codebooks import MUL1_K2P5_BITS, trellis_tile_bytes, trellis_tile_u32
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -715,8 +715,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
-        if self.ws_fitq and FITQ_T2P5_BITS in (int(tier0.trellis_bits), int(tier1.trellis_bits)):
-            raise ValueError("fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel only")
         # MUL1 half-rate K=2.5 (key 25): 80-byte tiles, decoded in the consumers
         # like the integer rates (two ring words per lane).
         self.ws_k2p5 = not self.ws_fitq and MUL1_K2P5_BITS in (

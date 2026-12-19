@@ -107,8 +107,6 @@ from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_CENTRE2,
     FITQ_OUTPUT_UNIT_BITS,
-    FITQ_T2,
-    FITQ_T3,
     FITQ_T4,
     FITQ_Q4K6,
     FITQ_Q4K6_CENTRE,
@@ -192,15 +190,11 @@ _FITQ_TOPK_SUM_A8_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {
 #   T6: 225 * fp32(0x3C96A4F8) = 4.1375722736...
 # Keyed by width key: the stored bits, or the code id of fitq_q4k6, whose fragments are q - 120 at the whole unit.
 FITQ_WS_A8_OUTPUT_UNIT = {
-    2: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T2]))[0],
-    3: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T3]))[0],
     4: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T4]))[0],
-    6: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T6]))[0],
     FITQ_Q4K6_KEY: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6]))[0],
 }
 FITQ_WS_A8_CENTRE2 = {
     4: int(FITQ_CENTRE2[FITQ_T4]),
-    6: int(FITQ_CENTRE2[FITQ_T6]),
 }
 # FITQ SyAv (t2/t3) tiers: INT8 fragments q - 128 (|.| <= 128) plus the zero point
 # 421/256 = 128 - centre per unit of sum_k x, under the row factor srow * unit:
@@ -208,17 +202,12 @@ FITQ_WS_A8_CENTRE2 = {
 FITQ_WS_A8_SYAV_ZERO_POINT = 421.0 / 256.0
 FITQ_WS_A8_SYAV_BITS = (2, 3)
 FITQ_WS_A8_CODE_MAX_MAG = {
-    bits: float(FITQ_WS_A8_CENTRE2[bits]) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])
-    for bits in (4, 6)
+    4: FITQ_WS_A8_CENTRE2[4] * FITQ_WS_A8_OUTPUT_UNIT[4],
 }
-FITQ_WS_A8_CODE_MAX_MAG.update({
-    bits: (128.0 + FITQ_WS_A8_SYAV_ZERO_POINT) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])
-    for bits in FITQ_WS_A8_SYAV_BITS
-})
 FITQ_WS_A8_CODE_MAX_MAG[FITQ_Q4K6_KEY] = FITQ_Q4K6_CENTRE * float(FITQ_WS_A8_OUTPUT_UNIT[FITQ_Q4K6_KEY])
 # Stored bits per weight of every code the A8 K loops decode.
 _FITQ_WS_A8_CODE_BITS = {
-    FITQ_T2: 2, FITQ_T3: 3, FITQ_T4: 4, FITQ_T6: 6, FITQ_Q4K6: 6,
+    FITQ_T4: 4, FITQ_Q4K6: 6,
     **{spec.code: key for key, spec in FITQ_A16_LAYOUTS.items()},
     **{FITQ_Q_WIDTHS[key]: bits for key, bits in FITQ_Q_STREAM_BITS.items()},
 }

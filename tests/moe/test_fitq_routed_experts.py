@@ -7,11 +7,6 @@ unit / 2``). Its GEMMs accumulate those fragments in the kernel's MMA order,
 multiply each FP32 column by its row factor and round to FP16, then run the
 same intermediate and output rotations as the MCG/MUL1 oracle.
 
-SyAv tiers (K2 ``fitq_t2``, 2.5 bpw ``fitq_t2p5`` with tier key 25, K3
-``fitq_t3``) feed ``q - 128`` and add the zero
-point ``(128 - centre) * sum_k x`` per row: each MMA chain also accumulates
-the activations against the constant FP16 ``421/256`` and folds that sum into
-its partial before the chains reduce; the row factor is ``fp32(srow) * unit``.
 """
 
 from __future__ import annotations
@@ -52,9 +47,8 @@ from tests.moe.test_mul1_routed_experts import (
 
 CODES = {2020: "fitq_fq2", 2030: "fitq_fq3",
          10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
-         2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6",
-         1022: "fitq_q2k2", 1023: "fitq_q2k3", 1032: "fitq_q3k2", 1033: "fitq_q3k3", 1046: "fitq_q4k6"}
-K6_KEYS = (6, 1046)  # fitq_t6 and fitq_q4k6: one tile layout, two decodes
+         4: "fitq_t4", 1046: "fitq_q4k6"}
+K6_KEYS = (1046,)
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
@@ -65,7 +59,7 @@ class FitqProjection:
                  srow_dtype=torch.float16):
         rng = np.random.default_rng(seed)
         code = CODES[bits]
-        # Every bit pattern is a legal tile (a SyAv tile is any stream); t2p5 tiles are 40 int16.
+        # Every bit pattern is a legal native tile.
         raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * ref.TILE_WORDS[code]), dtype=np.int16)
         self.trellis = torch.from_numpy(raw).to(device)
         signs = rng.choice([-1.0, 1.0], k)
@@ -212,14 +206,14 @@ GATE_TIERS, UP_TIERS, DOWN_TIERS = (0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 1, 0)
 UNIFORM_TIERS = ((0, 0, 0, 0),) * 3
 
 
-def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), srow_dtype=torch.float16):
+def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 1046), srow_dtype=torch.float16):
     """Four experts over two tiers, two slots each (see :func:`_tiered_fixture`)."""
     return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits, srow_dtype=srow_dtype)[:7]
 
 
-def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None,
+def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 1046), assign=None,
                     magnitude=False, srow_dtype=torch.float16):
-    """Four experts over two tiers (t4/t6, or the SyAv t2/t3 / t2p5/t3); gate, up and down of one
+    """Four experts over two tiers; gate, up and down of one
     expert may sit in different tiers. ``assign`` = (gate, up, down) tier ids per expert; a tier no
     projection uses holds one unreferenced slot (one dummy W13 plane and one dummy W2 expert).
     Returns the tiers, maps, rotations, projections and the per-tier ``(slots, gate, up)`` counts."""
@@ -297,32 +291,7 @@ def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws
     _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (4, k6))
 
 
-@pytest.mark.parametrize(
-    ("capacity", "block_m", "direct", "ws", "shape"),
-    [
-        (8, 8, False, None, (256, 256, (64, 128, 64, 128))),     # decode, M8 store
-        (16, 8, True, None, (256, 256, (64, 128, 64, 128))),     # direct decode routes
-        (80, 8, False, None, (512, 512, (64, 256, 64, 256))),    # 256-wide N tiles
-        (256, 8, False, None, (256, 256, (64, 128, 64, 128))),   # prefill, M8 blocks
-        (256, 16, False, None, (256, 256, (64, 128, 64, 128))),  # prefill, large-M store
-        (512, 64, False, None, (512, 256, (64, 256, 64, 256))),  # prefill, 64-row blocks
-        (16, 8, False, None, (2048, 512, (128, 128, 128, 128))),   # qwen4moe m16 decode, K128 (4 chains)
-        (256, 64, False, None, (2048, 512, (64, 256, 64, 256))),   # qwen4moe prefill tiles
-        (256, 64, False, "static", (256, 256, (64, 128, 64, 128))),   # WS prefill
-        (512, 64, False, "dynamic", (512, 512, (64, 256, 64, 256))),  # WS, dynamic claims
-        (256, 32, False, "static", (512, 256, (64, 128, 64, 128))),   # WS, 32-row blocks
-        (256, 16, False, "static", (256, 256, (64, 128, 64, 128))),   # WS, 16-row blocks
-        (512, 64, False, "dynamic", (2048, 512, (64, 256, 64, 256))),  # WS, qwen4moe tiles
-    ],
-)
-def test_fitq_syav_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws, shape):
-    """SyAv K2/K3 tiers: ``q - 128`` fragments plus the per-chain zero-point MMA,
-    in the cooperative and the warp-specialized kernels (decode capacities run
-    the cooperative kernel here; the dedicated SyAv decode kernels are next)."""
-    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (2, 3), k4_decode=False)
-
-
-_T2P5_CASES = [
+_COOP_CASES = [
     (8, 8, False, (256, 256, (64, 128, 64, 128))),      # decode, M8 store
     (16, 8, True, (256, 256, (64, 128, 64, 128))),      # direct decode routes
     (16, 8, False, (2048, 512, (128, 128, 128, 128))),  # qwen4moe m16 decode, K128 (4 chains)
@@ -334,144 +303,21 @@ _T2P5_CASES = [
 ]
 
 
-@pytest.mark.parametrize("assign", ["mixed", "t2p5_only"])
-@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
-def test_fitq_t2p5_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign, monkeypatch):
-    """t2p5 (key 25, 20-word tiles) beside t3 in the cooperative kernel, bitwise against the oracle chain GEMM
-    with the per-chain zero point: experts split over t2p5/t3 per projection, or every expert t2p5 with the
-    t3 tier empty. The dispatcher builds the cooperative kernel at every row count (no specialized kernel)."""
-    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
-
-    built = []
-    init = mt.W4A16MixedTrellisKernel.__init__
-
-    def recorder(self, *args, **kwargs):
-        built.append(type(self).__name__)
-        init(self, *args, **kwargs)
-
-    monkeypatch.setattr(mt.W4A16MixedTrellisKernel, "__init__", recorder)
-    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (25, 3), seed_salt=631,
-                                  assign=UNIFORM_TIERS if assign == "t2p5_only" else None)
-    assert built and set(built) == {"W4A16MixedTrellisKernel"}, built
-
-
-@pytest.fixture
-def q_codes_json(monkeypatch, tmp_path):
-    """Q code units are data of the bound artifact: name a codes.json with the reference units."""
-    path = tmp_path / "codes.json"
-    path.write_text(json.dumps(ref.q_codes_json()))
-    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
-
-
-@pytest.mark.usefixtures("q_codes_json")
-@pytest.mark.parametrize("value", [2, 3])
 @pytest.mark.parametrize("assign", ["mixed", "k2_only"])
-@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
-def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign, value):
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _COOP_CASES)
+def test_fitq_q_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign):
     """The Q2 / Q3 codes at 2 and 3 bits in the cooperative kernel."""
-    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (1002 + 10 * value, 1003 + 10 * value),
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (2020, 2030),
                                   seed_salt=751, assign=UNIFORM_TIERS if assign == "k2_only" else None)
 
 
-@pytest.mark.usefixtures("q_codes_json")
-@pytest.mark.parametrize("bits", [(4, 6), (4, 1046), (2, 3), (1032, 1033), (1022, 1023)])
-@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), [_T2P5_CASES[0], _T2P5_CASES[5]])
+@pytest.mark.parametrize("bits", [(4, 1046), (2020, 2030)])
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), [_COOP_CASES[0], _COOP_CASES[5]])
 def test_fitq_magnitude_suh_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, bits):
     """suh holds input-channel scales (FITQp), not only signs: the cooperative kernel applies the stored FP16
-    magnitudes exactly as the oracle does, for the split, SyAv and Q codes."""
+    magnitudes exactly as the oracle does, for the split and Q codes."""
     _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, bits, k4_decode=False, seed_salt=797,
                                   magnitude=True)
-
-
-@pytest.mark.parametrize(
-    ("capacity", "shape"),
-    [
-        (1, (256, 256, (64, 128, 64, 128))),      # m1 bucket (4-stage ring, 256 B A rows)
-        (8, (256, 256, (64, 128, 64, 128))),      # persistent small-M
-        (16, (512, 512, (64, 256, 64, 256))),     # persistent small-M, 256-wide parent tiles
-        (1, (2048, 512, (64, 256, 64, 256))),     # qwen4moe widths, m1 bucket
-        (8, (2048, 512, (64, 256, 64, 256))),     # qwen4moe widths, persistent small-M
-        (16, (2048, 512, (64, 256, 64, 256))),    # qwen4moe widths, persistent
-        (32, (2048, 512, (64, 256, 64, 256))),    # qwen4moe widths, med-M chain
-        (80, (512, 512, (64, 256, 64, 256))),     # med-M chain at the decode cap
-        (16, (2048, 512, (128, 128, 128, 128))),  # qwen4moe widths, K128 four-chain (SM120)
-        (32, (2048, 512, (128, 128, 128, 128))),  # the m10..32 K128 selection (SM120)
-    ],
-)
-def test_fitq_syav_k4_decode_bitwise_matches_oracle(capacity, shape, monkeypatch):
-    """SyAv K2/K3 tiers in the dedicated SM120 and SM121 SyAv decode kernels:
-    the same oracle, bitwise, at several live row counts of one compiled capacity."""
-    from b12x.moe._shared.kernels.w4a16 import (
-        mixed_trellis_syav_decode_sm120,
-        mixed_trellis_syav_decode_sm121,
-    )
-
-    selected = []
-    for cls in (
-        mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode,
-        mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode,
-    ):
-        def recorder(self, *args, _init=cls.__init__, _name=cls.__name__, **kwargs):
-            selected.append(_name)
-            _init(self, *args, **kwargs)
-
-        monkeypatch.setattr(cls, "__init__", recorder)
-
-    _check_bitwise_against_oracle(capacity, 8, False, None, shape, (2, 3), seed_salt=638)
-    cc = tuple(torch.cuda.get_device_capability(torch.cuda.current_device()))
-    tile_k = shape[2][0]
-    if cc == (12, 0):
-        assert selected == ["W4A16MixedTrellisSM120SyAvDecode"], (capacity, shape, selected)
-    elif cc == (12, 1) and tile_k == 64:
-        assert selected == ["W4A16MixedTrellisSyAvDecode"], (capacity, shape, selected)
-    else:
-        assert not selected, (cc, capacity, shape, selected)
-
-
-def test_fitq_syav_decode_kernel_selection(monkeypatch):
-    """SM120 routes SyAv decode (K64 & K128, cap <= 80) to W4A16MixedTrellisSM120SyAvDecode;
-    SM121 routes SyAv decode (K64, cap <= 80) to W4A16MixedTrellisSyAvDecode (persistent
-    through m16, fused-pair med-M above) and keeps cooperative for K128."""
-    from b12x.moe._shared.kernels.w4a16 import (
-        mixed_trellis_k4,
-        mixed_trellis_syav_decode_sm120,
-        mixed_trellis_syav_decode_sm121,
-    )
-
-    built = []
-    for cls in (
-        mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode,
-        mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode,
-        mixed_trellis_k4.W4A16MixedTrellisK4Decode,
-        mixed_trellis_k4.W4A16MixedTrellisSM120K4Decode,
-    ):
-        init = cls.__init__
-
-        def wrapped(self, *a, _init=init, _name=cls.__name__, **kw):
-            _init(self, *a, **kw)
-            built.append((_name, bool(getattr(self, "has_medm_arm", False))))
-
-        monkeypatch.setattr(cls, "__init__", wrapped)
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    props = torch.cuda.get_device_properties(device)
-    cc = tuple(torch.cuda.get_device_capability(device))
-    for capacity, expect_medm in ((2, False), (16, False), (17, True), (48, True)):
-        built.clear()
-        slots = max_packed_route_slots(capacity * 2, 8, 4)
-        compile_mixed_trellis(
-            size_m=capacity, hidden_size=256, intermediate_size=256, tier0_num_experts=2,
-            tier1_num_experts=2, route_num_experts=4, top_k=2, max_m_blocks=(slots + 7) // 8,
-            sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-            force_tile_config=(64, 128, 64, 128), tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
-            moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        )
-        if cc == (12, 0):
-            assert built == [("W4A16MixedTrellisSM120SyAvDecode", False)], (capacity, built)
-        elif cc == (12, 1):
-            assert built == [("W4A16MixedTrellisSyAvDecode", expect_medm)], (capacity, built)
-        else:
-            assert not built, (cc, capacity, built)
 
 
 def _header_only_tier(binding, empty):
@@ -563,7 +409,7 @@ def test_fitq_row_scale_table_is_the_raw_srow_planes():
 
 _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_experts=2,
              tier1_num_experts=2, top_k=2, max_m_blocks=4, sms=48, max_shared_mem=101376,
-             force_tile_config=(64, 128, 64, 128), tier0_bits=4, tier1_bits=6,
+             force_tile_config=(64, 128, 64, 128), tier0_bits=4, tier1_bits=1046,
              trellis_codebook="fitq", moe_block_size=64)
 
 
@@ -581,7 +427,7 @@ def test_fitq_refuses_unsupported_mixed_variants(option):
 
 
 def test_fitq_routed_experts_are_k2_k3_k4_and_k6_only():
-    with pytest.raises(ValueError, match="K4"):
+    with pytest.raises(ValueError, match="FITQ 2.0"):
         compile_mixed_trellis(**{**_BASE, "tier0_bits": 5, "tier1_bits": 6})
 
 
@@ -650,108 +496,6 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape, k
         assert kl < 5e-3, f"ws_a8 dyn={ws_dynamic} rows={rows}: kl={kl}"
 
     # Zero-allocation CUDA graph capture and replay
-    expected_full = got_out.clone()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        run_bound_mixed_trellis(x, weights, ids, binding_a8, buf_a8)
-    buf_a8.output.fill_(float("nan"))
-    g.replay()
-    torch.cuda.synchronize(device)
-    assert torch.equal(buf_a8.output[:capacity], expected_full)
-
-
-@pytest.mark.parametrize(
-    ("ws_dynamic", "prerotate", "block_m", "shape"),
-    [
-        (False, None, 64, (256, 256, (64, 128, 64, 128))),
-        (True, None, 64, (512, 512, (64, 256, 64, 256))),
-        (True, False, 64, (512, 512, (64, 256, 64, 256))),   # in-tile INT8 producer
-        (True, None, 64, (2048, 512, (64, 256, 64, 256))),   # qwen4moe widths
-        (False, None, 32, (2048, 512, (64, 256, 64, 256))),  # qwen4moe m256 export (32-row blocks)
-    ],
-)
-def test_fitq_syav_ws_a8_accuracy_zero_point_and_graph_replay(ws_dynamic, prerotate, block_m, shape):
-    """FITQ SyAv (t2 + t3 tiers) WS A8: INT8 ``q - 128`` fragments plus the zero point
-    ``421/256 * sum_b a_sc[b] * rowsum[b]``. The output matches the SyAv WS A16 kernel
-    (bitwise equal to the oracle, above) within the t4/t6 A8 bounds, and every stored
-    INT32 row sum equals the INT64 sum of the stored INT8 activations of its K128 block
-    (FC1 prerotated input and FC2 activated input)."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    props = torch.cuda.get_device_properties(device)
-    hidden, intermediate, tile_config = shape
-    capacity, experts, top_k = 256, 4, 2
-    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=629_100 + hidden + int(ws_dynamic),
-        bits=(2, 3))
-    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
-    common = dict(
-        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
-        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
-        max_m_blocks=(slots + block_m - 1) // block_m,
-        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
-        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
-    )
-    launch_a16 = compile_mixed_trellis(**common, activations="a16")
-    launch_a8 = compile_mixed_trellis(**common, activations="a8", ws_prerotate=prerotate)
-    assert launch_a8.fitq_ws_a8_fused_reduce
-    prerotated = bool(launch_a8.fitq_ws_a8_prerotate)
-    assert prerotated == (prerotate is None and props.major == 12 and props.minor == 0)
-    binding_a16 = bind_mixed_trellis(
-        tiers[0], tiers[1], mapping, descriptor, rotations, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
-    binding_a8 = bind_mixed_trellis(
-        tiers[0], tiers[1], mapping, descriptor, rotations, launch_a8, gate_experts=(2, 2), up_experts=(2, 2))
-    buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
-    buf_a8 = make_mixed_trellis_buffers(launch_a8, device=device, sms=int(props.multi_processor_count))
-
-    rng = torch.Generator(device="cpu").manual_seed(6291 + hidden)
-    x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
-    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
-        device=device, dtype=torch.int32)
-    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
-
-    for rows in (17, 130, capacity):
-        buf_a16.output.fill_(float("nan"))
-        buf_a8.output.fill_(float("nan"))
-        ref_out = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding_a16, buf_a16).clone()
-        got_out = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding_a8, buf_a8).clone()
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(got_out).all()
-        ref_f = ref_out.float().cpu()
-        got_f = got_out.float().cpu()
-        rel_l2 = float(torch.linalg.norm(got_f - ref_f) / torch.linalg.norm(ref_f))
-        cos = float(torch.nn.functional.cosine_similarity(got_f.flatten(), ref_f.flatten(), dim=0))
-        scale_t = float(ref_f.std().clamp_min(1e-6))
-        p = torch.softmax(ref_f / scale_t, dim=-1)
-        q = torch.softmax(got_f / scale_t, dim=-1)
-        kl = float((p * (torch.log(p.clamp_min(1e-12)) - torch.log(q.clamp_min(1e-12)))).sum(dim=-1).mean())
-        assert rel_l2 < 2.5e-2, f"syav ws_a8 dyn={ws_dynamic} pre={prerotate} rows={rows}: rel_l2={rel_l2}"
-        assert cos > 0.9995, f"syav ws_a8 dyn={ws_dynamic} pre={prerotate} rows={rows}: cos={cos}"
-        assert kl < 5e-3, f"syav ws_a8 dyn={ws_dynamic} pre={prerotate} rows={rows}: kl={kl}"
-
-    # Zero point: exact INT32 row sums against INT64 sums of the stored INT8 blocks (rows = capacity).
-    routes = capacity * top_k
-
-    def _check_row_sums(q_bytes, meta_words, k, label):
-        sums = q_bytes.view(torch.int8).reshape(routes, k // 128, 128).to(torch.int64).sum(dim=-1)
-        meta = meta_words.reshape(routes, k // 128, 2)
-        assert torch.equal(meta[..., 1].to(torch.int64), sums), f"{label}: INT32 row sums differ"
-        scales = meta[..., 0].view(torch.float32)
-        assert bool(torch.isfinite(scales).all()) and bool((scales > 0).all()), f"{label}: block scales"
-        assert int(sums.abs().max()) > 0
-
-    act = buf_a8.activated.view(torch.uint8).cpu()[:routes]
-    _check_row_sums(act[:, :intermediate].contiguous(),
-                    act[:, intermediate:intermediate + intermediate // 16].contiguous().view(torch.int32),
-                    intermediate, "FC2 activated input")
-    if prerotated:
-        rot = buf_a8.rotation_gate.view(torch.uint8).cpu()[:routes].reshape(routes, 2, hidden)
-        meta = buf_a8.fc1.view(torch.uint8).cpu()[:routes].reshape(routes, 2, hidden // 16)
-        for proj, name in enumerate(("gate", "up")):
-            _check_row_sums(rot[:, proj].contiguous(), meta[:, proj].contiguous().view(torch.int32),
-                            hidden, f"FC1 {name} input")
-
     expected_full = got_out.clone()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
@@ -1078,7 +822,7 @@ def test_fitq_ws_a8_scratch_contract_and_weight_certification_guards():
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True, activations="a8",
     )
@@ -1341,479 +1085,16 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64(k6):
     assert torch.equal(buf_s64.output[:capacity], got64_all)
 
 
-
-
-
-@pytest.mark.parametrize("code", ["fitq_t2", "fitq_t2p5", "fitq_t3"])
-def test_fitq_syav_lane_decode_matches_oracle(code):
-    """Per-lane SyAv windows and value words, against the oracle's bit-by-bit stream read
-    (FORMAT.md 6.8 vector tile, the quantizer's encoded golden tile, and random tiles)."""
-    import base64
-    import json
-    from pathlib import Path
-
-    from b12x.gemm.trellis_linear._fitq import (
-        fitq_syav_lane_keys,
-        fitq_syav_lane_layout,
-        fitq_syav_windows,
-        fitq_syav_windows_to_half2x4,
-    )
-
-    width = ref.TILE_WORDS[code]
-    golden = json.loads((Path(ref.__file__).parent / "data" / "mc_fitq_syav_golden_decode.json").read_text())
-    tiles = [base64.b64decode(golden[section][code]["tile_int16_b64"]) for section in ("decode", "encoded")]
-    rng = np.random.default_rng(619)
-    tiles += [rng.integers(0, 2**32, size=width, dtype=np.uint64).astype("<u4").tobytes() for _ in range(62)]
-    tiles += [bytes(4 * width), b"\xff" * (4 * width)]
-    data = b"".join(tiles)
-    count = len(tiles)
-    device = torch.device("cuda", torch.cuda.current_device())
-    words = torch.from_numpy(np.frombuffer(data, dtype="<u4").astype(np.int64).astype(np.int32)).to(device)
-    out = torch.zeros(count * 256, dtype=torch.float16, device=device)
-    out_u32 = out.view(torch.int32)
-
-    @cute.kernel
-    def _decode(w_t: cute.Tensor, o_t: cute.Tensor):
-        lane, _, _ = cute.arch.thread_idx()
-        tile, _, _ = cute.arch.block_idx()
-        w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, code)
-        base = tile * Int32(width)
-        t0 = cutlass.Uint32(w_t[base + w0])
-        t1 = cutlass.Uint32(w_t[base + w1])
-        t2 = cutlass.Uint32(w_t[base + w2])
-        x0, x1 = fitq_syav_windows(t0, t1, t2, o0, o1, cross, code)
-        k0, k1 = fitq_syav_lane_keys(lane)
-        frags = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
-        for i in cutlass.range_constexpr(4):
-            o_t[tile * Int32(128) + lane * Int32(4) + Int32(i)] = Int32(frags[i])
-
-    @cute.jit
-    def _launch(w_t: cute.Tensor, o_t: cute.Tensor, stream):
-        _decode(w_t, o_t).launch(grid=(count, 1, 1), block=(32, 1, 1), stream=stream)
-
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    _launch(from_dlpack(words), from_dlpack(out_u32), stream)
-    torch.cuda.synchronize(device)
-    expected = ref.engine_fragments(data, code).to(torch.float16).reshape(-1)
-    assert torch.equal(out.cpu(), expected), code
-
-
-def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
-    """Frozen kernel resolution + CUDA graph replay across multiple live row counts for
-    SyAv (t2/t3) decode (m1/m8/m32), WS A16, and WS A8 on both SM120 and SM121."""
-    from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.moe._shared.kernels.w4a16 import (
-        fitq_ws_a8_syav_sm120,
-        fitq_ws_a8_syav_sm121,
-        mixed_trellis_syav_decode_sm120,
-        mixed_trellis_syav_decode_sm121,
-    )
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    props = torch.cuda.get_device_properties(device)
-    cc = (int(props.major), int(props.minor))
-    sms = int(props.multi_processor_count)
-    smem = int(props.shared_memory_per_block_optin)
-    hidden, intermediate = 512, 512
-    tile = (64, 256, 64, 256)
-    experts, top_k = 4, 2
-    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile, "silu", device, seed=639_001, bits=(2, 3)
-    )
-
-    sm120_decode_hits = []
-    orig_dec120 = mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode.__init__
-
-    def _track_dec120(self, *a, **kw):
-        sm120_decode_hits.append(int(kw["driver"].size_m))
-        return orig_dec120(self, *a, **kw)
-
-    monkeypatch.setattr(
-        mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode,
-        "__init__",
-        _track_dec120,
-    )
-
-    sm121_decode_hits = []
-    orig_dec121 = mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode.__init__
-
-    def _track_dec121(self, *a, **kw):
-        sm121_decode_hits.append(int(kw["driver"].size_m))
-        return orig_dec121(self, *a, **kw)
-
-    monkeypatch.setattr(
-        mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode,
-        "__init__",
-        _track_dec121,
-    )
-
-    sm120_a8_hits = []
-    orig_a8_120 = fitq_ws_a8_syav_sm120.FitqMixedTrellisSM120SyAvWSA8Kernel.__init__
-
-    def _track_a8_120(self, *a, **kw):
-        orig_a8_120(self, *a, **kw)
-        sm120_a8_hits.append(int(kw["driver"].size_m))
-
-    monkeypatch.setattr(
-        fitq_ws_a8_syav_sm120.FitqMixedTrellisSM120SyAvWSA8Kernel,
-        "__init__",
-        _track_a8_120,
-    )
-
-    syav_a8_wide = []
-    orig_a8_121 = fitq_ws_a8_syav_sm121.FitqMixedTrellisSyAvWSA8Kernel.__init__
-
-    def _track_a8_121(self, *a, **kw):
-        orig_a8_121(self, *a, **kw)
-        syav_a8_wide.append((int(kw["driver"].size_m), bool(self.ws_fc1_wide512)))
-
-    monkeypatch.setattr(
-        fitq_ws_a8_syav_sm121.FitqMixedTrellisSyAvWSA8Kernel,
-        "__init__",
-        _track_a8_121,
-    )
-
-    def _make_inputs(rows: int, seed: int):
-        rng = torch.Generator(device="cpu").manual_seed(seed)
-        x = (torch.randn((rows, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
-        ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(rows)]).to(
-            device=device, dtype=torch.int32
-        )
-        w = torch.softmax(torch.randn((rows, top_k), generator=rng), dim=-1).to(device)
-        return x, w, ids
-
-    # 1. Decode buckets: cap=1, cap=8, cap=32
-    for cap, live_list in ((1, (1,)), (8, (1, 3, 8)), (32, (1, 7, 16, 32))):
-        slots = max_packed_route_slots(cap * top_k, 8, experts)
-        launch = compile_mixed_trellis(
-            size_m=cap, hidden_size=hidden, intermediate_size=intermediate,
-            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
-            max_m_blocks=(slots + 7) // 8, sms=sms, max_shared_mem=smem,
-            force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
-            moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        )
-        if cc == (12, 0):
-            assert cap in sm120_decode_hits, f"expected W4A16MixedTrellisSM120SyAvDecode for cap={cap}"
-            assert not sm121_decode_hits
-        elif cc == (12, 1):
-            assert cap in sm121_decode_hits, f"expected W4A16MixedTrellisSyAvDecode for cap={cap}"
-            assert not sm120_decode_hits
-        binding = bind_mixed_trellis(
-            tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-            gate_experts=(2, 2), up_experts=(2, 2),
-        )
-        buf = make_mixed_trellis_buffers(launch, device=device, sms=sms)
-        x, w, ids = _make_inputs(cap, 639_100 + cap)
-        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], binding, buf)
-        torch.cuda.synchronize(device)
-        with kernel_resolution_guard(f"syav decode cap={cap} live row reuse"):
-            for rows in live_list:
-                buf.output.fill_(float("nan"))
-                actual = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], binding, buf).clone()
-                torch.cuda.synchronize(device)
-                expected = reference_fitq_routed_moe(
-                    x[:rows], ids[:rows], w[:rows], gate, up, down, rotations,
-                    activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
-                )
-                assert_bitwise_equal(actual, expected, f"syav decode frozen cap={cap} rows={rows}")
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                run_bound_mixed_trellis(x, w, ids, binding, buf)
-            buf.output.fill_(float("nan"))
-            g.replay()
-            torch.cuda.synchronize(device)
-            assert_bitwise_equal(buf.output[:cap], actual, f"syav decode graph cap={cap}")
-
-    # 2. WS A16 & WS A8 (block=32 & block=64 -> exercises SM120 SyAv WSA8 and SM121 wide512)
-    for cap, blk, live_list in ((64, 32, (1, 17, 64)), (256, 64, (1, 17, 65, 256))):
-        slots = max_packed_route_slots(cap * top_k, blk, experts)
-        common = dict(
-            size_m=cap, hidden_size=hidden, intermediate_size=intermediate,
-            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
-            max_m_blocks=(slots + blk - 1) // blk, sms=sms, max_shared_mem=smem,
-            force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
-            moe_block_size=blk, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-            warp_specialized=True, ws_dynamic_tiles=True,
-        )
-        l_a16 = compile_mixed_trellis(**common, activations="a16")
-        l_a8 = compile_mixed_trellis(**common, activations="a8")
-        b_a16 = bind_mixed_trellis(
-            tiers[0], tiers[1], mapping, descriptor, rotations, l_a16,
-            gate_experts=(2, 2), up_experts=(2, 2),
-        )
-        b_a8 = bind_mixed_trellis(
-            tiers[0], tiers[1], mapping, descriptor, rotations, l_a8,
-            gate_experts=(2, 2), up_experts=(2, 2),
-        )
-        buf16 = make_mixed_trellis_buffers(l_a16, device=device, sms=sms)
-        buf8 = make_mixed_trellis_buffers(l_a8, device=device, sms=sms)
-        x, w, ids = _make_inputs(cap, 639_200 + cap)
-        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], b_a16, buf16)
-        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], b_a8, buf8)
-        torch.cuda.synchronize(device)
-        with kernel_resolution_guard(f"syav ws cap={cap} blk={blk} live row reuse"):
-            for rows in live_list:
-                buf16.output.fill_(float("nan"))
-                buf8.output.fill_(float("nan"))
-                y16 = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], b_a16, buf16).clone()
-                y8 = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], b_a8, buf8).clone()
-                torch.cuda.synchronize(device)
-                exp = reference_fitq_routed_moe(
-                    x[:rows], ids[:rows], w[:rows], gate, up, down, rotations,
-                    activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
-                )
-                assert_bitwise_equal(y16, exp, f"syav ws a16 frozen cap={cap} blk={blk} rows={rows}")
-                assert torch.isfinite(y8).all()
-                rel = float(
-                    torch.linalg.norm(y8.float().cpu() - y16.float().cpu())
-                    / torch.linalg.norm(y16.float().cpu()).clamp_min(1e-6)
-                )
-                cos = float(
-                    torch.nn.functional.cosine_similarity(
-                        y8.float().cpu().flatten(), y16.float().cpu().flatten(), dim=0
-                    )
-                )
-                assert rel < 2.5e-2 and cos > 0.9995, (
-                    f"syav ws a8 frozen cap={cap} blk={blk} rows={rows}: rel={rel}, cos={cos}"
-                )
-            for tag, bind_k, buf_k, ref_y in (("a16", b_a16, buf16, y16), ("a8", b_a8, buf8, y8)):
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    run_bound_mixed_trellis(x, w, ids, bind_k, buf_k)
-                buf_k.output.fill_(float("nan"))
-                g.replay()
-                torch.cuda.synchronize(device)
-                assert torch.equal(buf_k.output[:cap], ref_y), f"syav ws {tag} graph cap={cap}"
-    if cc == (12, 0):
-        assert 64 in sm120_a8_hits and 256 in sm120_a8_hits, sm120_a8_hits
-        assert not syav_a8_wide
-    elif cc == (12, 1):
-        assert (64, True) in syav_a8_wide and (256, True) in syav_a8_wide, syav_a8_wide
-        assert not sm120_a8_hits
-        # 3. SM121 WS A16 large-M specializations: multi-slice in-kernel FC2+topk (m=1024)
-        #    and 32x512 non-sliced FC2 (m=4096) with frozen resolution & CUDA-graph replay.
-        from b12x.moe._shared.kernels.w4a16 import fitq_syav_ws_a16
-
-        a16_modes = []
-        orig_a16_init = fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel.__init__
-
-        def _track_a16(self, *a, **kw):
-            orig_a16_init(self, *a, **kw)
-            a16_modes.append(
-                (
-                    int(kw["driver"].size_m),
-                    bool(self.ws_fc1_wide512),
-                    bool(self.ws_fc2_in_kernel_finalize),
-                    int(self.ws_fc2_n_slices),
-                    bool(self.ws_fc2_wide512),
-                )
-            )
-
-        monkeypatch.setattr(fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel, "__init__", _track_a16)
-        h_lg, i_lg, k_lg = 2048, 512, 4
-        t_lg, map_lg, desc_lg, rot_lg, g_lg, u_lg, d_lg = _fixture(
-            h_lg, i_lg, tile, "silu", device, seed=639_500, bits=(2, 3)
-        )
-        for cap_lg, live_lg in ((2048, (1, 17, 131)), (4096, (1, 17, 131))):
-            slots_lg = max_packed_route_slots(cap_lg * k_lg, 64, experts)
-            l_lg = compile_mixed_trellis(
-                size_m=cap_lg, hidden_size=h_lg, intermediate_size=i_lg,
-                tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=k_lg,
-                max_m_blocks=(slots_lg + 63) // 64, sms=sms, max_shared_mem=smem,
-                force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
-                moe_block_size=64, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-                warp_specialized=True, ws_dynamic_tiles=True, activations="a16",
-            )
-            b_lg = bind_mixed_trellis(
-                t_lg[0], t_lg[1], map_lg, desc_lg, rot_lg, l_lg,
-                gate_experts=(2, 2), up_experts=(2, 2),
-            )
-            buf_lg = make_mixed_trellis_buffers(l_lg, device=device, sms=sms)
-            rng_lg = torch.Generator(device="cpu").manual_seed(639_600 + cap_lg)
-            x_lg = (torch.randn((cap_lg, h_lg), generator=rng_lg) * 0.05).to(
-                device=device, dtype=torch.bfloat16
-            )
-            ids_lg = torch.stack(
-                [torch.randperm(experts, generator=rng_lg)[:k_lg] for _ in range(cap_lg)]
-            ).to(device=device, dtype=torch.int32)
-            w_lg = torch.softmax(torch.randn((cap_lg, k_lg), generator=rng_lg), dim=-1).to(device)
-            _ = run_bound_mixed_trellis(x_lg[:1], w_lg[:1], ids_lg[:1], b_lg, buf_lg)
-            torch.cuda.synchronize(device)
-            with kernel_resolution_guard(f"syav ws a16 sm121 cap={cap_lg} live reuse"):
-                for rows in live_lg:
-                    buf_lg.output.fill_(float("nan"))
-                    y_lg = run_bound_mixed_trellis(
-                        x_lg[:rows], w_lg[:rows], ids_lg[:rows], b_lg, buf_lg
-                    ).clone()
-                    torch.cuda.synchronize(device)
-                    exp_lg = reference_fitq_routed_moe(
-                        x_lg[:rows], ids_lg[:rows], w_lg[:rows], g_lg, u_lg, d_lg, rot_lg,
-                        activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
-                    )
-                    assert_bitwise_equal(y_lg, exp_lg, f"syav ws a16 sm121 cap={cap_lg} rows={rows}")
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    run_bound_mixed_trellis(x_lg[:131], w_lg[:131], ids_lg[:131], b_lg, buf_lg)
-                buf_lg.output.fill_(float("nan"))
-                g.replay()
-                torch.cuda.synchronize(device)
-                assert_bitwise_equal(buf_lg.output[:131], y_lg, f"syav ws a16 sm121 graph cap={cap_lg}")
-        assert any(m[0] == 2048 and m[1] and m[2] and m[3] >= 2 for m in a16_modes), a16_modes
-        assert any(m[0] == 4096 and m[1] and (not m[2]) and m[4] for m in a16_modes), a16_modes
-
-
-def test_fitq_syav_decode_cap80_repeated_mutated_graph_replays(monkeypatch):
-    """Regression test for the SM121 med-M fused-pair SMEM WAR race in _fold_to_fp16_smem.
-
-    Runs 32 consecutive mutated-input CUDA-graph replays at cap=80 across
-    rows=(1, 3, 41, 80) and verifies bitwise equality against eager execution
-    on every replay. Before the sync_threads() WAR barrier at _fold_to_fp16_smem
-    entry, SM121 failed intermittently (~95% of replays at rows=41 and rows=80).
-    """
-    from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.moe._shared.kernels.w4a16 import (
-        mixed_trellis_syav_decode_sm120,
-        mixed_trellis_syav_decode_sm121,
-    )
-
-    device = torch.device("cuda")
-    cc = torch.cuda.get_device_capability(device)
-    props = torch.cuda.get_device_properties(device)
-    sms = int(props.multi_processor_count)
-    smem = int(props.shared_memory_per_block_optin)
-
-    cap, block_m, hidden, intermediate, experts, top_k = 80, 8, 512, 512, 4, 2
-    tile = (64, 256, 64, 256)
-    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile, "silu", device, seed=639_880, bits=(2, 3)
-    )
-
-    sm120_hits: list[int] = []
-    sm121_hits: list[int] = []
-    orig_120 = mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode.__init__
-    orig_121 = mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode.__init__
-
-    def _track_120(self, *a, **kw):
-        orig_120(self, *a, **kw)
-        sm120_hits.append(int(kw["driver"].size_m))
-
-    def _track_121(self, *a, **kw):
-        orig_121(self, *a, **kw)
-        sm121_hits.append(int(kw["driver"].size_m))
-
-    monkeypatch.setattr(
-        mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode, "__init__", _track_120
-    )
-    monkeypatch.setattr(
-        mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode, "__init__", _track_121
-    )
-
-    slots = max_packed_route_slots(cap * top_k, block_m, experts)
-    launch = compile_mixed_trellis(
-        size_m=cap,
-        hidden_size=hidden,
-        intermediate_size=intermediate,
-        tier0_num_experts=2,
-        tier1_num_experts=2,
-        route_num_experts=experts,
-        top_k=top_k,
-        max_m_blocks=(slots + block_m - 1) // block_m,
-        sms=sms,
-        max_shared_mem=smem,
-        force_tile_config=tile,
-        tier0_bits=2,
-        tier1_bits=3,
-        trellis_codebook="fitq",
-        moe_block_size=block_m,
-        rotation_input_dtype="bf16",
-        full_rotation_output_dtype="bf16",
-        direct_topk_routes=False,
-    )
-    if cc == (12, 0):
-        assert cap in sm120_hits and not sm121_hits
-    elif cc == (12, 1):
-        assert cap in sm121_hits and not sm120_hits
-
-    binding = bind_mixed_trellis(
-        tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-        gate_experts=(2, 2), up_experts=(2, 2),
-    )
-    buf = make_mixed_trellis_buffers(launch, device=device, sms=sms)
-
-    def _make_batch(seed: int):
-        rng = torch.Generator(device="cpu").manual_seed(seed)
-        x = (torch.randn((cap, hidden), generator=rng) * 0.05).to(
-            device=device, dtype=torch.bfloat16
-        )
-        ids = torch.stack(
-            [torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]
-        ).to(device=device, dtype=torch.int32)
-        w = torch.softmax(torch.randn((cap, top_k), generator=rng), dim=-1).to(device)
-        return x, w, ids
-
-    x0, w0, ids0 = _make_batch(639_881)
-    x1, w1, ids1 = _make_batch(639_882)
-    _ = run_bound_mixed_trellis(x0[:1], w0[:1], ids0[:1], binding, buf)
-    torch.cuda.synchronize(device)
-
-    n_replays = 32
-    with kernel_resolution_guard("syav cap=80 repeated mutated graph replays"):
-        for rows in (1, 3, 41, 80):
-            buf.output.fill_(float("nan"))
-            eager0 = run_bound_mixed_trellis(x0[:rows], w0[:rows], ids0[:rows], binding, buf).clone()
-            torch.cuda.synchronize(device)
-            buf.output.fill_(float("nan"))
-            eager1 = run_bound_mixed_trellis(x1[:rows], w1[:rows], ids1[:rows], binding, buf).clone()
-            torch.cuda.synchronize(device)
-
-            ref0 = reference_fitq_routed_moe(
-                x0[:rows], ids0[:rows], w0[:rows], gate, up, down, rotations,
-                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
-            )
-            ref1 = reference_fitq_routed_moe(
-                x1[:rows], ids1[:rows], w1[:rows], gate, up, down, rotations,
-                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
-            )
-            assert_bitwise_equal(eager0, ref0, f"cap=80 rows={rows} eager0 vs oracle")
-            assert_bitwise_equal(eager1, ref1, f"cap=80 rows={rows} eager1 vs oracle")
-
-            x_buf = x0[:rows].clone()
-            w_buf = w0[:rows].clone()
-            ids_buf = ids0[:rows].clone()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                run_bound_mixed_trellis(x_buf, w_buf, ids_buf, binding, buf)
-
-            for rep in range(n_replays):
-                use1 = (rep & 1) == 1
-                x_buf.copy_(x1[:rows] if use1 else x0[:rows])
-                w_buf.copy_(w1[:rows] if use1 else w0[:rows])
-                ids_buf.copy_(ids1[:rows] if use1 else ids0[:rows])
-                buf.output.fill_(float("nan"))
-                graph.replay()
-                torch.cuda.synchronize(device)
-                expected = eager1 if use1 else eager0
-                assert_bitwise_equal(
-                    buf.output[:rows],
-                    expected,
-                    f"cap=80 rows={rows} replay={rep} graph vs eager",
-                )
-
-
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
+@pytest.mark.parametrize("bits", [(4, 1046)])
 @pytest.mark.parametrize("budget_nt", [None, 1])
 def test_fitq_ws_a16_arrive_finalize_partial_routes(monkeypatch, budget_nt, bits):
-    """SM121 WS A16 arrive-finalize FC2 (SyAv t2/t3 and t4/t6 kernels): tokens with
+    """SM121 WS A16 arrive-finalize FC2 (t4/q4k6 kernels): tokens with
     every, some or no valid route (``-1`` ids), one or several column slices,
     repeated calls (arrival counters are rebuilt per call) and CUDA-graph replay
     stay bitwise to the oracle."""
-    from b12x.moe._shared.kernels.w4a16 import fitq_syav_ws_a16, fitq_ws_a16_af
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a16_af
 
-    kernel_cls = (
-        fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel
-        if bits == (2, 3)
-        else fitq_ws_a16_af.W4A16MixedTrellisFitqWSAFKernel
-    )
+    kernel_cls = fitq_ws_a16_af.W4A16MixedTrellisFitqWSAFKernel
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     cc = (int(props.major), int(props.minor))
@@ -1978,7 +1259,7 @@ def test_fitq_segments_boundary_and_replay(mode, reply, k6):
             assert not torch.count_nonzero(t[1:-1])
         torch.cuda.synchronize()
         graph.reset()
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
+@pytest.mark.parametrize("bits", [(4, 1046), (2020, 2030)])
 def test_fitq_sm120_large_prefill_tail_and_replay(bits):
     """Exercise the large-capacity policies with partial and full 64-row blocks.
 
@@ -2124,7 +1405,7 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static(k6):
             assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} repeat rows={m}")
 
 
-@pytest.mark.parametrize("bits", [(2, 3), (4, 6), (4, 1046)])
+@pytest.mark.parametrize("bits", [(4, 1046), (2020, 2030)])
 @pytest.mark.parametrize("broadcast_suh", [False, True])
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
 def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh, srow_dtype):
@@ -2317,7 +1598,7 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
             ).float()
             assert (got.float() - expected).norm() / expected.norm() < 0.025
 
-@pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035, 4, 1033])
+@pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035, 4, 2030])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_flat_a16_native_routes(marker, capacity, block, ws):
     units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
@@ -2374,13 +1655,13 @@ def test_flat_a16_native_golden_fragments(marker, name):
 
 
 @pytest.mark.parametrize("bits,assign", [
-    ((1033, 4), None),
-    ((1033, 4), UNIFORM_TIERS),
-    ((1033, 4), ((1,) * 4,) * 3),
-    ((1033, 4), (GATE_TIERS, GATE_TIERS, DOWN_TIERS)),
+    ((2030, 4), None),
+    ((2030, 4), UNIFORM_TIERS),
+    ((2030, 4), ((1,) * 4,) * 3),
+    ((2030, 4), (GATE_TIERS, GATE_TIERS, DOWN_TIERS)),
     *((pair, None) for pair in (
-        (1032, 10325), (10325, 1033), (1033, 10235), (10235, 4), (4, 10345), (10345, 1035),
-        (1032, 1033), (10325, 10235), (10235, 10345), (4, 1035),
+        (2020, 10325), (10325, 2030), (2030, 10235), (10235, 4), (4, 10345), (10345, 1035),
+        (2020, 2030), (10325, 10235), (10235, 10345), (4, 1035),
     )),
 ])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
@@ -2393,30 +1674,19 @@ def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
 
 
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
-def test_fitq2_syav_fused_a16_scales(monkeypatch, srow_dtype):
-    from b12x.moe._shared.kernels.w4a16.fitq_syav_ws_a16 import W4A16MixedTrellisSyAvWSKernel
-
-    modes = []
-    init = W4A16MixedTrellisSyAvWSKernel.__init__
-
-    def record(kernel, *args, **kwargs):
-        init(kernel, *args, **kwargs)
-        modes.append(kernel.ws_fc1_wide512)
-
-    monkeypatch.setattr(W4A16MixedTrellisSyAvWSKernel, "__init__", record)
+def test_fitq2_fq23_ws_a16_scales(srow_dtype):
+    """The native fq2/fq3 WS path uses both scale widths at production geometry."""
     _check_bitwise_against_oracle(
-        1024, 64, False, "dynamic", (2048, 512, (64, 256, 64, 256)), (2, 3),
+        1024, 64, False, "dynamic", (2048, 512, (64, 256, 64, 256)), (2020, 2030),
         srow_dtype=srow_dtype,
     )
-    if torch.cuda.get_device_capability() == (12, 1):
-        assert True in modes
 
 
 @pytest.mark.parametrize("bits", [(2020, 10325), (10325, 2030), (2030, 10235), (2020, 2030), (2030, 4),
-                                  (10325, 10235), (4, 1046), (2, 3)])
+                                  (10325, 10235), (4, 1046)])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
-    units = None if 1046 in bits or bits == (2, 3) else tuple(
+    units = None if 1046 in bits else tuple(
         None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits,
@@ -2429,7 +1699,7 @@ def test_paired_a16_m1_order():
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, experts, top_k = 512, 256, 4, 2
-    bits = (1033, 4)
+    bits = (2030, 4)
     tile = (64, 256, 64, 256)
     tiers, mapping, descriptor, rotations, gate, up, down, counts = _tiered_fixture(
         hidden, intermediate, tile, "silu", device, seed=923_034, bits=bits, magnitude=True,
@@ -2458,7 +1728,7 @@ def test_paired_a16_m1_order():
         )
         binding = bind_mixed_trellis(
             *tiers, mapping, descriptor, rotations, launch,
-            fitq_units=(float(ref._f32(ref.UNIT_BITS[CODES[1033]])), None),
+            fitq_units=(float(ref._f32(ref.UNIT_BITS[CODES[2030]])), None),
         )
         buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
         if cap == 1:
@@ -2474,7 +1744,7 @@ def test_paired_a16_m1_order():
                 assert_bitwise_equal(actual, singles[:live], f"paired A16 m{cap} live={live}")
 
 
-@pytest.mark.parametrize("marker", [1032, 10325, 1033, 10235, 4, 10345, 1035])
+@pytest.mark.parametrize("marker", [2020, 10325, 2030, 10235, 4, 10345, 1035])
 def test_flat_a8_native_imma(marker):
     """The actual SM120 consumer, one K128 block with unit activation scales.
 
@@ -2508,7 +1778,7 @@ def test_flat_a8_native_imma(marker):
             self.ws_q = marker != 4
             self.ws_flat_t4 = marker == 4
             self.ws_bits = (marker, marker)
-            self.ws_native = marker not in (1032, 1033, 4)
+            self.ws_native = marker not in (2020, 2030, 4)
             self.ws_wide = marker == 1035
             self.ws_tile_words = (words, words)
             self.ws_n16 = 2

@@ -1,25 +1,12 @@
-"""Experimental FITQ Q codes (#751 format, #752 kernels) in the routed-expert kernels.
+"""FITQ 2.0 routed kernels for fq2, planar fq3, and native pairs.
 
-Four codes, taken from the tensor's ``fitq`` marker (the tier key): ``fitq_q2k2`` (1022),
-``fitq_q2k3`` (1023), ``fitq_q3k2`` (1032) and ``fitq_q3k3`` (1033). The oracle is the one of
-``test_fitq_routed_experts``: the CPU reference decodes every projection to the exact integer
-fragments ``2q - 2*centre``, an ``m16n8k16`` chain GEMM accumulates them in the kernel's MMA order,
-each FP32 column is multiplied by ``fp32(fitq_srow) * unit / 2`` and rounded to FP16.
-
-``unit`` is runtime data of the bound tier (``bind_mixed_trellis(fitq_units=...)``, default the
-``codes.json`` value), so one compiled kernel serves any unit.
-
-With ``FITQ_Q_FORMAT_DIR`` set to the frozen format folder (``FORMAT.md``, ``codes.json``,
-``golden.safetensors``), the golden cases build projections from the golden tiles and take their
-fragments from the stored golden ``q``: no decoder of this repository is in that oracle.
+The independent CPU decoder supplies exact integer fragments. The oracle
+accumulates in MMA order, applies each FP32 row factor and rounds to FP16.
 """
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import replace
-from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -45,20 +32,8 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
-Q2 = (1022, 1023)
-Q3 = (1032, 1033)
-PAIRS = [Q2, Q3, (1033, 1022), (1023, 1032)]
-PAIR_IDS = ["q2k2+q2k3", "q3k2+q3k3", "q3k3+q2k2", "q2k3+q3k2"]
-FORMAT_DIR = os.environ.get("FITQ_Q_FORMAT_DIR")
-
-
-@pytest.fixture(autouse=True)
-def _codes_json(monkeypatch, tmp_path):
-    """The engine holds no unit: binds without explicit units read the codes.json named by the
-    environment. These tests name one with the frozen format's units (the reference decoder's)."""
-    path = tmp_path / "codes.json"
-    path.write_text(json.dumps(ref.q_codes_json()))
-    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
+PAIRS = [(2020, 2030), (2030, 2020)]
+PAIR_IDS = ["fq2+fq3", "fq3+fq2"]
 
 
 def _is_sm120() -> bool:
@@ -69,50 +44,6 @@ def _scale(proj, bits: int, unit: float):
     """The kernel's row factor for a non-default unit: fp32(srow) * (fp32(unit) / 2)."""
     half = torch.tensor(unit, dtype=torch.float32) * torch.tensor(0.5, dtype=torch.float32)
     return (proj.srow.to(torch.float32) * half.to(proj.srow.device)).to(proj.srow.device)
-
-
-class _Golden:
-    """Golden tiles of the frozen format folder, handed out in order per code."""
-
-    def __init__(self):
-        from safetensors.numpy import load_file
-
-        self.data = load_file(str(Path(FORMAT_DIR) / "golden.safetensors"))
-        self.codes = {c["code_id"]: c for c in json.loads((Path(FORMAT_DIR) / "codes.json").read_text())["codes"]}
-        self.cursor: dict[int, int] = {}
-
-    def tiles(self, bits: int, count: int):
-        name = self.codes[bits]["name"]
-        trellis = np.concatenate([self.data[f"{name}.{s}.trellis"] for s in ("random", "real.keep2048", "real.keep128")])
-        q = np.concatenate([self.data[f"{name}.{s}.q"] for s in ("random", "real.keep2048", "real.keep128")])
-        start = self.cursor.get(bits, 0)
-        if start + count > len(trellis):
-            return None
-        self.cursor[bits] = start + count
-        return trellis[start:start + count], q[start:start + count]
-
-
-def _golden_projection_factory(golden: _Golden, used: list):
-    plain = base.FitqProjection
-
-    class GoldenProjection(plain):
-        def __init__(self, k, n, bits, seed, device, magnitude=False):
-            super().__init__(k, n, bits, seed, device, magnitude)
-            got = golden.tiles(bits, (k // 16) * (n // 16))
-            if got is None:
-                return
-            trellis, q = got
-            code = golden.codes[bits]
-            assert code["name"] == base.CODES[bits] and 2 * code["centre"] == 2 * ref.CENTRE[code["name"]]
-            self.trellis = torch.from_numpy(np.ascontiguousarray(trellis).reshape(k // 16, n // 16, -1)).to(device)
-            fragments = 2 * torch.from_numpy(q.astype(np.int64)) - int(2 * code["centre"])
-            self.fragments = ref.tile_matrix(fragments).reshape(k // 16, n // 16, 16, 16).permute(
-                0, 2, 1, 3).reshape(k, n).to(torch.float16)
-            unit = torch.tensor(code["unit"], dtype=torch.float32)
-            self.scale = (self.srow.cpu().to(torch.float32) * (unit * torch.tensor(0.5, dtype=torch.float32))).to(device)
-            used.append((bits, k, n))
-
-    return GoldenProjection
 
 
 def _check(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0, units=None,
@@ -237,7 +168,7 @@ def test_fitq_q_ws_a16_bitwise_matches_oracle(capacity, block_m, ws, shape, bits
 
 
 @pytest.mark.skipif(not _is_sm120() if _sm12x_available() else True, reason="SM120 large prefill policy")
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
+@pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("capacity", [1024, 4096])
 def test_fitq_q_ws_a16_large_prefill_bitwise_matches_oracle(capacity, bits):
     """The scored A16 prefill sizes at Qwen4 widths (m4096 takes the in-tile rotation and the wide FC1)."""
@@ -245,38 +176,16 @@ def test_fitq_q_ws_a16_large_prefill_bitwise_matches_oracle(capacity, bits):
            rows_list=[capacity - 3, capacity])
 
 
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
-@pytest.mark.parametrize(
-    ("capacity", "block_m", "ws", "shape", "k4_decode"),
-    [
-        (8, 8, None, (256, 256, (64, 128, 64, 128)), False),     # cooperative
-        (8, 8, None, (256, 256, (64, 128, 64, 128)), None),      # decode kernel (SM120)
-        (32, 8, None, (2048, 512, (128, 128, 128, 128)), None),  # decode kernel, K128
-        (256, 64, "dynamic", (512, 512, (64, 256, 64, 256)), None),  # WS A16
-    ],
-)
-def test_fitq_q_unit_is_runtime_data(capacity, block_m, ws, shape, k4_decode, bits):
-    """Two units through one compiled kernel: the second bind reuses the launch (same compiled
-    callable) and the output follows the new unit, bitwise."""
-    launches = []
-    for scale in (1.0, 1.371):
-        units = tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * scale * (1.0 + 0.11 * t)))
-                      for t, b in enumerate(bits))
-        launches.append(_check(capacity, block_m, False, ws, shape, bits, k4_decode=k4_decode, seed_salt=41,
-                               units=units))
-    assert launches[0].compiled is launches[1].compiled
-
-
 def test_fitq_q_bound_row_scales_layout():
     device = torch.device("cuda", torch.cuda.current_device())
     srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float16, device=device)
-    unit = fitq_q_default_unit("fitq_q3k3")
+    unit = fitq_q_default_unit("fitq_fq3")
     table = fitq_q_bound_row_scales(srow, unit)
     assert table.dtype == torch.float16 and table.is_contiguous() and table.data_ptr() % 16 == 0
     assert torch.equal(table, srow)
     header = table.as_strided((8,), (1,), table.storage_offset() - 8)
     assert float(header.view(torch.float32)[3]) == float(np.float32(unit) * np.float32(0.5))
-    assert np.float32(unit).view(np.uint32) == ref.UNIT_BITS["fitq_q3k3"]
+    assert np.float32(unit).view(np.uint32) == ref.UNIT_BITS["fitq_fq3"]
     with pytest.raises(ValueError, match="FP16"):
         fitq_q_bound_row_scales(srow.bfloat16(), unit)
 
@@ -287,38 +196,15 @@ _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_expert
 
 
 @pytest.mark.parametrize(("bits", "option", "match"), [
-    ((1022, 1032), {}, "differ in bits"),               # same width, two codes
-    ((1022, 3), {}, "cannot be mixed"),                 # Q with a SyAv tier
-    ((1022, 4), {}, "cannot be mixed"),                 # Q with t4
-    (Q2, {"compact_weights": True}, "fitq"),
-    (Q2, {"warp_specialized": True, "row_addresses": True}, "fitq"),
-    ((1024, 1023), {}, "fitq"),                         # not a code id
+    ((2020, 4), {}, "at most one bit"),
+    ((2020, 3), {}, "FITQ 2.0"),
+    (PAIRS[0], {"compact_weights": True}, "fitq"),
+    (PAIRS[0], {"warp_specialized": True, "row_addresses": True}, "fitq"),
+    ((1024, 2030), {}, "fitq"),                         # not a code id
 ])
 def test_fitq_q_refuses_unsupported_variants(bits, option, match):
     with pytest.raises(ValueError, match=match):
         compile_mixed_trellis(**{**_BASE, "tier0_bits": bits[0], "tier1_bits": bits[1], **option})
-
-
-@pytest.mark.skipif(FORMAT_DIR is None, reason="FITQ_Q_FORMAT_DIR (the frozen #751 format folder) is not set")
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
-@pytest.mark.parametrize(
-    ("capacity", "block_m", "ws", "k4_decode"),
-    [
-        (8, 8, None, False),        # cooperative
-        (8, 8, None, None),         # decode kernel on SM120
-        (256, 64, "static", None),  # WS A16
-    ],
-)
-def test_fitq_q_golden_tiles_bitwise(capacity, block_m, ws, k4_decode, bits, monkeypatch):
-    """Projections made of the golden tiles (the all-zero and all-ones tiles, 512 random tiles, the
-    real-data tiles of both beam widths), fragments from the golden ``q``, units from ``codes.json``."""
-    golden, used = _Golden(), []
-    for b in bits:
-        code = golden.codes[b]
-        assert np.float32(code["unit"]) == np.float32(fitq_q_default_unit(code["name"]))
-    monkeypatch.setattr(base, "FitqProjection", _golden_projection_factory(golden, used))
-    _check(capacity, block_m, False, ws, (256, 256, (64, 128, 64, 128)), bits, k4_decode=k4_decode, seed_salt=53)
-    assert {b for b, _, _ in used} == set(bits) and len(used) >= 4, used
 
 
 # ---------------------------------------------------------------------------
@@ -329,13 +215,12 @@ _LANE_VARIANTS = ["half", "half_seq", "codes", "codes_lean", "s8", "s8_lean"]
 
 
 @pytest.mark.parametrize("variant", _LANE_VARIANTS)
-@pytest.mark.parametrize("code_id", [1022, 1023, 1032, 1033])
+@pytest.mark.parametrize("code_id", [2020, 2030])
 def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
     """One lane's two steps of every tile, for each decode the kernels use: the FP16 fragments
     (interleaved and sequential), the two-stage code words (hoisted and lean constants) and the INT8
     fragments. All are the exact integers ``2q - 2*centre``: the INT8 weight zero point is exactly zero
-    and INT8 loses nothing on the weight side. Tiles: zero, ones, random and (with FITQ_Q_FORMAT_DIR)
-    every golden tile, whose expected values come from the stored golden ``q``."""
+    and INT8 loses nothing on the weight side."""
     from b12x.gemm.trellis_linear._fitq import (
         fitq_q_codes_to_half2x4,
         fitq_q_lane_consts,
@@ -350,22 +235,10 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
     rng = np.random.default_rng(752)
     tiles = [rng.integers(0, 2**32, size=width, dtype=np.uint64).astype("<u4") for _ in range(62)]
     tiles += [np.zeros(width, "<u4"), np.full(width, 0xFFFFFFFF, "<u4")]
-    golden_q = None
-    if FORMAT_DIR is not None:
-        from safetensors.numpy import load_file
-
-        data = load_file(str(Path(FORMAT_DIR) / "golden.safetensors"))
-        sets = ("random", "real.keep2048", "real.keep128")
-        g_tiles = np.concatenate([np.ascontiguousarray(data[f"{code}.{s}.trellis"]).view("<u4").reshape(-1, width)
-                                  for s in sets])
-        golden_q = np.concatenate([data[f"{code}.{s}.q"] for s in sets]).astype(np.int64).reshape(-1, 256)
-        tiles += list(g_tiles)
     words_np = np.stack(tiles)
     count = int(words_np.shape[0])
     centre2 = int(2 * ref.CENTRE[code])
     expected = ref.engine_fragments(words_np.tobytes(), code).reshape(count, 256)
-    if golden_q is not None:
-        assert torch.equal(expected[-golden_q.shape[0]:], torch.from_numpy(2 * golden_q - centre2))
     assert int(expected.abs().max()) <= centre2 <= 53
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -503,7 +376,7 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
     """Every Q code in the INT8 prefill kernels: within the shipped t4/t6 INT8 bounds of the A16 result
     (itself bitwise equal to the oracle), at several live row counts of one compiled capacity, with a
     non-default unit, and stable under CUDA graph replay with no allocation."""
-    units = tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * (1.0 + 0.07 * t))) for t, b in enumerate(bits))
+    units = tuple(fitq_q_default_unit(base.CODES[b]) for b in bits)
     _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float16)
 
 
@@ -565,35 +438,14 @@ def _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, unit
     assert torch.equal(buffers[1].output[:capacity], got)
 
 
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
-def test_fitq_q_ws_a8_unit_is_runtime_data(bits):
-    """One compiled INT8 kernel, two units: the output scales with the bound unit."""
-    outs, compiled = [], []
-    for scale in (1.0, 2.0):
-        units = tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * scale)) for b in bits)
-        launches, bound, buffers, (x, weights, ids), _ = _a8_pair(
-            256, 64, True, (512, 512, (64, 256, 64, 256)), bits, units=units)
-        outs.append(run_bound_mixed_trellis(x, weights, ids, bound[1], buffers[1]).clone().float())
-        compiled.append(launches[1].compiled)
-    assert compiled[0] is compiled[1]
-    # Doubling both units doubles FC1 and FC2: SiLU is not homogeneous, so compare against A16 instead.
-    launches, bound, buffers, (x, weights, ids), _ = _a8_pair(
-        256, 64, True, (512, 512, (64, 256, 64, 256)), bits,
-        units=tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * 2.0)) for b in bits))
-    want = run_bound_mixed_trellis(x, weights, ids, bound[0], buffers[0]).clone()
-    rel_l2, cos, _ = _a8_metrics(outs[1], want)
-    assert rel_l2 < 2.5e-2 and cos > 0.9995, (rel_l2, cos)
-    assert not torch.equal(outs[0], outs[1])
-
-
 # ---------------------------------------------------------------------------
 # Uniform layers: every expert in one tier, the other tier empty (no FC1 row scales at all)
 # ---------------------------------------------------------------------------
 
 # A uniform layer is planned either with the empty tier as another code (``sibling``) or as the same marker
 # twice, which keeps one decoder (no rematerialized lane constants in the WS kernels).
-_UNIFORM = [(code, sibling, home) for code, sibling in ((1022, 1023), (1023, 1022), (1032, 1033), (1033, 1032))
-            for home in (0, 1)] + [(code, code, 0) for code in (1022, 1023, 1032, 1033)]
+_UNIFORM = [(code, sibling, home) for code, sibling in PAIRS
+            for home in (0, 1)] + [(code, code, 0) for code in (2020, 2030)]
 _UNIFORM_IDS = [f"{base.CODES[code]}-same" if code == sibling else f"{base.CODES[code]}-home{home}"
                 for code, sibling, home in _UNIFORM]
 
@@ -657,33 +509,6 @@ def test_fitq_q_uniform_layer_ws_a8(capacity, block_m, shape, prerotate, code, s
         assert torch.isfinite(got).all() and rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, (bits, rows, rel_l2, cos, kl)
 
 
-def test_fitq_q_default_unit_reads_the_codes_json_named_by_the_environment(tmp_path, monkeypatch):
-    """A bind without explicit units takes them from the codes.json named by B12X_FITQ_CODES_JSON, read
-    at every call; without one there is no unit to fall back on."""
-    frozen = fitq_q_default_unit("fitq_q2k2")
-    assert frozen == float(np.array(ref.Q_UNIT_BITS["fitq_q2k2"], dtype="<u4").view("<f4"))
-    path = tmp_path / "other.json"
-    path.write_text(json.dumps(ref.q_codes_json({"fitq_q2k2": frozen * 1.05})))
-    monkeypatch.setenv("B12X_FITQ_CODES_JSON", str(path))
-    assert fitq_q_default_unit("fitq_q2k2") == float(np.float32(frozen * 1.05))
-    with pytest.raises(ValueError, match="no unit"):
-        fitq_q_default_unit("fitq_q3k3")
-    # The entry must describe the code it names (code id, value function, K, delta, centre).
-    wrong = ref.q_codes_json({"fitq_q2k2": frozen})
-    wrong["codes"][0]["delta"] = 6
-    path.write_text(json.dumps(wrong))
-    with pytest.raises(ValueError, match="does not describe code 1022"):
-        fitq_q_default_unit("fitq_q2k2")
-    twice = ref.q_codes_json({"fitq_q2k2": frozen})
-    twice["codes"] *= 2
-    path.write_text(json.dumps(twice))
-    with pytest.raises(ValueError, match="more than one entry"):
-        fitq_q_default_unit("fitq_q2k2")
-    monkeypatch.delenv("B12X_FITQ_CODES_JSON")
-    with pytest.raises(ValueError, match="B12X_FITQ_CODES_JSON"):
-        fitq_q_default_unit("fitq_q2k2")
-
-
 @sm120_only
 @pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
@@ -700,7 +525,7 @@ def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
         built.append((self.ws_m128_fc1, self.ws_m128_fc2))
 
     monkeypatch.setattr(fitq_ws_a8.FitqMixedTrellisWSA8Kernel, "__init__", recorder)
-    units = tuple(float(np.float32(fitq_q_default_unit(base.CODES[b]) * (1.0 + 0.07 * t))) for t, b in enumerate(bits))
+    units = tuple(fitq_q_default_unit(base.CODES[b]) for b in bits)
     shape = (2048, 1536, (64, 256, 64, 256))
     outs = {}
     for m128 in (True, False):
@@ -733,7 +558,7 @@ def test_fitq_q_m128_a8_kernels(bits, monkeypatch):
 # Frozen kernel resolution and CUDA graph replay across live row counts
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
+@pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 def test_fitq_q_frozen_resolution_and_graph_replay(bits):
     """spec == decode: with kernel resolution frozen after the first launch, every live row count of a
     compiled capacity (decode m1/m8/m32/m64, WS A16, WS INT8) runs the same compiled kernel, bitwise equal
@@ -832,7 +657,7 @@ def test_fitq_q_frozen_resolution_and_graph_replay(bits):
 # ---------------------------------------------------------------------------
 
 @sm120_only
-@pytest.mark.parametrize("bits", [Q2, Q3], ids=["q2", "q3"])
+@pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 def test_fitq_q_big_offset_int64_addressing(bits):
     """The K = 3 tier's pool is padded with unused slots so its live experts start beyond 2 GiB (W13
     second plane and W2): the decode kernel and WS A16 give the bits of the unpadded pool and of the
