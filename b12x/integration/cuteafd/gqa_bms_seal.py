@@ -343,7 +343,7 @@ class _GqaBmsSealFromKvSingleAot:
         self._inner = _GqaBmsSealKernel(layout, from_staging=False, has_row_offsets=False)
 
     @cute.jit
-    def __call__(
+    def _seal(
         self,
         src: cute.Pointer,
         kv_cache: cute.Pointer,
@@ -374,6 +374,36 @@ class _GqaBmsSealFromKvSingleAot:
                 count,
                 stream,
             )
+
+
+class _GqaBmsSealFromKAot(_GqaBmsSealFromKvSingleAot):
+    @cute.jit
+    def __call__(
+        self,
+        k: cute.Pointer,
+        kv_cache: cute.Pointer,
+        token_starts: cute.Pointer,
+        page_ids: cute.Pointer,
+        num_pages: Int64,
+        count: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._seal(k, kv_cache, token_starts, page_ids, num_pages, count, stream)
+
+
+class _GqaBmsSealFromVAot(_GqaBmsSealFromKvSingleAot):
+    @cute.jit
+    def __call__(
+        self,
+        v: cute.Pointer,
+        kv_cache: cute.Pointer,
+        token_starts: cute.Pointer,
+        page_ids: cute.Pointer,
+        num_pages: Int64,
+        count: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._seal(v, kv_cache, token_starts, page_ids, num_pages, count, stream)
 
 
 class _GqaBmsOpenPackDualAot:
@@ -716,12 +746,12 @@ def compile_gqa_bms_seal_from_kv_aot(
             Operand("v", torch.bfloat16, f"[tokens,{layout.kv_heads},{layout.v_dim}]"),
         )
     elif k_is_bms:
-        kernel = _GqaBmsSealFromKvSingleAot(layout, page_layout)
+        kernel = _GqaBmsSealFromKAot(layout, page_layout)
         src_operands = (
             Operand("k", torch.bfloat16, f"[tokens,{layout.kv_heads},{layout.k_dim}]"),
         )
     else:
-        kernel = _GqaBmsSealFromKvSingleAot(layout, page_layout)
+        kernel = _GqaBmsSealFromVAot(layout, page_layout)
         src_operands = (
             Operand("v", torch.bfloat16, f"[tokens,{layout.kv_heads},{layout.v_dim}]"),
         )

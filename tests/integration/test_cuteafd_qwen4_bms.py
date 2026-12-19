@@ -424,6 +424,40 @@ def test_gqa_bms_seal_aot_validate_scalars_cpu(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize("arch", (120, 121))
+def test_shared_gqa_bms_direct_kv_export(tmp_path: Path, arch: int) -> None:
+    # Target setup patches Torch globally, so isolate each architecture.
+    script = """
+import sys
+from pathlib import Path
+
+import torch
+
+from b12x._lib.aot_target import describe_target
+from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
+from b12x.integration.cuteafd.gqa_bms_seal import compile_gqa_bms_seal_from_kv_aot
+
+arch = int(sys.argv[1])
+describe_target(arch)
+host = "x86_64" if arch == 120 else "aarch64"
+output = Path(sys.argv[2])
+with exportable_compilation():
+    for fmt, v_dim, sources in (("i4m", 0, ("k",)), ("i8:i4m", 128, ("v",)), ("i4m", 128, ("k", "v"))):
+        name = "direct_seal_" + "_".join(sources)
+        program = compile_gqa_bms_seal_from_kv_aot(
+            kv_heads=4, k_dim=128, v_dim=v_dim, kv_format=fmt, name=name
+        )
+        assert tuple(o.name for o in program.operands) == (*sources, "kv_cache", "token_starts", "page_ids")
+        program.export_to_c(str(output), name, name, host_machine=host)
+        validate_exported_header(program, output / f"{name}.h", name)
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(arch), str(tmp_path)],
+        cwd=ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+    )
+
+
+@pytest.mark.parametrize("arch", (120, 121))
 def test_qwen4moe_bms_offline_aot_export(tmp_path: Path, arch: int) -> None:
     ops = (
         "qwen4moe_attn_post_kv_i4m",
