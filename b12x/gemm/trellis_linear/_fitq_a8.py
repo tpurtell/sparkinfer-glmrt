@@ -295,8 +295,6 @@ class FitqPrefillA8:
             self.wide_input = WideInput(self.k, rotation, "a8_bias" if self.row_bias else "a8",
                                         a8_offsets=(self.aq_off, self.asc_off, self.bias_off))
         from ._sm120_decode import resolve_target_cc
-        # Planar ring extraction needs more producer registers. Keep one CTA in 64K.
-        self.p128_producer_regs = 80 if self.fitq in FITQ_PLANAR else _A8_P128_PRODUCER_REGS
         self.is_sm120 = resolve_target_cc() == (12, 0)
         if self.is_sm120 and self.fitq not in FITQ_PLANAR:
             from ._sm120_a8 import Sm120PrefillA8
@@ -897,7 +895,7 @@ class FitqPrefillA8:
         aq_ptr = sc_base + Int64(self.aq_off)
         step = Int32(cute.arch.grid_dim()[0])
         if tid >= Int32(_WS_CONSUMER_THREADS):
-            cute.arch.warpgroup_reg_dealloc(self.p128_producer_regs)
+            cute.arch.warpgroup_reg_dealloc(_A8_P128_PRODUCER_REGS)
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
             pw = ptid >> Int32(5)
             lane = ptid & Int32(31)
