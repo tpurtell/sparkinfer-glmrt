@@ -1282,6 +1282,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         start at a warpgroup boundary, so 192-wide tiles pad the consumers with
         two idle warps (setmaxnreg is per warpgroup)."""
 
+        # For mixed A16, a constant two-block K loop lets ptxas unroll both
+        # FC2 decoders and spill consumer registers. Reuse the last
+        # header word (combined expert for fused FC1 only) for the FC2 K.
+        self.ws_pair_header_k = (
+            not is_fc1 and self.ws_q and self.ws_codes[0] != self.ws_codes[1]
+            and self.intermediate_size == 256
+        )
         self.ws_cur_stream_store = self.ws_stream_store_fc1 if is_fc1 else self.ws_stream_store_fc2
         use_32x512 = is_fc1 and self.ws_syav_fc1_32x512 and self._ws_layout_fc1_32x512 is not None
         if is_fc1 and self.ws_wide_a8:
@@ -3195,6 +3202,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     st_shared_i32(hdr + Int32(24), live_n)
             if cutlass.const_expr(store_combined):
                 st_shared_i32(hdr + Int32(28), combined)
+            elif cutlass.const_expr(self.ws_pair_header_k):
+                st_shared_i32(hdr + Int32(28), live_k)
             if cutlass.const_expr(row_scales is not None):
                 st_shared_i32(hdr + Int32(20), (row_scales & Int64(0xFFFFFFFF)).to(Int32))
                 st_shared_i32(hdr + Int32(24), (row_scales >> Int64(32)).to(Int32))
@@ -5855,6 +5864,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))
+                elif cutlass.const_expr(self.ws_pair_header_k):
+                    live_k = ld_shared_i32_relaxed(hdr + Int32(28))
                 header_blocks = None
                 if cutlass.const_expr(self.ws_a8_header_k):
                     header_blocks = ld_shared_i32_relaxed(hdr + Int32(20)) >> Int32(7)
