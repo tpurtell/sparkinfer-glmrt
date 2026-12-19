@@ -132,6 +132,7 @@ from ._qwen4_attention_kernels import (
     Qwen4PoolKeys,
     Qwen4RowTables,
 )
+from ._qwen4_tp2 import Fp32Projection, fp32_output
 
 __all__ = [
     "attn_o_scratch_bytes",
@@ -1192,12 +1193,13 @@ def attn_o_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 
 class _AttnO:
-    def __init__(self, g: Qwen4Geometry, fp8: bool = False):
+    def __init__(self, g: Qwen4Geometry, fp8: bool = False, fp32_out: bool = False):
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
         moe = isinstance(g, Qwen4MoeGeometry)
-        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,
-                                 fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
+        self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(
+            g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,
+            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
 
     def key(self) -> tuple:
         return (self.o_proj.key(), self.g, self.fp8)
@@ -1302,11 +1304,13 @@ class _AttnOW8Prefill(_AttnOW8):
 
 def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                              fp8: bool = False, fp8_only: str | None = None,
-                             live_rows: bool = False) -> AotProgram:
+                             live_rows: bool = False, output_dtype: str = "bfloat16") -> AotProgram:
     """``o_proj(attn * sigmoid(gate))``; see the module docstring. ``fp8`` adds
     ``w_o_fp8``/``w_o_scale`` for rows up to the program's decode capacity;
     ``fp8_only`` (``"decode"`` /
-    ``"prefill"``) takes them in place of ``w_o``."""
+    ``"prefill"``) takes them in place of ``w_o``. ``output_dtype="float32"`` keeps the FP32
+    accumulators: one GPU's partial of a head split (``qwen4_tp2_half``)."""
+    fp32_out = fp32_output(g, output_dtype, fp8 or fp8_only is not None)
     if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
         raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
     max_rows = _check_rows(max_rows)
@@ -1333,7 +1337,7 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
             scratch={"scratch": launch.scratch_bytes},
             doc=__doc__,
         )
-    launch = (_AttnOFp8 if fp8 else _AttnO)(g)
+    launch = _AttnOFp8(g) if fp8 else _AttnO(g, fp32_out=fp32_out)
     program_launch = (_AttnOFp8Live(launch) if fp8 else _AttnOLive(launch)) if live_rows else launch
     h, w = g.hidden, g.heads * g.head_dim
     operands = with_live_rows((
@@ -1341,14 +1345,14 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
         Operand("gate", torch.bfloat16, f"[rows,{w}]"),
         Operand("w_o", torch.bfloat16, f"[{h},{w}]"),
         *(fp8_operands("w_o", h, w) if fp8 else ()),
-        Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+        Operand("out", torch.float32 if fp32_out else torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[attn_o_scratch_bytes]", "scratch"),
     ), live_rows)
     return compile_program(
         program_launch, name=qwen_core_name(g, "attn_o"), operands=operands, scalars=(Scalar("rows"),),
         key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8,
-                  **({"live_rows": True} if live_rows else {})},
+                  **({"live_rows": True} if live_rows else {}), **({"output_dtype": output_dtype} if fp32_out else {})},
         scratch={"scratch": lambda rows: attn_o_scratch_bytes(g, rows)},
         doc=__doc__,
     )
