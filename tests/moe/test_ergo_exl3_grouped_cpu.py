@@ -125,7 +125,7 @@ def test_ungated_rotated_relu2_constructs_for_both_ergo_widths(
         ({"full_rotation": False}, "ungated intermediate_rotation"),
         ({"element_dtype": "bf16"}, "fp16 GEMM operands"),
         ({"rotation_input_dtype": "fp16"}, "ungated intermediate_rotation"),
-        ({"trellis_codebook": "fitq", "mixed_fitq_row_scales": True}, "ungated intermediate_rotation"),
+        ({"trellis_codebook": "fitq", "mixed_fitq_row_scales": True}, "fc2_dtype='bf16'"),
         ({"coupled_hadamard": True}, "ungated intermediate_rotation"),
         ({"broadcast_suh": True}, "ungated intermediate_rotation"),
         ({"activation_output_a8": True}, "ungated intermediate_rotation"),
@@ -305,7 +305,7 @@ def test_compile_mixed_trellis_fail_closed_before_cuda() -> None:
         ({"fused_input_rotation": True}, "fused_input_rotation"),
         ({"_kimi_tp6_override": True}, "_kimi_tp6_override"),
         ({"_k4_decode_override": True}, "_k4_decode_override"),
-        ({"trellis_codebook": "fitq", "tier1_bits": 1046, "compact_weights": False}, "MCG or MUL1"),
+        ({"trellis_codebook": "fitq", "tier1_bits": 1046, "compact_weights": False}, "fc2_dtype='bf16'"),
     ]:
         with pytest.raises(ValueError, match=match):
             compile_mixed_trellis(**{**common, **bad_overrides})

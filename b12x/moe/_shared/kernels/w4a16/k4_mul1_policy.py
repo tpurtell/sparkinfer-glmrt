@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
+from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x.moe._shared.trellis_codebooks import FITQ, MUL1
 
 # Context-local policy mode for matched A/B qualification ("auto" = production
@@ -891,7 +892,12 @@ def resolve_k4_mul1_ws_policy(
         and (fitq_q or (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3)))
         and not compact_weights
     ):
-        prerot_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
+        prerot_bytes = (
+            int(capacity)
+            * int(top_k)
+            * int(hidden_size)
+            * (4 if is_gated_moe_activation(activation) else 2)
+        )
         fc2_bytes = int(capacity) * int(top_k) * int(hidden_size) * 2
         in_tile_rot = prerot_bytes > 128 * 1024 * 1024
         # Q codes on the long Qwen4 shape (64-row blocks, m >= 1024: where the WS kernel gathers its

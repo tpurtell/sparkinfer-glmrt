@@ -165,7 +165,9 @@ from b12x.moe._shared.kernels.w4a16.host import (
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
+from b12x._lib.activation import clamped_relu2_value
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     SILU_POST_CLAMP,
     SITU,
     SITU_DEFAULT_BETA,
@@ -4779,7 +4781,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         half the table; FC2 tables are ``[experts, N]``."""
         n0 = output_n_tile.to(Int64) * Int64(self.tile_n)
         index = Int64(expert_idx) * Int64(self.size_n) + n0
-        if cutlass.const_expr(self.weight_layout_trellis256_proj):
+        if cutlass.const_expr(self.weight_layout_trellis256_proj and self.fc1_is_gated):
             half = Int64(self.size_n // 2)
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(global_scale)) // Int64(2)
@@ -7210,7 +7212,18 @@ class W4A16FusedMoeKernel:
         fc2_dtype: str = "fp16",
     ):
         activation = normalize_moe_activation(activation)
-        is_gated = validate_activation(activation)
+        if activation == CLAMPED_RELU2:
+            if not (
+                intermediate_rotation
+                and weight_layout == "trellis_t256"
+                and w13_layout == "trellis_t256_proj"
+            ):
+                raise ValueError(
+                    f"W4A16 MoE does not support activation {activation!r} outside rotated trellis_t256_proj execution"
+                )
+            is_gated = False
+        else:
+            is_gated = validate_activation(activation)
         swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
             activation,
             swiglu_limit,
@@ -7296,6 +7309,7 @@ class W4A16FusedMoeKernel:
         self.activation_is_situ = activation == SITU
         self.activation_is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.activation_is_post_clamp = activation == SILU_POST_CLAMP
+        self.activation_is_clamped_relu2 = activation == CLAMPED_RELU2
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_limit = 0.0 if swiglu_limit is None else swiglu_limit
         self.swiglu_alpha = float(swiglu_alpha)
@@ -7372,9 +7386,11 @@ class W4A16FusedMoeKernel:
                 raise ValueError(
                     "intermediate_rotation is only supported for trellis_t256"
                 )
-            if self.activation_is_swigluoai or (not is_gated and activation != "relu2"):
+            if self.activation_is_swigluoai or (
+                not is_gated and activation not in ("relu2", CLAMPED_RELU2)
+            ):
                 raise ValueError(
-                    "intermediate_rotation requires gated silu or situ (not oai), or rotated relu2"
+                    "intermediate_rotation requires gated silu or situ (not oai), or rotated relu2/clamped_relu2"
                 )
             if int(intermediate_size) % 128 != 0:
                 raise ValueError(
@@ -7434,19 +7450,19 @@ class W4A16FusedMoeKernel:
         self.fc2_dtype = fc2_dtype
         if self.intermediate_rotation and not is_gated:
             if (
-                activation != "relu2"
+                activation not in ("relu2", CLAMPED_RELU2)
                 or weight_layout != "trellis_t256"
                 or w13_layout != "trellis_t256_proj"
                 or not self.full_rotation
                 or element_dtype != "fp16"
                 or self.rotation_input_dtype != "bf16"
-                or swiglu_limit is not None
+                or (activation == "relu2" and swiglu_limit is not None)
                 or int(intermediate_size) % 128 != 0
                 or int(hidden_size) % 128 != 0
-                or self.trellis_codebook not in (MCG, MUL1)
+                or self.trellis_codebook not in (MCG, MUL1, FITQ)
                 or self.coupled_hadamard
-                or self.broadcast_suh
-                or self.activation_output_a8
+                or (self.broadcast_suh and self.trellis_codebook != FITQ)
+                or (self.activation_output_a8 and self.trellis_codebook != FITQ)
                 or self.fused_input_rotation
                 or self.collect_activation_amax
                 or self.tc_decode_fused_sum
@@ -7457,8 +7473,9 @@ class W4A16FusedMoeKernel:
             ):
                 raise ValueError(
                     "ungated intermediate_rotation is supported only for full-rotation "
-                    "FP16/BF16-input MCG/MUL1 trellis_t256_proj relu2 without "
-                    "coupled/broadcast/a8/fused-input/amax/tc-decode/splitk/pair/direct-route modes"
+                    "FP16/BF16-input MCG/MUL1/FITQ trellis_t256_proj relu2/clamped_relu2 without "
+                    "coupled/fused-input/amax/tc-decode/splitk/pair/direct-route modes "
+                    "(broadcast_suh and activation_output_a8 require FITQ)"
                 )
         if self.fc2_dtype != "fp16":
             if (
@@ -7484,7 +7501,7 @@ class W4A16FusedMoeKernel:
             if (weight_layout == "modelopt" and w13_layout == "w13" and is_gated)
             else 0
         )
-        if not is_gated and activation != "relu2":
+        if not is_gated and activation not in ("relu2", CLAMPED_RELU2):
             raise ValueError(f"W4A16 MoE does not support ungated activation {activation!r}")
         self.fc1 = W4A16GemmKernel(
             size_m=size_m,
@@ -8971,6 +8988,29 @@ class W4A16FusedMoeKernel:
         return a0, a1, a2, a3
 
     @cute.jit
+    def _rotated_clamped_relu2_quad(
+        self,
+        uh0: cutlass.Float32,
+        uh1: cutlass.Float32,
+        uh2: cutlass.Float32,
+        uh3: cutlass.Float32,
+        svu0: cutlass.Float32,
+        svu1: cutlass.Float32,
+        svu2: cutlass.Float32,
+        svu3: cutlass.Float32,
+        sd0: cutlass.Float32,
+        sd1: cutlass.Float32,
+        sd2: cutlass.Float32,
+        sd3: cutlass.Float32,
+    ):
+        """Exact NemoChonk clamped_relu2(uh * svu, limit) * sd for four elements."""
+        a0 = clamped_relu2_value(uh0 * svu0, limit_value=self.swiglu_limit) * sd0
+        a1 = clamped_relu2_value(uh1 * svu1, limit_value=self.swiglu_limit) * sd1
+        a2 = clamped_relu2_value(uh2 * svu2, limit_value=self.swiglu_limit) * sd2
+        a3 = clamped_relu2_value(uh3 * svu3, limit_value=self.swiglu_limit) * sd3
+        return a0, a1, a2, a3
+
+    @cute.jit
     def _run_activation_compact_ungated_relu2(
         self,
         fc1_bf16_flat: cute.Tensor,
@@ -9026,9 +9066,14 @@ class W4A16FusedMoeKernel:
                 svu2, svu3 = f16x2_to_f32x2(svu23)
                 sd0, sd1 = f16x2_to_f32x2(sd01)
                 sd2, sd3 = f16x2_to_f32x2(sd23)
-                a0, a1, a2, a3 = self._rotated_relu2_quad(
-                    uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
-                )
+                if cutlass.const_expr(self.activation_is_clamped_relu2):
+                    a0, a1, a2, a3 = self._rotated_clamped_relu2_quad(
+                        uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
+                    )
+                else:
+                    a0, a1, a2, a3 = self._rotated_relu2_quad(
+                        uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
+                    )
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_byte_off = (Int64(row) * isz_i64 + col0_i64) * Int64(2)
                 st_global_v2_u32(
@@ -9125,9 +9170,14 @@ class W4A16FusedMoeKernel:
                         uh0, uh1, uh2, uh3 = self._had128_quad_branchless(
                             u0, u1, u2, u3, sg0, sg1, sg2, sg3, sg4
                         )
-                        a0, a1, a2, a3 = self._rotated_relu2_quad(
-                            uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
-                        )
+                        if cutlass.const_expr(self.activation_is_clamped_relu2):
+                            a0, a1, a2, a3 = self._rotated_clamped_relu2_quad(
+                                uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
+                            )
+                        else:
+                            a0, a1, a2, a3 = self._rotated_relu2_quad(
+                                uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
+                            )
                         o0, o1, o2, o3 = self._had128_quad_branchless(
                             a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                         )

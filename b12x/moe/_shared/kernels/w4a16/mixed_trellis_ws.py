@@ -833,7 +833,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.fc2_dtype = fc2_dtype
         self.fc2_is_bf16 = fc2_dtype == "bf16"
         if self.fc2_is_bf16 and (
-            self.ws_a8 or self.ws_fitq or self.driver.activation_is_gated or self.row_addresses
+            self.ws_a8
+            or self.ws_fitq
+            or self.driver.activation_is_gated
+            or self.driver.activation != "relu2"
+            or self.row_addresses
         ):
             raise ValueError(
                 "warp-specialized fc2_dtype='bf16' requires A16 non-FITQ non-row-address ungated relu2"
@@ -1469,8 +1473,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(self.ws_fitq):
             # FITQ row-scale tables (see W4A16MixedTrellisKernel.__call__).
             fc1_cols = cutlass.Int64(self.driver.fc1_cols)
-            t0_w13_global = flat(t0_w13_global_ptr, tier0_gate * fc1_cols)
-            t1_w13_global = flat(t1_w13_global_ptr, tier1_gate * fc1_cols)
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                t0_w13_global = flat(t0_w13_global_ptr, tier0_gate * fc1_cols)
+                t1_w13_global = flat(t1_w13_global_ptr, tier1_gate * fc1_cols)
+            else:
+                t0_w13_global = flat(t0_w13_global_ptr, cutlass.Int64(tier0_up_experts) * fc1_cols)
+                t1_w13_global = flat(t1_w13_global_ptr, cutlass.Int64(tier1_up_experts) * fc1_cols)
             t0_w2_global = flat(t0_w2_global_ptr, tier0_fc2 * cutlass.Int64(self.hidden_size))
             t1_w2_global = flat(t1_w2_global_ptr, tier1_fc2 * cutlass.Int64(self.hidden_size))
         else:
@@ -3691,7 +3699,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         kernel's ``_fitq_row_scales`` over a WS N tile)."""
         n0 = Int64(nt) * Int64(self.ws_n)
         index = Int64(local) * Int64(n_total) + n0
-        if cutlass.const_expr(is_fc1):
+        if cutlass.const_expr(is_fc1 and self.driver.activation_is_gated):
             half = Int64(n_total // 2)
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(table)) // Int64(2)

@@ -44,8 +44,10 @@ from b12x._lib.intrinsics import (
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     is_gated_moe_activation,
     normalize_moe_activation,
+    normalize_swiglu_limit_for_activation,
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
@@ -1092,13 +1094,24 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
             ),
         )
         if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
-            # FITQ: fitq_srow per output column. FC1 tables mirror the
+            # FITQ: fitq_srow per output column. Gated FC1 tables mirror the
             # tight [gate | up] payload planes, sized by the gate count so the
-            # up plane starts at half the extent (as the W13 tensor above).
+            # up plane starts at half the extent; ungated FC1 holds one
+            # [up_experts, intermediate_size] plane.
+            tier0_fc1_e = (
+                tier0_gate
+                if cutlass.const_expr(self.driver.activation_is_gated)
+                else cutlass.Int64(tier0_up_experts)
+            )
+            tier1_fc1_e = (
+                tier1_gate
+                if cutlass.const_expr(self.driver.activation_is_gated)
+                else cutlass.Int64(tier1_up_experts)
+            )
             t0_w13_global = cute.make_tensor(
                 t0_w13_global_ptr,
                 layout=cute.make_layout(
-                    (tier0_gate * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
+                    (tier0_fc1_e * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
             )
             t0_w2_global = cute.make_tensor(
                 t0_w2_global_ptr,
@@ -1108,7 +1121,7 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
             t1_w13_global = cute.make_tensor(
                 t1_w13_global_ptr,
                 layout=cute.make_layout(
-                    (tier1_gate * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
+                    (tier1_fc1_e * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
             )
             t1_w2_global = cute.make_tensor(
                 t1_w2_global_ptr,
@@ -2896,22 +2909,23 @@ def compile_mixed_trellis(
         else _SM120_MUL1_ROUTED_DECODE_OVERRIDE.get()
     )
     if not is_gated:
-        if activation != "relu2":
+        if activation not in ("relu2", CLAMPED_RELU2):
             raise ValueError(
-                f"ungated mixed Trellis supports only activation='relu2', got {activation!r}"
+                f"ungated mixed Trellis supports only activation='relu2' or 'clamped_relu2', got {activation!r}"
             )
-        if swiglu_limit is not None:
-            raise ValueError("ungated mixed Trellis does not accept swiglu_limit")
+        swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
         if paired_boundary is not None:
             raise ValueError("ungated mixed Trellis does not support paired_boundary")
-        if activations != "a16":
-            raise ValueError("ungated mixed Trellis requires activations='a16'")
+        if activations != "a16" and normalize_mixed_codebook(trellis_codebook) != FITQ:
+            raise ValueError("ungated non-FITQ mixed Trellis requires activations='a16'")
+        if activations == "a8" and a8_schedule == "retrofit":
+            raise ValueError("ungated FITQ A8 runs on the fused FITQ WS A8 schedule only (no retrofit)")
         if row_addresses:
             raise ValueError("ungated mixed Trellis does not support row_addresses")
         if direct_topk_routes:
             raise ValueError("ungated mixed Trellis does not support direct_topk_routes")
-        if broadcast_suh:
-            raise ValueError("ungated mixed Trellis does not support broadcast_suh")
+        if broadcast_suh and normalize_mixed_codebook(trellis_codebook) != FITQ:
+            raise ValueError("ungated non-FITQ mixed Trellis does not support broadcast_suh")
         if fused_input_rotation:
             raise ValueError("ungated mixed Trellis does not support fused_input_rotation")
         if rotation_input_dtype != "bf16":
@@ -2953,14 +2967,15 @@ def compile_mixed_trellis(
         if a8_schedule == "retrofit":
             raise ValueError("ws_accum_bits is unsupported with a8_schedule='retrofit'")
     if ws_shared_fc1_rotation and not (
-        warp_specialized
+        is_gated
+        and warp_specialized
         and normalize_mixed_codebook(trellis_codebook) == FITQ
         and activations == "a8"
         and a8_schedule != "retrofit"
         and broadcast_suh
     ):
         raise ValueError(
-            "ws_shared_fc1_rotation requires the fused FITQ WS A8 schedule with broadcast_suh=True"
+            "ws_shared_fc1_rotation requires the gated fused FITQ WS A8 schedule with broadcast_suh=True"
         )
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (
@@ -3056,8 +3071,8 @@ def compile_mixed_trellis(
     flat_native_a8 = False
     if native_a8:
         from .fitq_ws_a8 import _resolve_target_cc
-        if not is_gated or row_addresses or a8_schedule == "retrofit":
-            raise ValueError("native FITQ A8 requires gated resident fused prefill")
+        if row_addresses or a8_schedule == "retrofit":
+            raise ValueError("native FITQ A8 requires resident fused prefill")
         flat_native_a8 = bits[0] == bits[1] and _resolve_target_cc() == (12, 0) and not ws_shared_fc1_rotation
     fitq_q = False
     fitq_q_codes: tuple[str | None, str | None] = (None, None)
@@ -3073,9 +3088,9 @@ def compile_mixed_trellis(
         q_stream = tuple(FITQ_Q_STREAM_BITS.get(value, value) for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
             raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
-        if not is_gated or compact_weights or row_addresses:
+        if compact_weights or row_addresses:
             raise ValueError(
-                "fitq Q codes run gated resident routed experts only "
+                "fitq Q codes run resident routed experts only "
                 "(no compact or row-address variant)")
         fitq_keys, fitq_q = dict(zip(q_stream, bits)), True
         fitq_q_codes = tuple(FITQ_Q_WIDTHS.get(value) for value in bits)
@@ -3083,8 +3098,8 @@ def compile_mixed_trellis(
     elif trellis_codebook == FITQ:
         # Normalize marker 1046 to the K6 storage width after dispatch.
         tier0_bits, tier1_bits = (FITQ_STREAM_BITS.get(value, value) for value in bits)
-        if flat_t4 and not native_a8 and (not is_gated or activations != "a16" or row_addresses):
-            raise ValueError("flat FITQ t4 requires gated resident A16")
+        if flat_t4 and not native_a8 and (activations != "a16" or row_addresses):
+            raise ValueError("flat FITQ t4 requires resident A16")
         if tier0_bits == tier1_bits and not flat_t4:
             raise ValueError("mixed Trellis tiers must differ in bits per weight")
         fitq_keys = dict(zip((tier0_bits, tier1_bits), bits))
@@ -3112,10 +3127,11 @@ def compile_mixed_trellis(
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
-    if not is_gated and trellis_codebook not in (MCG, MUL1):
-        raise ValueError("ungated mixed Trellis requires MCG or MUL1 codebook")
+    if not is_gated and trellis_codebook not in (MCG, MUL1, FITQ):
+        raise ValueError("ungated mixed Trellis requires MCG, MUL1, or FITQ codebook")
     if fc2_dtype == "bf16" and (
         is_gated
+        or activation != "relu2"
         or activations != "a16"
         or row_addresses
         or trellis_codebook not in (MCG, MUL1)
@@ -3258,7 +3274,7 @@ def compile_mixed_trellis(
         )
         if fused_ok:
             use_fitq_ws_a8 = True
-        elif flat_native_a8 or row_addresses or a8_schedule == "fused" or ws_accum_bits is not None or fitq_q or ws_shared_fc1_rotation:
+        elif not is_gated or native_a8 or row_addresses or a8_schedule == "fused" or ws_accum_bits is not None or fitq_q or ws_shared_fc1_rotation:
             raise ValueError(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )
@@ -4448,7 +4464,8 @@ def _fitq_ws_a8_fc2_split_point(rows: int) -> int:
 def _fitq_ws_a8_scratch_contract(launch, rows: int, sms: int) -> FitqWsA8ScratchContract:
     routes = rows * launch.top_k
     rot_rows = rows if launch.broadcast_suh else routes
-    projections = 1 if launch.fitq_ws_a8_shared_rotation else 2
+    is_gated = is_gated_moe_activation(getattr(launch, "activation", "silu"))
+    projections = 1 if (launch.fitq_ws_a8_shared_rotation or not is_gated) else 2
     rot_bytes = rot_rows * launch.hidden_size * projections if launch.fitq_ws_a8_prerotate else 0
     return FitqWsA8ScratchContract(
         abi_version=launch.fitq_ws_a8_abi_version,
@@ -4805,7 +4822,7 @@ def build_tiered_maps(
 
 
 def build_projection_tiered_maps(
-    gate_tiers: Sequence[int],
+    gate_tiers: Sequence[int] | None,
     up_tiers: Sequence[int],
     down_tiers: Sequence[int],
     *,
@@ -4817,7 +4834,8 @@ def build_projection_tiered_maps(
     Each projection argument contains one tier ID per global expert. A global
     expert may use different tiers for gate, up, and down projections, so the
     route map remains an identity map and the descriptor rows carry all tier
-    and tier-local slot information.
+    and tier-local slot information. Pass ``gate_tiers=None`` for ungated
+    experts (filling the gate descriptor row with ``-1``).
 
     Returns ``(global_to_combined, descriptor_map)``. ``descriptor_map`` is a
     contiguous ``int32[3 * sum(tier_slots)]`` tensor laid out as gate, up, and
@@ -4826,17 +4844,20 @@ def build_projection_tiered_maps(
     unused padded slots contain ``-1``.
     """
 
+    up_tuple = tuple(int(t) for t in up_tiers)
+    down_tuple = tuple(int(t) for t in down_tiers)
+    gate_tuple = None if gate_tiers is None else tuple(int(t) for t in gate_tiers)
     projections = (
-        ("gate", tuple(int(t) for t in gate_tiers)),
-        ("up", tuple(int(t) for t in up_tiers)),
-        ("down", tuple(int(t) for t in down_tiers)),
+        ("gate", gate_tuple),
+        ("up", up_tuple),
+        ("down", down_tuple),
     )
     slots = tuple(int(value) for value in tier_slots)
     if len(slots) not in (2, 3):
         raise ValueError(
             "mixed Trellis tier_slots must contain exactly two or three counts"
         )
-    num_experts = len(projections[0][1])
+    num_experts = len(up_tuple)
     descriptor_bits = _descriptor_bits(num_experts)
     max_tier_experts = 1 << descriptor_bits
     if any(value < 0 or value > max_tier_experts for value in slots):
@@ -4844,10 +4865,13 @@ def build_projection_tiered_maps(
             "mixed Trellis tier slots must be in "
             f"[0, {max_tier_experts}]"
         )
-    num_experts = len(projections[0][1])
     rows: list[int] = []
     projection_counts: list[tuple[int, ...]] = []
     for name, tiers in projections:
+        if tiers is None:
+            projection_counts.append(tuple(0 for _ in slots))
+            rows.extend([-1] * num_experts)
+            continue
         if len(tiers) != num_experts:
             raise ValueError(
                 "mixed Trellis projection tier lists must agree on expert count: "
@@ -5721,7 +5745,12 @@ def _validate_fitq_ws_a8_runtime_contract(
     expected_act_stride = (expected_inter + expected_inter // 16 + 15) & ~15
     use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
     rot_rows = capacity if bool(launch.broadcast_suh) else expected_capacity_rows
-    rot_projs = 1 if bool(getattr(launch, "fitq_ws_a8_shared_rotation", False)) else 2
+    is_gated = is_gated_moe_activation(getattr(launch, "activation", "silu"))
+    rot_projs = (
+        1
+        if (bool(getattr(launch, "fitq_ws_a8_shared_rotation", False)) or not is_gated)
+        else 2
+    )
     expected_rot_bytes = (rot_rows * expected_hidden * rot_projs) if use_prerot else 0
     expected_meta_bytes = (rot_rows * (expected_hidden * rot_projs // 16)) if use_prerot else 0
 
