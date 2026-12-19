@@ -21,7 +21,8 @@ from b12x._lib.intrinsics import (
 )
 from .kv_int_quant import (
     BmsPageLayout, GqaRecordLayout, KV_BMS_SEAL_ROWS,
-    gqa_bms_page_layout, gqa_record_layout, is_bms_fmt,
+    gqa_bms_page_layout, gqa_record_layout, is_bms_fmt, sealkv_i4_gqa_header_layout,
+    u4x8_asym_fma_mu_to_bf16x2x4,
     quantize_group64_asym, store_group64_u8_strided32, store_group64_u4_strided32,
     ld_global_nc_u16, cvt_f16_bits_to_f32, ld_shared_u8_zext, ld_shared_u16_zext,
     zp_to_magic_f32, u8_zp_to_neg_bf16x2, u8x8_asym_to_bf16x2x4, u4x8_asym_to_bf16x2x4,
@@ -133,13 +134,15 @@ def zero_record_pad(record: Int64, thread: Int32, layout: cutlass.Constexpr):
 
 @cute.jit
 def load_int_head8(record: Int64, head: Int32, dim: Int32,
-                   layout: cutlass.Constexpr, is_k: cutlass.Constexpr):
+                   layout: cutlass.Constexpr, is_k: cutlass.Constexpr,
+                   block_header: Int64 | None = None):
     """Eight BF16 values (4 packed words), with dim a multiple of eight.
 
+    BMS requires the address of the combined 16-row header for this record.
     Negative record addresses denote masked keys; no global load is issued.
     """
     fmt = layout.k_fmt if is_k else layout.v_fmt
-    if const_expr(is_bms_fmt(fmt)):
+    if const_expr(is_bms_fmt(fmt) and block_header is None):
         raise ValueError(
             f"load_int_head8 does not support BMS format {fmt!r}; BMS readers require block mean headers"
         )
@@ -164,7 +167,17 @@ def load_int_head8(record: Int64, head: Int32, dim: Int32,
             packed = Uint32(ld_global_nc_u8(zp_ptr + Int64(g // Int32(2))))
             zp = (packed >> Uint32((g % Int32(2)) * Int32(4))) & Uint32(15)
             word = ld_global_nc_u32(payload + Int64(dim // Int32(2)))
-            b0, b1, b2, b3 = u4x8_asym_to_bf16x2x4(word, s, zp)
+            if const_expr(is_bms_fmt(fmt)):
+                hdr = const_expr(sealkv_i4_gqa_header_layout(layout))
+                plane = hdr.k_plane if is_k else hdr.v_plane
+                start = block_header + Int64(hdr.k_header_offset if is_k else hdr.v_header_offset)
+                mu_word = ld_global_nc_u32(
+                    start + Int64(head) * Int64(plane.head_payload_bytes) + Int64(dim // Int32(2)))
+                mu_scale = cvt_f16_bits_to_f32(ld_global_nc_u16(
+                    start + Int64(plane.scales_offset) + Int64(head) * Int64(2)))
+                b0, b1, b2, b3 = u4x8_asym_fma_mu_to_bf16x2x4(word, s, zp, mu_word, mu_scale)
+            else:
+                b0, b1, b2, b3 = u4x8_asym_to_bf16x2x4(word, s, zp)
     return b0, b1, b2, b3
 
 

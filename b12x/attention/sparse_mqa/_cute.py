@@ -52,6 +52,7 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x.attention._shared.gqa_int_cache import load_int_head8
+from b12x.attention._shared.kv_int_quant import gqa_bms_page_layout, KV_BMS_BLOCK_ROWS
 from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -1789,6 +1790,7 @@ class _SparseMqaForwardKernel:
         self.page_size = int(page_size)
         self.is_fp8 = bool(is_fp8)
         self.k1_layout = k1_layout
+        self.int_page = gqa_bms_page_layout(k1_layout) if k1_layout is not None else None
         self.is_dense = bool(is_dense)
         self.direct_output = bool(direct_output)
         self.tile_n = int(tile_n)
@@ -1902,9 +1904,16 @@ class _SparseMqaForwardKernel:
                 if const_expr(self.k1_layout is not None):
                     # Masked indices must stay negative even after adding the cache base.
                     record = Int64(cutlass.select_(valid, kv_base_addr + row_off, Int64(-1)))
+                    header = None
+                    if const_expr(self.int_page.header_bytes > 0):
+                        # The header follows all 64 records, one entry per 16 rows.
+                        page_off = safe_off % Int64(self.int_page.page_stride_bytes)
+                        block = page_off // Int64(KV_BMS_BLOCK_ROWS * self.k1_layout.record_bytes)
+                        header = (kv_base_addr + safe_off - page_off + Int64(self.int_page.headers_offset)
+                                  + block * Int64(self.int_page.header_bytes))
                     for half in cutlass.range_constexpr(2):
                         a, b, c, d = load_int_head8(
-                            record, Int32(0), dim + Int32(half * HALF_DIM), self.k1_layout, is_k
+                            record, Int32(0), dim + Int32(half * HALF_DIM), self.k1_layout, is_k, header
                         )
                         st_shared_v4_u32(smem0 if half == 0 else smem1, a, b, c, d)
                 else:

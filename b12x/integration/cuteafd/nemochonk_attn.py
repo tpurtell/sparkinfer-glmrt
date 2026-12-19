@@ -4359,6 +4359,9 @@ class _NemoChonkSparseMqaLaunch:
         if k1_layout is not None:
             self.row_stride_bytes = k1_layout.record_bytes
         self.page_stride_bytes = self.page_size * self.row_stride_bytes
+        if k1_layout is not None:
+            from b12x.attention._shared.kv_int_quant import gqa_bms_page_layout
+            self.page_stride_bytes = gqa_bms_page_layout(k1_layout).page_stride_bytes
         self.q_row_stride_elems = self.num_q_heads * _MQA_HEAD_DIM
         self.plse_offset, self.scratch_nbytes = _mqa_scratch_layout(
             num_q_heads=self.num_q_heads,
@@ -4746,10 +4749,12 @@ def _compile_sparse_mqa(
     store_lse: bool = False,
     live_rows: bool = False,
 ) -> AotProgram:
-    from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+    from b12x.attention._shared.gqa_int_cache import GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, integer_record_layout
 
     k1_layout = None
-    if kv_format in GQA_INT_FORMATS:
+    if kv_format in GQA_ALL_INT_FORMATS:
+        if kv_format in GQA_BMS_FORMATS and mode == "decode" and max_rows > 64:
+            raise ValueError("BMS decode supports at most 64 rows")
         if page_size != 64:
             raise ValueError("NemoChonk K1 requires 64-token pages")
         k1_layout = integer_record_layout(1, _MQA_HEAD_DIM, _MQA_HEAD_DIM, kv_format)
@@ -4801,7 +4806,8 @@ def _compile_sparse_mqa(
         Operand(
             "kv_cache",
             torch.uint8,
-            f"[num_cache_pages,{page_size},{base.row_stride_bytes}]",
+            (f"[num_cache_pages,{base.page_stride_bytes}]" if kv_format in GQA_BMS_FORMATS
+             else f"[num_cache_pages,{page_size},{base.row_stride_bytes}]"),
             "in",
             align=16,
         )
