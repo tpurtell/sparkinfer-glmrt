@@ -75,6 +75,7 @@ from .host import (
 )
 from .k4_mul1_policy import resolve_k4_mul1_decode_policy
 from .kernel import (
+    FitqRowScaleMixin,
     _SQG_XOR_CHEB_T12_LUT_ENTRIES,
     _SQG_XOR_CHEB_T12_SMEM_REGION_BYTES,
     W4A16FusedMoeKernel,
@@ -142,6 +143,7 @@ class MixedTrellisCompileResult:
     direct_topk_routes: bool
     broadcast_suh: bool
     broadcast_svh: bool
+    fitq_srow_bytes: int = field(default=2, kw_only=True)
     paired_boundary: str | None = field(default=None, kw_only=True)
     compact_weights: bool = field(default=False, kw_only=True)
     # FC1 rotates staged token rows itself; nothing writes rotation_up.
@@ -385,7 +387,7 @@ class MixedTrellisTier(Protocol):
     w2_global_scale: torch.Tensor
 
 
-class W4A16MixedTrellisKernel:
+class W4A16MixedTrellisKernel(FitqRowScaleMixin):
     """One cooperative grid over two native Trellis bitrates."""
 
     # Persistent compile keys do not include launch source text. Change this
@@ -492,6 +494,7 @@ class W4A16MixedTrellisKernel:
         self.compact_weights = bool(compact_weights)
         self.paired_boundary = paired_boundary
         self._token_major_rotation = bool(token_major_rotation)
+        self.fitq_srow_bytes = driver.fitq_srow_bytes
         self.driver = driver
         self.tier0 = tier0
         self.tier1 = tier1
@@ -1089,7 +1092,7 @@ class W4A16MixedTrellisKernel:
             ),
         )
         if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
-            # FITQ: FP16 fitq_srow per output column. FC1 tables mirror the
+            # FITQ: fitq_srow per output column. FC1 tables mirror the
             # tight [gate | up] payload planes, sized by the gate count so the
             # up plane starts at half the extent (as the W13 tensor above).
             t0_w13_global = cute.make_tensor(
@@ -2841,6 +2844,7 @@ def compile_mixed_trellis(
     tier0_bits: int = 3,
     tier1_bits: int = 4,
     trellis_codebook: str | int = MCG,
+    fitq_srow_bytes: int = 2,
     swiglu_limit: float | None = None,
     activation: str = "silu",
     moe_block_size: int = 8,
@@ -2985,6 +2989,8 @@ def compile_mixed_trellis(
         int(value) for value in force_tile_config
     )
     _raw_bits = (int(tier0_bits), int(tier1_bits))
+    if fitq_srow_bytes not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
     _norm_cb = normalize_mixed_codebook(trellis_codebook)
     _sm121_ungated_decode_eligible = (
         not is_gated
@@ -3204,6 +3210,7 @@ def compile_mixed_trellis(
             trellis_bits=fitq_keys.get(int(bits), bits),
             trellis_codebook=trellis_codebook,
             mixed_fitq_row_scales=trellis_codebook == FITQ,
+            fitq_srow_bytes=fitq_srow_bytes,
             intermediate_rotation=True,
             full_rotation=True,
             workspace_sms=workspace_sms,
@@ -4143,6 +4150,7 @@ def compile_mixed_trellis(
         tier0_bits=int(tier0_bits),
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
+        fitq_srow_bytes=fitq_srow_bytes,
         fc1_tile_k=fc1_tile_k,
         fc1_tile_n=kernel.ws_tiles[0] if warp_specialized else fc1_tile_n,
         fc2_tile_k=fc2_tile_k,
@@ -5042,8 +5050,10 @@ def combine_trellis_rotations(
     )
 
 
-def fitq_row_scale_table(row_scales: Sequence[torch.Tensor], *, device: torch.device) -> torch.Tensor:
-    """One tier's FITQ row-scale table: its FP16 ``fitq_srow`` vectors, concatenated.
+def fitq_row_scale_table(
+    row_scales: Sequence[torch.Tensor], *, device: torch.device, dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """One tier's FITQ row-scale table: its ``fitq_srow`` vectors, concatenated.
 
     Payload order: for FC1 every gate projection then every up projection of
     the tier (the tight ``[gate | up]`` W13 planes), for FC2 every down
@@ -5052,10 +5062,12 @@ def fitq_row_scale_table(row_scales: Sequence[torch.Tensor], *, device: torch.de
     the FP16 store, ahead of the output Hadamard. An empty tier binds an empty
     table.
     """
-    if any(s.dtype != torch.float16 for s in row_scales):
-        raise ValueError("fitq_srow must be FP16")
+    if dtype is None:
+        dtype = row_scales[0].dtype if row_scales else torch.float16
+    if dtype not in (torch.float16, torch.float32) or any(s.dtype != dtype for s in row_scales):
+        raise ValueError("fitq_srow must be uniformly FP16 or FP32")
     if not row_scales:
-        return torch.empty(0, dtype=torch.float16, device=device)
+        return torch.empty(0, dtype=dtype, device=device)
     return torch.cat([s.reshape(-1).to(device) for s in row_scales]).contiguous()
 
 
@@ -5072,7 +5084,7 @@ def fitq_q_unit_factor(unit: float) -> float:
 
 
 def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tensor:
-    """A Q code tier's FP16 ``fitq_srow`` table as its kernels read it.
+    """A Q code tier's ``fitq_srow`` table as its kernels read it.
 
     The values are those of :func:`fitq_row_scale_table`; the four bytes before
     the first row hold ``fp32(unit) / 2``, the code's output unit factor
@@ -5080,15 +5092,16 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     artifact (``codes.json``): no kernel or cache key holds it. The returned
     tensor is a view 16 bytes into its own allocation.
     """
-    if row_scales.dtype != torch.float16:
-        raise ValueError("fitq_srow must be FP16")
+    if row_scales.dtype not in (torch.float16, torch.float32):
+        raise ValueError("fitq_srow must be uniformly FP16 or FP32")
     half_unit = fitq_q_unit_factor(unit)
     count = row_scales.numel()
     # Preserve an addressable, aligned payload pointer even for a header-only tier.
-    table = torch.empty(8 + (count or 8), dtype=torch.float16, device=row_scales.device)
-    table[:8] = 0
-    table[:8].view(torch.float32)[3] = half_unit
-    rows = table[8:8 + count]
+    header = 16 // row_scales.element_size()
+    table = row_scales.new_empty(header + (count or header))
+    table[:header] = 0
+    table[:header].view(torch.float32)[3] = half_unit
+    rows = table[header:header + count]
     rows.copy_(row_scales.reshape(-1))
     return rows
 
@@ -5232,10 +5245,11 @@ def _validate_mixed_trellis_tier_storage(
     up_experts: int | None = None,
     compact_payload: tuple[int, int, int] | None = None,
     fitq: bool = False,
+    fitq_srow_bytes: int = 2,
 ) -> None:
     """Fail closed before binding expert-sized storage as raw CuTe pointers.
 
-    A ``fitq`` tier's global scales are FP16 ``fitq_srow`` tables: one value per
+    A ``fitq`` tier's global scales are ``fitq_srow`` tables: one value per
     FC1 output column of every gate then up plane, and one per FC2 output
     column of every down expert."""
     expected_experts = int(expected_experts)
@@ -5324,13 +5338,13 @@ def _validate_mixed_trellis_tier_storage(
         (
             "w13_global_scale",
             tier.w13_global_scale,
-            torch.float16 if fitq else torch.float32,
+            torch.float16 if fitq and fitq_srow_bytes == 2 else torch.float32,
             (gate_experts + up_experts) * int(intermediate_size) if fitq else expected_experts,
         ),
         (
             "w2_global_scale",
             tier.w2_global_scale,
-            torch.float16 if fitq else torch.float32,
+            torch.float16 if fitq and fitq_srow_bytes == 2 else torch.float32,
             fc2_experts * int(hidden_size) if fitq else fc2_experts,
         ),
     )
@@ -5511,6 +5525,7 @@ def bind_mixed_trellis(
             compact_payload=None if compact_payloads is None else (
                 *compact_payloads[tier_id], compact_counts[tier_id][2]),
             fitq=launch.trellis_codebook == FITQ,
+            fitq_srow_bytes=launch.fitq_srow_bytes,
         )
 
     total_experts = sum(counts)

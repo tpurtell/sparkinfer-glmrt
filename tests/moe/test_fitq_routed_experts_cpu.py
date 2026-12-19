@@ -1860,3 +1860,37 @@ def test_sm120_q3_t4_one_token_tiles(monkeypatch, intermediate, tile_k, tile_n):
     assert kernel.persistent_warps == 4
     assert kernel.ring0[0] == 4
     assert kernel.ring1[0] == (4 if tile_n == 32 else 3)
+
+
+
+@pytest.mark.parametrize("target", ["sm120", "sm121"])
+@pytest.mark.parametrize("capacity", [16, 256])
+def test_fitq_fp32_plan_and_header(monkeypatch, target, capacity):
+    from b12x._lib import aot_target
+    from tests.moe.test_fitq_routed_experts import FitqProjection
+
+    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    keys = []
+    for dtype in (torch.float16, torch.float32):
+        proj = FitqProjection(256, 256, 10325, 1006, torch.device("cpu"), srow_dtype=dtype)
+        table = mt.fitq_row_scale_table([proj.srow], device=proj.srow.device)
+        if dtype == torch.float32:
+            assert not torch.equal(table, table.half().float())
+        for rows in (table, table[:0]):
+            bound = mt.fitq_q_bound_row_scales(rows, 0.125)
+            assert bound.dtype == dtype and torch.equal(bound, rows)
+            assert bound.storage_offset() * bound.element_size() == 16
+            assert bound.as_strided((bound.storage_offset(),), (1,), 0).view(torch.float32)[3] == 0.0625
+        kernel, _ = dispatch(
+            aot_target.TARGETS[target], tier0_bits=10325, tier1_bits=10235, size_m=capacity,
+            warp_specialized=capacity == 256, moe_block_size=64 if capacity == 256 else 8,
+            fitq_srow_bytes=table.element_size(),
+        )
+        plan, = mt._CACHE.values()
+        assert plan.fitq_srow_bytes == kernel.fitq_srow_bytes == table.element_size()
+        assert all(gemm.fitq_srow_bytes == table.element_size()
+                   for tier in (kernel.tier0, kernel.tier1) for gemm in (tier.fc1, tier.fc2))
+        keys.append(kernel.__cache_key__)
+    assert keys[0] != keys[1]
+    with pytest.raises(ValueError, match="fitq_srow_bytes"):
+        dispatch(aot_target.TARGETS[target], fitq_srow_bytes=1)

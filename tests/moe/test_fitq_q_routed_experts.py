@@ -278,7 +278,7 @@ def test_fitq_q_bound_row_scales_layout():
     assert float(header.view(torch.float32)[3]) == float(np.float32(unit) * np.float32(0.5))
     assert np.float32(unit).view(np.uint32) == ref.UNIT_BITS["fitq_q3k3"]
     with pytest.raises(ValueError, match="FP16"):
-        fitq_q_bound_row_scales(srow.float(), unit)
+        fitq_q_bound_row_scales(srow.bfloat16(), unit)
 
 
 _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_experts=2,

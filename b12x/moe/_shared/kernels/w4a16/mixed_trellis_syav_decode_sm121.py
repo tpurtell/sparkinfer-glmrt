@@ -1350,13 +1350,9 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                 f0, f1, f2, f3 = ld_shared_v4_f32(f_addr)
                 col_lo = col_base + Int32(jj * 16)
                 col_hi = col_lo + Int32(8)
-                s0_lo, s1_lo = f16x2_to_f32x2(
-                    ld_global_nc_u32(row_scales_addr + (col_lo & Int32(-2)).to(Int64) * Int64(2))
-                )
+                s0_lo, s1_lo = self._fitq_load_pair(row_scales_addr, (col_lo & Int32(-2)).to(Int64))
                 sc_lo = cutlass.select_((lane & Int32(4)) != Int32(0), s1_lo, s0_lo) * global_scale_f32
-                s0_hi, s1_hi = f16x2_to_f32x2(
-                    ld_global_nc_u32(row_scales_addr + (col_hi & Int32(-2)).to(Int64) * Int64(2))
-                )
+                s0_hi, s1_hi = self._fitq_load_pair(row_scales_addr, (col_hi & Int32(-2)).to(Int64))
                 sc_hi = cutlass.select_((lane & Int32(4)) != Int32(0), s1_hi, s0_hi) * global_scale_f32
                 st_shared_f16_from_f32(
                     out_base + (row0 * Int32(out_stride_elem) + col_lo) * Int32(2),
@@ -1502,7 +1498,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                     Int64(g_local) * Int64(self.intermediate_size)
                                     + Int64(local_n_tile) * Int64(tile_n)
                                 )
-                                g_rs_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + g_rs_idx * Int64(2)
+                                g_rs_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + g_rs_idx * Int64(self.fitq_srow_bytes)
                                 proj_u32_0 = (self.hidden_size // 16) * half_n16 * tile_u32_0
                                 b_k16_0 = Int64(half_n16 * tile_u32_0)
                                 b_base_0 = (
@@ -1531,7 +1527,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                     Int64(g_local) * Int64(self.intermediate_size)
                                     + Int64(local_n_tile) * Int64(tile_n)
                                 )
-                                g_rs_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + g_rs_idx * Int64(2)
+                                g_rs_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + g_rs_idx * Int64(self.fitq_srow_bytes)
                                 proj_u32_1 = (self.hidden_size // 16) * half_n16 * tile_u32_1
                                 b_k16_1 = Int64(half_n16 * tile_u32_1)
                                 b_base_1 = (
@@ -1578,7 +1574,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                     + Int64(u_local) * Int64(self.intermediate_size)
                                     + Int64(local_n_tile) * Int64(tile_n)
                                 )
-                                u_rs_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + u_rs_idx * Int64(2)
+                                u_rs_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + u_rs_idx * Int64(self.fitq_srow_bytes)
                                 proj_u32_0 = (self.hidden_size // 16) * half_n16 * tile_u32_0
                                 plane_u32_0 = Int64(cute.size(t0_w13)) // Int64(2)
                                 b_k16_0 = Int64(half_n16 * tile_u32_0)
@@ -1611,7 +1607,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                     + Int64(u_local) * Int64(self.intermediate_size)
                                     + Int64(local_n_tile) * Int64(tile_n)
                                 )
-                                u_rs_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + u_rs_idx * Int64(2)
+                                u_rs_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + u_rs_idx * Int64(self.fitq_srow_bytes)
                                 proj_u32_1 = (self.hidden_size // 16) * half_n16 * tile_u32_1
                                 plane_u32_1 = Int64(cute.size(t1_w13)) // Int64(2)
                                 b_k16_1 = Int64(half_n16 * tile_u32_1)
@@ -2094,7 +2090,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                         warp_row,
                         w_n,
                         lane,
-                        row_scales_addr + Int64(c_idx) * Int64(128),
+                        row_scales_addr + Int64(c_idx) * Int64(64 * self.fitq_srow_bytes),
                     )
                     if c_idx + Int32(1) < n_chunk:
                         if issued != Int32(0):
@@ -2638,7 +2634,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                         + Int64(local_expert) * Int64(self.intermediate_size)
                                         + Int64(local_n_tile) * Int64(tile_n)
                                     )
-                                    row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     half_n16 = self.intermediate_size // 16
                                     proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_0
                                     b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
@@ -2654,7 +2650,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                         Int64(local_expert) * Int64(self.hidden_size)
                                         + Int64(output_n_tile) * Int64(tile_n)
                                     )
-                                    row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     n16 = self.hidden_size // 16
                                     expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_0
                                     b_k16_stride_0 = Int64(n16 * tile_u32_0)
@@ -2690,7 +2686,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                         + Int64(local_expert) * Int64(self.intermediate_size)
                                         + Int64(local_n_tile) * Int64(tile_n)
                                     )
-                                    row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     half_n16 = self.intermediate_size // 16
                                     proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_1
                                     b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
@@ -2706,7 +2702,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                         Int64(local_expert) * Int64(self.hidden_size)
                                         + Int64(output_n_tile) * Int64(tile_n)
                                     )
-                                    row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     n16 = self.hidden_size // 16
                                     expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_1
                                     b_k16_stride_1 = Int64(n16 * tile_u32_1)

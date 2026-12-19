@@ -3689,7 +3689,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     @cute.jit
     def _ws_fitq_row_scales(self, is_fc1: cutlass.Constexpr, n_total: cutlass.Constexpr,
                             table: cute.Tensor, local: Int32, nt: Int32) -> Int64:
-        """Address of the tile's first FP16 ``fitq_srow`` (the cooperative
+        """Address of the tile's first ``fitq_srow`` (the cooperative
         kernel's ``_fitq_row_scales`` over a WS N tile)."""
         n0 = Int64(nt) * Int64(self.ws_n)
         index = Int64(local) * Int64(n_total) + n0
@@ -3698,7 +3698,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(table)) // Int64(2)
             index = proj * plane + Int64(local) * half + (n0 - proj * half)
-        return get_ptr_as_int64(table, Int32(0)) + index * Int64(2)
+        return get_ptr_as_int64(table, Int32(0)) + index * Int64(self.fitq_srow_bytes)
 
     @cute.jit
     def _ws_header_row_scales(self, hdr: Int32) -> Int64:
@@ -3712,7 +3712,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         """FP16 pair of columns ``32*cw + 8*word + 2*q (+1)``, each times its
         factor ``fp32(fitq_srow) * unit``."""
         col = (cw * Int32(32) + Int32(8 * word) + Int32(2) * q).to(Int64)
-        s0, s1 = f16x2_to_f32x2(ld_global_nc_u32(row_scales + col * Int64(2)))
+        s0, s1 = self._fitq_load_pair(row_scales, col)
         return pack_f32x2_to_f16x2(v0 * (s0 * unit), v1 * (s1 * unit))
 
     @cute.jit
@@ -5070,27 +5070,26 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 live_n = ld_shared_i32_relaxed(hdr + Int32(24))
                 col_valid = (col < live_n).to(Int32)
         fitq_sc = []
-        fitq_sc_u32 = []
+        fitq_pairs = []
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(warp_cols) + Int32(2) * q
             if cutlass.const_expr(scale_lane is not None):
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    word = cute.arch.shuffle_sync(scale_lane, q + Int32(4 * w_idx))
+                    src = q + Int32(4 * w_idx)
+                    rs0 = cute.arch.shuffle_sync(scale_lane[0], src)
+                    rs1 = cute.arch.shuffle_sync(scale_lane[1], src)
                     if cutlass.const_expr(zp_base is not None):
-                        fitq_sc_u32.append(word)
+                        fitq_pairs.append((rs0, rs1))
                     else:
-                        rs0, rs1 = f16x2_to_f32x2(word)
                         fitq_sc.append((rs0 * scale, rs1 * scale))
             elif cutlass.const_expr(zp_base is not None):
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    fitq_sc_u32.append(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                    fitq_pairs.append(
+                        self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     )
             else:
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
@@ -5118,7 +5117,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     else:
                                         w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                                 elif cutlass.const_expr(zp_base is not None):
-                                    urs0, urs1 = f16x2_to_f32x2(fitq_sc_u32[2 * jj + h])
+                                    urs0, urs1 = fitq_pairs[2 * jj + h]
                                     usc0 = urs0 * scale
                                     usc1 = urs1 * scale
                                     w.append(Int32(pack_f32x2_to_f16x2(v0 * usc0, v1 * usc1)))
@@ -5255,24 +5254,22 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         local_col = cw * Int32(32) + Int32(8) * q
         gate_base = base + Int32(self.ws_gate_off) + local_col * Int32(2)
         fitq_sc = []
-        fitq_sc_u32 = []
+        fitq_pairs = []
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(2) * q
             if cutlass.const_expr(self.ws_q):
                 # One 64-bit address and constant displacements (not four hoisted addresses).
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(2)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
                 for w_idx in cutlass.range_constexpr(4):
-                    fitq_sc_u32.append(ld_global_nc_u32(sc_addr + Int64(16 * w_idx)))
+                    fitq_pairs.append(self._fitq_load_pair(sc_addr, Int64(8 * w_idx)))
             elif cutlass.const_expr(zp_base is not None):
                 for w_idx in cutlass.range_constexpr(4):
-                    fitq_sc_u32.append(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                    fitq_pairs.append(
+                        self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     )
             else:
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
@@ -5295,7 +5292,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(row_scales is None):
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                             elif cutlass.const_expr(zp_base is not None or self.ws_q):
-                                urs0, urs1 = f16x2_to_f32x2(fitq_sc_u32[2 * jj + h])
+                                urs0, urs1 = fitq_pairs[2 * jj + h]
                                 usc0 = urs0 * scale
                                 usc1 = urs1 * scale
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * usc0, v1 * usc1)))
@@ -5395,15 +5392,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(2) * q
             if cutlass.const_expr(self.ws_q):
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(2)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(sc_addr + Int64(16 * w_idx)))
+                    rs0, rs1 = self._fitq_load_pair(sc_addr, Int64(8 * w_idx))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
             else:
                 for w_idx in cutlass.range_constexpr(4):
-                    rs0, rs1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                    )
+                    rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                     fitq_sc.append((rs0 * scale, rs1 * scale))
 
         for mb in cutlass.range_constexpr(active):
@@ -5848,9 +5843,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 row_scales = None
                 if cutlass.const_expr(self.ws_fitq):
                     row_scales = self._ws_header_row_scales(hdr)
-                # A warp covers 32 or 64 columns. Load their packed FP16
-                # scales before the K loop, holding just one register per
-                # lane instead of four or eight across the accumulator chain.
+                # A warp covers 32 or 64 columns. Hold one pair per lane
+                # across the K loop and redistribute in the epilogue.
                 scale_lane = None
                 # The wider split-trellis FC1 K loop needs the register for its
                 # own operands. Its unfused epilogue loads scales as before.
@@ -5859,7 +5853,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 ):
                     pairs = 8 * self.ws_jj
                     pair = (tid >> Int32(5)) * Int32(pairs) + (tid & Int32(pairs - 1))
-                    scale_lane = ld_global_nc_u32(row_scales + Int64(pair) * Int64(4))
+                    scale_lane = self._fitq_load_pair(row_scales, Int64(pair) * Int64(2))
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))

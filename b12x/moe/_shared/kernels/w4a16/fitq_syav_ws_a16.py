@@ -1685,9 +1685,7 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
             sc_base = cw * Int32(64) + Int32(32 * half_jj) + Int32(2) * q
             fitq_sc = []
             for w_idx in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                 fitq_sc.append((rs0 * scale, rs1 * scale))
             for mb in cutlass.range_constexpr(active):
                 for rh in cutlass.range_constexpr(2):
@@ -1776,7 +1774,7 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
             sc_base = cw * Int32(64) + Int32(32 * half_jj) + Int32(2) * q
             for w_idx in cutlass.range_constexpr(4):
                 sc_u32.append(
-                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                    self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                 )
 
         for mb in cutlass.range_constexpr(active):
@@ -2736,9 +2734,7 @@ class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKer
             sc_base = cw * Int32(64) + Int32(32 * half_jj) + Int32(2) * q
             fitq_sc = []
             for w_idx in cutlass.range_constexpr(4):
-                rs0, rs1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-                )
+                rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
                 fitq_sc.append((rs0 * scale, rs1 * scale))
             for mb in cutlass.range_constexpr(active):
                 for rh in cutlass.range_constexpr(2):

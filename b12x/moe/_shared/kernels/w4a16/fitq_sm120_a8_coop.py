@@ -823,12 +823,12 @@ class CoopSM120SyAvA8Mixin:
                     )
                 drs_base = cutlass.select_(
                     dt_e == Int32(1),
-                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
-                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
+                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                 )
                 sc_col = w_n * Int32(32) + Int32(2) * q
-                d_sc_u32 = [
-                    ld_global_nc_u32(drs_base + (sc_col + Int32(8 * wi)).to(Int64) * Int64(2))
+                down_pairs = [
+                    self._fitq_load_pair(drs_base, (sc_col + Int32(8 * wi)).to(Int64))
                     for wi in range(4)
                 ]
 
@@ -850,7 +850,7 @@ class CoopSM120SyAvA8Mixin:
                                         for h in cutlass.range_constexpr(2):
                                             w_idx = 2 * jj + h
                                             o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                                            rs0_i, rs1_i = f16x2_to_f32x2(d_sc_u32[w_idx])
+                                            rs0_i, rs1_i = down_pairs[w_idx]
                                             st_shared_v2_u32_a8(
                                                 ep_st_base + row_off + Int32(32 * w_idx),
                                                 _f32_as_u32(acc[o][0] * (rs0_i * dscale)),

@@ -1121,9 +1121,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 cute.arch.sync_warp()
                 row0 = (lane & Int32(3)) << Int32(1)
                 col = lane >> Int32(2)
-                scales = row_scales_addr + Int64(w_n * Int32(16) + (col & Int32(-2))) * Int64(2)
-                lo0, lo1 = f16x2_to_f32x2(ld_global_nc_u32(scales))
-                hi0, hi1 = f16x2_to_f32x2(ld_global_nc_u32(scales + Int64(16)))
+                scale_col = Int64(w_n * Int32(16) + (col & Int32(-2)))
+                lo0, lo1 = self._fitq_load_pair(row_scales_addr, scale_col)
+                hi0, hi1 = self._fitq_load_pair(row_scales_addr, scale_col + Int64(8))
                 odd = (lane & Int32(4)) != Int32(0)
                 lo = cutlass.select_(odd, lo1, lo0) * unit_f32
                 hi = cutlass.select_(odd, hi1, hi0) * unit_f32
@@ -1175,29 +1175,13 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
 
                 tile_col0 = w_n * Int32(32) + col_lo0
                 odd_col = (lane & Int32(4)) != Int32(0)
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + (tile_col0 & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, (tile_col0 & Int32(-2)).to(Int64))
                 sc_lo0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64))
                 sc_hi0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64))
                 sc_lo1 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                s0, s1 = f16x2_to_f32x2(
-                    ld_global_nc_u32(
-                        row_scales_addr + ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64) * Int64(2)
-                    )
-                )
+                s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64))
                 sc_hi1 = cutlass.select_(odd_col, s1, s0) * unit_f32
 
                 st_shared_f16_from_f32(
@@ -1316,29 +1300,13 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                     f1_0, f1_1, f1_2, f1_3 = ld_shared_v4_f32(fold_base + Int32(512) + lane * Int32(16))
 
                     tile_col0 = Int32(half * 32) + col_lo0
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + (tile_col0 & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, (tile_col0 & Int32(-2)).to(Int64))
                     sc_lo0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(8)) & Int32(-2)).to(Int64))
                     sc_hi0 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(16)) & Int32(-2)).to(Int64))
                     sc_lo1 = cutlass.select_(odd_col, s1, s0) * unit_f32
-                    s0, s1 = f16x2_to_f32x2(
-                        ld_global_nc_u32(
-                            row_scales_addr + ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64) * Int64(2)
-                        )
-                    )
+                    s0, s1 = self._fitq_load_pair(row_scales_addr, ((tile_col0 + Int32(24)) & Int32(-2)).to(Int64))
                     sc_hi1 = cutlass.select_(odd_col, s1, s0) * unit_f32
 
                     half_out_base = fold_base + Int32(1024)
@@ -1803,7 +1771,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                         warp_row,
                         w_n,
                         lane,
-                        row_scales_addr + Int64(c_idx) * Int64(tile_n * 2),
+                        row_scales_addr + Int64(c_idx) * Int64(tile_n * self.fitq_srow_bytes),
                     )
                     if c_idx + Int32(1) < n_chunk:
                         _cp_async_wait_rem(rem_after, pref - 1)
@@ -2360,7 +2328,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         half_n16 = self.intermediate_size // 16
                                         proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_0
                                         b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
@@ -2376,7 +2344,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_0
                                         b_k16_stride_0 = Int64(n16 * tile_u32_0)
@@ -2418,7 +2386,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         half_n16 = self.intermediate_size // 16
                                         proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32_1
                                         b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
@@ -2434,7 +2402,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(2)
+                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32_1
                                         b_k16_stride_1 = Int64(n16 * tile_u32_1)
@@ -2714,7 +2682,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(expert_u32)
                                             + Int64(output_n_tile) * Int64(cta_n_blocks * tile_u32)
                                         )
-                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(2)
+                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
                                     b2_iter_step_bytes = Int64(0)
@@ -2988,13 +2956,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                     f0, f1, f2, f3 = ld_shared_v4_f32(f_addr)
                     col_lo = col_base + Int32(jj * 16)
                     col_hi = col_lo + Int32(8)
-                    s0_lo, s1_lo = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales_addr + (col_lo & Int32(-2)).to(Int64) * Int64(2))
-                    )
+                    s0_lo, s1_lo = self._fitq_load_pair(row_scales_addr, (col_lo & Int32(-2)).to(Int64))
                     sc_lo = cutlass.select_(odd_col, s1_lo, s0_lo) * unit_f32
-                    s0_hi, s1_hi = f16x2_to_f32x2(
-                        ld_global_nc_u32(row_scales_addr + (col_hi & Int32(-2)).to(Int64) * Int64(2))
-                    )
+                    s0_hi, s1_hi = self._fitq_load_pair(row_scales_addr, (col_hi & Int32(-2)).to(Int64))
                     sc_hi = cutlass.select_(odd_col, s1_hi, s0_hi) * unit_f32
                     st_shared_f16_from_f32(
                         out_base + (row0 * Int32(out_stride_elem) + col_lo) * Int32(2),
@@ -3070,13 +3034,9 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                         )
                         col_lo = Int32(jj * 16) + (lane >> Int32(2))
                         col_hi = col_lo + Int32(8)
-                        s0_lo, s1_lo = f16x2_to_f32x2(
-                            ld_global_nc_u32(row_scales_addr + (col_lo & Int32(-2)).to(Int64) * Int64(2))
-                        )
+                        s0_lo, s1_lo = self._fitq_load_pair(row_scales_addr, (col_lo & Int32(-2)).to(Int64))
                         sc_lo = cutlass.select_(odd_col, s1_lo, s0_lo) * unit_f32
-                        s0_hi, s1_hi = f16x2_to_f32x2(
-                            ld_global_nc_u32(row_scales_addr + (col_hi & Int32(-2)).to(Int64) * Int64(2))
-                        )
+                        s0_hi, s1_hi = self._fitq_load_pair(row_scales_addr, (col_hi & Int32(-2)).to(Int64))
                         sc_hi = cutlass.select_(odd_col, s1_hi, s0_hi) * unit_f32
                         st_shared_f16_from_f32(
                             out_base + (row0 * Int32(out_stride_elem) + col_lo) * Int32(2),

@@ -1469,8 +1469,8 @@ class CoopSM120M128A8Mixin:
         q = lane & Int32(3)
         if cutlass.const_expr(bool(lay["use_fp16_gate"])):
             sc_col = w_n * Int32(32) + Int32(2) * q
-            gsc_u32 = [
-                ld_global_nc_u32(gate_row_scales + (sc_col + Int32(8 * n)).to(Int64) * Int64(2))
+            gate_pairs = [
+                self._fitq_load_pair(gate_row_scales, (sc_col + Int32(8 * n)).to(Int64))
                 for n in range(4)
             ]
             r_stm = lane & Int32(7)
@@ -1486,10 +1486,10 @@ class CoopSM120M128A8Mixin:
                     do_mb = (has_blk1 != Int32(0) and has_hi1 != Int32(0)).to(Int32)
                 if cutlass.const_expr(mb < 2) or do_mb != Int32(0):
                     for rh in cutlass.range_constexpr(2):
-                        g0s0, g0s1 = f16x2_to_f32x2(gsc_u32[0])
-                        g1s0, g1s1 = f16x2_to_f32x2(gsc_u32[1])
-                        g2s0, g2s1 = f16x2_to_f32x2(gsc_u32[2])
-                        g3s0, g3s1 = f16x2_to_f32x2(gsc_u32[3])
+                        g0s0, g0s1 = gate_pairs[0]
+                        g1s0, g1s1 = gate_pairs[1]
+                        g2s0, g2s1 = gate_pairs[2]
+                        g3s0, g3s1 = gate_pairs[3]
                         w0 = pack_f32x2_to_f16x2(
                             facc[mb, 0, 2 * rh] * (g0s0 * gscale), facc[mb, 0, 2 * rh + 1] * (g0s1 * gscale)
                         )
@@ -1606,10 +1606,10 @@ class CoopSM120M128A8Mixin:
         # Frees 69 live GPRs (128 -> 64 + 5 scale regs) before H128/s10/quantize_and_store,
         # guarantees STACK == 0 on both K2/K3 and K4/K6, and computes u*uscale ONCE instead of 16x!
         sc_col = w_n * Int32(32) + Int32(2) * q
-        u0s0, u0s1 = f16x2_to_f32x2(ld_global_nc_u32(up_row_scales + Int64(sc_col) * Int64(2)))
-        u1s0, u1s1 = f16x2_to_f32x2(ld_global_nc_u32(up_row_scales + Int64(sc_col + Int32(8)) * Int64(2)))
-        u2s0, u2s1 = f16x2_to_f32x2(ld_global_nc_u32(up_row_scales + Int64(sc_col + Int32(16)) * Int64(2)))
-        u3s0, u3s1 = f16x2_to_f32x2(ld_global_nc_u32(up_row_scales + Int64(sc_col + Int32(24)) * Int64(2)))
+        u0s0, u0s1 = self._fitq_load_pair(up_row_scales, Int64(sc_col))
+        u1s0, u1s1 = self._fitq_load_pair(up_row_scales, Int64(sc_col + Int32(8)))
+        u2s0, u2s1 = self._fitq_load_pair(up_row_scales, Int64(sc_col + Int32(16)))
+        u3s0, u3s1 = self._fitq_load_pair(up_row_scales, Int64(sc_col + Int32(24)))
         u0s0, u0s1 = u0s0 * uscale, u0s1 * uscale
         u1s0, u1s1 = u1s0 * uscale, u1s1 * uscale
         u2s0, u2s1 = u2s0 * uscale, u2s1 * uscale
@@ -1676,9 +1676,8 @@ class CoopSM120M128A8Mixin:
 
         if cutlass.const_expr(not bool(lay["use_fp16_gate"])):
             gate_hi_col = half_idx * Int32(128) + lane * Int32(4)
-            grs01, grs23 = ld_global_nc_v2_u32(gate_row_scales + Int64(gate_hi_col) * Int64(2))
-            gs0_s, gs1_s = f16x2_to_f32x2(grs01)
-            gs2_s, gs3_s = f16x2_to_f32x2(grs23)
+            gs0_s, gs1_s = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col))
+            gs2_s, gs3_s = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col) + Int64(2))
             gs0_s, gs1_s = gs0_s * gscale, gs1_s * gscale
             gs2_s, gs3_s = gs2_s * gscale, gs3_s * gscale
 
@@ -2041,8 +2040,8 @@ class CoopSM120M128A8Mixin:
                         )
                     gate_rs = cutlass.select_(
                         gt_g == Int32(1),
-                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(2),
-                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(2),
+                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                     )
                     self._ws_m128_store_gate_smem(
                         lay, facc, tid_cg >> Int32(5), tid_cg & Int32(31), base,
@@ -2088,8 +2087,8 @@ class CoopSM120M128A8Mixin:
                             )
                         gate_rs_e = cutlass.select_(
                             gt_e == Int32(1),
-                            get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
-                            get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
+                            get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                            get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                         )
                     if cutlass.const_expr(self.ws_q):
                         uscale = self._m128_q_unit(ut_e, t0_w13_global, t1_w13_global)
@@ -2103,8 +2102,8 @@ class CoopSM120M128A8Mixin:
                     t1_gplane = Int64(cute.size(t1_w13_global)) // Int64(2)
                     up_rs = cutlass.select_(
                         ut_e == Int32(1),
-                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (t1_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
-                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (t0_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
+                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (t1_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (t0_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                     )
                     self._ws_m128_act_store_smem(
                         lay, facc, tid_ce, tid_ce >> Int32(5), tid_ce & Int32(31), base, hdr, nt_e, comb_e,
@@ -3118,15 +3117,13 @@ class CoopSM120M128A8Mixin:
                         )
                     drs_base = cutlass.select_(
                         dt_e == Int32(1),
-                        get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
-                        get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(2),
+                        get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                     )
                     sc_col = w_n * Int32(32) + Int32(2) * q
                     dsc = cute.make_rmem_tensor((4, 2), Float32)
                     for wi in cutlass.range_constexpr(4):
-                        rs0_i, rs1_i = f16x2_to_f32x2(
-                            ld_global_nc_u32(drs_base + (sc_col + Int32(8 * wi)).to(Int64) * Int64(2))
-                        )
+                        rs0_i, rs1_i = self._fitq_load_pair(drs_base, (sc_col + Int32(8 * wi)).to(Int64))
                         dsc[wi, 0], dsc[wi, 1] = rs0_i * dscale, rs1_i * dscale
 
                     ws_base_e = self._ws_base(workspace)

@@ -60,7 +60,8 @@ pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM12
 class FitqProjection:
     """One MC-FITQ projection as GPTQModel stores it, plus its CPU decode."""
 
-    def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device, magnitude: bool = False):
+    def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device, magnitude: bool = False,
+                 srow_dtype=torch.float16):
         rng = np.random.default_rng(seed)
         code = CODES[bits]
         # Every bit pattern is a legal tile (a SyAv tile is any stream); t2p5 tiles are 40 int16.
@@ -71,7 +72,7 @@ class FitqProjection:
         suh = signs * rng.uniform(0.05, 3.0, k) if magnitude else signs
         self.suh = torch.from_numpy(suh.astype(np.float16)).to(device)
         self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
-        self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n).astype(np.float16)).to(device)
+        self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n)).to(device=device, dtype=srow_dtype)
         tiles = ref.tile_matrix(ref.engine_fragments(raw.tobytes(), code))
         self.fragments = (
             tiles.reshape(k // 16, n // 16, 16, 16).permute(0, 2, 1, 3).reshape(k, n).to(torch.float16)
@@ -216,18 +217,18 @@ def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(
 
 
 def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None,
-                    magnitude=False):
+                    magnitude=False, srow_dtype=torch.float16):
     """Four experts over two tiers (t4/t6, or the SyAv t2/t3 / t2p5/t3); gate, up and down of one
     expert may sit in different tiers. ``assign`` = (gate, up, down) tier ids per expert; a tier no
     projection uses holds one unreferenced slot (one dummy W13 plane and one dummy W2 expert).
     Returns the tiers, maps, rotations, projections and the per-tier ``(slots, gate, up)`` counts."""
     gate_tiers, up_tiers, down_tiers = assign or (GATE_TIERS, UP_TIERS, DOWN_TIERS)
     experts = len(gate_tiers)
-    gate = [FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 7 * e, device, magnitude)
+    gate = [FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 7 * e, device, magnitude, srow_dtype)
             for e in range(experts)]
-    up = [FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 7 * e + 1, device, magnitude)
+    up = [FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 7 * e + 1, device, magnitude, srow_dtype)
           for e in range(experts)]
-    down = [FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 7 * e + 2, device, magnitude)
+    down = [FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 7 * e + 2, device, magnitude, srow_dtype)
             for e in range(experts)]
     rotations = MixedTrellisRotations(
         intermediate=torch.cat((torch.stack([p.svh for p in gate]), torch.stack([p.svh for p in up]),
@@ -261,7 +262,7 @@ def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed,
             prepared = replace(prepared, w13=prepared.w13[: prepared.w13.numel() // 2])
         tiers.append(replace(
             prepared,
-            w13_global_scale=fitq_row_scale_table([p.srow for p in g] + [p.srow for p in u], device=device),
+            w13_global_scale=fitq_row_scale_table([p.srow for p in g] + [p.srow for p in u], device=device, dtype=srow_dtype),
             w2_global_scale=fitq_row_scale_table([p.srow for p in d] or [down[0].srow], device=device)))
         counts.append((slots, len(g), len(u)))
     mapping, descriptor = build_projection_tiered_maps(
@@ -486,8 +487,8 @@ def _header_only_tier(binding, empty):
     if q:
         # fitq_q_bound_row_scales allocated the header even for zero rows.
         rows = tier.w13_global_scale
-        assert not rows.numel() and rows.storage_offset() == 8
-        header = rows.as_strided((8,), (1,), storage_offset=0)
+        assert not rows.numel() and rows.storage_offset() * rows.element_size() == 16
+        header = rows.as_strided((rows.storage_offset(),), (1,), storage_offset=0)
     else:
         # No unit load on t4. Only a valid aligned base is required.
         header = tier.w2_global_scale[:8].clone()
@@ -504,14 +505,15 @@ def _header_only_tier(binding, empty):
 
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
-                                  assign=None, magnitude=False, units=None, header_only=False):
+                                  assign=None, magnitude=False, units=None, header_only=False,
+                                  srow_dtype=torch.float16):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down, counts = _tiered_fixture(
         hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m + seed_salt, bits=bits,
-        assign=assign, magnitude=magnitude)
+        assign=assign, magnitude=magnitude, srow_dtype=srow_dtype)
     slots = capacity * top_k if direct else max_packed_route_slots(capacity * top_k, block_m, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
@@ -521,7 +523,8 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
         force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=direct, warp_specialized=ws is not None,
-        ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode)
+        ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode,
+        fitq_srow_bytes=tiers[0].w13_global_scale.element_size())
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
@@ -554,7 +557,7 @@ def test_fitq_row_scale_table_is_the_raw_srow_planes():
     assert torch.equal(table.cpu(), torch.cat([srow, srow[:2]]))
     assert fitq_row_scale_table([], device=device).numel() == 0
     with pytest.raises(ValueError, match="FP16"):
-        fitq_row_scale_table([srow.float()], device=device)
+        fitq_row_scale_table([srow, srow.float()], device=device)
 
 
 _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_experts=2,
@@ -2384,6 +2387,16 @@ def test_paired_a16_native_routes(bits, assign, capacity, block, ws):
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
         header_only=assign in (UNIFORM_TIERS, ((1,) * 4,) * 3),
+    )
+
+
+@pytest.mark.parametrize("bits", [(10325, 10235), (4, 1046)])
+@pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
+def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
+    units = tuple(float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits) if bits[0] == 10325 else None
+    _check_bitwise_against_oracle(
+        capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits,
+        units=units, srow_dtype=torch.float32,
     )
 
 

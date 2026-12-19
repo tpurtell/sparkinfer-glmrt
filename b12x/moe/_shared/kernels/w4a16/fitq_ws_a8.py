@@ -3759,7 +3759,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             index = Int64(proj) * plane + Int64(local) * half + Int64(nt) * Int64(self.ws_n)
         else:
             index = Int64(local) * Int64(n_total) + Int64(nt) * Int64(self.ws_n)
-        return get_ptr_as_int64(table, Int64(0)) + index * Int64(2)
+        return get_ptr_as_int64(table, Int64(0)) + index * Int64(self.fitq_srow_bytes)
 
     @cute.jit
     def _ws_publish_tile(
@@ -5158,9 +5158,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         gate_lo_base = base + Int32(self.ws_gate_lo_off)
         gate_sc_base = base + Int32(self.ws_gate_sc_off)
 
-        grs01, grs23 = ld_global_nc_v2_u32(gate_row_scales + Int64(gate_hi_col) * Int64(2))
-        gs0, gs1 = f16x2_to_f32x2(grs01)
-        gs2, gs3 = f16x2_to_f32x2(grs23)
+        gs0, gs1 = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col))
+        gs2, gs3 = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col) + Int64(2))
         gs0 = gs0 * gscale
         gs1 = gs1 * gscale
         gs2 = gs2 * gscale
@@ -5169,9 +5168,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         fitq_sc = []
         sc_col = cw * Int32(32) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
-            )
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
         for mb in cutlass.range_constexpr(self.ws_mb):
@@ -5391,9 +5388,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         fitq_sc = []
         sc_col = cw * Int32(32) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
-            )
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
         n_subs = 8 // ep_rows

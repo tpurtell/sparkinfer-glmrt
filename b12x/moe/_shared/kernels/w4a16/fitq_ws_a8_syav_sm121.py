@@ -1905,9 +1905,8 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
         gate_lo_base = base + Int32(self.ws_gate_lo_off)
         gate_sc_base = base + Int32(self.ws_gate_sc_off)
 
-        grs01, grs23 = ld_global_nc_v2_u32(gate_row_scales + Int64(gate_hi_col) * Int64(2))
-        gs0, gs1 = f16x2_to_f32x2(grs01)
-        gs2, gs3 = f16x2_to_f32x2(grs23)
+        gs0, gs1 = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col))
+        gs2, gs3 = self._fitq_load_pair(gate_row_scales, Int64(gate_hi_col) + Int64(2))
         gs0 = gs0 * gscale
         gs1 = gs1 * gscale
         gs2 = gs2 * gscale
@@ -1916,9 +1915,7 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
         fitq_sc = []
         sc_col = cw * Int32(16 * self.ws_cur_jj) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(2 * self.ws_cur_jj):
-            rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
-            )
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
         for mb in cutlass.range_constexpr(self.ws_cur_mb):
@@ -2135,11 +2132,11 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
             topk_is_pow2 = (self.top_k & (self.top_k - 1)) == 0
             topk_shift = int(math.log2(self.top_k)) if topk_is_pow2 else 0
 
-            fitq_sc_u32 = []
+            fitq_pairs = []
             sc_col = cw * Int32(32) + Int32(2) * q
             for w_idx in cutlass.range_constexpr(4):
-                fitq_sc_u32.append(
-                    ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                fitq_pairs.append(
+                    self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
                 )
 
             for mb in cutlass.range_constexpr(self.ws_mb):
@@ -2154,7 +2151,7 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
                             for h in cutlass.range_constexpr(2):
                                 w_idx = 2 * jj + h
                                 o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                                rs0, rs1 = f16x2_to_f32x2(fitq_sc_u32[w_idx])
+                                rs0, rs1 = fitq_pairs[w_idx]
                                 sc0 = rs0 * scale
                                 sc1 = rs1 * scale
                                 st_shared_v2_u32_a8(
