@@ -32,7 +32,8 @@ class Case:
         self.compile_s = compile_s
 
     def launch(self):
-        self.compiled(*self.args)
+        # The stream is the last argument: always the current one, so CUDA-graph capture records the launch.
+        self.compiled(*self.args[:-1], stream())
 
     def check(self) -> dict:
         self.out.fill_(float("nan"))
