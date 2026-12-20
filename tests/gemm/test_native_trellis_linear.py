@@ -832,7 +832,8 @@ def _decode_col_unit(
 
         tiles = f2.dense_engine_tiles(f2.dense_payload_codes(data, codebook), codebook)
         row_scales = raw[-2 * n :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
-        return (f2.unit_matrix(tiles, "gate", k).double() * f2.engine_scale(row_scales, codebook).double()).to(raw.device)
+        scale = f2.engine_scale(row_scales, f2.DENSE_CODE[codebook]).double()
+        return (f2.unit_matrix(tiles, "gate", k).double() * scale).to(raw.device)
     return torch.from_numpy(reference(codebook).decode_unit(data, bits, "gate", k)).to(
         device=raw.device, dtype=torch.float64,
     )

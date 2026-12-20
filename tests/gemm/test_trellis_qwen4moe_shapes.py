@@ -113,7 +113,7 @@ def test_fitq_accuracy_rows_and_ctas(name, k, n, codebook):
     tail = np.frombuffer(srow.numpy().tobytes(), dtype=np.uint8)
     payload = torch.tensor(np.concatenate([raw, tail]), dtype=torch.uint8, device="cuda")
     fragments = ref.dense_matrix(q, codebook, k, 128, 1).double()
-    scale = ref.engine_scale(srow, codebook).double()
+    scale = ref.engine_scale(srow, ref.DENSE_CODE[codebook]).double()
     x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=torch.bfloat16)
     # FITQ 2.0 A16 consumers read activations in the producer's order.
     xk = x.index_select(-1, ref.a16_perm_index(k).cuda())
