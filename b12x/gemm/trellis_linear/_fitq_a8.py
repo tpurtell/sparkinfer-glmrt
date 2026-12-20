@@ -58,7 +58,7 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 
 from ._fitq_srow import load_srow_pair
 from ._fitq import (
-    FITQ_BITS, FITQ_PLANAR, fitq_native_s8, fitq_tile_bytes,
+    FITQ_A16_CODES, FITQ_BITS, FITQ_PLANAR, fitq_native_s8, fitq_tile_bytes,
     dense_unit_bits,
     FITQ_PLAIN8,
     fitq_cf_to_s8x4x2_hoisted,
@@ -276,7 +276,11 @@ class FitqPrefillA8:
         self.bits = int(FITQ_BITS[codebook])
         self.fitq = str(codebook)
         # Wide half-integer centres need 2 * (q - floor(centre)) - 1.
-        self.row_bias = self.fitq in ("fitq_q3k5", "fitq_q3k5p5")
+        self.row_bias = (
+            self.fitq in FITQ_A16_CODES
+            and FITQ_A16_CODES[self.fitq].centre2 > 127
+            and (FITQ_A16_CODES[self.fitq].centre2 & 1) == 1
+        )
         self.input_units = int(sharded_side) == 2
         self.max_rows = int(max_rows)
         self.sk_splits = _a8_sk_splits(self.k)
@@ -296,9 +300,9 @@ class FitqPrefillA8:
                                         a8_offsets=(self.aq_off, self.asc_off, self.bias_off))
         from ._sm120_decode import resolve_target_cc
         self.is_sm120 = resolve_target_cc() == (12, 0)
-        if self.is_sm120 and self.fitq not in FITQ_PLANAR:
-            from ._sm120_a8 import Sm120PrefillA8
-            self.sm120_a8 = Sm120PrefillA8(self)
+        if self.is_sm120 and self.k >= 128 and self.k % 128 == 0 and self.n >= 128 and self.n % 128 == 0:
+            from ._sm120_fitq_dense import Sm120FitqDenseA8
+            self.sm120_a8 = Sm120FitqDenseA8(self)
         else:
             self.sm120_a8 = None
 

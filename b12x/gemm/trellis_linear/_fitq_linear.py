@@ -74,6 +74,10 @@ class FitqTrellisLinear(NativeTrellisLinear):
             self.fitq_p128x96_full = FitqPrefill128x96Full(self)
             if self.splits > 1:
                 self.fitq_tail_sk = FitqPrefillSplitKTail(self, self.fitq_wide)
+        self.sm120_fitq = None
+        from ._sm120_fitq_dense import Sm120FitqDenseA16, supports_sm120_fitq_a16
+        if supports_sm120_fitq_a16(g):
+            self.sm120_fitq = Sm120FitqDenseA16(self)
 
     @cute.jit
     def _fitq_launch_p128(
@@ -424,9 +428,12 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
             raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            # Wide prefill has no live mask. For buckets above 64 the decode
-            # path below tiles the rows and masks multiply, reduction and scale.
-            if cutlass.const_expr(self.fitq_wide_prefill_enabled and live_rows_ptr is None):
+            if cutlass.const_expr(self.sm120_fitq is not None):
+                self.sm120_fitq(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+            elif cutlass.const_expr(self.fitq_wide_prefill_enabled and live_rows_ptr is None):
                 if rows > Int32(64):
                     self._fitq_wide_prefill(
                         inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
