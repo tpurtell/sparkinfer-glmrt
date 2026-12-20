@@ -1,16 +1,17 @@
-"""MC-FITQ ``fitq_plain8`` on the fused K8 program (ingress H128 + K8 decode + egress).
+"""FITQ 2.0 ``fitq_plain8`` on the fused K8 program (ingress H128 + K8 decode + egress) and the GLM Flash K8 core.
 
-The fused program must equal the unfused FITQ chain (``trellis_input`` ->
-``FitqTrellisLinear`` core with its trailing ``scale_rows`` -> ``trellis_output``)
-bit for bit at every row 1..64, exact and live, for every output dtype, and
-read the weights the independent Torch oracle in ``tests/_reference`` decodes.
+The fused program must equal the unfused FITQ chain (``trellis_input(fitq2_order=True)`` ->
+``FitqTrellisLinear`` core -> ``trellis_output``) bit for bit at every row 1..64, exact and live, for every output
+dtype; its ingress must write the A16 producer order; and it must read the weights the independent FITQ 2.0 Torch
+oracle (``tests/_reference/fitq2_trellis``) decodes. The GLM Flash K8 core (``GlmfK8Decode``) must read the oracle's
+weight rows back bit for bit at every route.
 """
 import numpy as np
 import pytest
 import torch
 
-from tests._reference import fitq_trellis as ref
-from tests.gemm.test_fitq_trellis_linear import Weight
+from tests._reference import fitq2_trellis as ref
+from tests.gemm.test_fitq_trellis_linear import Weight, produce
 
 CODEBOOK = "fitq_plain8"
 OUTPUT_DTYPES = ("bf16", "f32", "raw_f32")
@@ -58,7 +59,8 @@ class Chain:
         self.pointers = torch.tensor([self.rotated.data_ptr()], device="cuda", dtype=torch.int64)
         self.partial = torch.empty((max_rows, self.splits, n), device="cuda", dtype=torch.float32)
         self.acc = torch.empty((max_rows, n), device="cuda", dtype=torch.float32)
-        self.inp = compile_trellis_input_aot(features=k, input_dtype="bf16", max_rows=max_rows, output_dtype="bf16")
+        self.inp = compile_trellis_input_aot(features=k, input_dtype="bf16", max_rows=max_rows, output_dtype="bf16",
+                                             fitq2_order=True)
         self.core = compile_trellis_linear_aot(
             input_features=k, output_features=n, bits=8, codebook=CODEBOOK, sharded_side=side,
             fitq_srow_bytes=self.w.srow.element_size(), rotation_count=1, max_rows=max_rows, input_dtype="bf16")
@@ -116,7 +118,7 @@ class Fused:
         return self.out
 
     def rotated(self, rows):
-        """The fused ingress's BF16 rotated inputs (scratch tail) of a ``rows`` launch."""
+        """The fused ingress's BF16 rotated inputs (scratch tail, A16 producer order) of a ``rows`` launch."""
         c = self.c
         start = rows * c.splits * c.n * 4
         return self.scratch[start:start + rows * c.k * 2].view(torch.bfloat16).reshape(rows, c.k)
@@ -190,17 +192,18 @@ def test_fused_reads_oracle_weights(k, n, side, srow_dtype):
     """Raw F32 against the oracle on the program's own rotated inputs; F32 against the composed W."""
     c = Chain(k, n, side, srow_dtype=srow_dtype)
     rows = 64
-    # The oracle's rotated weight: Wr = fl32(s * (u - 128)), FP64 products.
-    scale = ref.format_weight(torch.tensor([129]), c.w.srow, CODEBOOK)  # fl32(s * 1)
-    assert torch.equal(scale, c.w.scale)
-    wr = c.w.fragments.double() * scale.double()[None, :]
+    # The oracle's rotated weight: Wr = fl32(s * (u - 128)), FP64 products (plain8 engine scale: s).
+    assert torch.equal(ref.engine_scale(c.w.srow, ref.PLAIN8), c.w.srow.to(torch.float32))
+    wr = c.w.fragments.double() * c.w.scale.double()[None, :]
     raw = c.fused("raw_f32")
     got = raw.launch(rows)[:rows].cpu().double()
-    exact = raw.rotated(rows).cpu().double() @ wr
+    # Position j of the producer-ordered rotated rows holds physical input index[j].
+    wr_rows = wr[ref.a16_perm_index(k)]
+    exact = raw.rotated(rows).cpu().double() @ wr_rows
     error = (torch.linalg.vector_norm(got - exact) / torch.linalg.vector_norm(exact)).item()
     assert error <= 1e-5, error
     # Without the row scales the result is far off: the egress applies them.
-    unscaled = raw.rotated(rows).cpu().double() @ c.w.fragments.double()
+    unscaled = raw.rotated(rows).cpu().double() @ c.w.fragments.double()[ref.a16_perm_index(k)]
     assert (torch.linalg.vector_norm(got - unscaled) / torch.linalg.vector_norm(unscaled)).item() > 0.1
     # Composed forward, layout section 1: W = diag(suh) H128 Wr H128 diag(svh).
     full = _hadamard64(wr.T).T
@@ -210,3 +213,66 @@ def test_fused_reads_oracle_weights(k, n, side, srow_dtype):
     exact = c.x[:rows].cpu().double() @ full
     error = (torch.linalg.vector_norm(got - exact) / torch.linalg.vector_norm(exact)).item()
     assert error < 4e-3, error
+
+
+@pytest.mark.parametrize("k,n,side", ((4096, 512, 1), (1024, 4096, 2), (6144, 4096, 2)))
+def test_fused_ingress_writes_the_a16_producer_order(k, n, side):
+    """The fused ingress stores each 16-wide chunk in m16n8k16 logical k order: the natural-order ``trellis_input``
+    rows permuted by the oracle's ``A16_K_PERM``, bit for bit, and those of ``trellis_input(fitq2_order=True)``."""
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
+
+    c = Chain(k, n, side)
+    natural = compile_trellis_input_aot(features=k, input_dtype="bf16", max_rows=c.max_rows, output_dtype="bf16")
+    plain = torch.empty_like(c.rotated)
+    fused = c.fused("bf16")
+    for rows in (1, 9, 64):
+        natural.launch(c.x, c.suh, plain, c.blocks, scalars=(rows, c.limit))
+        c.inp.launch(c.x, c.suh, c.rotated, c.blocks, scalars=(rows, c.limit))
+        fused.launch(rows)
+        got = _bits(fused.rotated(rows))
+        assert torch.equal(got, _bits(ref.a16_permute(plain[:rows]))), rows
+        assert torch.equal(got, _bits(c.rotated[:rows])), rows
+
+
+@pytest.mark.parametrize("k,n,side", GLMF_K8)
+@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+def test_glmf_k8_core_reads_oracle_weight_rows_bitwise(k, n, side, srow_dtype):
+    """``GlmfK8Decode`` (rotation_count 1, every R <= 64 route): one-hot producer-ordered rows read the oracle's weight
+    rows back as one FP32 product ``fragment * fl32(srow)``; random rows match the oracle to 1e-5."""
+    from b12x.gemm.trellis_linear._glmf_k8 import is_glmf_k8_mcg
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
+
+    rng = np.random.default_rng(k + n + side)
+    rows_cap = 64
+    common = dict(sharded_side=side, bits=8, codebook=CODEBOOK, rotation_count=1, max_rows=rows_cap,
+                  input_dtype="bf16")
+    assert is_glmf_k8_mcg(geometry(k, n, **common))
+    w = Weight(rng, k, n, side, CODEBOOK, srow_dtype)
+    program = compile_trellis_linear_aot(input_features=k, output_features=n, fitq_srow_bytes=w.srow.element_size(),
+                                         **common)
+    xk = torch.empty((rows_cap, k), device="cuda", dtype=torch.bfloat16)
+    inputs = torch.tensor([xk.data_ptr()], dtype=torch.int64, device="cuda")
+    scales = torch.ones(k // 128, dtype=torch.float16, device="cuda")
+    partial = torch.empty((rows_cap, (k + 1023) // 1024, n), dtype=torch.float32, device="cuda")
+    output = torch.empty((rows_cap, n), dtype=torch.float32, device="cuda")
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+
+    def run(x, rows):
+        produce(x, xk)
+        output.fill_(float("nan"))
+        program.launch(inputs, w.payload, scales, partial.flatten(), output.flatten(), scalars=(rows, 0, limit))
+        torch.cuda.synchronize()
+        assert torch.isnan(output[rows:]).all(), rows
+        return output[:rows].cpu()
+
+    picks = torch.randperm(k, generator=torch.Generator().manual_seed(k + n))[:rows_cap]
+    onehot = torch.zeros((rows_cap, k), device="cuda", dtype=torch.bfloat16)
+    onehot[torch.arange(rows_cap), picks.cuda()] = 1.0
+    expected = w.fragments[picks].to(torch.float32) * w.scale[None, :]
+    x = torch.tensor(rng.normal(0, .1, (rows_cap, k)), device="cuda", dtype=torch.bfloat16)
+    exact = x.cpu().double() @ w.exact()
+    for rows in (1, 2, 7, 8, 9, 16, 17, 32, 33, 48, 49, 64):
+        assert torch.equal(run(onehot, rows).view(torch.int32), expected[:rows].view(torch.int32)), rows
+        got = run(x, rows).double()
+        error = (torch.linalg.vector_norm(got - exact[:rows]) / torch.linalg.vector_norm(exact[:rows])).item()
+        assert error <= 1e-5, (rows, error)

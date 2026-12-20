@@ -1,8 +1,10 @@
 """The fused K8 decode of rows another program rotated (``prerotated=True``).
 
-Matrices with one input and equal signs share one ``trellis_input`` rotation. The fused program that reads those rows
-must return the bits of the fused K8 program that rotates for itself, at every decode row count, live count and in a
-CUDA graph, and must read nothing of ``scratch`` behind its partials.
+Matrices with one input and equal signs share one ``trellis_input`` rotation. For FITQ 2.0 that rotation writes the A16
+producer order (``fitq2_order=True``), as the fused ingress does. The fused program that reads those rows must return
+the bits of the fused K8 program that rotates for itself, at every decode row count, live count and in a CUDA graph,
+and must read nothing of ``scratch`` behind its partials. The rows must be producer-ordered: natural-order rows give
+other bits.
 """
 import numpy as np
 import pytest
@@ -56,7 +58,8 @@ def test_fused_k8_of_rotated_rows_matches_fused_k8(k, n, output_dtype):
     own = compile_trellis_linear_fused_aot(**options)
     shared = compile_trellis_linear_fused_aot(**options, prerotated=True)
     shared_live = compile_trellis_linear_fused_aot(**options, prerotated=True, live_rows=True)
-    rotate = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16")
+    rotate = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16", fitq2_order=True)
+    natural = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16")
     payload = torch.tensor(rng.integers(0, 256, k * n + 2 * n, dtype=np.uint8), device="cuda")
     payload[k * n:] = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16, device="cuda").view(torch.uint8)
     svh = _signs(rng, n)
@@ -95,6 +98,13 @@ def test_fused_k8_of_rotated_rows_matches_fused_k8(k, n, output_dtype):
         for rows in DECODE_ROWS:
             check(lambda: shared.launch(rows_in, payload, svh, scratch[1], out.flatten(), scalars=(rows, _limit())),
                   rows)
+        # Natural-order rotated rows (no FITQ 2.0 producer order) are not what the decode reads.
+        plain = torch.empty_like(x)
+        natural.launch(x, suh, plain, blocks, scalars=(cap, _limit()))
+        assert not torch.equal(_bits(plain), _bits(rotated))
+        shared.launch(plain, payload, svh, scratch[1], out.flatten(), scalars=(cap, _limit()))
+        torch.cuda.synchronize()
+        assert not torch.equal(_bits(out), _bits(want)), kind
         for rows in (0, 1, 7, 33, 64, 90):
             count.fill_(rows)
             check(lambda: shared_live.launch(rows_in, payload, svh, scratch[1], out.flatten(), count,

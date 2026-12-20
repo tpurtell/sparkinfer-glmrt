@@ -457,7 +457,8 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
     tiles (``K*N + fitq_srow_bytes*N`` bytes); the egress applies them before the output H128.
     ``prerotated=True`` takes the BF16 rows ``trellis_input`` stored in place of ``x`` and ``suh``
     and launches no ingress: matrices with one input and equal signs share one rotation. The decode and egress
-    are those of the fused program, and ``scratch`` holds the partials alone.
+    are those of the fused program, and ``scratch`` holds the partials alone. ``fitq_plain8`` reads those rows in the
+    FITQ 2.0 activation order, ``trellis_input(fitq2_order=True)``.
     """
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 

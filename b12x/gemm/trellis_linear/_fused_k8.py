@@ -31,6 +31,13 @@ egress multiplies the reduced sum by ``fl32(fp32(srow) * unit)`` before the
 output H128 (and before the raw F32 store), as the unfused ``scale_rows`` does.
 Its native ``srow`` follows the tiles in ``payload`` (offset ``K * N``), and the
 egress always runs, also for ``splits == 1`` raw F32.
+FITQ 2.0 (#1030 option C): the plain8 tiles are staged in lane order (the lane
+still reads its 8 bytes at ``8 * lane``); the ingress writes the rotated rows in
+the A16 producer order (each 16-wide chunk in m16n8k16 logical k order, as
+``trellis_input(fitq2_order=True)``, which a ``prerotated`` program reads); a
+lane's accumulators are physical outputs ``4c .. 4c+3`` of each n16 tile
+(n-half ``h`` column ``j`` = output ``2j + h``), stored as one quad.
+MCG/MUL1 keep their natural order and column mapping.
 
 Bitwise contract:
 Every route ``1..=129`` preserves identical ``_mul`` + ``_w4a8_had128_quad`` +
@@ -57,6 +64,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v4_u32,
     ld_shared_u32,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_f32,
     st_global_v2_u32,
     st_global_v4_f32,
@@ -68,7 +76,7 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.integration.cuteafd.pointwise import _mul
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
-from ._fitq_srow import load_srow_pair, load_srow_quad
+from ._fitq_srow import load_srow_quad
 from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
 
 
@@ -118,6 +126,8 @@ class FusedK8TrellisDecode:
             self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
             self.row_scale_offset = self.k * self.n * self.bits // 8
             self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
+        # Epilogue columns per lane and n16 tile: FITQ 2.0 stores outputs 4c .. 4c+3, MCG/MUL1 2c, 2c+1 (+8).
+        self.lane_cols = 4 if self.fitq is not None else 2
         self.input_units = int(g["sharded_side"]) == 2
         self.max_rows = int(g["max_rows"])
         self.splits = int(g["splits"])
@@ -211,11 +221,18 @@ class FusedK8TrellisDecode:
             v2 = _mul(_bf16_lo(x23), s2)
             v3 = _mul(_bf16_hi(x23), s3)
             h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-            st_global_v2_u32(
-                rot_ptr + row_off,
-                _pack_f32x2_to_bf16x2_rn(h0, h1),
-                _pack_f32x2_to_bf16x2_rn(h2, h3),
-            )
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0 A16 producer order: inputs (4c, 4c+1) at chunk positions (2c, 2c+1), (4c+2, 4c+3) at
+                # (8+2c, 9+2c), c = lane & 3.
+                lo = rot_ptr + row_off - ((lane & Int32(3)) * Int32(4)).to(Int64)
+                st_global_u32(lo, _pack_f32x2_to_bf16x2_rn(h0, h1))
+                st_global_u32(lo + Int64(16), _pack_f32x2_to_bf16x2_rn(h2, h3))
+            else:
+                st_global_v2_u32(
+                    rot_ptr + row_off,
+                    _pack_f32x2_to_bf16x2_rn(h0, h1),
+                    _pack_f32x2_to_bf16x2_rn(h2, h3),
+                )
             task += step
 
     @cute.kernel
@@ -363,7 +380,8 @@ class FusedK8TrellisDecode:
                                     total[n, 3] = fma_rn_f32(t3, Float32(1.0), total[n, 3])
 
             if sub == Int32(0):
-                col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(2)
+                # FITQ 2.0: the lane's outputs 4c .. 4c+3 (one quad per row); MCG/MUL1: pairs 2c, 2c+1 (+8).
+                col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(self.lane_cols)
                 p_off = (
                     (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
                     + col_base.to(Int64)
@@ -372,17 +390,26 @@ class FusedK8TrellisDecode:
                 if cutlass.const_expr(self.fitq_direct_raw_f32):
                     srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
                     unit = u32_as_f32(Uint32(self.output_unit_bits))
-                    s0_0, s1_0 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
-                    s0_1, s1_1 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
-                    s0_0, s1_0 = s0_0 * unit, s1_0 * unit
-                    s0_1, s1_1 = s0_1 * unit, s1_1 * unit
+                    s0, s1, s2, s3 = load_srow_quad(srow_ptr, col_base, self.fitq_srow_bytes)
+                    s0, s1, s2, s3 = s0 * unit, s1 * unit, s2 * unit, s3 * unit
                     if row0 < live_rows:
-                        st_global_v2_f32(p_addr, _mul(Float32(0.0) + total[0, 0], s0_0), _mul(Float32(0.0) + total[0, 1], s1_0))
-                        st_global_v2_f32(p_addr + Int64(32), _mul(Float32(0.0) + total[1, 0], s0_1), _mul(Float32(0.0) + total[1, 1], s1_1))
+                        st_global_v4_f32(
+                            p_addr,
+                            _mul(Float32(0.0) + total[0, 0], s0), _mul(Float32(0.0) + total[1, 0], s1),
+                            _mul(Float32(0.0) + total[0, 1], s2), _mul(Float32(0.0) + total[1, 1], s3),
+                        )
                     if row1 < live_rows:
-                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                        st_global_v2_f32(p_addr1, _mul(Float32(0.0) + total[0, 2], s0_0), _mul(Float32(0.0) + total[0, 3], s1_0))
-                        st_global_v2_f32(p_addr1 + Int64(32), _mul(Float32(0.0) + total[1, 2], s0_1), _mul(Float32(0.0) + total[1, 3], s1_1))
+                        st_global_v4_f32(
+                            p_addr + Int64(8 * self.splits * self.n * 4),
+                            _mul(Float32(0.0) + total[0, 2], s0), _mul(Float32(0.0) + total[1, 2], s1),
+                            _mul(Float32(0.0) + total[0, 3], s2), _mul(Float32(0.0) + total[1, 3], s3),
+                        )
+                elif cutlass.const_expr(self.fitq is not None):
+                    if row0 < live_rows:
+                        st_global_v4_f32(p_addr, total[0, 0], total[1, 0], total[0, 1], total[1, 1])
+                    if row1 < live_rows:
+                        st_global_v4_f32(p_addr + Int64(8 * self.splits * self.n * 4),
+                                         total[0, 2], total[1, 2], total[0, 3], total[1, 3])
                 else:
                     if row0 < live_rows:
                         for n in cutlass.range_constexpr(2):
@@ -432,6 +459,14 @@ class FusedK8TrellisDecode:
                             rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
                         )
                     st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
+
+    def _store_fitq_quad(self, addr, total, sc, mb, ni, v0):
+        """FITQ 2.0 quad of n16 tile ``ni``, row half ``v0`` (0: row g, 2: row g+8): outputs ``4c .. 4c+3`` =
+        ``(h0 v0, h1 v0, h0 v0+1, h1 v0+1)``, times the row scales in the direct raw F32 store."""
+        t = (total[mb, 2 * ni, v0], total[mb, 2 * ni + 1, v0], total[mb, 2 * ni, v0 + 1], total[mb, 2 * ni + 1, v0 + 1])
+        if self.fitq_direct_raw_f32:
+            t = tuple(_mul(Float32(0.0) + t[i], sc[ni, i]) for i in range(4))
+        st_global_v4_f32(addr, *t)
 
     @cute.kernel
     def multiply_rot_smem(
@@ -778,15 +813,18 @@ class FusedK8TrellisDecode:
                                                 total[mb, 2 * ni + 1, v] = fma_rn_f32(acc[mb, 1, v], Float32(1.0), total[mb, 2 * ni + 1, v])
                     cute.arch.sync_threads()
 
-            col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
+            col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(self.lane_cols)
             p_base = dst.iterator.toint()
-            if cutlass.const_expr(self.fitq_direct_raw_f32):
-                srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-                unit = u32_as_f32(Uint32(self.output_unit_bits))
-                sc = cute.make_rmem_tensor((2 * n16_per_warp, 2), Float32)
-                for n in cutlass.range_constexpr(2 * n16_per_warp):
-                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
-                    sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0: n16 tile ni (accumulators 2ni + h) -> outputs (n16_base + ni) * 16 + 4c .. +3, one quad.
+                sc = None
+                if cutlass.const_expr(self.fitq_direct_raw_f32):
+                    sc = cute.make_rmem_tensor((n16_per_warp, 4), Float32)
+                    srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
+                    unit = u32_as_f32(Uint32(self.output_unit_bits))
+                    for ni in cutlass.range_constexpr(n16_per_warp):
+                        rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, (col_base + Int32(ni * 16)), self.fitq_srow_bytes)
+                        sc[ni, 0], sc[ni, 1], sc[ni, 2], sc[ni, 3] = rs0 * unit, rs1 * unit, rs2 * unit, rs3 * unit
                 for mb in cutlass.range_constexpr(active):
                     if cutlass.const_expr(mb == 0 or not gate_mb):
                         row0 = row_group_base + lane_r + Int32(mb * 16)
@@ -797,20 +835,12 @@ class FusedK8TrellisDecode:
                         ) * Int64(4)
                         p_addr = p_base + p_off
                         if row0 < live_rows:
-                            for n in cutlass.range_constexpr(2 * n16_per_warp):
-                                st_global_v2_f32(
-                                    p_addr + Int64(n * 32),
-                                    _mul(Float32(0.0) + total[mb, n, 0], sc[n, 0]),
-                                    _mul(Float32(0.0) + total[mb, n, 1], sc[n, 1]),
-                                )
+                            for ni in cutlass.range_constexpr(n16_per_warp):
+                                self._store_fitq_quad(p_addr + Int64(ni * 64), total, sc, mb, ni, 0)
                         if row1 < live_rows:
                             p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                            for n in cutlass.range_constexpr(2 * n16_per_warp):
-                                st_global_v2_f32(
-                                    p_addr1 + Int64(n * 32),
-                                    _mul(Float32(0.0) + total[mb, n, 2], sc[n, 0]),
-                                    _mul(Float32(0.0) + total[mb, n, 3], sc[n, 1]),
-                                )
+                            for ni in cutlass.range_constexpr(n16_per_warp):
+                                self._store_fitq_quad(p_addr1 + Int64(ni * 64), total, sc, mb, ni, 2)
                     else:
                         if Int32(mb) < live_mb:
                             row0 = row_group_base + lane_r + Int32(mb * 16)
@@ -821,20 +851,12 @@ class FusedK8TrellisDecode:
                             ) * Int64(4)
                             p_addr = p_base + p_off
                             if row0 < live_rows:
-                                for n in cutlass.range_constexpr(2 * n16_per_warp):
-                                    st_global_v2_f32(
-                                        p_addr + Int64(n * 32),
-                                        _mul(Float32(0.0) + total[mb, n, 0], sc[n, 0]),
-                                        _mul(Float32(0.0) + total[mb, n, 1], sc[n, 1]),
-                                    )
+                                for ni in cutlass.range_constexpr(n16_per_warp):
+                                    self._store_fitq_quad(p_addr + Int64(ni * 64), total, sc, mb, ni, 0)
                             if row1 < live_rows:
                                 p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                                for n in cutlass.range_constexpr(2 * n16_per_warp):
-                                    st_global_v2_f32(
-                                        p_addr1 + Int64(n * 32),
-                                        _mul(Float32(0.0) + total[mb, n, 2], sc[n, 0]),
-                                        _mul(Float32(0.0) + total[mb, n, 3], sc[n, 1]),
-                                    )
+                                for ni in cutlass.range_constexpr(n16_per_warp):
+                                    self._store_fitq_quad(p_addr1 + Int64(ni * 64), total, sc, mb, ni, 2)
             else:
                 for mb in cutlass.range_constexpr(active):
                     if cutlass.const_expr(mb == 0 or not gate_mb):
