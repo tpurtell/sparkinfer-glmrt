@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1811,6 +1812,9 @@ def test_flat_a8_prerotation_matches_pair_and_exact_sums():
 
     class Rotation(FitqMixedTrellisWSA8Kernel):
         def __init__(self, flat):
+            # Skips the driver build, so set every field the kernel reads:
+            # gated gate/up planes, as in the (rows, 2, hidden) buffers below.
+            self.driver = SimpleNamespace(activation_is_gated=True)
             self.hidden_size = hidden
             self.row_addresses = self.ws_needs_row_sum = False
             self.ws_flat_rotation = flat
