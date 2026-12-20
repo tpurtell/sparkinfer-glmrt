@@ -318,9 +318,12 @@ def _gemm_route(k: int, n16: int, rows: int, sm121: bool, tile_words: int) -> tu
     if splits > 32:
         raise ValueError(f"routed INT8 decode supports K <= 32768, got K={k}")
     if sm121:
-        # GB10 (48 SMs, 64B DRAM sectors): N128 (nt=8) aligns EVERY code (fq0p5..fq6) to exact 64B multiples.
-        # At rows=1 (8 active experts), N64 (nt=4) gives 256-512 CTAs on glmf and 128 CTAs on q4 FC1.
-        target_nt = 4 if (rows <= 1 and n16 <= 64) else 8
+        # GB10 (48 SMs, 64B DRAM sectors, #1064 measured route sweep):
+        # - For tile_words >= 32 (fq4/fq4p5/fq6), N64 (nt=4) is already >= 512 B (8+ exact 64B sectors)
+        #   and keeps stages=4 + higher occupancy than N128 (stages=3/2).
+        # - For rows <= 8 with small N16 <= 32 (q4 FC1), N64 gives 2x more CTAs for 48-SM balance.
+        # - Otherwise N128 (nt=8) aligns EVERY code (fq0p5..fq3p5) to exact 64B multiples with 8x A reuse.
+        target_nt = 4 if (tile_words >= 32 or (rows <= 8 and n16 <= 32)) else 8
         coop_nt = _pick_coop_nt(n16, target_nt, tile_words)
         if coop_nt is not None:
             return coop_nt, A8R_COOP_BSUB
@@ -715,6 +718,20 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             raise ValueError("routed INT8 decode routes must cover the planned capacity")
         smem = a8r_check_routes(self.hidden_size, self.intermediate_size, self.routes, max(self.tile_words))
         self.shared_words = (smem + 3) // 4
+        # Merge consecutive equal routes per GEMM so __call__ never compiles duplicate cubin kernels.
+        self.fc1_routes = self._dedup_gemm_routes(self.routes, idx=1)
+        self.fc2_routes = self._dedup_gemm_routes(self.routes, idx=2)
+
+    @staticmethod
+    def _dedup_gemm_routes(routes, *, idx: int):
+        out = []
+        for entry in routes:
+            pair = (entry[0], entry[idx])
+            if out and out[-1][1] == pair[1]:
+                out[-1] = pair
+            else:
+                out.append(pair)
+        return tuple(out)
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
@@ -1235,6 +1252,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         split2 = Float32(0.0)
         split3 = Float32(0.0)
         magic = Uint32(A8_MAGIC_BITS)
+        cur_stage = Int32(0)
+        next_stage = Int32(stages - 1)
 
         # Main K128 loop: 1 barrier per slab, mathematically race-free for every stages >= 2 and nkb >= 1.
         for kb in cutlass.range(nkb, unroll=1):
@@ -1246,7 +1265,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
 
             next_kb = kb + Int32(stages - 1)
             if next_kb < Int32(nkb):
-                next_stage = next_kb % Int32(stages)
                 self._issue_coop_b_slab(
                     next_stage, tid, b_tile_base + next_kb.to(Int64) * b_k128_stride_bytes, b_hoisted_offs,
                     b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
@@ -1258,7 +1276,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 )
                 cute.arch.cp_async_commit_group()
 
-            cur_stage = kb % Int32(stages)
             a_rd = smem_base + Int32(a_off) + cur_stage * Int32(8 * A8R_STAGE_STRIDE) + a_lane_off
             x0, x1, x2, x3 = ld_shared_v4_u32(a_rd)
             x4, x5, x6, x7 = ld_shared_v4_u32(a_rd + Int32(16))
@@ -1300,6 +1317,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 split1 = Float32(0.0)
                 split2 = Float32(0.0)
                 split3 = Float32(0.0)
+            if cutlass.const_expr(stages in (2, 4)):
+                cur_stage = (cur_stage + Int32(1)) & Int32(stages - 1)
+                next_stage = (next_stage + Int32(1)) & Int32(stages - 1)
+            else:
+                cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(stages), cur_stage + Int32(1), Int32(0))
+                next_stage = cutlass.select_(next_stage + Int32(1) < Int32(stages), next_stage + Int32(1), Int32(0))
 
         # Epilogue: identical FP32 -> FP16 store to tests/_reference/fitq2_routed_a8_decode.py.
         fa_u = _mul_rn_f32(fa, unit)
@@ -1926,10 +1949,10 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         live_rows_ptr: cute.Pointer | None = None,
         index: cutlass.Constexpr = 0,
     ):
-        """Bucket of the live rows (constexpr routes, runtime choice; one compiled program)."""
-        rows_max, fc1_cfg, fc2_cfg = self.routes[index]
-        nt, b_sub = fc1_cfg if is_fc1 else fc2_cfg
-        if cutlass.const_expr(index == len(self.routes) - 1):
+        """Bucket of the live rows (per-GEMM deduplicated constexpr routes, runtime choice; one program)."""
+        gemm_routes = self.fc1_routes if is_fc1 else self.fc2_routes
+        rows_max, (nt, b_sub) = gemm_routes[index]
+        if cutlass.const_expr(index == len(gemm_routes) - 1):
             self._launch_one_gemm(is_fc1, args, max_live_blocks, active_m, nt, b_sub, stream, live_rows_ptr)
         else:
             if active_m <= Int32(rows_max):
