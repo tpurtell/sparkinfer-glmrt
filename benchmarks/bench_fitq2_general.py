@@ -562,7 +562,9 @@ class PairedProxy:
         from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
 
         bits = (markers[0], markers[0]) if len(markers) == 1 else tuple(markers)
-        return compile_mixed_trellis(**dict(options, tier0_bits=bits[0], tier1_bits=bits[1]))
+        E = options["route_num_experts"]      # the legacy layout: tier counts E each
+        return compile_mixed_trellis(**dict(options, tier0_bits=bits[0], tier1_bits=bits[1], tier0_num_experts=E,
+                                            tier1_num_experts=E))
 
     def bind(self, launch, layer: SlotLayer):
         return legacy_bind(launch, layer)
@@ -1350,9 +1352,9 @@ def parse(argv=None):
     p.add_argument("--arch", default=os.environ.get("JUDGE_ARCH", "sm120"), choices=("sm120", "sm121"))
     p.add_argument("--general", default="auto", help="auto | none | paired-proxy | module:factory")
     p.add_argument("--correctness", action="store_true", help="also the aligned and perm patterns")
-    p.add_argument("--replays", type=int, default=30)
-    p.add_argument("--prefill-replays", type=int, default=10)
-    p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--replays", type=int, default=40)
+    p.add_argument("--prefill-replays", type=int, default=8)
+    p.add_argument("--runs", type=int, default=5)
     p.add_argument("--confirm", type=int, default=2, help="extra tries for borderline or slower cells")
     p.add_argument("--out", default="")
     p.add_argument("--plan-only", action="store_true")

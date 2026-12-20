@@ -228,8 +228,6 @@ def _general_bound(set_name, pattern, capacity, block, shape, seed, **kwargs):
                    max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
                    trellis_codebook="fitq", moe_block_size=block, rotation_input_dtype="bf16",
                    full_rotation_output_dtype="bf16", direct_topk_routes=False, **kwargs)
-    if isinstance(GENERAL, general_bench.PairedProxy):
-        options.update(tier0_num_experts=E, tier1_num_experts=E)
     launch = GENERAL.compile(options, list(slot.markers))
     binding = GENERAL.bind(launch, slot)
     buffers = GENERAL.buffers(launch, device, int(props.multi_processor_count))
