@@ -305,6 +305,47 @@ def _cp_async_mbar_arrive_noinc(addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _grid_x_here(*, loc=None, ip=None) -> Int32:
+    """%nctaid.x read where it is used. The kernel-entry grid_dim() value
+    is CSE'd with every later read and so stays live across the persistent
+    tile loop; at the 168-register cap ptxas spills it (#1067)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [],
+            "mov.u32 $0, %nctaid.x;",
+            "=r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _tid_here(tid, *, loc=None, ip=None) -> Int32:
+    """A copy of ``tid`` that LLVM cannot hoist: lane constants derived from
+    it in an epilogue are recomputed per tile (ptxas re-reads %tid.x)
+    instead of being hoisted out of the persistent tile loop and held, or
+    spilled, across it at the 168-register cap (#1067)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(tid).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _atom_add_relaxed_gpu(addr: Int64, value: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(
@@ -3541,6 +3582,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             index = proj * plane + Int64(local) * half + (n0 - proj * half)
         return get_ptr_as_int64(table, Int32(0)) + index * Int64(self.fitq_srow_bytes)
 
+    def _ws_epilogue_row_scales(self, hdr: Int32):
+        """The tile's row-scale address for its epilogue, read from the header
+        (valid until bar_t_empty is released after the epilogue); None without
+        FITQ."""
+        return self._ws_header_row_scales(hdr) if self.ws_fitq else None
+
     @cute.jit
     def _ws_header_row_scales(self, hdr: Int32) -> Int64:
         lo = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
@@ -4376,7 +4423,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         fitq_sc = []
         if cutlass.const_expr(row_scales is not None):
             # FITQ 2.0 Option C: lane q holds physical cols 4q..4q+3 of each 16-col tile jj.
-            sc_base = cw * Int32(warp_cols) + Int32(4) * q
+            # From an unhoistable tid copy, per tile: hoisted out of the tile
+            # loop, the lane offsets spilled at the 168-register cap (#1067).
+            t_sc = _tid_here(tid)
+            sc_base = (t_sc >> Int32(5)) * Int32(warp_cols) + Int32(4) * (t_sc & Int32(3))
             if cutlass.const_expr(scale_lane is not None):
                 for jj in cutlass.range_constexpr(jj_count):
                     src0 = Int32(8 * jj) + Int32(2) * q
@@ -5003,9 +5053,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 nt = ld_shared_i32_relaxed(hdr + Int32(8))
                 tier = ld_shared_i32_relaxed(hdr + Int32(12))
                 scale = ld_shared_f32(hdr + Int32(16))
-                row_scales = None
-                if cutlass.const_expr(self.ws_fitq):
-                    row_scales = self._ws_header_row_scales(hdr)
+                # The epilogues re-read the row-scale address from the header
+                # (_ws_epilogue_row_scales) rather than holding it across the K
+                # loop, where it spilled at the 168-register cap (#1067).
                 # A warp covers 32 or 64 columns. Hold one pair per lane
                 # across the K loop and redistribute in the epilogue.
                 scale_lane = None
@@ -5016,7 +5066,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 ):
                     pairs = 8 * self.ws_jj
                     pair = (tid >> Int32(5)) * Int32(pairs) + (tid & Int32(pairs - 1))
-                    scale_lane = self._fitq_load_pair(row_scales, Int64(pair) * Int64(2))
+                    scale_lane = self._fitq_load_pair(
+                        self._ws_header_row_scales(hdr), Int64(pair) * Int64(2)
+                    )
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))
@@ -5055,7 +5107,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(self.ws_fitq):
                                 self._ws_store(
                                     active, n_total, acc + zero, tid, hdr, nt, valid,
-                                    scale, c_out, row_scales,
+                                    scale, c_out, self._ws_epilogue_row_scales(hdr),
                                 )
                             elif cutlass.const_expr(self.ws_cur_narrow):
                                 self._ws_store_a8_narrow(
@@ -5084,16 +5136,20 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                     half_tiles = Int32((n_total // 2) // self.ws_n)
                                     if nt < half_tiles:
-                                        self._ws_store_gate(active, acc, tid, base, valid, scale, row_scales)
+                                        self._ws_store_gate(
+                                            active, acc, tid, base, valid, scale,
+                                            self._ws_epilogue_row_scales(hdr),
+                                        )
                                     else:
                                         self._ws_store_fused_up(
                                             active, acc, tid, base, hdr, nt - half_tiles, valid,
-                                            scale, c_out, intermediate_rotations, row_scales,
+                                            scale, c_out, intermediate_rotations,
+                                            self._ws_epilogue_row_scales(hdr),
                                         )
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales, scale_lane=scale_lane,
+                                        self._ws_epilogue_row_scales(hdr), scale_lane=scale_lane,
                                     )
                             elif cutlass.const_expr(use_pipe_k4):
                                 if tier == Int32(0):
@@ -5107,7 +5163,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                     half_tiles = Int32((n_total // 2) // self.ws_n)
                                     if nt < half_tiles:
-                                        self._ws_store_gate(active, acc, tid, base, valid, scale, row_scales)
+                                        self._ws_store_gate(
+                                            active, acc, tid, base, valid, scale,
+                                            self._ws_epilogue_row_scales(hdr),
+                                        )
                                     else:
                                         self._ws_store_fused_up(
                                             active,
@@ -5120,12 +5179,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                             scale,
                                             c_out,
                                             intermediate_rotations,
-                                            row_scales,
+                                            self._ws_epilogue_row_scales(hdr),
                                         )
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales, scale_lane=scale_lane,
+                                        self._ws_epilogue_row_scales(hdr), scale_lane=scale_lane,
                                     )
                             else:
                                 if tier == Int32(0):
@@ -5139,7 +5198,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                     half_tiles = Int32((n_total // 2) // self.ws_n)
                                     if nt < half_tiles:
-                                        self._ws_store_gate(active, acc, tid, base, valid, scale, row_scales)
+                                        self._ws_store_gate(
+                                            active, acc, tid, base, valid, scale,
+                                            self._ws_epilogue_row_scales(hdr),
+                                        )
                                     else:
                                         self._ws_store_fused_up(
                                             active,
@@ -5152,12 +5214,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                             scale,
                                             c_out,
                                             intermediate_rotations,
-                                            row_scales,
+                                            self._ws_epilogue_row_scales(hdr),
                                         )
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales,
+                                        self._ws_epilogue_row_scales(hdr),
                                         is_fc2_bf16=(not is_fc1 and self.fc2_is_bf16),
                                         scale_lane=scale_lane,
                                     )

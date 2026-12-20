@@ -166,6 +166,7 @@ from .mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
     _fence_proxy_async_shared_cta,
+    _grid_x_here,
     _mbar_arrive,
     _mbar_arrive_expect_tx,
     _mbar_init,
@@ -6021,8 +6022,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 ti += Int32(1)
 
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
+            # The grid size is re-read here, after the tile loop, not carried
+            # across it from kernel entry (#1067: spilled at the 168 cap).
             if valid_rbs == Int32(0):
-                self._ws_zero_output_a8(n_total, tid, cta, grid, active_m, c_out)
+                self._ws_zero_output_a8(n_total, tid, cta, _grid_x_here(), active_m, c_out)
             else:
                 for rs_idx in cutlass.range_constexpr(self.ws_fc2_ring_slots):
                     n_for_slot = (
@@ -6040,7 +6043,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 cd = _atom_add_acq_rel_gpu(cons_done_addr, Int32(1))
                 st_shared_i32(
                     base + Int32(self.ws_cons_flag_off),
-                    (cd == grid - Int32(1)).to(Int32),
+                    (cd == _grid_x_here() - Int32(1)).to(Int32),
                 )
             if cutlass.const_expr(self.ws_n == 256):
                 _consumer_bar_sync()
