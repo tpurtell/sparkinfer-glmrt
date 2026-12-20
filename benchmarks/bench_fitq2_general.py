@@ -619,14 +619,24 @@ def tight_payload(w13: torch.Tensor, w2: torch.Tensor, planes: int, g: int, d: i
     resident-empty projections). Real MCQ layers hold different FC1 and FC2 counts per code (review #3872)."""
     m = max(g, d, 1)
     v13 = w13.reshape(planes, m, -1)
-    if g == 0:
-        t13 = v13[0, :1].reshape(-1)
-    elif g == m:
-        t13 = w13.reshape(-1)
-    else:
-        t13 = torch.cat([v13[p, :g].reshape(-1) for p in range(planes)]).contiguous()
+    parts = [v13[0, :1]] if g == 0 else [v13[p, :g] for p in range(planes)]
     t2 = w2.reshape(m, -1)[: max(d, 1)].reshape(-1)
-    return t13, t2
+
+    def on_64k(parts_):
+        """Every payload starts on a 64 KiB boundary (COMMON section 5), also after a trim or prepare's staging copy
+        (fq4, fq6), so every cell times equally aligned storage (review #3873)."""
+        if len(parts_) == 1 and parts_[0].is_contiguous() and parts_[0].data_ptr() % 65536 == 0:
+            return parts_[0].reshape(-1)
+        n = sum(x.numel() for x in parts_)
+        out = aligned((n,), parts_[0].dtype, parts_[0].device)
+        i = 0
+        for x in parts_:
+            out[i:i + x.numel()].copy_(x.reshape(-1))
+            i += x.numel()
+        return out
+
+    whole13 = g == m and w13.is_contiguous()
+    return on_64k([w13.reshape(-1)] if whole13 else parts), on_64k([t2])
 
 
 class Weights:

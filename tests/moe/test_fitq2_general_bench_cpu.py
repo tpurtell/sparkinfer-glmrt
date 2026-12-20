@@ -167,10 +167,31 @@ def test_tight_payload_with_different_fc1_and_fc2_counts(g, d):
     w2 = 1000 + torch.arange(m * plane, dtype=torch.int32)
     t13, t2 = bench.tight_payload(w13, w2, 2, g, d)
     assert t13.is_contiguous() and t2.is_contiguous()
+    assert t13.data_ptr() % 65536 == 0 and t2.data_ptr() % 65536 == 0      # review #3873: 64 KiB like every payload
     v = w13.view(2, m, plane)
     want13 = v[0, :1].reshape(-1) if g == 0 else torch.cat((v[0, :g].reshape(-1), v[1, :g].reshape(-1)))
     assert torch.equal(t13, want13)                                 # [gate x g | up x g], one dummy plane if empty
     assert torch.equal(t2, w2.view(m, plane)[: max(d, 1)].reshape(-1))
+
+
+def test_tight_payload_alignment_of_split_slots():
+    """Every slot of the split pattern (different FC1/FC2 counts), from 64 KiB-aligned and from misaligned payloads
+    (prepare's staging copy for fq4/fq6): both W13 and W2 start on a 64 KiB boundary and hold the selected planes."""
+    layer = bench.make_layer("T4", "split", 256)
+    plane = 8
+    for g, _, d in layer.counts():
+        m = max(g, d, 1)
+        for offset in (0, 4):
+            base13 = bench.aligned((2 * m * plane + offset,), torch.int32, torch.device("cpu"))
+            base2 = bench.aligned((m * plane + offset,), torch.int32, torch.device("cpu"))
+            base13.copy_(torch.arange(base13.numel(), dtype=torch.int32))
+            base2.copy_(torch.arange(base2.numel(), dtype=torch.int32))
+            w13, w2 = base13[offset:], base2[offset:]
+            t13, t2 = bench.tight_payload(w13, w2, 2, g, d)
+            assert t13.data_ptr() % 65536 == 0 and t2.data_ptr() % 65536 == 0, (g, d, offset)
+            v = w13.view(2, m, plane)
+            assert torch.equal(t13, torch.cat((v[0, :g].reshape(-1), v[1, :g].reshape(-1))) if g else v[0, :1].reshape(-1))
+            assert torch.equal(t2, w2.view(m, plane)[: max(d, 1)].reshape(-1))
 
 
 def test_split_layer_slots_have_different_projection_counts():
