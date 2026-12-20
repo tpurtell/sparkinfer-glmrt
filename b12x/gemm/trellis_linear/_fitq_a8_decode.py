@@ -132,9 +132,8 @@ def a8d_scratch_bytes(max_rows: int, k: int) -> int:
     return a8d_scratch_layout(max_rows, k)[3]
 
 
-def _pick_b_sub(splits: int, tb_n: int) -> int:
-    """Sub-warps per K1024 split: up to 16 warps per CTA (8 from 32 rows), within the shared-memory budget."""
-    target = 16 if tb_n <= 2 else 8
+def _pick_b_sub(splits: int, tb_n: int, target: int) -> int:
+    """Sub-warps per K1024 split: up to ``target`` warps per CTA, within the shared-memory budget."""
     for b in (8, 4, 2):
         raw = splits * (8 - 8 // b)
         smem = (raw + splits - 1) * tb_n * 512
@@ -143,10 +142,11 @@ def _pick_b_sub(splits: int, tb_n: int) -> int:
     return 1
 
 
-def a8d_routes(k: int):
-    """``(rows bucket, 8-token blocks, b_sub)`` per decode bucket."""
+def a8d_routes(k: int, targets=(16, 16, 8, 8, 8)):
+    """``(rows bucket, 8-token blocks, b_sub)`` per decode bucket; ``targets`` caps the warps per CTA."""
     splits = (k + 1023) // 1024
-    return tuple((rows, (rows + 7) // 8, _pick_b_sub(splits, (rows + 7) // 8)) for rows in A8D_BUCKETS)
+    return tuple((rows, (rows + 7) // 8, _pick_b_sub(splits, (rows + 7) // 8, t))
+                 for rows, t in zip(A8D_BUCKETS, targets))
 
 
 # --------------------------------------------------------------------------------------------- PTX helpers
@@ -266,7 +266,7 @@ class Fitq2A8Decode:
     """INT8 IMMA decode (rows 1..64) of one dense FITQ 2.0 projection: ``quantize`` then ``gemm``."""
 
     def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS,
-                 fitq_srow_bytes: int = 2):
+                 fitq_srow_bytes: int = 2, routes=None):
         self.kind = a8d_kind(codebook)
         if k % 128 or n % 16 or k <= 0 or n <= 0:
             raise ValueError(f"INT8 decode needs K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
@@ -297,7 +297,7 @@ class Fitq2A8Decode:
         self.aq_off, self.asc_off, self.s_off, self.scratch_bytes = a8d_scratch_layout(self.max_rows, self.k)
         self.q_warps = min(16, self.nkb)
         self.q_iters = (self.nkb + self.q_warps - 1) // self.q_warps
-        routes = a8d_routes(self.k)
+        routes = tuple(routes) if routes is not None else a8d_routes(self.k)
         # Buckets up to the first that holds max_rows.
         self.routes = tuple(r for i, r in enumerate(routes) if i == 0 or routes[i - 1][0] < self.max_rows)
 
@@ -443,6 +443,26 @@ class Fitq2A8Decode:
         self._decode_weights(dec, u_buf, tile_ptr, lane, consts)
 
     @cute.jit
+    def _tile_off(self, kb: Int32, nb: Int32, n16_sub: Int32) -> Int64:
+        """Byte offset of tile ``(K16 0 of block kb, n16 tile 8nb + n16_sub)`` (the outer tile order)."""
+        if cutlass.const_expr(self.input_units):
+            tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + n16_sub
+        else:
+            tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + n16_sub
+        return tile_kb.to(Int64) * Int64(self.tile_bytes)
+
+    @cute.jit
+    def _prefetch(self, split: Int32, sub: Int32, bps: cutlass.Constexpr, b_local: Int32, nb: Int32,
+                  n16_sub: Int32, w_base: Int64, w_base_f: Int64, policy):
+        """Raw words of the warp's block ``b_local`` (kb clamped in range; planar codes load in the decode)."""
+        u_buf = cute.make_rmem_tensor((8, self.n_words), Uint32)
+        if cutlass.const_expr(self.split_code or self.plain8):
+            kb = min(split * Int32(8) + sub * Int32(bps) + b_local, Int32(self.nkb - 1))
+            off = self._tile_off(kb, nb, n16_sub)
+            self._load_weights(u_buf, w_base + off, w_base_f + off, policy)
+        return u_buf
+
+    @cute.jit
     def _block_scales(self, asc_ptr: Int64, kb: Int32, tb: int, lane: Int32):
         """Block factors of the lane's tokens ``8tb + 2c`` and ``8tb + 2c + 1``."""
         tok = Int32(tb * 8) + (lane & Int32(3)) * Int32(2)
@@ -458,6 +478,52 @@ class Fitq2A8Decode:
         total[tb, 1] = a8_rescale(total[tb, 1], raw1, s1)
         total[tb, 2] = a8_rescale(total[tb, 2], raw2, s0)
         total[tb, 3] = a8_rescale(total[tb, 3], raw3, s1)
+
+    @cute.jit
+    def _block(self, total: cute.Tensor, u_cur: cute.Tensor, b_local: Int32, split: Int32, sub: Int32, nb: Int32,
+               n16_sub: Int32, lane: Int32, g: Int32, last: Int32, consts, payload_ptr: Int64, aq_ptr: Int64,
+               asc_ptr: Int64, smem_lane: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr):
+        """One K128 block of the warp: IMMA over its tokens, then the block factor (sub 0) or a shared slot."""
+        bps = 8 // b_sub
+        magic = Uint32(A8_MAGIC_BITS)
+        kb = split * Int32(8) + sub * Int32(bps) + b_local
+        if kb < Int32(self.nkb):
+            # The quantizer's scratch is visible from here (programmatic dependent launch).
+            cute.arch.griddepcontrol_wait()
+            xs = cute.make_rmem_tensor((tb_n, 8), Uint32)
+            sc = cute.make_rmem_tensor((tb_n, 2), Float32)
+            for tb in cutlass.range_constexpr(tb_n):
+                tok = min(Int32(tb * 8) + g, last)
+                a_ptr = aq_ptr + tok.to(Int64) * Int64(self.k) + kb.to(Int64) * Int64(128)
+                xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = _ld_dep_v4(a_ptr)
+                xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = _ld_dep_v4(a_ptr + Int64(16))
+                sc[tb, 0], sc[tb, 1] = self._block_scales(asc_ptr, kb, tb, lane)
+            dec = cute.make_rmem_tensor((8, 2), Uint32)
+            self._decode_weights(dec, u_cur, payload_ptr + self._tile_off(kb, nb, n16_sub), lane, consts)
+            acc = cute.make_rmem_tensor((tb_n, 4), Uint32)
+            acc.fill(magic)
+            for tb in cutlass.range_constexpr(tb_n):
+                for j in cutlass.range_constexpr(4):
+                    d0, d1, d2, d3 = imma_m16n8k32_s8(
+                        acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3],
+                        dec[2 * j, 0], dec[2 * j, 1], dec[2 * j + 1, 0], dec[2 * j + 1, 1],
+                        xs[tb, 2 * j], xs[tb, 2 * j + 1],
+                    )
+                    acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3] = d0, d1, d2, d3
+            if cutlass.const_expr(b_sub == 1):
+                for tb in cutlass.range_constexpr(tb_n):
+                    self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], sc[tb, 0],
+                                  sc[tb, 1], tb)
+            else:
+                if sub == Int32(0):
+                    for tb in cutlass.range_constexpr(tb_n):
+                        self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], sc[tb, 0],
+                                      sc[tb, 1], tb)
+                else:
+                    slot = split * Int32(8 - bps) + (sub - Int32(1)) * Int32(bps) + b_local
+                    for tb in cutlass.range_constexpr(tb_n):
+                        st_shared_v4_u32(smem_lane + (slot * Int32(tb_n) + Int32(tb)) * Int32(512),
+                                         acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3])
 
     @cute.kernel
     def gemm(self, scratch: cute.Tensor, payload: cute.Tensor, output: cute.Tensor, rows: Int32,
@@ -487,8 +553,8 @@ class Fitq2A8Decode:
         aq_ptr = sc_base + Int64(self.aq_off) + (c * Int32(32)).to(Int64)
         asc_ptr = sc_base + Int64(self.asc_off)
         s_ptr = sc_base + Int64(self.s_off)
-        magic = Uint32(A8_MAGIC_BITS)
         n_tiles = self.n // 16
+        pipeline = (self.split_code or self.plain8) and bps > 1 and tb_n <= 2
 
         if rows > Int32(0):
             last = rows - Int32(1)
@@ -497,70 +563,67 @@ class Fitq2A8Decode:
                 n16_sub = task & Int32(7)
                 total = cute.make_rmem_tensor((tb_n, 4), Float32)
                 total.fill(Float32(0.0))
-                for b_local in cutlass.range(bps, unroll=1):
-                    kb = split * Int32(8) + sub * Int32(bps) + b_local
-                    if kb < Int32(self.nkb):
-                        if cutlass.const_expr(self.input_units):
-                            tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + n16_sub
-                        else:
-                            tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + n16_sub
-                        kb_off = tile_kb.to(Int64) * Int64(self.tile_bytes)
-                        u_buf = cute.make_rmem_tensor((8, self.n_words), Uint32)
-                        if cutlass.const_expr(self.split_code or self.plain8):
-                            self._load_weights(u_buf, w_base + kb_off, w_base_f + kb_off, policy)
-                        # The quantizer's scratch is visible from here (programmatic dependent launch).
-                        cute.arch.griddepcontrol_wait()
-                        xs = cute.make_rmem_tensor((tb_n, 8), Uint32)
-                        sc = cute.make_rmem_tensor((tb_n, 2), Float32)
-                        for tb in cutlass.range_constexpr(tb_n):
-                            tok = min(Int32(tb * 8) + g, last)
-                            a_ptr = aq_ptr + tok.to(Int64) * Int64(self.k) + kb.to(Int64) * Int64(128)
-                            xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = _ld_dep_v4(a_ptr)
-                            xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = _ld_dep_v4(a_ptr + Int64(16))
-                            sc[tb, 0], sc[tb, 1] = self._block_scales(asc_ptr, kb, tb, lane)
-                        dec = cute.make_rmem_tensor((8, 2), Uint32)
-                        self._decode_weights(dec, u_buf, payload_ptr + kb_off, lane, consts)
-                        acc = cute.make_rmem_tensor((tb_n, 4), Uint32)
-                        acc.fill(magic)
-                        for tb in cutlass.range_constexpr(tb_n):
-                            for j in cutlass.range_constexpr(4):
-                                d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                    acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3],
-                                    dec[2 * j, 0], dec[2 * j, 1], dec[2 * j + 1, 0], dec[2 * j + 1, 1],
-                                    xs[tb, 2 * j], xs[tb, 2 * j + 1],
-                                )
-                                acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3] = d0, d1, d2, d3
-                        if cutlass.const_expr(b_sub == 1):
+                # The epilogue's row factors are static payload: load them first.
+                fa, fb = load_srow_pair(payload_ptr + Int64(self.row_scale_offset), task * Int32(16) + g * Int32(2),
+                                        self.srow_bytes)
+                if cutlass.const_expr(pipeline):
+                    # Unrolled, the next block's weight words loaded before this block's math.
+                    u_cur = self._prefetch(split, sub, bps, Int32(0), nb, n16_sub, w_base, w_base_f, policy)
+                    for b_local in cutlass.range_constexpr(bps):
+                        u_next = u_cur
+                        if cutlass.const_expr(b_local + 1 < bps):
+                            u_next = self._prefetch(split, sub, bps, Int32(b_local + 1), nb, n16_sub, w_base,
+                                                    w_base_f, policy)
+                        self._block(total, u_cur, Int32(b_local), split, sub, nb, n16_sub, lane, g, last, consts,
+                                    payload_ptr, aq_ptr, asc_ptr, smem_lane, tb_n, b_sub)
+                        u_cur = u_next
+                else:
+                    for b_local in cutlass.range(bps, unroll=1):
+                        u_cur = self._prefetch(split, sub, bps, b_local, nb, n16_sub, w_base, w_base_f, policy)
+                        self._block(total, u_cur, b_local, split, sub, nb, n16_sub, lane, g, last, consts,
+                                    payload_ptr, aq_ptr, asc_ptr, smem_lane, tb_n, b_sub)
+
+                # Loads behind the CTA barriers, issued before them: the split's remaining block factors (sub 0)
+                # and the epilogue's S (warp 0, after its griddepcontrol.wait above).
+                rem = 8 - bps
+                early = b_sub > 1 and rem * tb_n <= 16
+                rsc = cute.make_rmem_tensor((max(1, rem) if early else 1, tb_n, 2), Float32)
+                if cutlass.const_expr(early):
+                    if sub == Int32(0):
+                        for b_rem in cutlass.range_constexpr(rem):
+                            kb_rem = min(split * Int32(8) + Int32(bps + b_rem), Int32(self.nkb - 1))
                             for tb in cutlass.range_constexpr(tb_n):
-                                self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], sc[tb, 0],
-                                              sc[tb, 1], tb)
-                        else:
-                            if sub == Int32(0):
-                                for tb in cutlass.range_constexpr(tb_n):
-                                    self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], sc[tb, 0],
-                                                  sc[tb, 1], tb)
-                            else:
-                                slot = split * Int32(8 - bps) + (sub - Int32(1)) * Int32(bps) + b_local
-                                for tb in cutlass.range_constexpr(tb_n):
-                                    st_shared_v4_u32(smem_lane + (slot * Int32(tb_n) + Int32(tb)) * Int32(512),
-                                                     acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3])
+                                rsc[b_rem, tb, 0], rsc[b_rem, tb, 1] = self._block_scales(asc_ptr, kb_rem, tb, lane)
+                sv = cute.make_rmem_tensor((tb_n, 2), Float32)
+                if cutlass.const_expr(self.centre != 0.0):
+                    if warp == Int32(0):
+                        for tb in cutlass.range_constexpr(tb_n):
+                            t0 = Int32(tb * 8) + c * Int32(2)
+                            v0, v1 = _ld_dep_v2(s_ptr + t0.to(Int64) * Int64(4))
+                            sv[tb, 0], sv[tb, 1] = u32_as_f32(v0), u32_as_f32(v1)
 
                 if cutlass.const_expr(b_sub > 1):
                     cute.arch.sync_threads()
                     if sub == Int32(0):
-                        for b_rem in cutlass.range_constexpr(8 - bps):
+                        for b_rem in cutlass.range_constexpr(rem):
                             kb_rem = split * Int32(8) + Int32(bps + b_rem)
-                            slot_addr = smem_lane + ((split * Int32(8 - bps) + Int32(b_rem)) * Int32(tb_n)) * Int32(512)
+                            slot_addr = smem_lane + ((split * Int32(rem) + Int32(b_rem)) * Int32(tb_n)) * Int32(512)
                             if cutlass.const_expr(self.k % 1024 == 0):
                                 for tb in cutlass.range_constexpr(tb_n):
                                     r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
-                                    s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
+                                    if cutlass.const_expr(early):
+                                        s0, s1 = rsc[b_rem, tb, 0], rsc[b_rem, tb, 1]
+                                    else:
+                                        s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
                                     self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
                             else:
                                 if kb_rem < Int32(self.nkb):
                                     for tb in cutlass.range_constexpr(tb_n):
                                         r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
-                                        s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
+                                        if cutlass.const_expr(early):
+                                            s0, s1 = rsc[b_rem, tb, 0], rsc[b_rem, tb, 1]
+                                        else:
+                                            s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
                                         self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
 
                 if cutlass.const_expr(self.splits > 1):
@@ -573,7 +636,6 @@ class Fitq2A8Decode:
 
                 if warp == Int32(0):
                     out0 = task * Int32(16) + g * Int32(2)
-                    fa, fb = load_srow_pair(payload_ptr + Int64(self.row_scale_offset), out0, self.srow_bytes)
                     if cutlass.const_expr(self.unit_bits is not None):
                         unit = u32_as_f32(Uint32(self.unit_bits))
                         fa = _mul_rn_f32(fa, unit)
@@ -591,12 +653,11 @@ class Fitq2A8Decode:
                             sums[3] = add_rn_f32(sums[3], u32_as_f32(p3))
                         t0 = Int32(tb * 8) + c * Int32(2)
                         if cutlass.const_expr(self.centre != 0.0):
-                            sv0, sv1 = _ld_dep_v2(s_ptr + t0.to(Int64) * Int64(4))
                             negc = Float32(-self.centre)
-                            sums[0] = fma_rn_f32(negc, u32_as_f32(sv0), sums[0])
-                            sums[1] = fma_rn_f32(negc, u32_as_f32(sv1), sums[1])
-                            sums[2] = fma_rn_f32(negc, u32_as_f32(sv0), sums[2])
-                            sums[3] = fma_rn_f32(negc, u32_as_f32(sv1), sums[3])
+                            sums[0] = fma_rn_f32(negc, sv[tb, 0], sums[0])
+                            sums[1] = fma_rn_f32(negc, sv[tb, 1], sums[1])
+                            sums[2] = fma_rn_f32(negc, sv[tb, 0], sums[2])
+                            sums[3] = fma_rn_f32(negc, sv[tb, 1], sums[3])
                         if t0 < rows:
                             st_global_v2_f32(o_col + t0.to(Int64) * Int64(self.n * 4),
                                              _mul_rn_f32(sums[0], fa), _mul_rn_f32(sums[2], fb))
