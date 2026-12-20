@@ -417,16 +417,11 @@ class Sm120Decode:
         if cutlass.const_expr(self.fitq is not None):
             # FITQ 2.0 staged tile: plain8 lane bytes; fq4 the lane's 16-byte chunk; fq6 the lane pair's shared
             # 8-byte load.
-            first, second = fitq2_lane_word_offsets(lane, self.fitq)
-            b = payload_ptr + first.to(Int64)
-            if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-                return b, b
-            if cutlass.const_expr(not self.fitq_fine_buf):
+            if cutlass.const_expr(self.fitq != FITQ_PLAIN8 and not self.fitq_fine_buf):
                 b = payload_ptr + fitq2_lane_xchg_offset(lane, self.fitq).to(Int64)
                 return b, b
-            if cutlass.const_expr(self.fitq_chunk):
-                return b, b
-            return b, payload_ptr + second.to(Int64)
+            b = payload_ptr + fitq2_lane_word_offsets(lane, self.fitq)[0].to(Int64)
+            return b, b
         if cutlass.const_expr(self.bits == 4):
             b = payload_ptr + lane.to(Int64) * Int64(4)
             return b, b
