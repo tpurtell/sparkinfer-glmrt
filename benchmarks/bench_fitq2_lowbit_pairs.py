@@ -53,7 +53,7 @@ FLAT_CODES = ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2
 # Empty-tier code of a flat layer when the planner refuses the same marker twice (C6's ``sibling`` form).
 SIBLING = {**{code: "fq2" for code in FLAT_CODES[:6]}, "fq2": "fq3", "fq2p5": "fq3", "fq3": "fq2", "fq4": "fq3p5"}
 PAIRS = ["fq0p5+fq2", "fq0p75+fq3", "fq1+fq2p5", "fq1p25+fq3", "fq1p5+fq2", "fq1p75+fq2", "fq1p75+fq2p5",
-         "fq1p5+fq4"]
+         "fq1p5+fq4", "fq0p5+fq1", "fq0p75+fq1p25", "fq1+fq1p5", "fq1p25+fq1p75"]
 ROUTES = {
     "a16-decode": ({}, 8),
     "a16-prefill": ({"warp_specialized": True}, 64),
