@@ -103,6 +103,7 @@ from .fitq2_routed import (
     fitq2_k8_load_shared,
     fitq2_k8_to_s8x4x2,
     fitq2_kind,
+    fitq2_n64_major_tile_offset_u32,
 )
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
@@ -110,12 +111,13 @@ from .mixed_trellis_fitq_decode_sm120 import _cp_async_wait_rem
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
 from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, imma_m16n8k32_s8
 
-A8R_VERSION = 2
+A8R_VERSION = 3
 A8R_MAX_ROWS = 64
 A8R_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
 A8R_STAGES = 3
 A8R_STAGE_STRIDE = 144  # 128 B/row + 16 B padding -> 0-way bank conflicts for LDS.128
 A8R_COOP_BSUB = 0       # b_sub == 0 sentinel: cooperative contiguous N_CTA serial-K GEMM
+A8R_TARGET_MAX_REGS = 80  # SM120/SM121 zero-spill occupancy cap (3 CTAs @ 256 thr, 6 CTAs @ 128 thr)
 A8R_CODES = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
              "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq6")
 # q - floor(centre) fragments (half-unit centre): need a -0.5 * S correction this version does not carry.
@@ -280,6 +282,47 @@ def a8r_gemm_smem_bytes(k: int, nt: int, b_sub: int, tile_words: int, stages: in
     tot = nt * (splits - 1) * 512
     ring = nt * splits * b_sub * min(stages, bps) * 32 * tile_words
     return max(16, raw + tot + ring)
+
+
+def a8r_route_min_blocks_per_mp(
+    k: int,
+    nt: int,
+    b_sub: int,
+    tile_words: int | tuple[int, ...],
+    *,
+    target_max_regs: int = A8R_TARGET_MAX_REGS,
+) -> int:
+    """Pinned ``min_blocks_per_mp`` launch bound for one GEMM route on SM120 / SM121.
+
+    Matches the SM120/SM121 hardware occupancy model (64K regs in 4 sub-partitions,
+    256-reg warp alloc unit, 100 KiB SMEM with 1 KiB CTA reserve and 128 B granularity,
+    1536 max threads/SM) capped at ``target_max_regs`` so every cooperative (``nt=2/4/8``)
+    and split-K route preserves full measured occupancy with zero register spills.
+    """
+    tws = (int(tile_words),) if isinstance(tile_words, int) else tuple(int(w) for w in tile_words)
+    if int(b_sub) == A8R_COOP_BSUB:
+        threads = 32 * int(nt)
+        smem = max(a8r_coop_smem_layout(nt, w)[4] for w in tws)
+    else:
+        splits = (int(k) + 1023) // 1024
+        threads = 32 * int(nt) * splits * int(b_sub)
+        smem = a8r_gemm_smem_bytes(int(k), int(nt), int(b_sub), max(tws))
+    smem_alloc = ((smem + 1024 + 127) // 128) * 128
+    by_smem = 102400 // smem_alloc
+    by_thr = 1536 // threads
+    warps = threads // 32
+    regs_per_warp = ((int(target_max_regs) * 32 + 255) // 256) * 256
+    by_reg = ((16384 // regs_per_warp) * 4) // warps
+    return max(1, min(by_smem, by_thr, by_reg, 32))
+
+
+def a8r_route_reg_cap(min_blocks_per_mp: int, threads: int) -> int:
+    """Largest register count/thread that achieves ``min_blocks_per_mp`` CTAs of ``threads`` threads."""
+    warps = (int(threads) + 31) // 32
+    per_smsp = (int(min_blocks_per_mp) * warps + 3) // 4
+    if per_smsp <= 0:
+        return 255
+    return ((16384 // per_smsp) // 256) * 256 // 32 // 8 * 8
 
 
 def _pick_coop_nt(n16: int, target_nt: int, tile_words: int) -> int | None:
@@ -646,6 +689,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         descriptor_bits: int = 9,
         routes=None,
         live_rows: bool = False,
+        tile_order: str | None = None,
+        fitq_n64_major: bool | None = None,
     ):
         super().__init__(
             driver=driver,
@@ -655,6 +700,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             paired_boundary=None,
             compact_weights=False,
             token_major_rotation=False,
+            tile_order=tile_order,
+            fitq_n64_major=fitq_n64_major,
         )
         self.live_rows = bool(live_rows)
         self.is_gated = bool(self.driver.activation_is_gated)
@@ -765,6 +812,23 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         tile_words: cutlass.Constexpr,
     ) -> Int64:
         """Global byte address of K16 row ``k16``, N16 tile ``n16`` of tier-local expert ``local``."""
+        if cutlass.const_expr(self.fitq_n64_major):
+            if cutlass.const_expr(is_fc1):
+                k_tiles = self.hidden_size // 16
+                n_tiles = self.intermediate_size // 16
+                plane_expert = (
+                    Int64(proj) * Int64(gate_cnt) + Int64(local)
+                    if cutlass.const_expr(self.is_gated)
+                    else Int64(local)
+                )
+            else:
+                k_tiles = self.intermediate_size // 16
+                n_tiles = self.hidden_size // 16
+                plane_expert = Int64(local)
+            expert_u32 = plane_expert * Int64(k_tiles * n_tiles * tile_words)
+            return w_base + (
+                expert_u32 + fitq2_n64_major_tile_offset_u32(k16, n16, k_tiles, n_tiles, tile_words)
+            ) * Int64(4)
         if cutlass.const_expr(is_fc1):
             plane_expert = (
                 Int64(proj) * Int64(gate_cnt) + Int64(local)
@@ -1087,6 +1151,50 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                         cp_async4_shared_global(dst, src)
 
     @cute.jit
+    def _issue_coop_b_slab_n64(
+        self,
+        stage: Int32,
+        g_tid: Int32,
+        b_group_kb: Int64,
+        b_group_smem_off: Int32,
+        b_off: cutlass.Constexpr[int],
+        b_slab_bytes: cutlass.Constexpr[int],
+        group_chunks: cutlass.Constexpr[int],
+        group_passes: cutlass.Constexpr[int],
+        use_evict_first: Int32,
+        b_l2_policy: Uint64,
+        smem_base: Int32,
+        check_g_valid: cutlass.Constexpr[bool] = False,
+        g_valid: Int32 = Int32(1),
+    ):
+        """CTA-cooperative 16-byte ``cp.async.cg`` of N64-major K128 weight slab(s) for ``nt in (4, 8)``.
+
+        Each 128-thread half-CTA (4 warps) copies one N64 group's contiguous ``8 * 4 * tile_bytes``
+        K128 slab directly into N64-group-major SMEM ``[grp, k16=0..7, sub=0..3, tile_bytes]`` with
+        zero divide/mod and zero hoisted offset table.
+        """
+        b_stage_g = smem_base + Int32(b_off) + stage * Int32(b_slab_bytes) + b_group_smem_off
+        for p in cutlass.range_constexpr(group_passes):
+            off_bytes = p * 128 * 16
+            if cutlass.const_expr((p + 1) * 128 <= group_chunks):
+                if cutlass.const_expr(not check_g_valid) or g_valid != Int32(0):
+                    dst = b_stage_g + Int32(off_bytes)
+                    src = b_group_kb + Int64(off_bytes)
+                    if use_evict_first != Int32(0):
+                        _cp_async4_l2hint(dst, src, b_l2_policy)
+                    else:
+                        cp_async4_shared_global(dst, src)
+            else:
+                rem = group_chunks - p * 128
+                if (cutlass.const_expr(not check_g_valid) or g_valid != Int32(0)) and g_tid < Int32(rem):
+                    dst = b_stage_g + Int32(off_bytes)
+                    src = b_group_kb + Int64(off_bytes)
+                    if use_evict_first != Int32(0):
+                        _cp_async4_l2hint(dst, src, b_l2_policy)
+                    else:
+                        cp_async4_shared_global(dst, src)
+
+    @cute.jit
     def _issue_coop_a_slab(
         self,
         kb: Int32,
@@ -1193,37 +1301,83 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         else:
             unit = Float32(self.static_units[tier])
 
-        b_tile_base = self._tile_addr(
-            w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
-        )
-        b_k16_stride_bytes = Int64(n16_proj) * Int64(tile_bytes)
-        b_k128_stride_bytes = Int64(8) * b_k16_stride_bytes
-
-        # Hoist zero-division per-pass Int64 offsets for the K128 x (nt*16) B-slab.
-        b_hoisted_offs = cute.make_rmem_tensor((b_passes,), Int64)
-        for p in cutlass.range_constexpr(b_passes):
-            ch = tid + Int32(p * cta_threads)
-            if cutlass.const_expr((p + 1) * cta_threads <= b_total_chunks):
-                k16 = ch // Int32(k16_chunks)
-                col_ch = ch - k16 * Int32(k16_chunks)
-                b_hoisted_offs[p] = k16.to(Int64) * b_k16_stride_bytes + (col_ch * Int32(16)).to(Int64)
+        use_n64_group_slab = self.fitq_n64_major and nt in (4, 8)
+        if cutlass.const_expr(use_n64_group_slab):
+            group_slab_bytes = 8 * 4 * tile_bytes
+            group_chunks = group_slab_bytes // 16
+            group_passes = (group_chunks + 127) // 128
+            g0_base = self._tile_addr(
+                w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
+            )
+            b_k128_stride_bytes = Int64(group_slab_bytes)
+            if cutlass.const_expr(nt == 8):
+                ng_stride_bytes = Int64(k // 16) * Int64(4 * tile_bytes)
+                g_idx = tid >> Int32(7)
+                g_tid = tid & Int32(127)
+                b_group_base = (
+                    g0_base + g_idx.to(Int64) * ng_stride_bytes + (g_tid * Int32(16)).to(Int64)
+                )
+                b_group_smem_off = g_idx * Int32(group_slab_bytes) + g_tid * Int32(16)
+                b_warp_off = (
+                    (warp >> Int32(2)) * Int32(group_slab_bytes)
+                    + (warp & Int32(3)) * Int32(tile_bytes)
+                )
+                has_g1_tail = (n16_proj % 8) != 0
+                g_valid = (
+                    ((group * Int32(2) + g_idx) < Int32(n16_proj // 4)).to(Int32)
+                    if cutlass.const_expr(has_g1_tail)
+                    else Int32(1)
+                )
             else:
-                pass_rem = b_total_chunks - p * cta_threads
-                if tid < Int32(pass_rem):
+                g_tid = tid
+                b_group_base = g0_base + (tid * Int32(16)).to(Int64)
+                b_group_smem_off = tid * Int32(16)
+                b_warp_off = warp * Int32(tile_bytes)
+                has_g1_tail = False
+                g_valid = Int32(1)
+        else:
+            b_tile_base = self._tile_addr(
+                w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
+            )
+            b_k16_stride_bytes = (
+                Int64(4 * tile_bytes)
+                if cutlass.const_expr(self.fitq_n64_major)
+                else Int64(n16_proj) * Int64(tile_bytes)
+            )
+            b_k128_stride_bytes = Int64(8) * b_k16_stride_bytes
+
+            # Hoist zero-division per-pass Int64 offsets for the K128 x (nt*16) B-slab.
+            b_hoisted_offs = cute.make_rmem_tensor((b_passes,), Int64)
+            for p in cutlass.range_constexpr(b_passes):
+                ch = tid + Int32(p * cta_threads)
+                if cutlass.const_expr((p + 1) * cta_threads <= b_total_chunks):
                     k16 = ch // Int32(k16_chunks)
                     col_ch = ch - k16 * Int32(k16_chunks)
                     b_hoisted_offs[p] = k16.to(Int64) * b_k16_stride_bytes + (col_ch * Int32(16)).to(Int64)
                 else:
-                    b_hoisted_offs[p] = Int64(0)
+                    pass_rem = b_total_chunks - p * cta_threads
+                    if tid < Int32(pass_rem):
+                        k16 = ch // Int32(k16_chunks)
+                        col_ch = ch - k16 * Int32(k16_chunks)
+                        b_hoisted_offs[p] = k16.to(Int64) * b_k16_stride_bytes + (col_ch * Int32(16)).to(Int64)
+                    else:
+                        b_hoisted_offs[p] = Int64(0)
 
         consts = _lane_consts(lane, kind)
 
         # Stage-0 cold weight fetch starts BEFORE griddepcontrol_wait (overlaps with rot_quant / act_quant).
-        self._issue_coop_b_slab(
-            Int32(0), tid, b_tile_base, b_hoisted_offs,
-            b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-            use_evict_first, b_l2_policy, smem_base,
-        )
+        if cutlass.const_expr(use_n64_group_slab):
+            self._issue_coop_b_slab_n64(
+                Int32(0), g_tid, b_group_base, b_group_smem_off,
+                b_off, b_slab_bytes, group_chunks, group_passes,
+                use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+            )
+        else:
+            self._issue_coop_b_slab(
+                Int32(0), tid, b_tile_base, b_hoisted_offs,
+                b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+                use_evict_first, b_l2_policy, smem_base,
+            )
         cute.arch.griddepcontrol_wait()
         self._issue_coop_a_slab(
             Int32(0), Int32(0), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
@@ -1233,11 +1387,18 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
 
         pre = min(stages - 1, nkb)
         for s in cutlass.range_constexpr(1, pre):
-            self._issue_coop_b_slab(
-                Int32(s), tid, b_tile_base + Int64(s) * b_k128_stride_bytes, b_hoisted_offs,
-                b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-                use_evict_first, b_l2_policy, smem_base,
-            )
+            if cutlass.const_expr(use_n64_group_slab):
+                self._issue_coop_b_slab_n64(
+                    Int32(s), g_tid, b_group_base + Int64(s) * b_k128_stride_bytes, b_group_smem_off,
+                    b_off, b_slab_bytes, group_chunks, group_passes,
+                    use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+                )
+            else:
+                self._issue_coop_b_slab(
+                    Int32(s), tid, b_tile_base + Int64(s) * b_k128_stride_bytes, b_hoisted_offs,
+                    b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+                    use_evict_first, b_l2_policy, smem_base,
+                )
             self._issue_coop_a_slab(
                 Int32(s), Int32(s), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
                 k, nkb, smem_base, a_off, asc_off, nt,
@@ -1267,11 +1428,18 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
 
             next_kb = kb + Int32(stages - 1)
             if next_kb < Int32(nkb):
-                self._issue_coop_b_slab(
-                    next_stage, tid, b_tile_base + next_kb.to(Int64) * b_k128_stride_bytes, b_hoisted_offs,
-                    b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-                    use_evict_first, b_l2_policy, smem_base,
-                )
+                if cutlass.const_expr(use_n64_group_slab):
+                    self._issue_coop_b_slab_n64(
+                        next_stage, g_tid, b_group_base + next_kb.to(Int64) * b_k128_stride_bytes,
+                        b_group_smem_off, b_off, b_slab_bytes, group_chunks, group_passes,
+                        use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+                    )
+                else:
+                    self._issue_coop_b_slab(
+                        next_stage, tid, b_tile_base + next_kb.to(Int64) * b_k128_stride_bytes, b_hoisted_offs,
+                        b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+                        use_evict_first, b_l2_policy, smem_base,
+                    )
                 self._issue_coop_a_slab(
                     next_kb, next_stage, tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
                     k, nkb, smem_base, a_off, asc_off, nt,
@@ -1286,19 +1454,29 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 smem_base + Int32(asc_off) + cur_stage * Int32(32) + c * Int32(8), 0
             )
 
-            b_warp_base = (
-                smem_base
-                + Int32(b_off)
-                + cur_stage * Int32(b_slab_bytes)
-                + warp * Int32(tile_bytes)
-            )
+            if cutlass.const_expr(self.fitq_n64_major and nt == 8):
+                b_warp_base = (
+                    smem_base
+                    + Int32(b_off)
+                    + cur_stage * Int32(b_slab_bytes)
+                    + b_warp_off
+                )
+                b_row_stride = 4 * tile_bytes
+            else:
+                b_warp_base = (
+                    smem_base
+                    + Int32(b_off)
+                    + cur_stage * Int32(b_slab_bytes)
+                    + warp * Int32(tile_bytes)
+                )
+                b_row_stride = k16_slab_bytes
             acc0, acc1, acc2, acc3 = magic, magic, magic, magic
             for jj in cutlass.range_constexpr(4):
                 w0_0, w0_1 = _decode_s8(
-                    b_warp_base + Int32((2 * jj) * k16_slab_bytes), lane, consts, kind
+                    b_warp_base + Int32((2 * jj) * b_row_stride), lane, consts, kind
                 )
                 w1_0, w1_1 = _decode_s8(
-                    b_warp_base + Int32((2 * jj + 1) * k16_slab_bytes), lane, consts, kind
+                    b_warp_base + Int32((2 * jj + 1) * b_row_stride), lane, consts, kind
                 )
                 acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
                     acc0, acc1, acc2, acc3,
@@ -1598,6 +1776,69 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         cute.arch.cp_async_commit_group()
 
     @cute.jit
+    def _stage_block_split_n64(
+        self,
+        slot: Int32,
+        n16_base: Int64,
+        kb: Int32,
+        lane: Int32,
+        nkb: cutlass.Constexpr,
+        tile_words: cutlass.Constexpr,
+        use_evict_first: Int32,
+        b_l2_policy: Uint64,
+    ):
+        """N64-major split-K staging using hoisted ``n16_base`` and ``4 * tile_bytes`` K16 stride."""
+        if kb < Int32(nkb):
+            tile_bytes = 4 * tile_words
+            k16_stride_bytes = 4 * tile_bytes
+            blk_base = n16_base + Int64(kb) * Int64(8 * k16_stride_bytes)
+            if cutlass.const_expr(tile_words % 4 == 0):
+                q = tile_words // 4
+                n_ch = 8 * q
+                for it in cutlass.range_constexpr((n_ch + 31) // 32):
+                    ch = lane + Int32(32 * it)
+                    if cutlass.const_expr((it + 1) * 32 <= n_ch):
+                        t = ch // Int32(q)
+                        w = ch - t * Int32(q)
+                        dst = slot + t * Int32(tile_bytes) + w * Int32(16)
+                        src = blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(16))
+                        if use_evict_first != Int32(0):
+                            _cp_async4_l2hint(dst, src, b_l2_policy)
+                        else:
+                            cp_async4_shared_global(dst, src)
+                    else:
+                        if ch < Int32(n_ch):
+                            t = ch // Int32(q)
+                            w = ch - t * Int32(q)
+                            dst = slot + t * Int32(tile_bytes) + w * Int32(16)
+                            src = blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(16))
+                            if use_evict_first != Int32(0):
+                                _cp_async4_l2hint(dst, src, b_l2_policy)
+                            else:
+                                cp_async4_shared_global(dst, src)
+            else:
+                half = tile_words // 2
+                n_ch = 8 * half
+                for it in cutlass.range_constexpr((n_ch + 31) // 32):
+                    ch = lane + Int32(32 * it)
+                    if cutlass.const_expr((it + 1) * 32 <= n_ch):
+                        t = ch // Int32(half)
+                        w = ch - t * Int32(half)
+                        cp_async_u64_shared_global(
+                            slot + t * Int32(tile_bytes) + w * Int32(8),
+                            blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(8)),
+                        )
+                    else:
+                        if ch < Int32(n_ch):
+                            t = ch // Int32(half)
+                            w = ch - t * Int32(half)
+                            cp_async_u64_shared_global(
+                                slot + t * Int32(tile_bytes) + w * Int32(8),
+                                blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(8)),
+                            )
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
     def _rescale(self, total: cute.Tensor, acc0: Uint32, acc1: Uint32, acc2: Uint32, acc3: Uint32,
                  s_row0: Int64, s_row1: Int64, kb: Int32):
         s0 = _ld_dep_f32(s_row0 + Int64(kb) * Int64(4))
@@ -1669,11 +1910,21 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             unit = Float32(self.static_units[tier])
 
         kb0 = split * Int32(8) + sub * Int32(bps)
-        for b in cutlass.range_constexpr(stages):
-            self._stage_block_split(
-                ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                kb0 + Int32(b), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
+        if cutlass.const_expr(self.fitq_n64_major):
+            n16_base = self._tile_addr(
+                w_base, is_fc1, proj, local, gate_cnt, Int32(0), n16, tile_words
             )
+            for b in cutlass.range_constexpr(stages):
+                self._stage_block_split_n64(
+                    ring + Int32(b * blk_bytes), n16_base, kb0 + Int32(b), lane, nkb,
+                    tile_words, use_evict_first, b_l2_policy,
+                )
+        else:
+            for b in cutlass.range_constexpr(stages):
+                self._stage_block_split(
+                    ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
+                    kb0 + Int32(b), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
+                )
         cute.arch.griddepcontrol_wait()
         row_b = cute.arch.shuffle_sync(route_lane, g)
         row_0 = cute.arch.shuffle_sync(route_lane, c * Int32(2))
@@ -1712,10 +1963,16 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                         st_shared_v4_u32(smem_lane + slot_idx * Int32(512), acc0, acc1, acc2, acc3)
             cute.arch.sync_warp()
             if cutlass.const_expr(b + stages < bps):
-                self._stage_block_split(
-                    ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                    kb0 + Int32(b + stages), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
-                )
+                if cutlass.const_expr(self.fitq_n64_major):
+                    self._stage_block_split_n64(
+                        ring + Int32((b % stages) * blk_bytes), n16_base, kb0 + Int32(b + stages),
+                        lane, nkb, tile_words, use_evict_first, b_l2_policy,
+                    )
+                else:
+                    self._stage_block_split(
+                        ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
+                        kb0 + Int32(b + stages), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
+                    )
 
         if cutlass.const_expr(b_sub > 1):
             cute.arch.sync_threads()
@@ -1920,15 +2177,16 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        _, _, splits, n16_proj, _ = self._gemm_geom(is_fc1)
+        k, _, splits, n16_proj, _ = self._gemm_geom(is_fc1)
         proj_mult = 2 if (is_fc1 and self.is_gated) else 1
         grid_x = proj_mult * (n16_proj // nt)
+        min_blocks = a8r_route_min_blocks_per_mp(k, nt, b_sub, self.tile_words)
         if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
             self.gemm_coop_kernel(is_fc1, *args, active_m, nt, live_rows_ptr).launch(
                 grid=(grid_x, max_live_blocks, 1),
                 block=(32 * nt, 1, 1),
                 stream=stream,
-                min_blocks_per_mp=1,
+                min_blocks_per_mp=min_blocks,
                 use_pdl=True,
             )
         else:
@@ -1936,7 +2194,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 grid=(grid_x, max_live_blocks, 1),
                 block=(32 * nt * splits * b_sub, 1, 1),
                 stream=stream,
-                min_blocks_per_mp=1,
+                min_blocks_per_mp=min_blocks,
                 use_pdl=True,
             )
 

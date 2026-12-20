@@ -22,8 +22,10 @@ from b12x._lib.intrinsics import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.moe._shared.trellis_codebooks import (
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
     MCG,
     normalize_codebook,
+    normalize_fitq2_tile_order,
     validate_codebook_bits,
 )
 
@@ -926,8 +928,16 @@ def compile_mixed_trellis4(
     route_num_experts: int | None = None,
     workspace_sms: int | None = None,
     decode_schedule: str | None = None,
+    tile_order: str | None = None,
+    fitq_n64_major: bool | None = None,
 ) -> MixedTrellis4CompileResult:
     """Compile the dedicated four-bitrate cooperative Trellis grid."""
+
+    tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+    if tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR:
+        raise ValueError(
+            f"four-tier mixed Trellis does not support tile_order={tile_order!r}"
+        )
 
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (schedule.fc1_prefetch_k_tiles or schedule.fc2_prefetch_k_tiles or schedule.phase_prefetch):

@@ -102,6 +102,7 @@ from .fitq2_routed import (
     fitq2_k8_lane_offsets,
     fitq2_k8_load_shared,
     fitq2_k8_to_half2x4,
+    fitq2_n64_major_tile_offset_u32,
 )
 from .k4_mul1_policy import K4Mul1DecodePolicy, resolve_k4_mul1_decode_policy
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
@@ -573,17 +574,25 @@ def _consume_slab_fitq(
     lane: Int32,
     kind: cutlass.Constexpr[str],
     acc,
+    n64_major_smem: cutlass.Constexpr[bool] = False,
 ):
     """Consume one K128 SMEM slab of FITQ 2.0 Option-C K4/K6 tiles (fq6 staged in FITQ2_FQ6_STAGED_ORDER)."""
     cta_n_blocks = tile_n // 16
     tile_bytes = 32 * bits
-    k16_bytes = cta_n_blocks * tile_bytes
-
-    b_warp_base = (
-        b_stage_base
-        + warp_row * Int32(2 * k16_bytes)
-        + w_n * Int32(n_frags * tile_bytes)
-    )
+    if cutlass.const_expr(n64_major_smem and tile_n == 128):
+        k16_bytes = 4 * tile_bytes
+        b_warp_base = (
+            b_stage_base
+            + w_n * Int32(8 * 4 * tile_bytes)
+            + warp_row * Int32(2 * k16_bytes)
+        )
+    else:
+        k16_bytes = cta_n_blocks * tile_bytes
+        b_warp_base = (
+            b_stage_base
+            + warp_row * Int32(2 * k16_bytes)
+            + w_n * Int32(n_frags * tile_bytes)
+        )
     c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
     consts = fitq2_k8_lane_consts(lane, kind)
 
@@ -1197,18 +1206,43 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
 
         if use_evict_first != Int32(0):
-            for i in cutlass.range_constexpr(iters):
-                _cp_async4_l2hint(
-                    b_dst_tid + Int32(i * cta_threads * 16),
-                    slab_addr + Int64(i) * b_iter_step_bytes,
-                    b_l2_policy,
-                )
+            if cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
+                iters_per_grp = iters // 2
+                for i in cutlass.range_constexpr(iters):
+                    grp_i = i // iters_per_grp
+                    sub_i = i % iters_per_grp
+                    _cp_async4_l2hint(
+                        b_dst_tid + Int32(i * cta_threads * 16),
+                        slab_addr
+                        + Int64(grp_i) * b_iter_step_bytes
+                        + Int64(sub_i * cta_threads * 16),
+                        b_l2_policy,
+                    )
+            else:
+                for i in cutlass.range_constexpr(iters):
+                    _cp_async4_l2hint(
+                        b_dst_tid + Int32(i * cta_threads * 16),
+                        slab_addr + Int64(i) * b_iter_step_bytes,
+                        b_l2_policy,
+                    )
         else:
-            for i in cutlass.range_constexpr(iters):
-                cp_async4_shared_global(
-                    b_dst_tid + Int32(i * cta_threads * 16),
-                    slab_addr + Int64(i) * b_iter_step_bytes,
-                )
+            if cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
+                iters_per_grp = iters // 2
+                for i in cutlass.range_constexpr(iters):
+                    grp_i = i // iters_per_grp
+                    sub_i = i % iters_per_grp
+                    cp_async4_shared_global(
+                        b_dst_tid + Int32(i * cta_threads * 16),
+                        slab_addr
+                        + Int64(grp_i) * b_iter_step_bytes
+                        + Int64(sub_i * cta_threads * 16),
+                    )
+            else:
+                for i in cutlass.range_constexpr(iters):
+                    cp_async4_shared_global(
+                        b_dst_tid + Int32(i * cta_threads * 16),
+                        slab_addr + Int64(i) * b_iter_step_bytes,
+                    )
 
     @cute.jit
     def _fetch_b_slab_generic(
@@ -1328,6 +1362,73 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
 
     @cute.jit
+    def _fetch_b_slab_generic_n64(
+        self,
+        bits: cutlass.Constexpr[int],
+        tile_n: cutlass.Constexpr[int],
+        cta_threads: cutlass.Constexpr[int],
+        b_tensor_base: Int64,
+        b_stage_base: Int32,
+        b_tile_base_u32: Int64,
+        b_k16_stride_u32: Int64,
+        slab: Int32,
+        tid: Int32,
+        lane: Int32,
+        use_evict_first: Int32,
+        b_l2_policy: Uint64,
+        ng_stride_bytes: Int64,
+    ):
+        """N64-major ``tile_n == 128`` generic B-slab loader (strictly gated under ``fitq_n64_major``)."""
+        cta_n_blocks = tile_n // 16
+        chunks_per_k16 = cta_n_blocks * 2 * bits
+        total_chunks = 8 * chunks_per_k16
+        iters = (total_chunks + cta_threads - 1) // cta_threads
+        exact = (total_chunks % cta_threads) == 0
+        slab_base_u32 = b_tile_base_u32 + Int64(slab) * Int64(8) * b_k16_stride_u32
+        b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
+        chunks_per_grp_slab = 8 * 8 * bits
+        slab_base_addr = b_tensor_base + slab_base_u32 * Int64(4)
+        if use_evict_first != Int32(0):
+            for i in cutlass.range_constexpr(iters):
+                chunk = Int32(i * cta_threads) + tid
+                grp = chunk // Int32(chunks_per_grp_slab)
+                in_grp = chunk - grp * Int32(chunks_per_grp_slab)
+                dst = b_dst_tid + Int32(i * cta_threads * 16)
+                src_addr = (
+                    slab_base_addr
+                    + Int64(grp) * ng_stride_bytes
+                    + Int64(in_grp) * Int64(16)
+                )
+                if cutlass.const_expr(exact):
+                    _cp_async4_l2hint(dst, src_addr, b_l2_policy)
+                else:
+                    _cp_async4_pred_l2hint(
+                        dst,
+                        src_addr,
+                        (chunk < Int32(total_chunks)).to(Int32),
+                        b_l2_policy,
+                    )
+        else:
+            for i in cutlass.range_constexpr(iters):
+                chunk = Int32(i * cta_threads) + tid
+                grp = chunk // Int32(chunks_per_grp_slab)
+                in_grp = chunk - grp * Int32(chunks_per_grp_slab)
+                dst = b_dst_tid + Int32(i * cta_threads * 16)
+                src_addr = (
+                    slab_base_addr
+                    + Int64(grp) * ng_stride_bytes
+                    + Int64(in_grp) * Int64(16)
+                )
+                if cutlass.const_expr(exact):
+                    cp_async4_shared_global(dst, src_addr)
+                else:
+                    cp_async4_shared_global_pred(
+                        dst,
+                        src_addr,
+                        (chunk < Int32(total_chunks)).to(Int32),
+                    )
+
+    @cute.jit
     def _fetch_b_slab(
         self,
         bits: cutlass.Constexpr[int],
@@ -1359,6 +1460,22 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 lane,
                 use_evict_first,
                 b_l2_policy,
+            )
+        elif cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
+            self._fetch_b_slab_generic_n64(
+                bits,
+                tile_n,
+                cta_threads,
+                b_tensor_base,
+                b_stage_base,
+                b_tile_base_u32,
+                b_k16_stride_u32,
+                slab,
+                tid,
+                lane,
+                use_evict_first,
+                b_l2_policy,
+                b_iter_step_bytes,
             )
         else:
             self._fetch_b_slab_generic(
@@ -1460,6 +1577,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             _consume_slab_fitq(
                 bits, tile_n, n_frags, b_stage_base, a_rd_stage0, a_rd_stage1,
                 a_sub_stride, warp_row, w_n, lane, self.fitq_code_of(bits), acc,
+                self.fitq_n64_major,
             )
             return
         cta_n_blocks = tile_n // 16
@@ -1679,7 +1797,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         b_base_addr = Int64(0)
         b_iter_step_bytes = Int64(0)
         b_slab_step_bytes = Int64(0)
-        if cutlass.const_expr(bits == 4):
+        if cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
+            b_slab_step_bytes = Int64(8) * b_k16_stride_u32 * Int64(4)
+            b_iter_step_bytes = Int64(k_slabs) * b_slab_step_bytes
+            if cutlass.const_expr(bits == 4):
+                b_base_addr = b_tensor_base + b_tile_base_u32 * Int64(4) + Int64(tid) * Int64(16)
+        elif cutlass.const_expr(bits == 4):
             cta_n_blocks = tile_n // 16
             chunks_per_k16 = cta_n_blocks * 8
             k16_step = cta_threads // chunks_per_k16
@@ -2558,7 +2681,10 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         cta_n_blocks = 4
         tile_u32 = 8 * bits
         pref = stages - 1
-        b_tile_step_u32 = Int64(cta_n_blocks * tile_u32)
+        if cutlass.const_expr(self.fitq_n64_major):
+            b_tile_step_u32 = Int64(k_slabs) * Int64(8 * cta_n_blocks * tile_u32)
+        else:
+            b_tile_step_u32 = Int64(cta_n_blocks * tile_u32)
         b_tile_step_bytes = b_tile_step_u32 * Int64(4)
 
         a_base = smem_base + Int32(a_off)
@@ -3839,17 +3965,33 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * half_n16
                                             * tile_u32_0
                                         )
-                                        b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
                                         t0_w13_plane_u32 = Int64(
                                             cute.size(t0_w13)
                                         ) // Int64(2)
-                                        b_tile_base_0 = (
-                                            Int64(proj) * t0_w13_plane_u32
-                                            + Int64(local_expert)
-                                            * Int64(proj_expert_u32)
-                                            + Int64(local_n_tile)
-                                            * Int64(cta_n_blocks * tile_u32_0)
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_0 = Int64(4 * tile_u32_0)
+                                            b_tile_base_0 = (
+                                                Int64(proj) * t0_w13_plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + fitq2_n64_major_tile_offset_u32(
+                                                    Int64(0),
+                                                    Int64(local_n_tile)
+                                                    * Int64(cta_n_blocks),
+                                                    self.hidden_size // 16,
+                                                    half_n16,
+                                                    tile_u32_0,
+                                                )
+                                            )
+                                        else:
+                                            b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
+                                            b_tile_base_0 = (
+                                                Int64(proj) * t0_w13_plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + Int64(local_n_tile)
+                                                * Int64(cta_n_blocks * tile_u32_0)
+                                            )
                                 else:
                                     if cutlass.const_expr(self.is_fitq):
                                         global_scale_f32 = cutlass.Float32(self.t0_fitq_unit)
@@ -3873,11 +4015,24 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * n16
                                             * tile_u32_0
                                         )
-                                        b_tile_base_0 = Int64(local_expert) * Int64(
-                                            expert_u32
-                                        ) + Int64(output_n_tile) * Int64(
-                                            cta_n_blocks * tile_u32_0
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_0 = Int64(4 * tile_u32_0)
+                                            b_tile_base_0 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + fitq2_n64_major_tile_offset_u32(
+                                                Int64(0),
+                                                Int64(output_n_tile)
+                                                * Int64(cta_n_blocks),
+                                                self.intermediate_size // 16,
+                                                n16,
+                                                tile_u32_0,
+                                            )
+                                        else:
+                                            b_tile_base_0 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + Int64(output_n_tile) * Int64(
+                                                cta_n_blocks * tile_u32_0
+                                            )
 
                                 self._run_gemm_chunk_persistent(
                                     bits0,
@@ -3951,17 +4106,33 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * half_n16
                                             * tile_u32_1
                                         )
-                                        b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
                                         t1_w13_plane_u32 = Int64(
                                             cute.size(t1_w13)
                                         ) // Int64(2)
-                                        b_tile_base_1 = (
-                                            Int64(proj) * t1_w13_plane_u32
-                                            + Int64(local_expert)
-                                            * Int64(proj_expert_u32)
-                                            + Int64(local_n_tile)
-                                            * Int64(cta_n_blocks * tile_u32_1)
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_1 = Int64(4 * tile_u32_1)
+                                            b_tile_base_1 = (
+                                                Int64(proj) * t1_w13_plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + fitq2_n64_major_tile_offset_u32(
+                                                    Int64(0),
+                                                    Int64(local_n_tile)
+                                                    * Int64(cta_n_blocks),
+                                                    self.hidden_size // 16,
+                                                    half_n16,
+                                                    tile_u32_1,
+                                                )
+                                            )
+                                        else:
+                                            b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
+                                            b_tile_base_1 = (
+                                                Int64(proj) * t1_w13_plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + Int64(local_n_tile)
+                                                * Int64(cta_n_blocks * tile_u32_1)
+                                            )
                                 else:
                                     if cutlass.const_expr(self.is_fitq):
                                         global_scale_f32 = cutlass.Float32(self.t1_fitq_unit)
@@ -3985,11 +4156,24 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * n16
                                             * tile_u32_1
                                         )
-                                        b_tile_base_1 = Int64(local_expert) * Int64(
-                                            expert_u32
-                                        ) + Int64(output_n_tile) * Int64(
-                                            cta_n_blocks * tile_u32_1
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_1 = Int64(4 * tile_u32_1)
+                                            b_tile_base_1 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + fitq2_n64_major_tile_offset_u32(
+                                                Int64(0),
+                                                Int64(output_n_tile)
+                                                * Int64(cta_n_blocks),
+                                                self.intermediate_size // 16,
+                                                n16,
+                                                tile_u32_1,
+                                            )
+                                        else:
+                                            b_tile_base_1 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + Int64(output_n_tile) * Int64(
+                                                cta_n_blocks * tile_u32_1
+                                            )
 
                                 self._run_gemm_chunk_persistent(
                                     bits1,
@@ -4372,14 +4556,30 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * tile_u32_0
                                         )
                                         plane_u32 = Int64(cute.size(t0_b)) // Int64(2)
-                                        b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
-                                        b_tile_base_0 = (
-                                            Int64(proj) * plane_u32
-                                            + Int64(local_expert)
-                                            * Int64(proj_expert_u32)
-                                            + Int64(local_n_tile)
-                                            * Int64(cta_n_blocks * tile_u32_0)
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_0 = Int64(4 * tile_u32_0)
+                                            b_tile_base_0 = (
+                                                Int64(proj) * plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + fitq2_n64_major_tile_offset_u32(
+                                                    Int64(0),
+                                                    Int64(local_n_tile)
+                                                    * Int64(cta_n_blocks),
+                                                    self.hidden_size // 16,
+                                                    half_n16,
+                                                    tile_u32_0,
+                                                )
+                                            )
+                                        else:
+                                            b_k16_stride_0 = Int64(half_n16 * tile_u32_0)
+                                            b_tile_base_0 = (
+                                                Int64(proj) * plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + Int64(local_n_tile)
+                                                * Int64(cta_n_blocks * tile_u32_0)
+                                            )
                                     else:
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (
@@ -4387,12 +4587,25 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * n16
                                             * tile_u32_0
                                         )
-                                        b_k16_stride_0 = Int64(n16 * tile_u32_0)
-                                        b_tile_base_0 = Int64(local_expert) * Int64(
-                                            expert_u32
-                                        ) + Int64(output_n_tile) * Int64(
-                                            cta_n_blocks * tile_u32_0
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_0 = Int64(4 * tile_u32_0)
+                                            b_tile_base_0 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + fitq2_n64_major_tile_offset_u32(
+                                                Int64(0),
+                                                Int64(output_n_tile)
+                                                * Int64(cta_n_blocks),
+                                                self.intermediate_size // 16,
+                                                n16,
+                                                tile_u32_0,
+                                            )
+                                        else:
+                                            b_k16_stride_0 = Int64(n16 * tile_u32_0)
+                                            b_tile_base_0 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + Int64(output_n_tile) * Int64(
+                                                cta_n_blocks * tile_u32_0
+                                            )
 
                                     self._run_gemm_kloop(
                                         bits0,
@@ -4476,14 +4689,30 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * tile_u32_1
                                         )
                                         plane_u32 = Int64(cute.size(t1_b)) // Int64(2)
-                                        b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
-                                        b_tile_base_1 = (
-                                            Int64(proj) * plane_u32
-                                            + Int64(local_expert)
-                                            * Int64(proj_expert_u32)
-                                            + Int64(local_n_tile)
-                                            * Int64(cta_n_blocks * tile_u32_1)
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_1 = Int64(4 * tile_u32_1)
+                                            b_tile_base_1 = (
+                                                Int64(proj) * plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + fitq2_n64_major_tile_offset_u32(
+                                                    Int64(0),
+                                                    Int64(local_n_tile)
+                                                    * Int64(cta_n_blocks),
+                                                    self.hidden_size // 16,
+                                                    half_n16,
+                                                    tile_u32_1,
+                                                )
+                                            )
+                                        else:
+                                            b_k16_stride_1 = Int64(half_n16 * tile_u32_1)
+                                            b_tile_base_1 = (
+                                                Int64(proj) * plane_u32
+                                                + Int64(local_expert)
+                                                * Int64(proj_expert_u32)
+                                                + Int64(local_n_tile)
+                                                * Int64(cta_n_blocks * tile_u32_1)
+                                            )
                                     else:
                                         n16 = self.hidden_size // 16
                                         expert_u32 = (
@@ -4491,12 +4720,25 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                             * n16
                                             * tile_u32_1
                                         )
-                                        b_k16_stride_1 = Int64(n16 * tile_u32_1)
-                                        b_tile_base_1 = Int64(local_expert) * Int64(
-                                            expert_u32
-                                        ) + Int64(output_n_tile) * Int64(
-                                            cta_n_blocks * tile_u32_1
-                                        )
+                                        if cutlass.const_expr(self.fitq_n64_major):
+                                            b_k16_stride_1 = Int64(4 * tile_u32_1)
+                                            b_tile_base_1 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + fitq2_n64_major_tile_offset_u32(
+                                                Int64(0),
+                                                Int64(output_n_tile)
+                                                * Int64(cta_n_blocks),
+                                                self.intermediate_size // 16,
+                                                n16,
+                                                tile_u32_1,
+                                            )
+                                        else:
+                                            b_k16_stride_1 = Int64(n16 * tile_u32_1)
+                                            b_tile_base_1 = Int64(local_expert) * Int64(
+                                                expert_u32
+                                            ) + Int64(output_n_tile) * Int64(
+                                                cta_n_blocks * tile_u32_1
+                                            )
 
                                     self._run_gemm_kloop(
                                         bits1,

@@ -8,6 +8,9 @@ capacity 8 (rows 1, 2, 5, 8) and 64 (rows 1, 2, 8, 33, 64); CUDA graph replay un
 """
 from __future__ import annotations
 
+from dataclasses import is_dataclass, replace
+from types import SimpleNamespace
+
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, Uint32
@@ -18,11 +21,19 @@ import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
+    restage_fitq2_expert_n64_major,
+)
 from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import (
     A8R_COOP_BSUB,
     a8r_route_override,
     a8r_routes,
 )
+from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     bind_mixed_trellis,
@@ -132,8 +143,24 @@ def _setup_fixture(shape, bits, seed, *, activation: str = "silu", assign=None):
             tier_slots, gate_counts, up_counts, units, (gate, up, down, rotations))
 
 
+def _restage_tier_n64(tier, hidden: int, intermediate: int, bits: int):
+    """Restage one input-major tier's packed W13/W2 buffers into N64-major without extra memory."""
+    tw = trellis_tile_u32(bits)
+    w13_n64 = restage_fitq2_expert_n64_major(
+        tier.w13.reshape(-1, hidden // 16, intermediate // 16, tw)
+    ).reshape(-1)
+    w2_n64 = restage_fitq2_expert_n64_major(
+        tier.w2.reshape(-1, intermediate // 16, hidden // 16, tw)
+    ).reshape(-1)
+    assert w13_n64.nbytes == tier.w13.nbytes and w2_n64.nbytes == tier.w2.nbytes
+    if is_dataclass(tier):
+        return replace(tier, w13=w13_n64, w2=w2_n64, tile_order=FITQ2_TILE_ORDER_N64_MAJOR)
+    return SimpleNamespace(**{**vars(tier), "w13": w13_n64, "w2": w2_n64, "tile_order": FITQ2_TILE_ORDER_N64_MAJOR})
+
+
 def _compile_for_capacity(fixture, capacity, shape, bits, *, live_rows: bool = False,
-                          activation: str = "silu", swiglu_limit: float | None = None):
+                          activation: str = "silu", swiglu_limit: float | None = None,
+                          tile_order: str = FITQ2_ROUTED_LAYOUT_INPUT_MAJOR):
     (device, experts, top_k, tiers, mapping, descriptor, rotations,
      tier_slots, gate_counts, up_counts, units, _) = fixture
     props = torch.cuda.get_device_properties(device)
@@ -147,10 +174,21 @@ def _compile_for_capacity(fixture, capacity, shape, bits, *, live_rows: bool = F
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=8,
         activation=activation, swiglu_limit=swiglu_limit,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", direct_topk_routes=False,
-        activations="a8", a8_decode=True, live_rows=live_rows)
+        activations="a8", a8_decode=True, live_rows=live_rows, tile_order=tile_order)
     assert launch.fitq_a8_decode and launch.activations == "a8"
+    is_n64 = "n64" in tile_order.lower()
+    assert launch.tile_order == (FITQ2_TILE_ORDER_N64_MAJOR if is_n64 else FITQ2_TILE_ORDER_INPUT_MAJOR)
+    assert launch.fitq2_routed_layout == (
+        FITQ2_ROUTED_LAYOUT_N64_MAJOR if is_n64 else FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+    )
+    bound_tiers = (
+        (_restage_tier_n64(tiers[0], hidden, intermediate, bits[0]),
+         _restage_tier_n64(tiers[1], hidden, intermediate, bits[1]))
+        if is_n64
+        else tiers
+    )
     binding = bind_mixed_trellis(
-        tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+        bound_tiers[0], bound_tiers[1], mapping, descriptor, rotations, launch,
         gate_experts=gate_counts,
         up_experts=up_counts,
         fitq_units=units if any(u is not None for u in units) else None,
@@ -519,3 +557,197 @@ def test_a8_decode_empty_tier_bitwise(empty_tier):
         torch.cuda.synchronize()
         expected = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
         assert_bitwise_equal(got, expected, f"empty_tier={empty_tier} rows={rows}")
+
+
+# ------------------------------------------------------------------------------------------------- #1053(n) N64-major GPU tests
+N64_ALL_13_PAIRS = [
+    (20050, 20075),   # fq0p5 + fq0p75
+    (20100, 20125),   # fq1 + fq1p25
+    (20150, 20175),   # fq1p5 + fq1p75
+    (2020, 10325),    # fq2 + fq2p5
+    (2030, 10235),    # fq3 + fq3p5
+    (4, 10345),       # fq4 + fq4p5
+    (20175, 1046),    # fq1p75 + fq6
+]
+N64_ALL_13_IDS = [
+    "fq0p5+fq0p75", "fq1+fq1p25", "fq1p5+fq1p75", "fq2+fq2p5", "fq3+fq3p5", "fq4+fq4p5", "fq1p75+fq6",
+]
+
+
+@pytest.mark.parametrize("bits", N64_ALL_13_PAIRS, ids=N64_ALL_13_IDS)
+def test_a8_decode_n64_major_all_13_codes_bitwise(bits):
+    """#1053(n): all 13 INT8 decode codes on ``option_c_n64_major`` match ``option_c_input_major`` AND
+    the exact CPU INT8 oracle bitwise across decode row counts covering split-K, nt=4, and nt=8."""
+    shape = QWEN
+    fixture = _setup_fixture(shape, bits, 1_053_000 + bits[0] + bits[1])
+    device, experts, top_k = fixture[0], fixture[1], fixture[2]
+    gate, up, down, rotations = fixture[-1]
+    _, bind_in, buf_in = _compile_for_capacity(fixture, 64, shape, bits, tile_order=FITQ2_ROUTED_LAYOUT_INPUT_MAJOR)
+    _, bind_n64, buf_n64 = _compile_for_capacity(fixture, 64, shape, bits, tile_order=FITQ2_ROUTED_LAYOUT_N64_MAJOR)
+
+    rng = torch.Generator(device="cpu").manual_seed(1053 + bits[0])
+    x = (torch.randn((64, shape[0]), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(64)]).to(device, torch.int32)
+    weights = torch.softmax(torch.randn((64, top_k), generator=rng), dim=-1).to(device)
+
+    for rows in (1, 4, 8, 33, 64):
+        _poison(buf_in)
+        _poison(buf_n64)
+        buf_in.output.fill_(float("nan"))
+        buf_n64.output.fill_(float("nan"))
+        out_in = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_in, buf_in).clone()
+        out_n64 = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_n64, buf_n64).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_n64, out_in), f"n64_major != input_major for {bits} rows={rows}"
+        if rows in (1, 64):
+            ref_out = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
+            assert_bitwise_equal(out_n64, ref_out, f"n64_major {bits} rows={rows}")
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [
+        ((64, (2, 0), (2, 0)),),
+        ((64, (4, 0), (4, 0)),),
+        ((64, (8, 0), (8, 0)),),
+        ((64, (1, 4), (1, 4)),),
+        ((64, (2, 2), (2, 2)),),
+        ((64, (4, 1), (4, 1)),),
+    ],
+    ids=["coop-n32", "coop-n64", "coop-n128", "split-1x4", "split-2x2", "split-4x1"],
+)
+def test_a8_decode_n64_major_all_routes_bitwise(routes):
+    """#1053(n): cooperative (nt=2, 4, 8) and split-K routes on ``option_c_n64_major`` are bitwise identical
+    to ``option_c_input_major`` and the CPU oracle."""
+    shape = QWEN
+    bits = (20175, 10325)  # fq1p75 (W=14, non-64B tile) + fq2p5 (W=20)
+    fixture = _setup_fixture(shape, bits, 1_053_200)
+    device, experts, top_k = fixture[0], fixture[1], fixture[2]
+    gate, up, down, rotations = fixture[-1]
+    with a8r_route_override(routes):
+        _, bind_in, buf_in = _compile_for_capacity(
+            fixture, 16, shape, bits, tile_order=FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+        )
+        _, bind_n64, buf_n64 = _compile_for_capacity(
+            fixture, 16, shape, bits, tile_order=FITQ2_ROUTED_LAYOUT_N64_MAJOR
+        )
+    rng = torch.Generator(device="cpu").manual_seed(10532)
+    x = (torch.randn((16, shape[0]), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(16)]).to(device, torch.int32)
+    weights = torch.softmax(torch.randn((16, top_k), generator=rng), dim=-1).to(device)
+    for rows in (1, 5, 16):
+        _poison(buf_in)
+        _poison(buf_n64)
+        out_in = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_in, buf_in).clone()
+        out_n64 = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_n64, buf_n64).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_n64, out_in), f"n64_major route {routes} rows={rows}"
+        if rows == 16:
+            ref_out = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
+            assert_bitwise_equal(out_n64, ref_out, f"n64_major route {routes} rows={rows}")
+
+
+@pytest.mark.parametrize(
+    ("shape", "activation", "swiglu_limit", "bits"),
+    [
+        ((5120, 1152, (64, 128, 64, 128)), "silu", None, (20175, 10325)),
+        ((5120, 1152, (64, 128, 64, 128)), "silu", None, (4, 1046)),
+        ((4096, 1536, (64, 256, 64, 256)), CLAMPED_RELU2, 16.0, (20125, 2030)),
+        ((4096, 1536, (64, 256, 64, 256)), CLAMPED_RELU2, 8.0, (10325, 10235)),
+    ],
+    ids=["h5120_i1152-fq1p75+fq2p5", "h5120_i1152-fq4+fq6", "nemo_ungated-fq1p25+fq3", "nemo_ungated-fq2p5+fq3p5"],
+)
+def test_a8_decode_n64_major_edge_shapes_and_ungated_bitwise(shape, activation, swiglu_limit, bits):
+    """#1053(n): non-power-of-two H=5120/I=1152 (80/18 N64 groups) and ungated NemoChonk Nano H=4096/I=1536."""
+    fixture = _setup_fixture(shape, bits, 1_053_400 + shape[1] + bits[0], activation=activation)
+    device, experts, top_k = fixture[0], fixture[1], fixture[2]
+    gate, up, down, rotations = fixture[-1]
+    _, bind_in, buf_in = _compile_for_capacity(
+        fixture, 32, shape, bits, activation=activation, swiglu_limit=swiglu_limit,
+        tile_order=FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    )
+    _, bind_n64, buf_n64 = _compile_for_capacity(
+        fixture, 32, shape, bits, activation=activation, swiglu_limit=swiglu_limit,
+        tile_order=FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    )
+    rng = torch.Generator(device="cpu").manual_seed(10534 + shape[1])
+    x = (torch.randn((32, shape[0]), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(32)]).to(device, torch.int32)
+    weights = torch.softmax(torch.randn((32, top_k), generator=rng), dim=-1).to(device)
+    for rows in (1, 8, 32):
+        _poison(buf_in)
+        _poison(buf_n64)
+        out_in = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_in, buf_in).clone()
+        out_n64 = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bind_n64, buf_n64).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_n64, out_in), f"n64_major edge {shape[:2]} {activation} {bits} rows={rows}"
+        if rows == 32:
+            ref_out = reference_a8_routed_moe(
+                x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
+                activation=activation, swiglu_limit=swiglu_limit,
+            )
+            assert_bitwise_equal(out_n64, ref_out, f"n64_major edge {shape[:2]} {activation} {bits} rows={rows}")
+
+
+@pytest.mark.parametrize(
+    ("shape", "bits"),
+    [(QWEN, (20175, 10325)), (QWEN, (4, 1046))],
+    ids=["qwen-fq1p75+fq2p5", "qwen-fq4+fq6"],
+)
+def test_a8_decode_n64_major_live_rows_graph_replay(shape, bits):
+    """#1053(n): CUDA graph replay across capacities {1, 4, 8, 16, 24, 32, 64} with ``live_rows=True`` on
+    ``option_c_n64_major``: frozen kernel resolution, zero replay allocations, poisoned scratch, untouched tail,
+    bitwise equal to single-row eager ``option_c_input_major`` run."""
+    max_cap = max(GRAPH_CAPACITIES)
+    hidden = shape[0]
+    fixture = _setup_fixture(shape, bits, 1_053_600 + bits[0])
+    device, experts, top_k = fixture[0], fixture[1], fixture[2]
+    rng = torch.Generator(device="cpu").manual_seed(10536 + bits[0])
+    x = (torch.randn((max_cap, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(max_cap)]).to(device, torch.int32)
+    weights = torch.softmax(torch.randn((max_cap, top_k), generator=rng), dim=-1).to(device)
+
+    _, bind1_in, buf1_in = _compile_for_capacity(
+        fixture, 1, shape, bits, live_rows=False, tile_order=FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+    )
+    single_rows = []
+    for r in range(max_cap):
+        _poison(buf1_in)
+        buf1_in.output.fill_(float("nan"))
+        single_rows.append(run_bound_mixed_trellis(
+            x[r : r + 1].contiguous(), weights[r : r + 1].contiguous(), ids[r : r + 1].contiguous(),
+            bind1_in, buf1_in,
+        ).clone())
+    torch.cuda.synchronize()
+    single_row_ref = torch.cat(single_rows, dim=0)
+
+    live_rows = torch.tensor([1], dtype=torch.int32, device=device)
+    for cap in GRAPH_CAPACITIES:
+        _, binding, buffers = _compile_for_capacity(
+            fixture, cap, shape, bits, live_rows=True, tile_order=FITQ2_ROUTED_LAYOUT_N64_MAJOR
+        )
+        x_cap = x[:cap].contiguous()
+        w_cap = weights[:cap].contiguous()
+        ids_cap = ids[:cap].contiguous()
+        live_rows.fill_(1)
+        run_bound_mixed_trellis(x_cap, w_cap, ids_cap, binding, buffers, live_rows_ptr=live_rows)
+        torch.cuda.synchronize()
+        with kernel_resolution_guard(f"routed INT8 decode n64_major live_rows cap={cap}"):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_bound_mixed_trellis(x_cap, w_cap, ids_cap, binding, buffers, live_rows_ptr=live_rows)
+            for rows in sorted({1, max(1, cap // 2), cap}):
+                _poison(buffers)
+                buffers.output.fill_(float("nan"))
+                live_rows.fill_(rows)
+                before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+                assert torch.equal(buffers.output[:rows], single_row_ref[:rows]), (
+                    f"n64_major live_rows {bits} cap={cap} rows={rows} differs from input_major single-row ref"
+                )
+                if rows < cap:
+                    assert torch.isnan(buffers.output[rows:]).all(), (
+                        f"n64_major live_rows {bits} cap={cap} rows={rows}: tail clobbered"
+                    )

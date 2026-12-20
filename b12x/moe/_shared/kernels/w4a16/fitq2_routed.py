@@ -37,11 +37,27 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Uint32
+from cutlass import Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import ld_shared_u32, ld_shared_v2_u32
+from b12x.moe._shared.kernels.w4a16.prepare import (
+    restage_fitq2_expert_n64_major,
+    unstage_fitq2_expert_n64_major,
+)
+from b12x.moe._shared.trellis_codebooks import (
+    FITQ2_N64_TILES_PER_GROUP,
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    FITQ2_ROUTED_LAYOUTS,
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
+    FITQ2_TILE_ORDERS,
+    fitq2_routed_layout_tag,
+    fitq2_tile_order_is_n64_major,
+    normalize_fitq2_tile_order,
+)
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_K0,
     FITQ_K1,
@@ -135,6 +151,82 @@ def fitq2_stage_routed_words(words, code: str):
     if kind2 in _SPLIT_CODEBOOK:
         return fitq2_stage_dense_words(words, _SPLIT_CODEBOOK[kind2])
     return words
+
+
+def fitq2_n64_major_tile_offset(k_tile, n_tile, k_tiles, n_tiles, tile_bytes):
+    """Byte offset of tile ``(k_tile, n_tile)`` inside one N64-major routed expert projection.
+
+    Layout is ``[N/64, K/16, 4, tile_bytes]`` (exact cross-repo match to CuteAFD #1061
+    ``restage_expert_n64_major_into``). Uses 64-bit ``Int64`` arithmetic in CuTe DSL
+    device code and returns a validated Python ``int`` when all inputs are Python ``int``s.
+    """
+    if isinstance(n_tiles, int) and (n_tiles <= 0 or n_tiles % FITQ2_N64_TILES_PER_GROUP != 0):
+        raise ValueError(
+            f"FITQ 2.0 n64_major requires n_tiles to be a positive multiple of 4 (N % 64 == 0), got {n_tiles}"
+        )
+    if isinstance(k_tiles, int) and k_tiles <= 0:
+        raise ValueError(f"FITQ 2.0 n64_major requires positive k_tiles, got {k_tiles}")
+    if isinstance(tile_bytes, int) and tile_bytes <= 0:
+        raise ValueError(f"FITQ 2.0 n64_major requires positive tile_bytes, got {tile_bytes}")
+    if (
+        isinstance(k_tile, int)
+        and isinstance(n_tile, int)
+        and isinstance(k_tiles, int)
+        and isinstance(n_tiles, int)
+        and isinstance(tile_bytes, int)
+    ):
+        if not (0 <= k_tile < k_tiles):
+            raise ValueError(f"k_tile={k_tile} out of range [0, {k_tiles})")
+        if not (0 <= n_tile < n_tiles):
+            raise ValueError(f"n_tile={n_tile} out of range [0, {n_tiles})")
+        ng = n_tile >> 2
+        sub = n_tile & 3
+        return ((ng * k_tiles + k_tile) * FITQ2_N64_TILES_PER_GROUP + sub) * tile_bytes
+    kt_i64 = Int64(k_tile)
+    nt_i64 = Int64(n_tile)
+    k_total_i64 = Int64(k_tiles)
+    tb_i64 = Int64(tile_bytes)
+    ng_i64 = nt_i64 >> Int64(2)
+    sub_i64 = nt_i64 & Int64(3)
+    return ((ng_i64 * k_total_i64 + kt_i64) * Int64(FITQ2_N64_TILES_PER_GROUP) + sub_i64) * tb_i64
+
+
+def fitq2_n64_major_tile_offset_u32(k_tile, n_tile, k_tiles, n_tiles, tile_u32):
+    """U32-element offset of tile ``(k_tile, n_tile)`` inside one N64-major routed expert projection."""
+    return fitq2_n64_major_tile_offset(k_tile, n_tile, k_tiles, n_tiles, tile_u32)
+
+
+def fitq2_n64_major_ws_smem_tile_offset(
+    warp_n16: Int32,
+    tile_bytes: int,
+    slab_k16s: int = 4,
+) -> Int32:
+    """SMEM byte offset of warp start tile ``warp_n16`` inside an N64-group-major slab
+    ``[n_groups, slab_k16s, 4, tile_bytes]``."""
+    g = warp_n16 >> Int32(2)
+    sub0 = warp_n16 & Int32(3)
+    return g * Int32(slab_k16s * FITQ2_N64_TILES_PER_GROUP * tile_bytes) + sub0 * Int32(tile_bytes)
+
+
+def fitq2_n64_major_chunk_tile_delta_bytes(
+    tile_n: int,
+    output_n_tile_start: Int32,
+    c_idx: Int32,
+    k_slabs: Int32,
+    tile_u32: int,
+) -> Int64:
+    """Byte delta from ``output_n_tile_start`` to ``output_n_tile_start + c_idx`` under N64-major."""
+    tile_bytes = 4 * tile_u32
+    ng_stride_bytes = Int64(k_slabs) * Int64(8 * FITQ2_N64_TILES_PER_GROUP * tile_bytes)
+    if tile_n == 64:
+        return Int64(c_idx) * ng_stride_bytes
+    if tile_n == 32:
+        nt0 = Int64(output_n_tile_start)
+        ntc = nt0 + Int64(c_idx)
+        off0 = (nt0 >> Int64(1)) * ng_stride_bytes + (nt0 & Int64(1)) * Int64(2 * tile_bytes)
+        offc = (ntc >> Int64(1)) * ng_stride_bytes + (ntc & Int64(1)) * Int64(2 * tile_bytes)
+        return offc - off0
+    raise ValueError(f"unsupported N64-major persistent chunk tile_n={tile_n}")
 
 
 @dsl_user_op

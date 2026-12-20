@@ -73,6 +73,8 @@ from .fitq2_routed import (
     fitq2_k8_lane_offsets,
     fitq2_k8_load_shared,
     fitq2_k8_to_half2x4,
+    fitq2_n64_major_chunk_tile_delta_bytes,
+    fitq2_n64_major_tile_offset_u32,
 )
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
@@ -397,21 +399,47 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
         if is_fc1:
             half_n16 = self.intermediate_size // 16
             proj_expert_u32 = (self.hidden_size // 16) * half_n16 * tile_u32
-            b_k16_stride = Int64(half_n16 * tile_u32)
             plane_u32 = Int64(gate_experts) * Int64(proj_expert_u32)
-            b_tile_base = (
-                Int64(proj) * plane_u32
-                + Int64(local_expert) * Int64(proj_expert_u32)
-                + Int64(n_tile) * Int64(cta_n_blocks * tile_u32)
-            )
+            if self.fitq_n64_major:
+                b_k16_stride = Int64(4 * tile_u32)
+                b_tile_base = (
+                    Int64(proj) * plane_u32
+                    + Int64(local_expert) * Int64(proj_expert_u32)
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0),
+                        Int64(n_tile) * Int64(cta_n_blocks),
+                        self.hidden_size // 16,
+                        half_n16,
+                        tile_u32,
+                    )
+                )
+            else:
+                b_k16_stride = Int64(half_n16 * tile_u32)
+                b_tile_base = (
+                    Int64(proj) * plane_u32
+                    + Int64(local_expert) * Int64(proj_expert_u32)
+                    + Int64(n_tile) * Int64(cta_n_blocks * tile_u32)
+                )
         else:
             n16 = self.hidden_size // 16
             expert_u32 = (self.intermediate_size // 16) * n16 * tile_u32
-            b_k16_stride = Int64(n16 * tile_u32)
-            b_tile_base = (
-                Int64(local_expert) * Int64(expert_u32)
-                + Int64(n_tile) * Int64(cta_n_blocks * tile_u32)
-            )
+            if self.fitq_n64_major:
+                b_k16_stride = Int64(4 * tile_u32)
+                b_tile_base = Int64(local_expert) * Int64(
+                    expert_u32
+                ) + fitq2_n64_major_tile_offset_u32(
+                    Int64(0),
+                    Int64(n_tile) * Int64(cta_n_blocks),
+                    self.intermediate_size // 16,
+                    n16,
+                    tile_u32,
+                )
+            else:
+                b_k16_stride = Int64(n16 * tile_u32)
+                b_tile_base = (
+                    Int64(local_expert) * Int64(expert_u32)
+                    + Int64(n_tile) * Int64(cta_n_blocks * tile_u32)
+                )
         return b_k16_stride, b_tile_base
 
     def _slab_lane_consts(self, bits, lane):
@@ -431,7 +459,9 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
             a_sub_stride, warp_row, w_n, c_off, f_off, qc, acc,
         )
 
-    def _b_slab_setup(self, bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32):
+    def _b_slab_setup(
+        self, bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32, n64_k_tiles: int = 0
+    ):
         """Hoisted (zero-division) per-thread slab copy offsets: ``(b_base_addr, offs)`` (64-bit)."""
         if tile_n == 128:
             # Fallback N128: 128 threads.
@@ -444,24 +474,48 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                 k16_0 = tid >> Int32(chunk_shift)
                 in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
                 b2_iter_step_bytes = Int64(16 if bits == 2 else 8) * b_k16_stride_u32
-                b_base_addr = b_tensor_base + (
-                    b_tile_base_u32
-                    + Int64(k16_0) * b_k16_stride_u32
-                    + Int64(in_k16_0 * 4)
-                ) * Int64(4)
+                if self.fitq_n64_major and n64_k_tiles > 0:
+                    ng_stride_u32 = Int64(n64_k_tiles * 4 * self._tier_tile_u32(bits))
+                    grp_shift = 4 if bits == 2 else 5
+                    grp_0 = in_k16_0 >> Int32(grp_shift)
+                    in_grp_0 = in_k16_0 & Int32((1 << grp_shift) - 1)
+                    b_base_addr = b_tensor_base + (
+                        b_tile_base_u32
+                        + Int64(grp_0) * ng_stride_u32
+                        + Int64(k16_0) * b_k16_stride_u32
+                        + Int64(in_grp_0 * 4)
+                    ) * Int64(4)
+                else:
+                    b_base_addr = b_tensor_base + (
+                        b_tile_base_u32
+                        + Int64(k16_0) * b_k16_stride_u32
+                        + Int64(in_k16_0 * 4)
+                    ) * Int64(4)
             else:
                 b_base_addr = b_tensor_base + b_tile_base_u32 * Int64(4)
                 k16_0 = tid // Int32(48)
                 in_k16_0 = tid - k16_0 * Int32(48)
-                b3_off0 = (Int64(k16_0) * b_k16_stride_u32 + Int64(in_k16_0 * 4)) * Int64(4)
                 c1 = tid + Int32(128)
                 k16_1 = c1 // Int32(48)
                 in_k16_1 = c1 - k16_1 * Int32(48)
-                b3_off1 = (Int64(k16_1) * b_k16_stride_u32 + Int64(in_k16_1 * 4)) * Int64(4)
                 c2 = tid + Int32(256)
                 k16_2 = c2 // Int32(48)
                 in_k16_2 = c2 - k16_2 * Int32(48)
-                b3_off2 = (Int64(k16_2) * b_k16_stride_u32 + Int64(in_k16_2 * 4)) * Int64(4)
+                if self.fitq_n64_major and n64_k_tiles > 0:
+                    ng_stride_u32 = Int64(n64_k_tiles * 4 * self._tier_tile_u32(bits))
+                    g0 = in_k16_0 // Int32(24)
+                    ig0 = in_k16_0 - g0 * Int32(24)
+                    b3_off0 = (Int64(g0) * ng_stride_u32 + Int64(k16_0) * b_k16_stride_u32 + Int64(ig0 * 4)) * Int64(4)
+                    g1 = in_k16_1 // Int32(24)
+                    ig1 = in_k16_1 - g1 * Int32(24)
+                    b3_off1 = (Int64(g1) * ng_stride_u32 + Int64(k16_1) * b_k16_stride_u32 + Int64(ig1 * 4)) * Int64(4)
+                    g2 = in_k16_2 // Int32(24)
+                    ig2 = in_k16_2 - g2 * Int32(24)
+                    b3_off2 = (Int64(g2) * ng_stride_u32 + Int64(k16_2) * b_k16_stride_u32 + Int64(ig2 * 4)) * Int64(4)
+                else:
+                    b3_off0 = (Int64(k16_0) * b_k16_stride_u32 + Int64(in_k16_0 * 4)) * Int64(4)
+                    b3_off1 = (Int64(k16_1) * b_k16_stride_u32 + Int64(in_k16_1 * 4)) * Int64(4)
+                    b3_off2 = (Int64(k16_2) * b_k16_stride_u32 + Int64(in_k16_2 * 4)) * Int64(4)
             return b_base_addr, (b2_iter_step_bytes, b3_off0, b3_off1, b3_off2)
         b3_off0 = Int64(0)
         b3_off1 = Int64(0)
@@ -1484,9 +1538,15 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
             # Prefetch up to (stages - 1) cold B slabs from HBM while polling rot/act readiness.
             for p in cutlass.range_constexpr(pref):
                 if cutlass.const_expr(p == 0) or Int32(p) < total_steps:
+                    if cutlass.const_expr(self.fitq_n64_major):
+                        b_tile_delta_p = fitq2_n64_major_chunk_tile_delta_bytes(
+                            tile_n, output_n_tile_start, p_cs[p], k_slabs, tile_u32
+                        )
+                    else:
+                        b_tile_delta_p = Int64(p_cs[p]) * b_tile_step_bytes
                     b_addr_p = (
                         b_base_addr
-                        + Int64(p_cs[p]) * b_tile_step_bytes
+                        + b_tile_delta_p
                         + Int64(p_ss[p]) * b_slab_step_bytes
                     )
                     self._fetch_b_slab(
@@ -1521,9 +1581,15 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
         else:
             for p in cutlass.range_constexpr(pref):
                 if cutlass.const_expr(p == 0) or Int32(p) < total_steps:
+                    if cutlass.const_expr(self.fitq_n64_major):
+                        b_tile_delta_p = fitq2_n64_major_chunk_tile_delta_bytes(
+                            tile_n, output_n_tile_start, p_cs[p], k_slabs, tile_u32
+                        )
+                    else:
+                        b_tile_delta_p = Int64(p_cs[p]) * b_tile_step_bytes
                     b_addr_p = (
                         b_base_addr
-                        + Int64(p_cs[p]) * b_tile_step_bytes
+                        + b_tile_delta_p
                         + Int64(p_ss[p]) * b_slab_step_bytes
                     )
                     self._fetch_b_slab(
@@ -1566,9 +1632,15 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                         wr_b_stage -= Int32(stages)
                 issued = (next_g < total_steps).to(Int32)
                 if issued != Int32(0):
+                    if cutlass.const_expr(self.fitq_n64_major):
+                        b_tile_delta_n = fitq2_n64_major_chunk_tile_delta_bytes(
+                            tile_n, output_n_tile_start, next_c, k_slabs, tile_u32
+                        )
+                    else:
+                        b_tile_delta_n = Int64(next_c) * b_tile_step_bytes
                     b_addr_n = (
                         b_base_addr
-                        + Int64(next_c) * b_tile_step_bytes
+                        + b_tile_delta_n
                         + Int64(next_s) * b_slab_step_bytes
                     )
                     self._fetch_b_slab(
@@ -2527,8 +2599,13 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                     row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
+                                    fb_n64_k_tiles = (
+                                        (self.hidden_size // 16 if is_fc1 else self.intermediate_size // 16)
+                                        if self.fitq_n64_major
+                                        else 0
+                                    )
                                     b_base_addr, b_offs = self._b_slab_setup(
-                                        bits_t, tile_n, tid, b_tensor_base, b_tile_base, b_k16_stride
+                                        bits_t, tile_n, tid, b_tensor_base, b_tile_base, b_k16_stride, fb_n64_k_tiles
                                     )
 
                                     consts = self._slab_lane_consts(bits_t, lane)

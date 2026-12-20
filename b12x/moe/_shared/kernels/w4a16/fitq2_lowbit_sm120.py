@@ -138,18 +138,41 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
         kind = self.kind_by_bits[int(bits)]
         return kind, lane, (fitq2_low_lane_consts(lane, kind) if fitq2_is_low(kind) else ())
 
-    def _b_slab_setup(self, bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32):
+    def _b_slab_setup(
+        self, bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32, n64_k_tiles: int = 0
+    ):
         if int(bits) in _K8_BITS:
-            return super()._b_slab_setup(bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32)
+            return super()._b_slab_setup(
+                bits, tile_n, tid, b_tensor_base, b_tile_base_u32, b_k16_stride_u32, n64_k_tiles
+            )
         threads, chunks, passes = self._native_copy_plan(int(bits), tile_n)
         per_k16 = chunks // 8
         b_base_addr = b_tensor_base + b_tile_base_u32 * Int64(4)
         offs = []
-        for j in range(passes):
-            chunk = tid + Int32(j * threads)
-            k16 = chunk // Int32(per_k16)
-            in_k16 = chunk - k16 * Int32(per_k16)
-            offs.append((Int64(k16) * b_k16_stride_u32 + Int64(in_k16 * Int32(4))) * Int64(4))
+        if self.fitq_n64_major and tile_n == 128 and n64_k_tiles > 0:
+            tile_u32 = self._tier_tile_u32(int(bits))
+            per_n64 = tile_u32
+            ng_stride_u32 = Int64(n64_k_tiles * 4 * tile_u32)
+            for j in range(passes):
+                chunk = tid + Int32(j * threads)
+                k16 = chunk // Int32(per_k16)
+                in_k16 = chunk - k16 * Int32(per_k16)
+                grp = in_k16 // Int32(per_n64)
+                in_grp = in_k16 - grp * Int32(per_n64)
+                offs.append(
+                    (
+                        Int64(grp) * ng_stride_u32
+                        + Int64(k16) * b_k16_stride_u32
+                        + Int64(in_grp * Int32(4))
+                    )
+                    * Int64(4)
+                )
+        else:
+            for j in range(passes):
+                chunk = tid + Int32(j * threads)
+                k16 = chunk // Int32(per_k16)
+                in_k16 = chunk - k16 * Int32(per_k16)
+                offs.append((Int64(k16) * b_k16_stride_u32 + Int64(in_k16 * Int32(4))) * Int64(4))
         # Predicate of the last pass (used only when the chunks do not fill it).
         offs.append((tid + Int32((passes - 1) * threads) < Int32(chunks)).to(Int32))
         return b_base_addr, tuple(offs)

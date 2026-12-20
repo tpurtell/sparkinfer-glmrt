@@ -67,6 +67,8 @@ from .fitq2_routed import (
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_to_s8x4x2,
+    fitq2_n64_major_tile_offset_u32,
+    fitq2_n64_major_ws_smem_tile_offset,
     fitq2_s10_transpose_hi,
 )
 from .kernel import _lane_bit_sign_f32
@@ -700,7 +702,33 @@ class CoopSM120M128A8Mixin:
         bar = base + Int32(lay["bar_bc_full"]) + slot * Int32(_BARRIER_BYTES)
         dst = base + Int32(lay["bc_off"]) + slot * Int32(lay["bc_slot"])
         _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
-        if evict_b != Int32(0):
+        if cutlass.const_expr(self.fitq_n64_major):
+            n_groups = lay["n16"] // 4
+            if cutlass.const_expr(n_groups == 2):
+                group_slab_bytes = row_bytes << Int32(1)
+            elif cutlass.const_expr(n_groups == 4):
+                group_slab_bytes = row_bytes
+            else:
+                group_slab_bytes = (row_bytes * Int32(4)) // Int32(n_groups)
+            if evict_b != Int32(0):
+                policy = create_l2_evict_first_policy()
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                        policy,
+                    )
+            else:
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                    )
+        elif evict_b != Int32(0):
             policy = create_l2_evict_first_policy()
             for q in cutlass.range_constexpr(4):
                 k16 = unit * Int32(4) + Int32(q)
@@ -764,13 +792,24 @@ class CoopSM120M128A8Mixin:
             tu_p = Int64(8) * bits_p.to(Int64)
             half_n16 = Int64(inter_size // 16)
             exp_u32 = Int64(k_size // 16) * half_n16 * tu_p
-            first_u32 = (
-                Int64(proj) * Int64(gcnt) * exp_u32
-                + Int64(local) * exp_u32
-                + Int64(nt) * Int64(lay["n16"]) * tu_p
-            )
-            wrow0 = wbase + first_u32 * Int64(4)
-            wstride = half_n16 * tu_p * Int64(4)
+            if cutlass.const_expr(self.fitq_n64_major):
+                first_u32 = (
+                    Int64(proj) * Int64(gcnt) * exp_u32
+                    + Int64(local) * exp_u32
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0), Int64(nt) * Int64(lay["n16"]), k_size // 16, inter_size // 16, tu_p
+                    )
+                )
+                wrow0 = wbase + first_u32 * Int64(4)
+                wstride = Int64(k_size // 16) * Int64(4) * tu_p * Int64(4)
+            else:
+                first_u32 = (
+                    Int64(proj) * Int64(gcnt) * exp_u32
+                    + Int64(local) * exp_u32
+                    + Int64(nt) * Int64(lay["n16"]) * tu_p
+                )
+                wrow0 = wbase + first_u32 * Int64(4)
+                wstride = half_n16 * tu_p * Int64(4)
             row_bytes = Int32(lay["n16"] * 32) * bits_p
 
         for kb in cutlass.range(n_kblocks, unroll=1):
@@ -965,11 +1004,16 @@ class CoopSM120M128A8Mixin:
         bar_bc_full = lay["bar_bc_full"]
         bar_bc_empty = lay["bar_bc_empty"]
         tile_bytes = 32 * bits
-        b_row_bytes = lay["n16"] * tile_bytes
+        b_row_bytes = (4 if self.fitq_n64_major else lay["n16"]) * tile_bytes
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(
+                w_n * Int32(2), tile_bytes, slab_k16s=4
+            )
+        else:
+            t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
         t_off1 = t_off0 + Int32(tile_bytes)
         meta_q = a_base + Int32(32 * 128)
 
@@ -1939,29 +1983,51 @@ class CoopSM120M128A8Mixin:
         kb: Int32,
         tid: Int32,
         b_row0: Int64,
-        b_k16_stride_c: cutlass.Constexpr,
+        b_outer_stride_c: cutlass.Constexpr,
         evict_b: Int32,
     ):
+        """Issue one K128 B slab via cp.async; ``b_outer_stride_c`` is the N64-group stride under
+        ``fitq_n64_major`` and the K16-row stride under ``input_major``."""
         b_row_chunks = ((tile_n // 16) * 32 * bits) // 16
         b_chunks_per_slab = 8 * b_row_chunks
         b_passes = b_chunks_per_slab // threads
-        b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_k16_stride_c)
-        for pi in cutlass.range_constexpr(b_passes):
-            idx = tid + Int32(pi * threads)
-            if cutlass.const_expr((b_row_chunks & (b_row_chunks - 1)) == 0):
-                sh = int(math.log2(b_row_chunks))
-                k16_i = idx >> Int32(sh)
-                c_i = idx & Int32(b_row_chunks - 1)
-            else:
-                k16_i = idx // Int32(b_row_chunks)
-                c_i = idx - k16_i * Int32(b_row_chunks)
-            b_off_i = Int64(k16_i) * Int64(b_k16_stride_c) + Int64(c_i * 16)
-            b_dst_i = b_dst + idx * Int32(16)
-            if evict_b != Int32(0):
-                b_policy = create_l2_evict_first_policy()
-                _cp_async4_l2hint(b_dst_i, b_slab_base + b_off_i, b_policy)
-            else:
-                cp_async4_shared_global(b_dst_i, b_slab_base + b_off_i)
+        if cutlass.const_expr(self.fitq_n64_major):
+            chunks_per_grp_slab = 64 * bits
+            b_slab_base = b_row0 + Int64(kb) * Int64(8 * 4 * 32 * bits)
+            for pi in cutlass.range_constexpr(b_passes):
+                idx = tid + Int32(pi * threads)
+                if cutlass.const_expr((chunks_per_grp_slab & (chunks_per_grp_slab - 1)) == 0):
+                    gsh = int(math.log2(chunks_per_grp_slab))
+                    grp_i = idx >> Int32(gsh)
+                    ig_i = idx & Int32(chunks_per_grp_slab - 1)
+                else:
+                    grp_i = idx // Int32(chunks_per_grp_slab)
+                    ig_i = idx - grp_i * Int32(chunks_per_grp_slab)
+                b_off_i = Int64(grp_i) * Int64(b_outer_stride_c) + Int64(ig_i * 16)
+                b_dst_i = b_dst + idx * Int32(16)
+                if evict_b != Int32(0):
+                    b_policy = create_l2_evict_first_policy()
+                    _cp_async4_l2hint(b_dst_i, b_slab_base + b_off_i, b_policy)
+                else:
+                    cp_async4_shared_global(b_dst_i, b_slab_base + b_off_i)
+        else:
+            b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_outer_stride_c)
+            for pi in cutlass.range_constexpr(b_passes):
+                idx = tid + Int32(pi * threads)
+                if cutlass.const_expr((b_row_chunks & (b_row_chunks - 1)) == 0):
+                    sh = int(math.log2(b_row_chunks))
+                    k16_i = idx >> Int32(sh)
+                    c_i = idx & Int32(b_row_chunks - 1)
+                else:
+                    k16_i = idx // Int32(b_row_chunks)
+                    c_i = idx - k16_i * Int32(b_row_chunks)
+                b_off_i = Int64(k16_i) * Int64(b_outer_stride_c) + Int64(c_i * 16)
+                b_dst_i = b_dst + idx * Int32(16)
+                if evict_b != Int32(0):
+                    b_policy = create_l2_evict_first_policy()
+                    _cp_async4_l2hint(b_dst_i, b_slab_base + b_off_i, b_policy)
+                else:
+                    cp_async4_shared_global(b_dst_i, b_slab_base + b_off_i)
 
     @cute.jit
     def _m128_compute_q0_decode(
@@ -1982,11 +2048,16 @@ class CoopSM120M128A8Mixin:
         from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
         tile_bytes = 32 * bits
-        b_row_bytes = n16 * tile_bytes
+        b_row_bytes = (4 if self.fitq_n64_major else n16) * tile_bytes
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(
+                w_n * Int32(2), tile_bytes, slab_k16s=8
+            )
+        else:
+            t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
         t_off1 = t_off0 + Int32(tile_bytes)
         meta_base = a_base + Int32(a_meta_off)
 
@@ -2364,7 +2435,12 @@ class CoopSM120M128A8Mixin:
         wt_smem = base + Int32(lay["wt_off"])
         emax_smem = base + Int32(lay["emax_off"])
         zr_smem = base + Int32(lay["zr_off"])
-        b_k16_stride_c = (n_total // 16) * (8 * bits) * 4
+        # Input-major: K16 row stride; N64-major: N64 group stride.
+        b_outer_stride_c = (
+            (k_size // 16) * 4 * (32 * bits)
+            if self.fitq_n64_major
+            else (n_total // 16) * (8 * bits) * 4
+        )
         n_kblocks = k_size // 128
 
         for mb in cutlass.range_constexpr(8):
@@ -2378,7 +2454,7 @@ class CoopSM120M128A8Mixin:
         ev_p = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
         if has_blk1 != Int32(0):
             self._m128_issue_a64_fc2(threads, k_size, a0, Int32(0), Int32(0), tid, a_src, routes_smem)
-            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_k16_stride_c, ev_p)
+            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_outer_stride_c, ev_p)
             cute.arch.cp_async_commit_group()
             self._m128_issue_a64_fc2(threads, k_size, a1, Int32(64), Int32(0), tid, a_src, routes_smem)
             cute.arch.cp_async_commit_group()
@@ -2400,7 +2476,7 @@ class CoopSM120M128A8Mixin:
                 if has_nxt != Int32(0):
                     ev_k = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
                     self._m128_issue_b_k128(
-                        bits, tile_n, threads, b_nxt, kb + Int32(1), tid, b_row0, b_k16_stride_c, ev_k
+                        bits, tile_n, threads, b_nxt, kb + Int32(1), tid, b_row0, b_outer_stride_c, ev_k
                     )
                     cute.arch.cp_async_commit_group()
 
@@ -2435,12 +2511,12 @@ class CoopSM120M128A8Mixin:
                     cute.arch.cp_async_commit_group()
         else:
             self._m128_issue_a64_fc2(threads, k_size, a0, Int32(0), Int32(0), tid, a_src, routes_smem)
-            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_k16_stride_c, ev_p)
+            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_outer_stride_c, ev_p)
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(n_kblocks > 1):
                 self._m128_issue_a64_fc2(threads, k_size, a1, Int32(0), Int32(1), tid, a_src, routes_smem)
                 self._m128_issue_b_k128(
-                    bits, tile_n, threads, b0_base + Int32(b_slot), Int32(1), tid, b_row0, b_k16_stride_c, ev_p
+                    bits, tile_n, threads, b0_base + Int32(b_slot), Int32(1), tid, b_row0, b_outer_stride_c, ev_p
                 )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
@@ -2474,7 +2550,7 @@ class CoopSM120M128A8Mixin:
                         ev_k = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
                         self._m128_issue_a64_fc2(threads, k_size, a_cur, Int32(0), kb + Int32(2), tid, a_src, routes_smem)
                         self._m128_issue_b_k128(
-                            bits, tile_n, threads, b_cur, kb + Int32(2), tid, b_row0, b_k16_stride_c, ev_k
+                            bits, tile_n, threads, b_cur, kb + Int32(2), tid, b_row0, b_outer_stride_c, ev_k
                         )
                         cute.arch.cp_async_commit_group()
 
@@ -2633,10 +2709,18 @@ class CoopSM120M128A8Mixin:
                     if dt == Int32(0):
                         bits_d0 = self.ws_bits[0]
                         tu_d0 = Int64(8 * bits_d0)
-                        b_row0_d0 = get_ptr_as_int64(t0_w, Int64(0)) + (
-                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d0
-                            + Int64(nt) * Int64(n16) * tu_d0
-                        ) * Int64(4)
+                        if cutlass.const_expr(self.fitq_n64_major):
+                            b_row0_d0 = get_ptr_as_int64(t0_w, Int64(0)) + (
+                                Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d0
+                                + fitq2_n64_major_tile_offset_u32(
+                                    Int64(0), Int64(nt) * Int64(n16), k_size // 16, n_total // 16, 8 * bits_d0
+                                )
+                            ) * Int64(4)
+                        else:
+                            b_row0_d0 = get_ptr_as_int64(t0_w, Int64(0)) + (
+                                Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d0
+                                + Int64(nt) * Int64(n16) * tu_d0
+                            ) * Int64(4)
                         self._m128_kloop_fc2_a8(
                             bits_d0, lay, k_size, n_total, facc, b_reg, iacc, base,
                             tid, w_n, lane, a_src, b_row0_d0, has_blk1, accum_shift,
@@ -2644,10 +2728,18 @@ class CoopSM120M128A8Mixin:
                     else:
                         bits_d1 = self.ws_bits[1]
                         tu_d1 = Int64(8 * bits_d1)
-                        b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
-                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
-                            + Int64(nt) * Int64(n16) * tu_d1
-                        ) * Int64(4)
+                        if cutlass.const_expr(self.fitq_n64_major):
+                            b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
+                                Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
+                                + fitq2_n64_major_tile_offset_u32(
+                                    Int64(0), Int64(nt) * Int64(n16), k_size // 16, n_total // 16, 8 * bits_d1
+                                )
+                            ) * Int64(4)
+                        else:
+                            b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
+                                Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
+                                + Int64(nt) * Int64(n16) * tu_d1
+                            ) * Int64(4)
                         self._m128_kloop_fc2_a8(
                             bits_d1, lay, k_size, n_total, facc, b_reg, iacc, base,
                             tid, w_n, lane, a_src, b_row0_d1, has_blk1, accum_shift,

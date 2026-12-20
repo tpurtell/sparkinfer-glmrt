@@ -130,6 +130,8 @@ from b12x.moe._shared.kernels.activations import (
 
 from .fitq2_routed import (
     fitq2_is_k8,
+    fitq2_n64_major_tile_offset_u32,
+    fitq2_n64_major_ws_smem_tile_offset,
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_load_shared,
@@ -3691,7 +3693,31 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             gate_count = tier1_gate_experts
         tile_u32 = words.to(Int64)
         row_bytes = Int32(self.ws_n16 * 4) * words
-        if cutlass.const_expr(is_fc1 and self.driver.activation_is_gated):
+        if cutlass.const_expr(self.fitq_n64_major):
+            k16_total = Int64(k_size // 16)
+            if cutlass.const_expr(is_fc1 and self.driver.activation_is_gated):
+                half_n16 = Int64(n_total // 32)
+                local_n16 = Int64(nt) * Int64(self.ws_n16)
+                proj_expert_u32 = k16_total * half_n16 * tile_u32
+                plane_u32 = gate_count.to(Int64) * proj_expert_u32
+                first_u32 = (
+                    Int64(proj) * plane_u32
+                    + Int64(local) * proj_expert_u32
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0), local_n16, k_size // 16, n_total // 32, tile_u32
+                    )
+                )
+            else:
+                n16_total = Int64(n_total // 16)
+                local_n16 = Int64(nt) * Int64(self.ws_n16)
+                first_u32 = (
+                    Int64(local) * k16_total * n16_total * tile_u32
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0), local_n16, k_size // 16, n_total // 16, tile_u32
+                    )
+                )
+            stride_u32 = k16_total * Int64(4) * tile_u32
+        elif cutlass.const_expr(is_fc1 and self.driver.activation_is_gated):
             half_n16 = Int64(n_total // 32)
             local_n16 = Int64(nt) * Int64(self.ws_n16)
             proj_expert_u32 = Int64(k_size // 16) * half_n16 * tile_u32
@@ -3743,7 +3769,35 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         bar = base + Int32(self.ws_bar_bc_full) + slot * Int32(_BARRIER_BYTES)
         dst = base + Int32(self.ws_bc_off) + slot * Int32(self.ws_bc_slot)
         _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
-        if last_reader != Int32(0):
+        if cutlass.const_expr(self.fitq_n64_major):
+            n_groups = self.ws_n16 // 4
+            if cutlass.const_expr(n_groups == 2):
+                group_slab_bytes = row_bytes << Int32(1)
+            elif cutlass.const_expr(n_groups == 4):
+                group_slab_bytes = row_bytes
+            elif cutlass.const_expr(n_groups == 8):
+                group_slab_bytes = row_bytes >> Int32(1)
+            else:
+                group_slab_bytes = (row_bytes * Int32(4)) // Int32(n_groups)
+            if last_reader != Int32(0):
+                policy = create_l2_evict_first_policy()
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                        policy,
+                    )
+            else:
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                    )
+        elif last_reader != Int32(0):
             policy = create_l2_evict_first_policy()
             for q in cutlass.range_constexpr(4):
                 k16 = unit * Int32(4) + Int32(q)
@@ -4618,7 +4672,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         wide = native and FITQ_A16_LAYOUTS[bits].centre2 > 127
         fast_k8 = fitq2_is_k8(kind)
         tile_bytes = 4 * self.ws_tile_words[tier_idx]
-        row_bytes = self.ws_n16 * tile_bytes
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         na = self.ws_a_stages
@@ -4631,8 +4685,14 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
             mixed = self.ws_codes[0] != self.ws_codes[1]
             qc = fitq2_k8_lane_consts(lane, kind, lean=mixed and active >= 4)
-        t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
-        t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(
+                cw * Int32(2), tile_bytes, slab_k16s=4
+            )
+            t_off1 = t_off0 + Int32(tile_bytes)
+        else:
+            t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
+            t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
 
         s_rows = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
         for _b in cutlass.range(k_size // 128, unroll=1):
@@ -4792,7 +4852,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             )
         kind = self.ws_codes[tier_idx]
         tile_bytes = 32 * bits
-        row_bytes = self.ws_n16 * tile_bytes
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         na = self.ws_a_stages
@@ -4803,8 +4863,14 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
 
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
         consts = fitq2_k8_lane_consts(lane, kind)
-        t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
-        t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(
+                cw * Int32(2), tile_bytes, slab_k16s=4
+            )
+            t_off1 = t_off0 + Int32(tile_bytes)
+        else:
+            t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
+            t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
 
         s_rows = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
         for _b in cutlass.range(k_size // 128, unroll=1):
