@@ -1173,6 +1173,90 @@ def plan_only(args):
         del mt
 
 
+# ------------------------------------------------------------------------------------------ parallel compile
+_WORKER: dict = {}
+
+
+def _compile_worker(job):
+    """One program in a pool process (offline target set once per process)."""
+    model, path, cap, kind, codes, arch, general = job
+    t0 = time.monotonic()
+    if "ready" not in _WORKER:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        from b12x._lib.aot_target import describe_target
+
+        describe_target(arch)
+        _WORKER["ready"] = True
+        _WORKER["general"] = load_general(general)
+    key = program_key(model, path, cap, kind, codes)
+    try:
+        opts = planner_options(model, path, cap, arch)
+        if kind == "general":
+            base = {k: v for k, v in opts.items() if k not in ("tier0_num_experts", "tier1_num_experts")}
+            launch = _WORKER["general"].compile(base, [MARKERS[c] for c in codes])
+        else:
+            from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+
+            mt._CACHE.clear()
+            launch = mt.compile_mixed_trellis(**dict(opts, tier0_bits=MARKERS[codes[0]], tier1_bits=MARKERS[codes[1]]))
+        return dict(kind="compiled program", key=key, code_hash=code_hash(launch), seconds=round(time.monotonic() - t0, 1))
+    except BaseException as e:  # noqa: BLE001 - SystemExit too: a lost task would hang the pool
+        return dict(kind="compile error", key=key, error=f"{type(e).__name__}: {str(e)[:400]}",
+                    seconds=round(time.monotonic() - t0, 1))
+
+
+def compile_parallel(a, argv) -> int:
+    """List every program through the offline plan (a child process: the plan fakes the compiler), then compile
+    them in a spawn pool of ``--jobs`` processes. Returns the number of failed programs."""
+    import multiprocessing as mp
+    import subprocess
+
+    keep = [x for x in argv if x not in ("--compile-only",)]
+    drop_next = {"--jobs", "--out", "--write-manifest", "--base-manifest"}
+    plan_argv, skip = [], False
+    for x in keep:
+        if skip:
+            skip = False
+            continue
+        if x in drop_next:
+            skip = True
+            continue
+        if any(x.startswith(d + "=") for d in drop_next):
+            continue
+        plan_argv.append(x)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    res = subprocess.run([sys.executable, os.path.abspath(__file__), "--plan-only", *plan_argv], capture_output=True,
+                         text=True, env=env)
+    if res.returncode:
+        raise SystemExit(f"offline plan failed: {res.stderr[-2000:]}")
+    rows = [json.loads(line) for line in res.stdout.splitlines() if line.startswith("{")]
+    jobs = []
+    for r in rows:
+        if r.get("kind") == "program":
+            model, path, cap, kind, codes = r["key"].split(":")
+            jobs.append((model, path, int(cap), kind, tuple(codes.split("+")), a.arch, a.general))
+    out = open(a.out, "a") if a.out else None
+
+    def emit(row):
+        line = json.dumps(row)
+        print(line, flush=True)
+        if out:
+            out.write(line + "\n")
+            out.flush()
+
+    for r in rows:
+        if r.get("kind") in ("form", "refused", "error"):
+            emit(r)
+    emit(dict(kind="head", mode="compile", arch=a.arch, commit=_commit(), programs=len(jobs), jobs=a.jobs))
+    bad, t0 = 0, time.monotonic()
+    with mp.get_context("spawn").Pool(max(1, min(a.jobs, len(jobs))), maxtasksperchild=8) as pool:
+        for i, r in enumerate(pool.imap_unordered(_compile_worker, jobs)):
+            bad += r["kind"] != "compiled program"
+            emit(dict(r, done=i + 1, of=len(jobs), elapsed=round(time.monotonic() - t0)))
+    emit(dict(kind="compiled", programs=len(jobs), failed=bad))
+    return bad
+
+
 # ----------------------------------------------------------------------------------------------------- report
 def report(path: str) -> str:
     """Markdown base tables per (arch, path, model) from a results file."""
@@ -1239,6 +1323,7 @@ def parse(argv=None):
     p.add_argument("--out", default="")
     p.add_argument("--plan-only", action="store_true")
     p.add_argument("--compile-only", action="store_true")
+    p.add_argument("--jobs", type=int, default=1, help="compile-only: processes in the compile pool")
     p.add_argument("--cache-only", action="store_true", help="timing: a program missing from the cache ends the run")
     p.add_argument("--base-manifest", default="")
     p.add_argument("--write-manifest", default="")
@@ -1265,6 +1350,8 @@ def main(argv=None):
         return
     if a.plan_only:
         return plan_only(a)
+    if a.compile_only and a.jobs > 1:
+        return 1 if compile_parallel(a, list(sys.argv[1:] if argv is None else argv)) else 0
     if a.compile_only:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         from b12x._lib.aot_target import describe_target
