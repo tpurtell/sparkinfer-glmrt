@@ -17,28 +17,27 @@ AMAX_FLOOR = np.float32(1e-8)
 
 
 def fma32(a, b, c) -> np.ndarray:
-    """``fl32(a * b + c)`` with one rounding (round to nearest even), elementwise over float32 arrays.
+    """``fl32(a * b + c)`` with one rounding (round to nearest even), elementwise over float32 arrays, subnormal results
+    included.
 
-    ``a * b`` is exact in float64; ``s + e = a*b + c`` exactly (TwoSum). Rounding ``s`` to float32 is wrong only when
-    ``s`` is a float32 midpoint and ``e != 0``; then ``s`` moves one float64 ulp towards ``e`` (still on the correct
-    side of the midpoint, which is representable)."""
+    ``a * b`` is exact in float64; ``s + e = a*b + c`` exactly (TwoSum). Rounding ``s`` to float32 equals rounding the
+    exact value unless ``s`` lies exactly halfway between two adjacent float32 values and ``e != 0``; then ``s`` moves
+    one float64 ulp towards ``e``, onto the correct side of that (representable) midpoint. The midpoint test uses the
+    two float32 neighbours themselves, so it holds for the fixed 2**-149 subnormal spacing as for normal numbers."""
     a, b, c = (np.asarray(v, dtype=np.float32) for v in (a, b, c))
     p = a.astype(np.float64) * b.astype(np.float64)
     c64 = c.astype(np.float64)
     s = p + c64
     bb = s - p
     e = (p - (s - bb)) + (c64 - bb)
-    bits = s.view(np.uint64)
-    exp = (bits >> np.uint64(52)) & np.uint64(0x7FF)
-    # Normal float32 results: a midpoint has float64 mantissa bits 28..0 == 1 << 28.
-    midpoint = ((bits & np.uint64((1 << 29) - 1)) == np.uint64(1 << 28)) & (exp >= np.uint64(1023 - 126))
+    r = s.astype(np.float32)
+    r64 = r.astype(np.float64)
+    other = np.nextafter(r, np.where(s > r64, np.float32(np.inf), np.float32(-np.inf))).astype(np.float64)
+    midpoint = (r64 != s) & ((r64 + other) * 0.5 == s)
     fix = midpoint & (e != 0)
     if fix.any():
         s = s.copy()
         s[fix] = np.nextafter(s[fix], np.where(e[fix] > 0, np.inf, -np.inf))
-    tiny = (s != 0) & (exp < np.uint64(1023 - 126))
-    if (tiny & (e != 0)).any():
-        raise ValueError("fma32: float32 subnormal results with an inexact float64 sum are not handled")
     return s.astype(np.float32)
 
 

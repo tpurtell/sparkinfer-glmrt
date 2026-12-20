@@ -36,6 +36,33 @@ def test_fma32_rounds_once():
     assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
+def test_fma32_subnormal_results():
+    """Subnormal float32 results, exact or with a float64 residual, round like the exact value (spacing 2**-149)."""
+    f = np.float32
+    rows = [
+        (2.0 ** -100, 2.0 ** -100, 2.0 ** -130),     # float64 sum 2**-130 with a residual; result exactly 2**-130
+        (-(2.0 ** -100), 2.0 ** -100, 2.0 ** -130),
+        (2.0 ** -100, 2.0 ** -100, -(2.0 ** -130)),
+        (3 * 2.0 ** -75, 2.0 ** -75, 0.0),           # 3 * 2**-150: an exact subnormal midpoint, ties to even
+        (5 * 2.0 ** -75, 2.0 ** -75, 0.0),           # 2.5 * 2**-149 ties to 2 * 2**-149
+        (3 * 2.0 ** -75, 2.0 ** -75, 2.0 ** -149),
+        (3 * 2.0 ** -75, -(2.0 ** -75), 2.0 ** -149),
+        (2.0 ** -75, 2.0 ** -75, -(2.0 ** -126)),    # to the subnormal / normal boundary
+        (2.0 ** -75, -(2.0 ** -75), 2.0 ** -126),
+        (2.0 ** -60, 2.0 ** -100, 2.0 ** -149),      # product far below the spacing
+        (2.0 ** -60, -(2.0 ** -100), 2.0 ** -149),
+    ]
+    a, b, c = (np.array(col, dtype=np.float32) for col in zip(*rows))
+    rng = np.random.default_rng(31)
+    a = np.concatenate([a, (rng.standard_normal(3000) * 2.0 ** -70).astype(f)])
+    b = np.concatenate([b, (rng.standard_normal(3000) * 2.0 ** -70).astype(f)])
+    c = np.concatenate([c, (rng.standard_normal(3000) * 2.0 ** -138).astype(f)])
+    got = a8d.fma32(a, b, c)
+    want = np.array([_fma_exact(x, y, z) for x, y, z in zip(a, b, c)], dtype=np.float32)
+    assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
+    assert got[0] == f(2.0 ** -130) and got[3] == f(2.0 ** -148) and got[4] == f(2.0 ** -148)
+
+
 @pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5"])
 @pytest.mark.parametrize("k,n,side", [(1152, 256, 1), (2048, 384, 2)])
 def test_reference_matches_fp64_oracle(codebook, k, n, side):
@@ -54,3 +81,29 @@ def test_reference_matches_fp64_oracle(codebook, k, n, side):
     want = xq @ (frag * ref.engine_scale(torch.from_numpy(srow), code).double().numpy()[None, :])
     err = np.abs(y.astype(np.float64) - want).max() / np.abs(want).max()
     assert err < 2e-6, err
+
+
+def test_a8_decode_shared_memory_bounds():
+    """Every route a K/max_rows pair keeps fits the per-CTA shared-memory limit, or construction refuses it; the dense
+    FITQ matrices the engine uses (largest K: NemoChonk FFN down 22528, GLM Flash o_proj 16384, Qwen4 o_proj 4096)
+    are accepted at max_rows 64 on both arches."""
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear._fitq_a8_decode import (A8D_SMEM_LIMIT, Fitq2A8Decode, a8d_route_smem_bytes,
+                                                           a8d_routes)
+
+    for k, n in ((22528, 5632), (16384, 4096), (12288, 4096), (11264, 5632), (8192, 5632), (4096, 2048)):
+        for sm121 in (False, True):
+            core = Fitq2A8Decode(k, n, "fitq_t4", routes=a8d_routes(k, n, sm121=sm121))
+            assert len(core.routes) == 5
+            assert all(a8d_route_smem_bytes(core.splits, tb, b) <= A8D_SMEM_LIMIT for _, tb, b in core.routes)
+    with pytest.raises(ValueError, match="shared memory"):
+        Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=64, routes=a8d_routes(32768, 1024))
+    Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=48, routes=a8d_routes(32768, 1024))
+    with pytest.raises(ValueError, match="K <= 32768"):
+        Fitq2A8Decode(33792, 1024, "fitq_t4", routes=a8d_routes(33792, 1024))
+
+    from b12x.integration.cuteafd import trellis_linear as tl
+
+    with pytest.raises(ValueError, match="shared memory"):
+        tl.compile_trellis_linear_a8_decode_aot(input_features=32768, output_features=1024, bits=4,
+                                                codebook="fitq_t4", sharded_side=1, max_rows=64)

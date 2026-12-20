@@ -265,3 +265,17 @@ def test_a8_decode_routes_same_bits(codebook: str, targets):
     core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=a8d_routes(k, n, targets=targets))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_routes"), case, k, n,
               (1, 8, 9, 17, 33, 49, 64))
+
+
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6"))
+@pytest.mark.parametrize("k", (16384, 22528))
+def test_a8_decode_large_k_bitwise(codebook: str, k: int):
+    """The engine's largest dense K (GLM Flash o_proj 16384, NemoChonk FFN down 22528): the 48/64-row routes keep
+    61-86 KB of split totals in shared memory (above the 48 KB default)."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
+
+    n = 256
+    case = _Case(np.random.default_rng(k), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4)
+    _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_large_k"), case, k, n,
+              (1, 9, 17, 33, 49, 64))

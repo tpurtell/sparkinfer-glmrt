@@ -81,6 +81,9 @@ A8D_BUCKETS = (8, 16, 32, 48, 64)
 A8D_AMAX_FLOOR = 1e-8
 _DENSE_ID = {"fq4": "fitq_t4", "fq6": "fitq_q4k6", FITQ2_PLAIN8: "fitq_plain8"}
 _SMEM_BUDGET = 40 * 1024
+# Dynamic shared memory a GEMM CTA may use: the SM120/SM121 per-block opt-in limit (101,376 B) less the 1 KiB the
+# kernel already reports as static.
+A8D_SMEM_LIMIT = 101376 - 1024
 
 
 def a8d_kind(codebook: str) -> str:
@@ -132,12 +135,17 @@ def a8d_scratch_bytes(max_rows: int, k: int) -> int:
     return a8d_scratch_layout(max_rows, k)[3]
 
 
+def a8d_route_smem_bytes(splits: int, tb_n: int, b_sub: int) -> int:
+    """Shared memory of a GEMM CTA: raw INT32 block-sum slots of sub-warps 1.. (``b_sub > 1``) plus the FP32 split
+    totals of splits 1.., ``tb_n * 512`` bytes each (16-byte minimum)."""
+    raw = splits * (8 - 8 // b_sub) if b_sub > 1 else 0
+    return max(64, (raw + splits - 1) * tb_n * 512)
+
+
 def _pick_b_sub(splits: int, tb_n: int, target: int) -> int:
     """Sub-warps per K1024 split: up to ``target`` warps per CTA, within the shared-memory budget."""
     for b in (8, 4, 2):
-        raw = splits * (8 - 8 // b)
-        smem = (raw + splits - 1) * tb_n * 512
-        if splits * b <= max(target, splits) and smem <= _SMEM_BUDGET:
+        if splits * b <= max(target, splits) and a8d_route_smem_bytes(splits, tb_n, b) <= _SMEM_BUDGET:
             return b
     return 1
 
@@ -326,6 +334,15 @@ class Fitq2A8Decode:
         routes = tuple(routes)
         # Buckets up to the first that holds max_rows.
         self.routes = tuple(r for i, r in enumerate(routes) if i == 0 or routes[i - 1][0] < self.max_rows)
+        for rows, tb_n, b_sub in self.routes:
+            smem = a8d_route_smem_bytes(self.splits, tb_n, b_sub)
+            if smem > A8D_SMEM_LIMIT:
+                raise ValueError(
+                    f"INT8 decode K={self.k} max_rows={self.max_rows}: the {rows}-row route (b_sub={b_sub}) needs "
+                    f"{smem} B of shared memory per CTA for its {self.splits} K1024 split totals, over the "
+                    f"{A8D_SMEM_LIMIT} B limit; use a smaller max_rows or K")
+            if self.splits * b_sub > 32:
+                raise ValueError(f"INT8 decode K={self.k}: the {rows}-row route has {self.splits * b_sub} warps (> 32)")
 
     # ------------------------------------------------------------------ storage
     def _smem_storage(self, words: int):
@@ -571,7 +588,7 @@ class Fitq2A8Decode:
         raw_slots = self.splits * (8 - bps) if b_sub > 1 else 0
         slot_bytes = tb_n * 512
         smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._smem_storage((raw_slots + self.splits - 1) * tb_n * 128))
+        storage = smem.allocate(self._smem_storage(a8d_route_smem_bytes(self.splits, tb_n, b_sub) // 4))
         smem_lane = shared_ptr_to_u32(storage.smem.data_ptr()) + lane * Int32(16)
         t_base = smem_lane + Int32(raw_slots * slot_bytes)
 
