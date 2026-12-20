@@ -1,4 +1,5 @@
-"""CPU guards for FITQ 2.0 ``fitq_plain8`` on the fused K8 program and the GLM Flash K8 routes."""
+"""CPU guards for FITQ 2.0 ``fitq_plain8`` on the fused K8 program and the GLM Flash K8 routes (MC epilogues: the
+plain8 re-tile keeps MC's n order)."""
 from __future__ import annotations
 
 import os
@@ -39,15 +40,13 @@ def test_fused_engine_applies_row_scales_in_the_egress():
         raw = FusedK8TrellisDecode(fused_geometry(1024, 4096, codebook="fitq_plain8", sharded_side=side,
                                                   output_dtype="raw_f32"))
         assert raw.fitq == "fitq_plain8" and raw.codec == "fitq_plain8"
-        # FITQ 2.0 epilogue (#1030 option C): a lane stores outputs 4c .. 4c+3 per n16 tile; MCG/MUL1 keep 2c, 2c+1.
-        assert raw.lane_cols == 4
         # splits == 1 raw F32 still runs the egress, which applies the row scales.
         assert raw.splits == 1 and not raw.direct_raw_f32
         assert raw.row_scale_offset == 1024 * 4096
         assert raw.output_unit_bits == 0x3F800000
         mcg = FusedK8TrellisDecode(fused_geometry(1024, 4096, codebook="mcg", sharded_side=side,
                                                   output_dtype="raw_f32"))
-        assert mcg.fitq is None and mcg.codec is False and mcg.direct_raw_f32 and mcg.lane_cols == 2
+        assert mcg.fitq is None and mcg.codec is False and mcg.direct_raw_f32
 
 
 def test_glmf_k8_routes_and_live_programs():
@@ -63,8 +62,8 @@ def test_glmf_k8_routes_and_live_programs():
         assert is_glmf_k8_mcg(mul1) and GlmfK8Decode(mul1).codec is True
         assert not is_glmf_k8_mcg({**mul1, "rotation_count": 2})
         assert is_glmf_k8_mcg(fitq) and is_glmf_k8_mcg(mcg)
-        assert GlmfK8Decode(fitq).codec == "fitq_plain8" and GlmfK8Decode(fitq).lane_cols == 4
-        assert GlmfK8Decode(mcg).codec is False and GlmfK8Decode(mcg).lane_cols == 2
+        assert GlmfK8Decode(fitq).codec == "fitq_plain8"
+        assert GlmfK8Decode(mcg).codec is False
         # Same routing as MCG/MUL1: the GLM Flash K8 decode routes and the fused live program.
         assert decode_route_thresholds(fitq) == decode_route_thresholds(mcg) == (8, 16, 32, 48)
         assert live_rows_unsupported(fitq) == live_rows_unsupported(mcg)

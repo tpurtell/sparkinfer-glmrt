@@ -3,7 +3,8 @@
 Covers BF16 standalone projections (``N >= 512``, ``groups == 1``, non-compact-head)
 across all three codebooks (``mcg``, ``mul1``, and FITQ 2.0 ``fitq_t4`` / ``fitq_q4k6`` /
 ``fitq_plain8``, read in the 2.0 tile order of :mod:`._fitq2`: option-C lanes, each lane's outputs
-``4c .. 4c+3`` of an N16 tile stored as one quad) and all three compact bit-widths (``K4``, ``K6``, ``K8``) for both
+``4c .. 4c+3`` of an N16 tile stored as one quad; plain8's re-tile keeps MC's n order and epilogues) and all three
+compact bit-widths (``K4``, ``K6``, ``K8``) for both
 exact and ``*d_live_rows`` decode (``rows = 1..64``).
 
 Strictly gated on SM120 (``cc == (12, 0)``) via :func:`resolve_target_cc` so SM121
@@ -55,7 +56,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq_srow import load_srow_quad
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_BITS, FITQ_Q4K6,
     FITQ_OUTPUT_UNIT_BITS,
@@ -337,6 +338,9 @@ class Sm120Decode:
         # FITQ 2.0 split codes: a lane's tile words are (c0, c1) from ``_load_tile_words`` plus the fine pair
         # (f0, f1) from ``_load_fine_words`` (FITQ only; MCG/MUL1 keep their (u0, u1) words).
         self.fitq_split = self.fitq in (FITQ_T4, FITQ_Q4K6)
+        # FITQ 2.0 quad epilogue (fq4 / fq6): the lane's outputs 4c .. 4c+3. plain8's loader re-tile keeps MC's
+        # n order (byte 8l + 4h + v is output 8h + g), so plain8 keeps MC's epilogues and split reduces.
+        self.fitq_quad = self.fitq_split
         # FITQ 2.0 split tiles: lane pairs share their four words (one 8-byte load each, even lanes the coarse pair,
         # odd lanes the fine pair, swapped by two shuffles at decode), so the word buffers keep MC's size.
         self.fitq_fine_buf = False
@@ -573,6 +577,21 @@ class Sm120Decode:
         return prev_lane, k0_0, k1_0, (k0_1 if self.fitq == FITQ_Q4K6 else None), sh0, fsh
 
     @cute.jit
+    def _load_srow_pair(self, payload_ptr: Int64, col_base: Int32):
+        sc = cute.make_rmem_tensor((2, 2), Float32)
+        if cutlass.const_expr(self.fitq is not None):
+            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+            unit = u32_as_f32(Uint32(self.output_unit_bits))
+            for n in cutlass.range_constexpr(2):
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
+                sc[n, 0], sc[n, 1] = (
+                    (rs0, rs1)
+                    if cutlass.const_expr(self.fitq == FITQ_PLAIN8)
+                    else (rs0 * unit, rs1 * unit)
+                )
+        return sc
+
+    @cute.jit
     def _scale_quad(self, payload_ptr: Int64, col: Int32):
         """FITQ output factors of physical outputs ``col .. col+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
         rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col, self.fitq_srow_bytes)
@@ -591,12 +610,14 @@ class Sm120Decode:
         blocks_per_sub: cutlass.Constexpr, n16_global: Int32, rows: Int32,
         smem_base: Int32, scales_ptr: Int64, payload_ptr: Int64, output_ptr: Int64,
     ):
-        if cutlass.const_expr(self.fitq is not None):
+        if cutlass.const_expr(self.fitq_quad):
             self._n16_par_reduce_fitq2(
                 tid, warps, stride, blocks_per_sub, n16_global, Int32(0), rows,
                 smem_base, scales_ptr, payload_ptr, output_ptr, 32, 512,
             )
         else:
+            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+            unit = u32_as_f32(Uint32(self.output_unit_bits))
             pair = tid
             while pair < Int32(64):
                 n_half = pair >> Int32(5)
@@ -617,6 +638,11 @@ class Sm120Decode:
                                     v1 = fma_rn_f32(f1, sc_j, v1)
                         s0 = add_rn_f32(s0, v0)
                         s1 = add_rn_f32(s1, v1)
+                    if cutlass.const_expr(self.fitq is not None):
+                        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+                        if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
+                            rs0, rs1 = rs0 * unit, rs1 * unit
+                        s0, s1 = s0 * rs0, s1 * rs1
                     st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
                 pair += Int32(32 * warps)
 
@@ -626,12 +652,14 @@ class Sm120Decode:
         blocks_per_sub: cutlass.Constexpr, n16_global: Int32, mb_row_base: Int32, rows: Int32,
         smem_base: Int32, scales_ptr: Int64, payload_ptr: Int64, output_ptr: Int64,
     ):
-        if cutlass.const_expr(self.fitq is not None):
+        if cutlass.const_expr(self.fitq_quad):
             self._n16_par_reduce_fitq2(
                 tid, warps, stride, blocks_per_sub, n16_global, mb_row_base, rows,
                 smem_base, scales_ptr, payload_ptr, output_ptr, 64, 1024,
             )
         else:
+            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+            unit = u32_as_f32(Uint32(self.output_unit_bits))
             pair = tid
             while pair < Int32(128):
                 off = pair >> Int32(5)
@@ -652,6 +680,11 @@ class Sm120Decode:
                                     v1 = fma_rn_f32(f1, sc_j, v1)
                         s0 = add_rn_f32(s0, v0)
                         s1 = add_rn_f32(s1, v1)
+                    if cutlass.const_expr(self.fitq is not None):
+                        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+                        if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
+                            rs0, rs1 = rs0 * unit, rs1 * unit
+                        s0, s1 = s0 * rs0, s1 * rs1
                     st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
                 pair += Int32(32 * warps)
 
@@ -1138,7 +1171,7 @@ class Sm120Decode:
                                     total[n, 0] = fma_rn_f32(t0, scale_rem, total[n, 0])
                                     total[n, 1] = fma_rn_f32(t1, scale_rem, total[n, 1])
 
-                if cutlass.const_expr(self.fitq is not None):
+                if cutlass.const_expr(self.fitq_quad):
                     # FITQ 2.0: n-half h column j is output 2j + h, so the lane's outputs are 4c .. 4c+3.
                     col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(4)
                 else:
@@ -1148,7 +1181,7 @@ class Sm120Decode:
                         (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
                         + col_base.to(Int64)
                     ) * Int64(4)
-                    if cutlass.const_expr(self.fitq is not None):
+                    if cutlass.const_expr(self.fitq_quad):
                         st_global_v4_f32(p_addr, total[0, 0], total[1, 0], total[0, 1], total[1, 1])
                     else:
                         for n in cutlass.range_constexpr(2):
@@ -1319,7 +1352,7 @@ class Sm120Decode:
                         grand[n, 0] = add_rn_f32(grand[n, 0], total[n, 0])
                         grand[n, 1] = add_rn_f32(grand[n, 1], total[n, 1])
 
-            if cutlass.const_expr(self.fitq is not None):
+            if cutlass.const_expr(self.fitq_quad):
                 # FITQ 2.0: the lane's accumulators (half h, v) of N16 tile ni are outputs ni*16 + 4c + 2v + h.
                 col_q = n16_base * Int32(16) + (lane & Int32(3)) * Int32(4)
                 if row0 < rows:
@@ -1354,12 +1387,15 @@ class Sm120Decode:
                     if cutlass.const_expr(serial_splits or self.splits == 1):
                         o_addr = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
                         for ni in cutlass.range_constexpr(n16_pw):
+                            sc = self._load_srow_pair(payload_ptr, col_base + Int32(ni * 16))
                             for n in cutlass.range_constexpr(2):
                                 if cutlass.const_expr(serial_splits):
                                     v0, v1 = grand[2 * ni + n, 0], grand[2 * ni + n, 1]
                                 else:
                                     v0 = add_rn_f32(Float32(0.0), total[2 * ni + n, 0])
                                     v1 = add_rn_f32(Float32(0.0), total[2 * ni + n, 1])
+                                if cutlass.const_expr(self.fitq is not None):
+                                    v0, v1 = v0 * sc[n, 0], v1 * sc[n, 1]
                                 st_global_v2_f32(o_addr + Int64((2 * ni + n) * 32), v0, v1)
                     else:
                         p_addr = partial_ptr + (
@@ -1677,13 +1713,13 @@ class Sm120Decode:
                                     total[mb, n, 2] = add_rn_f32(g2, total[mb, n, 2])
                                     total[mb, n, 3] = add_rn_f32(g3, total[mb, n, 3])
 
-            if cutlass.const_expr(self.fitq is not None):
+            if cutlass.const_expr(self.fitq_quad):
                 # FITQ 2.0: the lane's accumulators (half h, v) of N16 tile ni are outputs ni*16 + 4c + 2(v & 1) + h,
                 # stored per row as the quad (h0 v, h1 v, h0 v+1, h1 v+1) (v = 0 row g, v = 2 row g + 8).
                 col_q = n16_base * Int32(16) + (lane & Int32(3)) * Int32(4)
             else:
                 col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
-            if cutlass.const_expr((serial_splits or self.splits == 1) and self.fitq is not None):
+            if cutlass.const_expr((serial_splits or self.splits == 1) and self.fitq_quad):
                 for ni in cutlass.range_constexpr(n16_pw):
                     sc = self._scale_quad(payload_ptr, col_q + Int32(ni * 16))
                     for mb in cutlass.range_constexpr(eff_active):
@@ -1709,6 +1745,7 @@ class Sm120Decode:
                                 )
             elif cutlass.const_expr(serial_splits or self.splits == 1):
                 for ni in cutlass.range_constexpr(n16_pw):
+                    sc = self._load_srow_pair(payload_ptr, col_base + Int32(ni * 16))
                     for mb in cutlass.range_constexpr(eff_active):
                         row0 = lane_r + Int32(mb * 16)
                         row1 = row0 + Int32(8)
@@ -1724,6 +1761,8 @@ class Sm120Decode:
                                 else:
                                     v0 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 0])
                                     v1 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 1])
+                                if cutlass.const_expr(self.fitq is not None):
+                                    v0, v1 = v0 * sc[n, 0], v1 * sc[n, 1]
                                 st_global_v2_f32(o_addr + Int64(n * 32), v0, v1)
                         if row1 < rows:
                             o_addr1 = o_addr + Int64(8 * self.n * 4)
@@ -1735,8 +1774,10 @@ class Sm120Decode:
                                 else:
                                     v2 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 2])
                                     v3 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 3])
+                                if cutlass.const_expr(self.fitq is not None):
+                                    v2, v3 = v2 * sc[n, 0], v3 * sc[n, 1]
                                 st_global_v2_f32(o_addr1 + Int64(n * 32), v2, v3)
-            elif cutlass.const_expr(self.fitq is not None):
+            elif cutlass.const_expr(self.fitq_quad):
                 for mb in cutlass.range_constexpr(eff_active):
                     row0 = lane_r + Int32(mb * 16)
                     row1 = row0 + Int32(8)

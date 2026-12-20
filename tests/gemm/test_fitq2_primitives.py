@@ -4,7 +4,8 @@ One warp decodes every tile of a ``[N=32, K=64]`` golden matrix (from global and
 for bit, against the CPU oracle (tests/_reference/fitq2_trellis.py): the lane's code words, its four BF16 B pairs and
 its two INT8 B registers. It then runs the option-C MMAs: bf16 ``m16n8k16`` with the lane's 8-byte activation loads
 and INT8 ``m16n8k32`` on the raw step words, and stores the accumulators through the epilogue quad (physical outputs
-``4c..4c+3``). Integer activations keep both MMAs exact, so they too compare bitwise.
+``4c..4c+3``; plain8, whose re-tile keeps MC's n order, ``2c, 2c+1`` and ``+ 8``). Integer activations keep both MMAs
+exact, so they too compare bitwise.
 """
 import base64
 import json
@@ -128,16 +129,29 @@ def _kernel(kind: str, smem: bool):
                         i0 = list(imma_m16n8k32_s8(*i0, *regs, s8_prev[0], s8[0]))
                         i1 = list(imma_m16n8k32_s8(*i1, *regs, s8_prev[1], s8[1]))
                     s8_prev = s8
-                col = f2.fitq2_output_col(lane, tj)
-                quad = f2.fitq2_epilogue_quad(h0, h1)
-                iquad = f2.fitq2_epilogue_quad(i0, i1)
-                factors = f2.fitq2_epilogue_factors(srow.iterator.toint(), col, 4, kind)
-                for half, row in enumerate((g, g + Int32(8))):
-                    for j in cutlass.range_constexpr(4):
-                        idx = row * Int32(N) + col + Int32(j)
-                        acc[idx] = quad[half][j]
-                        scaled[idx] = quad[half][j] * factors[j]
-                        iacc[idx] = iquad[half][j]
+                if cutlass.const_expr(plain8):
+                    # plain8 re-tile (MC n order): n-half h column j is output 16 tj + 8h + j.
+                    col = Int32(16 * tj) + (lane & Int32(3)) * Int32(2)
+                    for nh, (hm, im) in enumerate(((h0, i0), (h1, i1))):
+                        for e in cutlass.range_constexpr(2):
+                            o = col + Int32(8 * nh + e)
+                            fac = Float32(srow[o])
+                            for half, row in enumerate((g, g + Int32(8))):
+                                idx = row * Int32(N) + o
+                                acc[idx] = hm[2 * half + e]
+                                scaled[idx] = hm[2 * half + e] * fac
+                                iacc[idx] = im[2 * half + e]
+                else:
+                    col = f2.fitq2_output_col(lane, tj)
+                    quad = f2.fitq2_epilogue_quad(h0, h1)
+                    iquad = f2.fitq2_epilogue_quad(i0, i1)
+                    factors = f2.fitq2_epilogue_factors(srow.iterator.toint(), col, 4, kind)
+                    for half, row in enumerate((g, g + Int32(8))):
+                        for j in cutlass.range_constexpr(4):
+                            idx = row * Int32(N) + col + Int32(j)
+                            acc[idx] = quad[half][j]
+                            scaled[idx] = quad[half][j] * factors[j]
+                            iacc[idx] = iquad[half][j]
 
     return Probe()
 

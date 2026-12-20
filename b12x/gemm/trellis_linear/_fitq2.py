@@ -24,8 +24,9 @@ Fragments are exact integers: ``2q - 2*centre`` (fq6: ``q - 120``; plain8: ``u -
 ``fp32(s_row[n]) * unit / 2`` (fq6: ``* unit``; plain8: ``s_row[n]``). INT8 holds the same where it fits a byte;
 fq5 and fq5p5 hold ``q - floor(centre)`` and need the half-unit term per block, as today's MC kernels do.
 
-plain8 is staged by the loader in lane order: byte ``8l + 4h + v`` of a tile is output ``16tj + 2g + h``, input
-``16ti + 4c + v`` (one 8-byte load per lane). CPU oracle: ``tests/_reference/fitq2_trellis.py``.
+plain8 is staged by the loader in lane order: byte ``8l + 4h + v`` of a tile is output ``16tj + 8h + g``, input
+``16ti + 4c + v`` (one 8-byte load per lane). Its n order is MC's (n-half ``h`` column ``j`` is output ``8h + j``), so
+the plain8 kernels keep MC's epilogues. CPU oracle: ``tests/_reference/fitq2_trellis.py``.
 """
 from __future__ import annotations
 
@@ -312,13 +313,14 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
 # INT8 consumers read natural order: the A8 quantizer of a producer-ordered BF16 input applies today's IMMA
 # permutation (the inverse of :data:`FITQ2_A16_K_PERM`), and a quantizer of natural input stores natural bytes.
 # Epilogues: MMA n-half ``h`` column ``j`` is physical output ``2j + h``, so a lane's accumulators ``(half, v)`` of
-# an n16 tile are outputs ``4c + 2v + h`` (:func:`fitq2_epilogue_quad` order: ``h0v0, h1v0, h0v1, h1v1``).
+# an n16 tile are outputs ``4c + 2v + h`` (:func:`fitq2_epilogue_quad` order: ``h0v0, h1v0, h0v1, h1v1``). plain8's
+# re-tile keeps MC's n order (column ``j`` of half ``h`` is output ``8h + j``) and its kernels MC's epilogues.
 #
 # Staged words. fq4 is read planar (two 8-byte loads: ``C[2g..2g+1]`` and ``F[2g..2g+1]``). fq6 is staged by the
 # loader with the whole-word interleave :data:`FITQ2_FQ6_STAGED_ORDER` (#1036 ``c_il``; no format change): per lane
 # group ``g`` the words ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``, so a lane reads ``C[2g..2g+1]`` and
 # ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads (shared by both dense C5 and routed C6 under
-# ``fitq_q4k6``). plain8 tiles are the lane-order re-tile.
+# ``fitq_q4k6``). plain8 tiles are the lane-order re-tile (staged word ``2l + h`` is 2.0 step word ``32h + l``).
 FITQ2_DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
                     "fitq_q3k5p5": "fq5p5"}
 FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g,

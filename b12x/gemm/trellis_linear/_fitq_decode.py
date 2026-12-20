@@ -5,7 +5,8 @@ inputs) with:
 - Hoisted per-lane split-trellis decode constants and direct-to-BF16x2 / FP16x2 primitives.
 - Option-C lanes (``_fitq2``): two 64-bit loads (coarse pair, fine pair) + 1 shuffle per tile for fq4 / fq6
   (fq6 staged with the loader's word interleave), one 64-bit load for plain8, with 8-tile K128 weight prefetch;
-  activations in the producer's k order, each lane's outputs ``4c .. 4c+3`` stored as one 16-byte quad.
+  activations in the producer's k order, each lane's outputs ``4c .. 4c+3`` stored as one 16-byte quad (plain8,
+  whose re-tile keeps MC's n order: MC's 8-byte pairs).
 - In-CTA split-K fusion on narrow/low-M shapes and SMEM-staged N64 on medium/wide shapes.
 - Fused native ``fitq_srow`` row-scale multiplication at final store / split-K reduction,
   eliminating the standalone ``scale_rows`` kernel launch completely.
@@ -31,6 +32,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v4_u32,
     ld_shared_u32,
     shared_ptr_to_u32,
+    st_global_v2_f32,
     st_global_v4_f32,
     st_shared_v4_u32,
     u32_as_f32,
@@ -38,7 +40,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq_srow import load_srow_quad
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
@@ -188,13 +190,34 @@ class FitqDecode:
         return fitq2_split_decode(*words, consts, self.fitq, "bf16" if self.input_bf16 else "f16")
 
     @cute.jit
-    def _scale_quad(self, payload_ptr: Int64, col: Int32):
-        """Output factors of physical outputs ``col .. col+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
-        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col, self.fitq_srow_bytes)
+    def _lane_col(self, n16_global: Int32, lane: Int32):
+        """First output of the lane in an N16 tile: ``4c`` (fq4 / fq6, option C: n-half ``h`` column ``j`` is output
+        ``2j + h``) or ``2c`` (plain8, whose loader re-tile keeps MC's n order: column ``j`` of half ``h`` is
+        output ``8h + j``)."""
+        return n16_global * Int32(16) + (lane & Int32(3)) * Int32(2 if self.fitq == FITQ_PLAIN8 else 4)
+
+    @cute.jit
+    def _lane_scales(self, payload_ptr: Int64, col: Int32):
+        """The lane's four output factors ``fp32(srow) * unit`` (plain8: ``fp32(srow)``) in :meth:`_store4` order
+        ``(h0 v, h1 v, h0 v+1, h1 v+1)``: outputs ``col .. col+3`` (one quad), plain8 ``col, col+8, col+1, col+9``."""
+        srow_ptr = payload_ptr + Int64(self.row_scale_offset)
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-            return rs
+            rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+            rs8, rs9 = load_srow_pair(srow_ptr, col + Int32(8), self.fitq_srow_bytes)
+            return rs0, rs8, rs1, rs9
+        rs = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
+
+    @cute.jit
+    def _store4(self, addr: Int64, h0v0: Float32, h1v0: Float32, h0v1: Float32, h1v1: Float32):
+        """Store the lane's accumulators ``(half, v)`` of one row at :meth:`_lane_col`: one 16-byte quad, or MC's two
+        8-byte pairs (``+ 32`` bytes for half 1) for plain8."""
+        if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+            st_global_v2_f32(addr, h0v0, h0v1)
+            st_global_v2_f32(addr + Int64(32), h1v0, h1v1)
+        else:
+            st_global_v4_f32(addr, h0v0, h1v0, h0v1, h1v1)
 
     @cute.jit
     def _mma(
@@ -336,23 +359,23 @@ class FitqDecode:
                                     total[mb, n, v] = fma_rn_f32(acc[mb, n, v], scale, total[mb, n, v])
                         cute.arch.sync_threads()
 
-                # Option C: n-half h column j is output 2j + h, so a lane's outputs are 4c .. 4c+3.
-                col_q = n16_global * Int32(16) + (lane & Int32(3)) * Int32(4)
+                # Option C: n-half h column j is output 2j + h, so a lane's outputs are 4c .. 4c+3 (plain8: MC's order).
+                col_q = self._lane_col(n16_global, lane)
                 if cutlass.const_expr(self.splits == 1):
                     o_base = output.iterator.toint()
-                    sc = self._scale_quad(payload_ptr, col_q)
+                    sc = self._lane_scales(payload_ptr, col_q)
                     for mb in cutlass.range_constexpr(active):
                         row0 = lane_r + Int32(mb * 16)
                         row1 = row0 + Int32(8)
                         o_addr = o_base + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                         if row0 < rows:
-                            st_global_v4_f32(
+                            self._store4(
                                 o_addr,
                                 (Float32(0.0) + total[mb, 0, 0]) * sc[0], (Float32(0.0) + total[mb, 1, 0]) * sc[1],
                                 (Float32(0.0) + total[mb, 0, 1]) * sc[2], (Float32(0.0) + total[mb, 1, 1]) * sc[3],
                             )
                         if row1 < rows:
-                            st_global_v4_f32(
+                            self._store4(
                                 o_addr + Int64(8 * self.n * 4),
                                 (Float32(0.0) + total[mb, 0, 2]) * sc[0], (Float32(0.0) + total[mb, 1, 2]) * sc[1],
                                 (Float32(0.0) + total[mb, 0, 3]) * sc[2], (Float32(0.0) + total[mb, 1, 3]) * sc[3],
@@ -368,9 +391,9 @@ class FitqDecode:
                         ) * Int64(4)
                         p_addr = p_base + p_off
                         if row0 < rows:
-                            st_global_v4_f32(p_addr, total[mb, 0, 0], total[mb, 1, 0], total[mb, 0, 1], total[mb, 1, 1])
+                            self._store4(p_addr, total[mb, 0, 0], total[mb, 1, 0], total[mb, 0, 1], total[mb, 1, 1])
                         if row1 < rows:
-                            st_global_v4_f32(p_addr + Int64(8 * self.splits * self.n * 4),
+                            self._store4(p_addr + Int64(8 * self.splits * self.n * 4),
                                              total[mb, 0, 2], total[mb, 1, 2], total[mb, 0, 3], total[mb, 1, 3])
                 task += step
 
@@ -520,20 +543,20 @@ class FitqDecode:
                                         total[n, 0] = fma_rn_f32(t0, scale_rem, total[n, 0])
                                         total[n, 1] = fma_rn_f32(t1, scale_rem, total[n, 1])
 
-                col_q = n16_global * Int32(16) + (lane & Int32(3)) * Int32(4)
+                col_q = self._lane_col(n16_global, lane)
                 if cutlass.const_expr(not fuse_splits):
                     if sub == Int32(0) and row0 < rows:
                         p_off = (
                             (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
                             + col_q.to(Int64)
                         ) * Int64(4)
-                        st_global_v4_f32(partial.iterator.toint() + p_off,
+                        self._store4(partial.iterator.toint() + p_off,
                                          total[0, 0], total[1, 0], total[0, 1], total[1, 1])
                 elif cutlass.const_expr(self.splits == 1):
                     if sub == Int32(0) and row0 < rows:
                         o_off = (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
-                        sc = self._scale_quad(payload_ptr, col_q)
-                        st_global_v4_f32(
+                        sc = self._lane_scales(payload_ptr, col_q)
+                        self._store4(
                             output.iterator.toint() + o_off,
                             (Float32(0.0) + total[0, 0]) * sc[0], (Float32(0.0) + total[1, 0]) * sc[1],
                             (Float32(0.0) + total[0, 1]) * sc[2], (Float32(0.0) + total[1, 1]) * sc[3],
@@ -556,8 +579,8 @@ class FitqDecode:
                                 s0 = s0 + p0
                                 s1 = s1 + p1
                             sums[n, 0], sums[n, 1] = s0, s1
-                        sc = self._scale_quad(payload_ptr, col_q)
-                        st_global_v4_f32(output.iterator.toint() + o_off, sums[0, 0] * sc[0], sums[1, 0] * sc[1],
+                        sc = self._lane_scales(payload_ptr, col_q)
+                        self._store4(output.iterator.toint() + o_off, sums[0, 0] * sc[0], sums[1, 0] * sc[1],
                                          sums[0, 1] * sc[2], sums[1, 1] * sc[3])
 
                 if task + step < tiles:
@@ -758,7 +781,7 @@ class FitqDecode:
                                             total[mb, n, 2] = fma_rn_f32(t2, scale_rem, total[mb, n, 2])
                                             total[mb, n, 3] = fma_rn_f32(t3, scale_rem, total[mb, n, 3])
 
-                col_q = n16_global * Int32(16) + (lane & Int32(3)) * Int32(4)
+                col_q = self._lane_col(n16_global, lane)
                 if cutlass.const_expr(not fuse_splits):
                     if sub == Int32(0):
                         p_base = partial.iterator.toint()
@@ -771,27 +794,27 @@ class FitqDecode:
                             ) * Int64(4)
                             p_addr = p_base + p_off
                             if row0 < rows:
-                                st_global_v4_f32(p_addr, total[mb, 0, 0], total[mb, 1, 0], total[mb, 0, 1],
+                                self._store4(p_addr, total[mb, 0, 0], total[mb, 1, 0], total[mb, 0, 1],
                                                  total[mb, 1, 1])
                             if row1 < rows:
-                                st_global_v4_f32(p_addr + Int64(8 * self.splits * self.n * 4), total[mb, 0, 2],
+                                self._store4(p_addr + Int64(8 * self.splits * self.n * 4), total[mb, 0, 2],
                                                  total[mb, 1, 2], total[mb, 0, 3], total[mb, 1, 3])
                 elif cutlass.const_expr(self.splits == 1):
                     if sub == Int32(0):
                         o_base = output.iterator.toint()
-                        sc = self._scale_quad(payload_ptr, col_q)
+                        sc = self._lane_scales(payload_ptr, col_q)
                         for mb in cutlass.range_constexpr(active):
                             row0 = lane_r + Int32(mb * 16)
                             row1 = row0 + Int32(8)
                             o_addr = o_base + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                             if row0 < rows:
-                                st_global_v4_f32(
+                                self._store4(
                                     o_addr,
                                     (Float32(0.0) + total[mb, 0, 0]) * sc[0], (Float32(0.0) + total[mb, 1, 0]) * sc[1],
                                     (Float32(0.0) + total[mb, 0, 1]) * sc[2], (Float32(0.0) + total[mb, 1, 1]) * sc[3],
                                 )
                             if row1 < rows:
-                                st_global_v4_f32(
+                                self._store4(
                                     o_addr + Int64(8 * self.n * 4),
                                     (Float32(0.0) + total[mb, 0, 2]) * sc[0], (Float32(0.0) + total[mb, 1, 2]) * sc[1],
                                     (Float32(0.0) + total[mb, 0, 3]) * sc[2], (Float32(0.0) + total[mb, 1, 3]) * sc[3],
@@ -813,7 +836,7 @@ class FitqDecode:
                     if sub == Int32(0) and split_local == Int32(0):
                         pb_base = smem_lane + Int32(phase_a_slots * slot_bytes)
                         o_base = output.iterator.toint()
-                        sc = self._scale_quad(payload_ptr, col_q)
+                        sc = self._lane_scales(payload_ptr, col_q)
                         for mb in cutlass.range_constexpr(active):
                             row0 = lane_r + Int32(mb * 16)
                             row1 = row0 + Int32(8)
@@ -831,10 +854,10 @@ class FitqDecode:
                                     sums[n, 2] = sums[n, 2] + p2
                                     sums[n, 3] = sums[n, 3] + p3
                             if row0 < rows:
-                                st_global_v4_f32(o_addr, sums[0, 0] * sc[0], sums[1, 0] * sc[1],
+                                self._store4(o_addr, sums[0, 0] * sc[0], sums[1, 0] * sc[1],
                                                  sums[0, 1] * sc[2], sums[1, 1] * sc[3])
                             if row1 < rows:
-                                st_global_v4_f32(o_addr + Int64(8 * self.n * 4), sums[0, 2] * sc[0],
+                                self._store4(o_addr + Int64(8 * self.n * 4), sums[0, 2] * sc[0],
                                                  sums[1, 2] * sc[1], sums[0, 3] * sc[2], sums[1, 3] * sc[3])
 
                 if task + step < tiles:

@@ -156,7 +156,7 @@ def test_decoded_fragments_bitwise_equal_reference(codebook, dtype):
     if dtype == "s8":
         assert torch.equal(regs, want["s8"])
     elif dtype == "f16":
-        steps = ref.bf16_fragment(q, code).reshape(4096, 64, 4)[:, ref.LANE_STEPS, :].to(torch.float16)
+        steps = ref.bf16_fragment(q, code).reshape(4096, 64, 4)[:, ref.code_lane_steps(code), :].to(torch.float16)
         halves = steps.view(torch.int16).to(torch.int64) & 0xFFFF
         assert torch.equal(regs, (halves[..., 0::2] | (halves[..., 1::2] << 16)).flatten(-2))
     else:

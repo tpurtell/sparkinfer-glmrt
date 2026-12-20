@@ -55,13 +55,14 @@ from ._prefill_wide import (
     _fitq_dequant_bf16_tile,
     _fitq_get,
     _fitq_lane_byte,
+    _fitq_lane_cols,
     _fitq_lane_consts,
     _fitq_load_tile,
     _fitq_n_words,
     _fitq_put,
     _fitq_scale_quad,
     _p64_task_tile,
-    _st_global_cs_v4_f32_offset,
+    _st_fitq_quad,
 )
 from ._native import (
     _WS_A_STAGE_BYTES,
@@ -309,8 +310,9 @@ class FitqPrefill128x64:
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = add_rn_f32(grand_total[n8, v], split_total[n8, v])
         # Option C: n-half h column j is output 2j + h, so the lane's outputs of n16 tile n_local are
-        # 16 * n_local + 4c .. +3, stored as (h0 v0, h1 v0, h0 v1, h1 v1) with one 16-byte store per row.
-        col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
+        # 16 * n_local + 4c .. +3, stored as (h0 v0, h1 v0, h0 v1, h1 v1) with one 16-byte store per row (plain8:
+        # MC's n order and pairs).
+        col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(_fitq_lane_cols(self.fitq))
         srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
         sc = cute.make_rmem_tensor((2, 4), Float32)
         for n_local in cutlass.range_constexpr(2):
@@ -325,20 +327,18 @@ class FitqPrefill128x64:
                 addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                 for n_local in cutlass.range_constexpr(2):
                     i0 = m_sub * 4 + 2 * n_local
-                    _st_global_cs_v4_f32_offset(
-                        addr0, n_local * 64,
+                    _st_fitq_quad(addr0, n_local * 64, (
                         grand_total[i0, 0] * sc[n_local, 0], grand_total[i0 + 1, 0] * sc[n_local, 1],
                         grand_total[i0, 1] * sc[n_local, 2], grand_total[i0 + 1, 1] * sc[n_local, 3],
-                    )
+                    ), self.fitq == FITQ_PLAIN8)
             if row1 < rows:
                 addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                 for n_local in cutlass.range_constexpr(2):
                     i0 = m_sub * 4 + 2 * n_local
-                    _st_global_cs_v4_f32_offset(
-                        addr1, n_local * 64,
+                    _st_fitq_quad(addr1, n_local * 64, (
                         grand_total[i0, 2] * sc[n_local, 0], grand_total[i0 + 1, 2] * sc[n_local, 1],
                         grand_total[i0, 3] * sc[n_local, 2], grand_total[i0 + 1, 3] * sc[n_local, 3],
-                    )
+                    ), self.fitq == FITQ_PLAIN8)
         return stage_cnt
 
     @cute.kernel

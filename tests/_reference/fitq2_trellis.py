@@ -183,6 +183,13 @@ def lane_steps(lane: int) -> tuple[int, int]:
 
 
 LANE_STEPS = torch.tensor([lane_steps(lane) for lane in range(32)])
+# plain8's loader re-tile keeps MC's n order: n-half h of lane l is output 8h + g (step 32h + l), inputs 4c .. 4c+3.
+PLAIN8_LANE_STEPS = torch.tensor([(lane, 32 + lane) for lane in range(32)])
+
+
+def code_lane_steps(code: str) -> torch.Tensor:
+    """``[32, 2]`` steps of each lane's two n-halves: option C, or MC's n order for plain8."""
+    return PLAIN8_LANE_STEPS if code == PLAIN8 else LANE_STEPS
 
 
 def lane_step_words(r: torch.Tensor) -> torch.Tensor:
@@ -225,7 +232,7 @@ def lane_fragments(q: torch.Tensor, code: str) -> dict[str, torch.Tensor]:
     """Per-lane registers of tiles ``q [..., 256]`` (2.0 order; plain8 ``u``): ``codes`` u8x4 ``[..., 32, 2]`` (raw
     ``q`` bytes, inputs ``4c + v``), ``bf16`` ``[..., 32, 4]`` = (half 0 b0, half 0 b1, half 1 b0, half 1 b1) and
     ``s8`` ``[..., 32, 2]`` (half 0, half 1), all as u32 bit patterns."""
-    steps = q.reshape(*q.shape[:-1], 64, 4)[..., LANE_STEPS, :]  # [..., 32, 2, 4]
+    steps = q.reshape(*q.shape[:-1], 64, 4)[..., code_lane_steps(code), :]  # [..., 32, 2, 4]
     pack8 = lambda b: sum((b[..., v] & 255) << (8 * v) for v in range(4))
     halves = _bf16_bits(bf16_fragment(steps, code).to(torch.float32))
     bf16 = (halves[..., 0::2] | (halves[..., 1::2] << 16)).flatten(-2)
@@ -234,10 +241,10 @@ def lane_fragments(q: torch.Tensor, code: str) -> dict[str, torch.Tensor]:
 
 def plain8_lane_tiles(u, shape) -> torch.Tensor:
     """The loader's plain8 re-tile ``[K/16, N/16, 256]`` U8 in lane order: byte ``8l + 4h + v`` of tile
-    ``(ti, tj)`` is ``u[16tj + 2g + h, 16ti + 4c + v]`` (the bytes of lane ``l``'s two steps)."""
+    ``(ti, tj)`` is ``u[16tj + 8h + g, 16ti + 4c + v]`` (MC's n order, the A16 producer's k order)."""
     n, k = shape
     q = plain8_tiles(u, shape).reshape(k // 16, n // 16, 64, 4)
-    return q[:, :, LANE_STEPS.flatten(), :].reshape(k // 16, n // 16, 256)
+    return q[:, :, PLAIN8_LANE_STEPS.flatten(), :].reshape(k // 16, n // 16, 256)
 
 
 def plain8_tiles(u, shape) -> torch.Tensor:
@@ -283,7 +290,7 @@ def dense_tiles(rng, count: int, codebook: str, words: np.ndarray | None = None)
     code = DENSE_CODE[codebook]
     if code == PLAIN8:
         q = rng.integers(0, 256, (count, 256), dtype=np.uint8)
-        staged = q.reshape(count, 64, 4)[:, LANE_STEPS.flatten().numpy(), :]
+        staged = q.reshape(count, 64, 4)[:, PLAIN8_LANE_STEPS.flatten().numpy(), :]
         return np.ascontiguousarray(staged).tobytes(), torch.from_numpy(q.astype(np.int64))
     if words is None:
         words = rng.integers(0, 1 << 32, (count, CODES[code].words), dtype=np.uint32)
@@ -298,7 +305,7 @@ def dense_payload_codes(data: bytes, codebook: str) -> torch.Tensor:
     if code == PLAIN8:
         staged = np.frombuffer(data, dtype=np.uint8).reshape(-1, 64, 4)
         q = np.empty_like(staged)
-        q[:, LANE_STEPS.flatten().numpy(), :] = staged
+        q[:, PLAIN8_LANE_STEPS.flatten().numpy(), :] = staged
         return torch.from_numpy(q.reshape(-1, 256).astype(np.int64))
     words = np.frombuffer(data, dtype="<u4").reshape(-1, CODES[code].words)
     if code == "fq6":

@@ -106,9 +106,14 @@ def test_a16_permutation_matches_the_fragment():
     assert ref.a16_permute(x)[16:].tolist() == [16 + p for p in ref.A16_K_PERM]
 
 
-def _fragment_matrix(tiles: torch.Tensor) -> torch.Tensor:
+def _out(code: str, g: int, half: int) -> int:
+    """Physical output of column g of n-half ``half``: option C ``2g + half``; plain8 (MC n order) ``8 half + g``."""
+    return 8 * half + g if code == ref.PLAIN8 else 2 * g + half
+
+
+def _fragment_matrix(tiles: torch.Tensor, code: str) -> torch.Tensor:
     """Lane registers -> logical B[n_half][k] per tile, by the PTX m16n8k16 B layout (b0: k = 2c, 2c+1; b1: k = 2c+8,
-    2c+9; n = g), mapped back through the option-C relabeling."""
+    2c+9; n = g), mapped back through the option-C relabeling (plain8: MC's n order)."""
     out = torch.empty((*tiles.shape[:-3], 16, 16), dtype=torch.int64)
     for lane in range(32):
         g, c = lane >> 2, lane & 3
@@ -116,7 +121,7 @@ def _fragment_matrix(tiles: torch.Tensor) -> torch.Tensor:
             for reg in range(2):
                 for e in range(2):
                     logical_k = 2 * c + 8 * reg + e
-                    out[..., 2 * g + half, ref.A16_K_PERM[logical_k]] = tiles[..., lane, 2 * half + reg, e]
+                    out[..., _out(code, g, half), ref.A16_K_PERM[logical_k]] = tiles[..., lane, 2 * half + reg, e]
     return out
 
 
@@ -131,9 +136,9 @@ def test_lane_fragments_rebuild_the_tile(code):
     frags = ref.lane_fragments(q, code)
     bf = frags["bf16"]
     halves = torch.stack([bf & 0xFFFF, bf >> 16], dim=-1).to(torch.int32).to(torch.int16).view(torch.bfloat16)
-    values = _fragment_matrix(halves.to(torch.float32).to(torch.int64))
+    values = _fragment_matrix(halves.to(torch.float32).to(torch.int64), code)
     assert torch.equal(values, ref.tile_matrix(ref.bf16_fragment(q, code)))
-    # INT8: step word h of lane (g, c) is output 2g + h, inputs 4c .. 4c+3 (the k32 B register of one tile).
+    # INT8: step word h of lane (g, c) is output 2g + h (plain8: 8h + g), inputs 4c .. 4c+3 (the k32 B register).
     s8 = frags["s8"]
     for lane in (0, 5, 22, 31):
         g, c = lane >> 2, lane & 3
@@ -141,7 +146,7 @@ def test_lane_fragments_rebuild_the_tile(code):
             word = s8[..., lane, half]
             got = torch.stack([((word >> (8 * v)) & 255) for v in range(4)], -1)
             got = torch.where(got > 127, got - 256, got)
-            row = ref.tile_matrix(ref.s8_fragment(q, code))[..., 2 * g + half, 4 * c:4 * c + 4]
+            row = ref.tile_matrix(ref.s8_fragment(q, code))[..., _out(code, g, half), 4 * c:4 * c + 4]
             assert torch.equal(got, row)
 
 
@@ -179,7 +184,7 @@ def test_plain8_lane_tiles():
     m = ref.plain8_matrix(u, (n, k))
     for ti, tj, l, h, v in ((0, 0, 0, 0, 0), (1, 1, 5, 1, 3), (3, 0, 31, 1, 2), (2, 1, 14, 0, 1)):
         g, c = l >> 2, l & 3
-        assert lane[ti, tj, 8 * l + 4 * h + v] == m[16 * tj + 2 * g + h, 16 * ti + 4 * c + v]
+        assert lane[ti, tj, 8 * l + 4 * h + v] == m[16 * tj + 8 * h + g, 16 * ti + 4 * c + v]
     # The lane-order bytes are the lane's two step words, as the trellis codes decode them.
     frags = ref.lane_fragments(ref.plain8_tiles(u, (n, k)), ref.PLAIN8)["codes"]
     words = lane.reshape(*lane.shape[:2], 32, 2, 4)

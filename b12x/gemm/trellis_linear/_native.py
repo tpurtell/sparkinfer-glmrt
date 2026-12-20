@@ -1252,6 +1252,8 @@ class NativeTrellisLinear:
         self.mul1 = g["codebook"] == "mul1"
         # Decode selector of the FITQ-capable routes: the fitq id, else the mul1 flag.
         self.fitq = g["codebook"] if is_fitq(g["codebook"]) else None
+        # FITQ 2.0 quad epilogues (fq4 / fq6, option C); plain8's loader re-tile keeps MC's n order and epilogues.
+        self.fitq_quad = self.fitq is not None and self.fitq != FITQ_PLAIN8
         self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.codec = self.fitq or self.mul1
         self.input_bf16 = g.get("input_dtype", "f16") == "bf16"
@@ -2505,7 +2507,7 @@ class NativeTrellisLinear:
                     for n in cutlass.range_constexpr(4):
                         for v in cutlass.range_constexpr(4):
                             total[n, v] = total[n, v] + acc[n, v] * scale
-            if cutlass.const_expr(self.fitq is not None):
+            if cutlass.const_expr(self.fitq_quad):
                 # FITQ 2.0 option C: n-half h column j is output 2j + h, so the lane's outputs of an n16 tile
                 # are 4c .. 4c+3, stored as one quad (h0 v0, h1 v0, h0 v1, h1 v1) per row.
                 for n16 in cutlass.range_constexpr(2):
@@ -2677,7 +2679,7 @@ class NativeTrellisLinear:
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
-                if cutlass.const_expr(self.fitq is not None):
+                if cutlass.const_expr(self.fitq_quad):
                     # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
                     for n16 in cutlass.range_constexpr(2):
                         col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
@@ -3024,7 +3026,7 @@ class NativeTrellisLinear:
             for n8 in cutlass.range_constexpr(8):
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
-        if cutlass.const_expr(self.fitq is not None):
+        if cutlass.const_expr(self.fitq_quad):
             # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
             # outputs of n16 tile n_local are 4c .. 4c+3 = (h0 v0, h1 v0, h0 v1, h1 v1), one 16-byte store.
             col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
@@ -4146,7 +4148,7 @@ class NativeTrellisLinear:
                     for n in cutlass.range_constexpr(4):
                         for v in cutlass.range_constexpr(4):
                             total[n, v] = total[n, v] + acc[n, v] * scale
-            if cutlass.const_expr(self.fitq is not None):
+            if cutlass.const_expr(self.fitq_quad):
                 # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
                 for n16 in cutlass.range_constexpr(2):
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
@@ -4357,7 +4359,7 @@ class NativeTrellisLinear:
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
-                if cutlass.const_expr(self.fitq is not None):
+                if cutlass.const_expr(self.fitq_quad):
                     # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
                     for n16 in cutlass.range_constexpr(2):
                         col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
@@ -5012,7 +5014,7 @@ class NativeTrellisLinear:
             for n8 in cutlass.range_constexpr(8):
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
-        if cutlass.const_expr(self.fitq is not None):
+        if cutlass.const_expr(self.fitq_quad):
             # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
             # outputs of n16 tile n_local are 4c .. 4c+3 = (h0 v0, h1 v0, h0 v1, h1 v1), one 16-byte store.
             col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
