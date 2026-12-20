@@ -1592,7 +1592,9 @@ def test_fitq2_mixed_a8_widths(monkeypatch, target, bits, words):
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
     """Trace the real consumer through tier dispatch before the first MMA."""
+    import ast
     import inspect
+    import textwrap
 
     from b12x._lib import aot_target
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis_ws as ws
@@ -1607,14 +1609,23 @@ def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
         tier0_bits=4, tier1_bits=5, trellis_codebook="mul1",
     )
     assert kernel.ernie_pipe
-    consume = inspect.unwrap(type(kernel)._ws_consumer)
-    monkeypatch.setattr(ws, "Int32", int)
-    monkeypatch.setattr(ws.cutlass, "Float32", float)
-    monkeypatch.setattr(ws.cutlass, "const_expr", bool)
-    monkeypatch.setattr(ws.cutlass, "range_constexpr", range)
-    monkeypatch.setattr(ws.cute, "make_rmem_tensor", lambda *_: [None])
-    monkeypatch.setattr(ws, "_mbar_wait", lambda *_: None)
-    monkeypatch.setattr(ws, "ld_shared_f32", lambda *_: 1.0)
+
+    # CuTe rewrites even the unwrapped function's __code__ on first JIT use.
+    # Trace the same Python source with local stubs, independent of test order.
+    lines, first = inspect.getsourcelines(type(kernel)._ws_consumer)
+    tree = ast.parse(textwrap.dedent("".join(lines)))
+    tree.body[0].decorator_list = []
+    ast.increment_lineno(tree, first - 1)
+    scope = dict(
+        vars(ws),
+        Int32=int,
+        cutlass=SimpleNamespace(Float32=float, const_expr=bool, range_constexpr=range),
+        cute=SimpleNamespace(make_rmem_tensor=lambda *_: [None]),
+        _mbar_wait=lambda *_: None,
+        ld_shared_f32=lambda *_: 1.0,
+    )
+    exec(compile(tree, ws.__file__, "exec"), scope)
+    consume = scope["_ws_consumer"]
 
     class PipeReached(Exception):
         pass
@@ -1627,7 +1638,7 @@ def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
     for is_fc1 in (True, False):
         for tier in (0, 1):
             header = {kernel.ws_tile_off: 16, kernel.ws_tile_off + 8: 0, kernel.ws_tile_off + 12: tier}
-            monkeypatch.setattr(ws, "ld_shared_i32_relaxed", header.__getitem__)
+            scope["ld_shared_i32_relaxed"] = header.__getitem__
             with pytest.raises(PipeReached) as reached:
                 consume(kernel, is_fc1, 2048, 2048, 0, 0, 0, None, None)
             assert reached.value.args == (is_fc1, tier, 1)
