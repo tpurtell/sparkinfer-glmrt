@@ -1,4 +1,5 @@
 """FITQ 2.0 dense trellis linear against the independent Torch CPU oracle (2.0 tile order, #1037)."""
+import functools
 import numpy as np
 import pytest
 import torch
@@ -19,10 +20,16 @@ def _sm12x_available() -> bool:
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 
 
+@functools.lru_cache(maxsize=None)
+def _perm_index(k, device):
+    """Device copy of the producer permutation, made once outside any graph capture."""
+    return ref.a16_perm_index(k).to(device)
+
+
 def produce(x, out=None):
     """Activations as the producer writes them for FITQ 2.0 A16 consumers: each 16-wide chunk in the m16n8k16 logical
     k order (``ref.A16_K_PERM``)."""
-    index = ref.a16_perm_index(x.shape[-1]).to(x.device)
+    index = _perm_index(x.shape[-1], x.device)
     return torch.index_select(x, -1, index, out=out) if out is not None else torch.index_select(x, -1, index)
 
 

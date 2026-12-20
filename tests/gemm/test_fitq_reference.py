@@ -156,7 +156,8 @@ def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
         assert "self.mul1" not in source, name
     for name in ("_prefill_produce_tile_generic", "_prefill_produce_tile_k6"):
         source = inspect.getsource(inspect.unwrap(getattr(NativeTrellisLinear, name)))
-        assert source.count("self.fitq is not None") == 2, name
+        # FITQ 2.0: the FITQ branches load four words per split tile and decode with the 2.0 lane decoder.
+        assert "self.fitq is not None" in source and "fitq2_split_decode" in source, name
     for name in ("_generic_call", "_decode", "_decode_existing", "_gemini_decode", "_decode_k6",
                  "_decode_k6_astra", "_launch_parallel_k128", "_launch_head_tile", "_launch_p128_swizzled",
                  "_launch_p128x96_swizzled", "_launch_p64_swizzled", "call_static_prefill"):
