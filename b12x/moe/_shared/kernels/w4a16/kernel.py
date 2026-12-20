@@ -118,6 +118,8 @@ from b12x.moe._shared.kernels.trellis_ring import (
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
     FITQ_CODES,
     FITQ_STREAM_BITS,
     MCG,
@@ -125,6 +127,7 @@ from b12x.moe._shared.trellis_codebooks import (
     MUL1_K2P5_BITS,
     SQG_E4M3,
     SQG_FP16,
+    normalize_fitq2_tile_order,
     trellis_tile_u32,
     validate_codebook_bits,
 )
@@ -143,6 +146,7 @@ from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
     fitq2_k8_load_shared,
     fitq2_k8_to_codes,
     fitq2_load_lane_codes_shared,
+    fitq2_n64_major_tile_offset_u32,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
     sqg_fp16_d3l_descriptors,
@@ -1163,6 +1167,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         fitq_srow_bytes: int = 2,
         fc1_is_gated: bool = True,
         output_dtype: str | None = None,
+        tile_order: str = FITQ2_TILE_ORDER_INPUT_MAJOR,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -1363,6 +1368,28 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         self.fitq = weight_layout == "trellis_t256" and trellis_codebook == FITQ
         if self.fitq and (trellis_pair_kind is not None or not self.is_fp16):
             raise ValueError("fitq trellis tiles require unpaired fp16 GEMM operands")
+        self.tile_order = normalize_fitq2_tile_order(tile_order)
+        self.fitq_n64_major = (
+            self.fitq and self.tile_order == FITQ2_TILE_ORDER_N64_MAJOR
+        )
+        if self.tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR:
+            if not self.fitq:
+                raise ValueError(
+                    f"tile_order={self.tile_order!r} requires FITQ 2.0 trellis_t256 weights"
+                )
+            if self.tile_n % 64 != 0:
+                raise ValueError(
+                    f"FITQ 2.0 n64_major requires tile_n divisible by 64, got tile_n={self.tile_n}"
+                )
+            proj_n = (
+                self.size_n // 2
+                if (w13_layout == "trellis_t256_proj" and self.fc1_is_gated)
+                else self.size_n
+            )
+            if proj_n <= 0 or proj_n % 64 != 0:
+                raise ValueError(
+                    f"FITQ 2.0 n64_major requires projection N divisible by 64 (never pads), got N={proj_n}"
+                )
         # FITQ output factor: fp32(fitq_srow) * unit / 2 per output column
         # (fitq_q4k6: fp32(fitq_srow) * unit).
         self.fitq_code = fitq_code
@@ -1732,6 +1759,8 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             (("fitq_q", self.fitq_code),) if getattr(self, "fitq_q", False) else ()
         ) + (
             (("fitq_code", self.fitq_code),) if getattr(self, "fitq_code", None) == FITQ_Q4K6 else ()
+        ) + (
+            (("fitq_tile_order", FITQ2_TILE_ORDER_N64_MAJOR),) if self.fitq_n64_major else ()
         )
 
     def _memory_schedule_key(self) -> tuple[object, ...]:
@@ -2272,39 +2301,84 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         # prefetch takes a uniform address, so one active lane per warp keeps
         # it from looping over the lanes.
         if (tid & Int32(31)) == Int32(0):
-            for i in cutlass.range_constexpr((rows + warps - 1) // warps):
-                row = (tid >> Int32(5)) + Int32(i * warps)
-                if row < Int32(rows):
-                    if cutlass.const_expr(
-                        self.weight_layout_trellis256_proj and self.fc1_is_gated
-                    ):
-                        t256_half_n16 = t256_n16 // 2
-                        t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
-                        t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
-                        t256_local_n16 = t256_out_n16 - t256_proj * Int32(t256_half_n16)
-                        t256_proj_expert_u32 = (
-                            (self.size_k // 16) * t256_half_n16 * t256_tile_u32
+            if cutlass.const_expr(self.fitq_n64_major):
+                t256_k_tiles = self.size_k // 16
+                n_groups = self.cta_n_blocks // 4
+                group_prefetch_bytes = rows * 4 * (4 * t256_tile_u32)
+                for i in cutlass.range_constexpr((n_groups + warps - 1) // warps):
+                    grp = (tid >> Int32(5)) + Int32(i * warps)
+                    if grp < Int32(n_groups):
+                        if cutlass.const_expr(
+                            self.weight_layout_trellis256_proj and self.fc1_is_gated
+                        ):
+                            t256_half_n16 = t256_n16 // 2
+                            t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
+                            t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
+                            t256_local_n16 = t256_out_n16 - t256_proj * Int32(t256_half_n16)
+                            t256_proj_expert_u32 = t256_k_tiles * t256_half_n16 * t256_tile_u32
+                            t256_plane_u32 = Int64(cute.size(b_i32_flat)) // Int64(2)
+                            row_u32 = (
+                                Int64(t256_proj) * t256_plane_u32
+                                + Int64(expert_idx) * Int64(t256_proj_expert_u32)
+                                + fitq2_n64_major_tile_offset_u32(
+                                    Int64(0),
+                                    Int64(t256_local_n16) + Int64(grp) * Int64(4),
+                                    t256_k_tiles,
+                                    t256_half_n16,
+                                    t256_tile_u32,
+                                )
+                            )
+                        else:
+                            t256_expert_u32 = t256_k_tiles * t256_n16 * t256_tile_u32
+                            row_u32 = (
+                                Int64(t256_expert_u32) * Int64(expert_idx)
+                                + fitq2_n64_major_tile_offset_u32(
+                                    Int64(0),
+                                    Int64(output_n_tile) * Int64(self.cta_n_blocks)
+                                    + Int64(grp) * Int64(4),
+                                    t256_k_tiles,
+                                    t256_n16,
+                                    t256_tile_u32,
+                                )
+                            )
+                        prefetch_bulk_global_l2(
+                            get_ptr_as_int64(b_i32_flat, row_u32),
+                            Int32(group_prefetch_bytes),
                         )
-                        # Projection-major W13 is physically [2, E, ...].
-                        t256_plane_u32 = Int64(cute.size(b_i32_flat)) // Int64(2)
-                        row_u32 = (
-                            Int64(t256_proj) * t256_plane_u32
-                            + Int64(expert_idx) * Int64(t256_proj_expert_u32)
-                            + Int64(row) * Int64(t256_half_n16 * t256_tile_u32)
-                            + Int64(t256_local_n16) * Int64(t256_tile_u32)
+            else:
+                for i in cutlass.range_constexpr((rows + warps - 1) // warps):
+                    row = (tid >> Int32(5)) + Int32(i * warps)
+                    if row < Int32(rows):
+                        if cutlass.const_expr(
+                            self.weight_layout_trellis256_proj and self.fc1_is_gated
+                        ):
+                            t256_half_n16 = t256_n16 // 2
+                            t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
+                            t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
+                            t256_local_n16 = t256_out_n16 - t256_proj * Int32(t256_half_n16)
+                            t256_proj_expert_u32 = (
+                                (self.size_k // 16) * t256_half_n16 * t256_tile_u32
+                            )
+                            # Projection-major W13 is physically [2, E, ...].
+                            t256_plane_u32 = Int64(cute.size(b_i32_flat)) // Int64(2)
+                            row_u32 = (
+                                Int64(t256_proj) * t256_plane_u32
+                                + Int64(expert_idx) * Int64(t256_proj_expert_u32)
+                                + Int64(row) * Int64(t256_half_n16 * t256_tile_u32)
+                                + Int64(t256_local_n16) * Int64(t256_tile_u32)
+                            )
+                        else:
+                            t256_expert_u32 = (self.size_k // 16) * t256_n16 * t256_tile_u32
+                            row_u32 = (
+                                Int64(t256_expert_u32) * Int64(expert_idx)
+                                + Int64(row) * Int64(t256_n16 * t256_tile_u32)
+                                + Int64(output_n_tile)
+                                * Int64(self.cta_n_blocks * t256_tile_u32)
+                            )
+                        prefetch_bulk_global_l2(
+                            get_ptr_as_int64(b_i32_flat, row_u32),
+                            Int32(self.l2_prefetch_row_bytes),
                         )
-                    else:
-                        t256_expert_u32 = (self.size_k // 16) * t256_n16 * t256_tile_u32
-                        row_u32 = (
-                            Int64(t256_expert_u32) * Int64(expert_idx)
-                            + Int64(row) * Int64(t256_n16 * t256_tile_u32)
-                            + Int64(output_n_tile)
-                            * Int64(self.cta_n_blocks * t256_tile_u32)
-                        )
-                    prefetch_bulk_global_l2(
-                        get_ptr_as_int64(b_i32_flat, row_u32),
-                        Int32(self.l2_prefetch_row_bytes),
-                    )
         if tid == Int32(self.cta_threads - 1):
             # A grouped route-block schedule (schedule_route_block_factor > 1:
             # grouped FC2) runs route blocks route_block_idx * factor onward
@@ -5064,9 +5138,14 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
         )
         tile_u32 = self.trellis_tile_u32
-        base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
-            tile_u32
-        )
+        if cutlass.const_expr(self.fitq_n64_major):
+            base_u32 = (w_n * Int32(self.cta_k_blocks) + kt_local) * Int32(
+                4 * tile_u32
+            )
+        else:
+            base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
+                tile_u32
+            )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         if cutlass.const_expr(self.fitq):
@@ -5652,6 +5731,98 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                             b_dst,
                             get_ptr_as_int64(b_i32_flat, b_src_i64),
                             (t256_in_kt < actual_chunks).to(Int32),
+                        )
+            elif cutlass.const_expr(self.fitq_n64_major):
+                if cutlass.const_expr(self._compact_weight is not None):
+                    raise ValueError(
+                        "FITQ 2.0 n64_major does not support compact weights"
+                    )
+                t256_tile_u32 = self.trellis_tile_u32
+                t256_k_tiles = self.size_k // 16
+                t256_n_groups = self.cta_n_blocks // 4
+                t256_chunks_per_grp_slab = self.cta_k_blocks * t256_tile_u32
+                t256_total_chunks = t256_n_groups * t256_chunks_per_grp_slab
+                t256_ng_stride_u32 = t256_k_tiles * 4 * t256_tile_u32
+                t256_pow2_grp = (
+                    t256_chunks_per_grp_slab & (t256_chunks_per_grp_slab - 1)
+                ) == 0
+                if cutlass.const_expr(self.l2_evict_first_b):
+                    b_l2_policy = create_l2_evict_first_policy()
+                k16_start = Int64(tile_idx) * Int64(self.cta_k_blocks)
+                if cutlass.const_expr(
+                    self.weight_layout_trellis256_proj and self.fc1_is_gated
+                ):
+                    t256_half_n16 = t256_n16 // 2
+                    t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
+                    t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
+                    t256_local_n16 = (
+                        t256_out_n16 - t256_proj * Int32(t256_half_n16)
+                    )
+                    t256_proj_expert_u32 = (
+                        t256_k_tiles * t256_half_n16 * t256_tile_u32
+                    )
+                    t256_plane_u32 = Int64(cute.size(b_i32_flat)) // Int64(2)
+                    b_slab_base_u32 = (
+                        Int64(t256_proj) * t256_plane_u32
+                        + Int64(expert_idx) * Int64(t256_proj_expert_u32)
+                        + fitq2_n64_major_tile_offset_u32(
+                            k16_start,
+                            Int64(t256_local_n16),
+                            t256_k_tiles,
+                            t256_half_n16,
+                            t256_tile_u32,
+                        )
+                    )
+                else:
+                    t256_expert_u32 = t256_k_tiles * t256_n16 * t256_tile_u32
+                    b_slab_base_u32 = Int64(t256_expert_u32) * Int64(
+                        expert_idx
+                    ) + fitq2_n64_major_tile_offset_u32(
+                        k16_start,
+                        Int64(output_n_tile) * Int64(self.cta_n_blocks),
+                        t256_k_tiles,
+                        t256_n16,
+                        t256_tile_u32,
+                    )
+                for i in cutlass.range_constexpr(self.b_sh_wr_iters_var):
+                    t256_chunk = Int32(i * self.cta_threads) + tid
+                    if cutlass.const_expr(t256_n_groups == 1):
+                        t256_grp = Int32(0)
+                        t256_in_grp = t256_chunk
+                    elif cutlass.const_expr(t256_pow2_grp):
+                        gsh = t256_chunks_per_grp_slab.bit_length() - 1
+                        t256_grp = t256_chunk >> Int32(gsh)
+                        t256_in_grp = t256_chunk & Int32(
+                            t256_chunks_per_grp_slab - 1
+                        )
+                    else:
+                        t256_grp = t256_chunk // Int32(t256_chunks_per_grp_slab)
+                        t256_in_grp = (
+                            t256_chunk - t256_grp * Int32(t256_chunks_per_grp_slab)
+                        )
+                    b_dst = (
+                        smem_base
+                        + Int32(self.sh_b_off * 16)
+                        + pipe * Int32(self.b_sh_stage_bytes)
+                        + t256_chunk * Int32(16)
+                    )
+                    b_src_i64 = (
+                        b_slab_base_u32
+                        + Int64(t256_grp) * Int64(t256_ng_stride_u32)
+                        + Int64(t256_in_grp) * Int64(4)
+                    )
+                    if cutlass.const_expr(self.l2_evict_first_b):
+                        cp_async4_shared_global_pred_l2hint(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_i64),
+                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                            b_l2_policy,
+                        )
+                    else:
+                        cp_async4_shared_global_pred(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_i64),
+                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
                         )
             else:
                 t256_tile_u32 = self.trellis_tile_u32
@@ -7166,6 +7337,7 @@ class W4A16FusedMoeKernel:
         mixed_fitq_row_scales: bool = False,
         fitq_srow_bytes: int = 2,
         fc2_dtype: str = "fp16",
+        tile_order: str = FITQ2_TILE_ORDER_INPUT_MAJOR,
     ):
         activation = normalize_moe_activation(activation)
         if activation == CLAMPED_RELU2:
@@ -7273,6 +7445,7 @@ class W4A16FusedMoeKernel:
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
         self.fitq_srow_bytes = fitq_srow_bytes
+        self.tile_order = normalize_fitq2_tile_order(tile_order)
         self.trellis_codebook = str(trellis_codebook).lower()
         # The FC1 / FC2 GEMMs take the width key (a code id names their
         # decode); this kernel's own tile arithmetic uses the stored bits K.
@@ -7495,6 +7668,7 @@ class W4A16FusedMoeKernel:
             l2_prefetch_k_tiles=fc1_l2_prefetch_k_tiles,
             compile_sms=workspace_sms,
             fc1_is_gated=is_gated,
+            tile_order=self.tile_order,
         )
         self.fc2 = W4A16GemmKernel(
             size_m=routed_rows,
@@ -7534,6 +7708,7 @@ class W4A16FusedMoeKernel:
             l2_prefetch_k_tiles=fc2_l2_prefetch_k_tiles,
             compile_sms=workspace_sms,
             output_dtype=(self.fc2_dtype if self.fc2_dtype != "fp16" else None),
+            tile_order=self.tile_order,
         )
         # Prefetch each GEMM's first tile into L2 before the grid barrier that
         # precedes it (the rotation phase's for FC1, FC1's own for FC2): the

@@ -1739,3 +1739,332 @@ def test_fitq2_fine_rotation_table_brings_fine_bits_to_bit_two():
         for c in range(4):
             src = sum(field << (8 * b + pos(c)) for b in range(4))
             assert rotl(src, table[c]) == sum(field << (8 * b + 2) for b in range(4)), (code, c, table)
+
+
+def _cuteafd_1061_ref_restage_expert_n64_major(
+    src: bytes, n: int, k: int, tile_bytes: int
+) -> bytes:
+    """Exact reference mirror of CuteAFD #1061 ``restage_expert_n64_major_into``
+    (``cuteafd-loader-io/src/formats/fitq2/transform.rs``)."""
+    assert n > 0 and n % 64 == 0 and k > 0 and k % 16 == 0 and tile_bytes > 0
+    k_tiles = k // 16
+    n_tiles = n // 16
+    total = k_tiles * n_tiles * tile_bytes
+    assert len(src) == total
+    dst = bytearray(total)
+    for kt in range(k_tiles):
+        for nt in range(n_tiles):
+            ng = nt >> 2
+            sub = nt & 3
+            src_off = (kt * n_tiles + nt) * tile_bytes
+            dst_off = ((ng * k_tiles + kt) * 4 + sub) * tile_bytes
+            dst[dst_off : dst_off + tile_bytes] = src[src_off : src_off + tile_bytes]
+    return bytes(dst)
+
+
+def test_fitq2_n64_major_matches_cuteafd_1061_byte_for_byte():
+    """Verify byte-for-byte equivalence with CuteAFD #1061 across all 16 FITQ 2.0 tile widths
+    (fq0p5..fq6 including fq5p5=176B, plus plain8=256B), tensor ranks, and staged fq4/fq6 words."""
+    from b12x.gemm.trellis_linear._fitq2 import (
+        FITQ2_FQ4_STAGED_ORDER,
+        FITQ2_FQ6_STAGED_ORDER,
+        fitq2_stage_dense_words,
+    )
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        fitq2_n64_major_chunk_tile_delta_bytes,
+        fitq2_n64_major_tile_offset,
+        fitq2_n64_major_tile_offset_u32,
+        restage_fitq2_expert_n64_major,
+        unstage_fitq2_expert_n64_major,
+    )
+
+    # All 16 FITQ 2.0 tile widths (fq0p5=16B .. fq6=192B, including dense-only fq5p5=176B) + plain8=256B.
+    all_tile_bytes = (
+        16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 256
+    )
+    rng = np.random.default_rng(1060)
+
+    for tile_bytes in all_tile_bytes:
+        for n, k in ((64, 32), (128, 64), (256, 48), (512, 32)):
+            k_tiles, n_tiles = k // 16, n // 16
+            total = k_tiles * n_tiles * tile_bytes
+            raw = rng.integers(0, 256, size=total, dtype=np.uint8).tobytes()
+            ref = _cuteafd_1061_ref_restage_expert_n64_major(raw, n, k, tile_bytes)
+
+            # 1) Flat bytes path + exact round-trip + zero memory growth.
+            got_bytes = restage_fitq2_expert_n64_major(raw, n=n, k=k, tile_bytes=tile_bytes)
+            assert len(got_bytes) == len(raw) == total
+            assert got_bytes == ref
+            assert unstage_fitq2_expert_n64_major(got_bytes, n=n, k=k, tile_bytes=tile_bytes) == raw
+
+            # 2) fitq2_n64_major_tile_offset points at the exact tile bytes for every (kt, nt).
+            for kt in range(k_tiles):
+                for nt in range(n_tiles):
+                    src_off = (kt * n_tiles + nt) * tile_bytes
+                    dst_off = fitq2_n64_major_tile_offset(kt, nt, k_tiles, n_tiles, tile_bytes)
+                    assert got_bytes[dst_off : dst_off + tile_bytes] == raw[src_off : src_off + tile_bytes]
+                    if tile_bytes % 4 == 0:
+                        assert (
+                            fitq2_n64_major_tile_offset_u32(kt, nt, k_tiles, n_tiles, tile_bytes // 4) * 4
+                            == dst_off
+                        )
+
+            # 3) 1D + 3D + 5D torch.Tensor and numpy.ndarray paths (int32 words, exact byte match).
+            if tile_bytes % 4 == 0:
+                w_u32 = tile_bytes // 4
+                t_1d = torch.frombuffer(bytearray(raw), dtype=torch.int32).clone()
+                got_1d = restage_fitq2_expert_n64_major(t_1d, n=n, k=k, tile_bytes=tile_bytes)
+                assert got_1d.numel() == t_1d.numel()
+                assert got_1d.nbytes == t_1d.nbytes == total
+                assert bytes(got_1d.view(torch.uint8).numpy()) == ref
+                assert torch.equal(
+                    unstage_fitq2_expert_n64_major(got_1d, n=n, k=k, tile_bytes=tile_bytes), t_1d
+                )
+
+                t_3d = t_1d.reshape(k_tiles, n_tiles, w_u32)
+                got_3d = restage_fitq2_expert_n64_major(t_3d)
+                assert got_3d.shape == (n // 64, k_tiles, 4, w_u32)
+                assert got_3d.nbytes == t_3d.nbytes
+                assert bytes(got_3d.reshape(-1).view(torch.uint8).numpy()) == ref
+                assert torch.equal(unstage_fitq2_expert_n64_major(got_3d), t_3d)
+
+                arr_3d = t_3d.numpy()
+                got_np = restage_fitq2_expert_n64_major(arr_3d)
+                assert got_np.shape == (n // 64, k_tiles, 4, w_u32)
+                assert got_np.tobytes() == ref
+                assert np.array_equal(unstage_fitq2_expert_n64_major(got_np), arr_3d)
+
+    # 4) Projection-major 5D tensor [2, E, K/16, I/16, W] permutes per-projection & per-expert independently.
+    p_n, p_k, p_w, E = 128, 64, 20, 3  # fq2p5 (80B tiles)
+    t_5d = torch.arange(2 * E * (p_k // 16) * (p_n // 16) * p_w, dtype=torch.int32).reshape(
+        2, E, p_k // 16, p_n // 16, p_w
+    )
+    got_5d = restage_fitq2_expert_n64_major(t_5d)
+    assert got_5d.shape == (2, E, p_n // 64, p_k // 16, 4, p_w)
+    assert got_5d.nbytes == t_5d.nbytes
+    for proj in range(2):
+        for e in range(E):
+            raw_e = bytes(t_5d[proj, e].contiguous().reshape(-1).view(torch.uint8).numpy())
+            ref_e = _cuteafd_1061_ref_restage_expert_n64_major(raw_e, p_n, p_k, p_w * 4)
+            got_e = bytes(got_5d[proj, e].contiguous().reshape(-1).view(torch.uint8).numpy())
+            assert got_e == ref_e
+    assert torch.equal(unstage_fitq2_expert_n64_major(got_5d), t_5d)
+
+    # 5) fq4 / fq6 staged word order commutes with N64-major tile permutation and matches CuteAFD #1061.
+    for code, w_u32, order in (
+        ("fitq_t4", 32, FITQ2_FQ4_STAGED_ORDER),
+        ("fitq_q4k6", 48, FITQ2_FQ6_STAGED_ORDER),
+    ):
+        n, k = 128, 64
+        k_tiles, n_tiles = k // 16, n // 16
+        planar = torch.arange(k_tiles * n_tiles * w_u32, dtype=torch.int32).reshape(
+            k_tiles, n_tiles, w_u32
+        )
+        # Path A: stage dense words -> restage N64-major (SparkInfer prepare.py order)
+        path_a = restage_fitq2_expert_n64_major(fitq2_stage_dense_words(planar, code).contiguous())
+        # Path B: restage N64-major -> stage dense words
+        path_b = fitq2_stage_dense_words(restage_fitq2_expert_n64_major(planar), code).contiguous()
+        assert torch.equal(path_a, path_b)
+        # Path C: CuteAFD #1061 byte reference on staged words
+        staged_raw = bytes(fitq2_stage_dense_words(planar, code).contiguous().reshape(-1).view(torch.uint8).numpy())
+        ref_c = _cuteafd_1061_ref_restage_expert_n64_major(staged_raw, n, k, w_u32 * 4)
+        assert bytes(path_a.reshape(-1).view(torch.uint8).numpy()) == ref_c
+        # Check exact staged word order inside a single moved tile (kt=2, nt=5 -> ng=1, sub=1)
+        expected_words = planar[2, 5, list(order)]
+        assert torch.equal(path_a[1, 2, 1], expected_words)
+
+    # 6) Persistent SM120 chunk tile delta matches exact N64-major tile offsets for tile_n=32 and 64.
+    for tile_n in (32, 64):
+        k_slabs = 7
+        k_tiles = k_slabs * 8
+        n_tiles = 16  # N=256
+        tile_u32 = 32
+        tile_bytes = 4 * tile_u32
+        cta_n_blocks = tile_n // 16
+        n_ctas = n_tiles // cta_n_blocks
+        for start_nt in range(n_ctas):
+            base_off = fitq2_n64_major_tile_offset(0, start_nt * cta_n_blocks, k_tiles, n_tiles, tile_bytes)
+            for c_idx in range(n_ctas - start_nt):
+                want_off = fitq2_n64_major_tile_offset(
+                    0, (start_nt + c_idx) * cta_n_blocks, k_tiles, n_tiles, tile_bytes
+                )
+                got_delta = int(
+                    fitq2_n64_major_chunk_tile_delta_bytes(tile_n, start_nt, c_idx, k_slabs, tile_u32)
+                )
+                assert base_off + got_delta == want_off, (tile_n, start_nt, c_idx)
+
+
+def test_fitq2_n64_major_refuses_non_multiple_of_64_and_invalid_paths(monkeypatch):
+    """Fail-closed guards: never pad N % 64 != 0, refuse non-FITQ, three-tier, compact, bad tile_order,
+    and mismatched tier/launch tile_order; preserve 100% identical cache keys for input_major."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        FITQ2_TILE_ORDER_INPUT_MAJOR,
+        FITQ2_TILE_ORDER_N64_MAJOR,
+        fitq2_n64_major_tile_offset,
+        normalize_fitq2_tile_order,
+        restage_fitq2_expert_n64_major,
+        unstage_fitq2_expert_n64_major,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
+
+    assert normalize_fitq2_tile_order(None) == FITQ2_TILE_ORDER_INPUT_MAJOR
+    assert normalize_fitq2_tile_order("input_major") == FITQ2_TILE_ORDER_INPUT_MAJOR
+    assert normalize_fitq2_tile_order("n64_major") == FITQ2_TILE_ORDER_N64_MAJOR
+    assert normalize_fitq2_tile_order("N64_MAJOR") == FITQ2_TILE_ORDER_N64_MAJOR
+    for bad_order in ("row_major", "option_c", "n32_major", ""):
+        with pytest.raises(ValueError, match="tile_order"):
+            normalize_fitq2_tile_order(bad_order)
+
+    # N % 64 != 0 must fail closed everywhere (never pads!).
+    for bad_n in (0, 16, 32, 48, 80, 96, 112, 144, 190):
+        with pytest.raises(ValueError):
+            restage_fitq2_expert_n64_major(b"", n=bad_n, k=64, tile_bytes=64)
+        with pytest.raises(ValueError):
+            unstage_fitq2_expert_n64_major(b"", n=bad_n, k=64, tile_bytes=64)
+        if bad_n % 16 == 0:
+            t_bad = torch.zeros((4, max(bad_n // 16, 1), 16), dtype=torch.int32)
+            if bad_n > 0:
+                with pytest.raises(ValueError, match="64"):
+                    restage_fitq2_expert_n64_major(t_bad)
+            with pytest.raises(ValueError, match="multiple of 4"):
+                fitq2_n64_major_tile_offset(0, 0, 4, bad_n // 16, 64)
+
+    # prepare_trellis256_moe_weights refuses N % 64 != 0 and non-FITQ for n64_major.
+    w13_bad = torch.zeros((2, 1, 4, 6, 32), dtype=torch.int32)  # I=96 (not % 64)
+    w2_bad = torch.zeros((1, 6, 4, 32), dtype=torch.int32)
+    with pytest.raises(ValueError, match="64"):
+        prepare_trellis256_moe_weights(
+            w13=w13_bad, w2=w2_bad, hidden_size=64, intermediate_size=96, num_experts=1,
+            activation="silu", fc1_tile_n=96, fc2_tile_n=64, w13_layout="trellis_t256_proj",
+            trellis_bits=4, codebook="fitq", tile_order="n64_major",
+        )
+    w13_ok = torch.zeros((2, 1, 8, 8, 32), dtype=torch.int32)  # H=128, I=128
+    w2_ok = torch.zeros((1, 8, 8, 32), dtype=torch.int32)
+    for bad_cb in ("mcg", "mul1", "sqg_e4m3"):
+        with pytest.raises(ValueError, match="FITQ 2.0"):
+            prepare_trellis256_moe_weights(
+                w13=w13_ok, w2=w2_ok, hidden_size=128, intermediate_size=128, num_experts=1,
+                activation="silu", fc1_tile_n=128, fc2_tile_n=128, w13_layout="trellis_t256_proj",
+                trellis_bits=4, codebook=bad_cb, tile_order="n64_major",
+            )
+    # Build lightweight CPU tier namespaces to exercise bind_mixed_trellis tile_order validation.
+    dummy_s = torch.zeros(4, dtype=torch.uint8)
+    srow_13 = torch.ones((2, 128), dtype=torch.float16).reshape(-1)
+    srow_2 = torch.ones((1, 128), dtype=torch.float16).reshape(-1)
+    prep_in = SimpleNamespace(
+        num_experts=1, trellis_codebook="fitq", trellis_bits=4, tile_order="input_major",
+        w13=w13_ok.reshape(-1), w2=w2_ok.reshape(-1),
+        w13_scale=dummy_s, w2_scale=dummy_s, w13_global_scale=srow_13, w2_global_scale=srow_2,
+    )
+    prep_n64 = SimpleNamespace(
+        num_experts=1, trellis_codebook="fitq", trellis_bits=4, tile_order="n64_major",
+        w13=restage_fitq2_expert_n64_major(w13_ok).reshape(-1),
+        w2=restage_fitq2_expert_n64_major(w2_ok).reshape(-1),
+        w13_scale=dummy_s, w2_scale=dummy_s, w13_global_scale=srow_13, w2_global_scale=srow_2,
+    )
+    assert prep_in.tile_order == "input_major"
+    assert prep_n64.tile_order == "n64_major"
+    assert prep_n64.w13.nbytes == prep_in.w13.nbytes
+    assert prep_n64.w2.nbytes == prep_in.w2.nbytes
+
+    # W4A16GemmKernel & W4A16FusedMoeKernel fail closed on non-FITQ and proj_n % 64 != 0.
+    with pytest.raises(ValueError, match="FITQ"):
+        w4a16.W4A16GemmKernel(**GEMM, trellis_codebook="mul1", tile_order="n64_major")
+    with pytest.raises(ValueError, match="64"):
+        w4a16.W4A16GemmKernel(
+            **{**GEMM, "size_n": 192, "tile_n": 64, "tile_k": 128, "w13_layout": "trellis_t256_proj", "trellis_bits": 4},
+            trellis_codebook="fitq", mixed_fitq_row_scales=True, fc1_is_gated=True, tile_order="n64_major",
+        )
+
+    # Cache-key invariance: explicit input_major == default omitted; n64_major is distinct.
+    g_def = w4a16.W4A16GemmKernel(
+        **{**GEMM, "trellis_bits": 4}, trellis_codebook="fitq", mixed_fitq_row_scales=True
+    )
+    g_in = w4a16.W4A16GemmKernel(
+        **{**GEMM, "trellis_bits": 4},
+        trellis_codebook="fitq", mixed_fitq_row_scales=True, tile_order="input_major",
+    )
+    g_n64 = w4a16.W4A16GemmKernel(
+        **{**GEMM, "trellis_bits": 4},
+        trellis_codebook="fitq", mixed_fitq_row_scales=True, tile_order="n64_major",
+    )
+    assert g_def.__cache_key__ == g_in.__cache_key__
+    assert g_n64.__cache_key__ != g_in.__cache_key__
+    assert ("fitq_tile_order", "n64_major") in g_n64.__cache_key__
+    assert all(
+        not (isinstance(item, tuple) and item and item[0] == "fitq_tile_order")
+        for item in g_in.__cache_key__
+    )
+
+    # W4A16MixedTrellisKernel accepts n64_major, rejects compact_weights / paired_boundary / mismatched tiers,
+    # and W4A16MixedTrellis3Kernel / compile_mixed_trellis3 reject n64_major.
+    drv_in = w4a16.W4A16FusedMoeKernel(**FUSED, trellis_codebook="fitq", mixed_fitq_row_scales=True)
+    t0_in = w4a16.W4A16FusedMoeKernel(**{**FUSED, "num_experts": 4}, trellis_codebook="fitq", mixed_fitq_row_scales=True)
+    t1_in = w4a16.W4A16FusedMoeKernel(**{**FUSED, "num_experts": 4, "trellis_bits": 1046}, trellis_codebook="fitq", mixed_fitq_row_scales=True)
+    drv_n64 = w4a16.W4A16FusedMoeKernel(**FUSED, trellis_codebook="fitq", mixed_fitq_row_scales=True, tile_order="n64_major")
+    t0_n64 = w4a16.W4A16FusedMoeKernel(**{**FUSED, "num_experts": 4}, trellis_codebook="fitq", mixed_fitq_row_scales=True, tile_order="n64_major")
+    t1_n64 = w4a16.W4A16FusedMoeKernel(**{**FUSED, "num_experts": 4, "trellis_bits": 1046}, trellis_codebook="fitq", mixed_fitq_row_scales=True, tile_order="n64_major")
+
+    mix_in = mixed_trellis_mod.W4A16MixedTrellisKernel(driver=drv_in, tier0=t0_in, tier1=t1_in)
+    mix_n64 = mixed_trellis_mod.W4A16MixedTrellisKernel(driver=drv_n64, tier0=t0_n64, tier1=t1_n64)
+    assert not mix_in.fitq_n64_major and mix_n64.fitq_n64_major
+    assert mix_in.__cache_key__ != mix_n64.__cache_key__
+
+    with pytest.raises(ValueError, match="disagree on tile_order"):
+        mixed_trellis_mod.W4A16MixedTrellisKernel(driver=drv_n64, tier0=t0_n64, tier1=t1_in)
+    with pytest.raises(ValueError, match="compact_weights"):
+        mixed_trellis_mod.W4A16MixedTrellisKernel(driver=drv_n64, tier0=t0_n64, tier1=t1_n64, compact_weights=True)
+    with pytest.raises(ValueError, match="paired_boundary"):
+        mixed_trellis_mod.W4A16MixedTrellisKernel(driver=drv_n64, tier0=t0_n64, tier1=t1_n64, paired_boundary="first")
+    with pytest.raises(ValueError, match="three-tier"):
+        mixed_trellis_mod.W4A16MixedTrellis3Kernel(driver=drv_n64, tier0=t0_n64, tier1=t1_n64, tier2=t0_n64)
+    with pytest.raises(ValueError, match="three-tier"):
+        mixed_trellis_mod.compile_mixed_trellis3(
+            size_m=8, hidden_size=512, intermediate_size=256,
+            tier0_num_experts=4, tier1_num_experts=2, tier2_num_experts=2,
+            top_k=2, max_m_blocks=8, sms=48, max_shared_mem=101376,
+            force_tile_config=(64, 128, 64, 128), tile_order="n64_major",
+        )
+    # compile_mixed_trellis fails closed on non-FITQ or H/I % 64 != 0 before touching CUDA.
+    with pytest.raises(ValueError, match="trellis_codebook='fitq'"):
+        mixed_trellis_mod.compile_mixed_trellis(
+            size_m=8, hidden_size=512, intermediate_size=256,
+            tier0_num_experts=4, tier1_num_experts=4, top_k=2, max_m_blocks=8,
+            sms=48, max_shared_mem=101376, force_tile_config=(64, 128, 64, 128),
+            trellis_codebook="mul1", tile_order="n64_major",
+        )
+    with pytest.raises(ValueError, match="divisible by 64"):
+        mixed_trellis_mod.compile_mixed_trellis(
+            size_m=8, hidden_size=512, intermediate_size=288,
+            tier0_num_experts=4, tier1_num_experts=4, top_k=2, max_m_blocks=8,
+            sms=48, max_shared_mem=101376, force_tile_config=(64, 128, 64, 128),
+            trellis_codebook="fitq", tile_order="n64_major",
+        )
+
+    # bind_mixed_trellis rejects mismatched tier vs launch tile_order.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    fake_launch = SimpleNamespace(
+        hidden_size=128, intermediate_size=128, top_k=2, size_m=8,
+        tier0_num_experts=1, tier1_num_experts=1,
+        activation="silu", trellis_codebook="fitq", tier0_bits=4, tier1_bits=1046,
+        tile_order="n64_major", descriptor_bits=9, paired_boundary=None,
+        compact_weights=False, broadcast_suh=False, broadcast_svh=False,
+        fitq_srow_bytes=2, fitq_ws_a8_fused_reduce=False,
+    )
+    fake_map = torch.zeros(2, dtype=torch.int32)
+    fake_desc = torch.zeros((3, 2), dtype=torch.int32)
+    fake_rots = mixed_trellis_mod.MixedTrellisRotations(
+        intermediate=torch.ones((2, 384), dtype=torch.float16),
+        gate_suh=torch.ones((2, 128), dtype=torch.float16),
+        up_suh=torch.ones((2, 128), dtype=torch.float16),
+        down_svh=torch.ones((2, 128), dtype=torch.float16),
+    )
+    with pytest.raises(ValueError, match="uses tile_order 'input_major', expected.*'n64_major'"):
+        mixed_trellis_mod.bind_mixed_trellis(
+            prep_in, prep_n64, fake_map, fake_desc, fake_rots, fake_launch
+        )
+    with pytest.raises(ValueError, match="uses tile_order 'n64_major', expected.*'input_major'"):
+        mixed_trellis_mod.bind_mixed_trellis(
+            prep_in, prep_n64, fake_map, fake_desc, fake_rots,
+            SimpleNamespace(**{**vars(fake_launch), "tile_order": "input_major"}),
+        )

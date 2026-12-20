@@ -42,6 +42,8 @@ from .fitq2_routed import (
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_to_s8x4x2,
+    fitq2_n64_major_tile_offset_u32,
+    fitq2_n64_major_ws_smem_tile_offset,
 )
 from .fitq_ws_a8 import (
     _RS_H128,
@@ -193,19 +195,34 @@ class CoopSM120A8Mixin:
 
         b_row_chunks = ((tile_n // 16) * 32 * bits) // 16
         b_chunks_per_slab = 8 * b_row_chunks
-        b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_k16_stride_c)
+        if cutlass.const_expr(self.fitq_n64_major):
+            b_slab_base = b_row0 + Int64(kb) * Int64(8 * 4 * 32 * bits)
+            chunks_per_grp_slab = 64 * bits
+            ng_stride_bytes = (k_size // 16) * 4 * (32 * bits)
+        else:
+            b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_k16_stride_c)
         b_passes = (b_chunks_per_slab + threads - 1) // threads
         for pi in cutlass.range_constexpr(b_passes):
             idx = tid + Int32(pi * threads)
             if cutlass.const_expr((pi + 1) * threads <= b_chunks_per_slab) or idx < Int32(b_chunks_per_slab):
-                if cutlass.const_expr((b_row_chunks & (b_row_chunks - 1)) == 0):
-                    sh = int(math.log2(b_row_chunks))
-                    k16_i = idx >> Int32(sh)
-                    c_i = idx & Int32(b_row_chunks - 1)
+                if cutlass.const_expr(self.fitq_n64_major):
+                    if cutlass.const_expr((chunks_per_grp_slab & (chunks_per_grp_slab - 1)) == 0):
+                        gsh = int(math.log2(chunks_per_grp_slab))
+                        grp_i = idx >> Int32(gsh)
+                        ig_i = idx & Int32(chunks_per_grp_slab - 1)
+                    else:
+                        grp_i = idx // Int32(chunks_per_grp_slab)
+                        ig_i = idx - grp_i * Int32(chunks_per_grp_slab)
+                    b_off_i = Int64(grp_i) * Int64(ng_stride_bytes) + Int64(ig_i * 16)
                 else:
-                    k16_i = idx // Int32(b_row_chunks)
-                    c_i = idx - k16_i * Int32(b_row_chunks)
-                b_off_i = Int64(k16_i * Int32(b_k16_stride_c) + c_i * Int32(16))
+                    if cutlass.const_expr((b_row_chunks & (b_row_chunks - 1)) == 0):
+                        sh = int(math.log2(b_row_chunks))
+                        k16_i = idx >> Int32(sh)
+                        c_i = idx & Int32(b_row_chunks - 1)
+                    else:
+                        k16_i = idx // Int32(b_row_chunks)
+                        c_i = idx - k16_i * Int32(b_row_chunks)
+                    b_off_i = Int64(k16_i * Int32(b_k16_stride_c) + c_i * Int32(16))
                 b_dst_i = stage_base + Int32(a_slot_b) + idx * Int32(16)
                 if evict_b != Int32(0):
                     b_policy = create_l2_evict_first_policy()
@@ -272,7 +289,7 @@ class CoopSM120A8Mixin:
                 f"SM120 cooperative A8 FC2 requires a k8 FITQ 2.0 tier, got {kind!r} (bits={bits})"
             )
         tile_bytes = 32 * bits
-        b_row_bytes = n16 * tile_bytes
+        b_row_bytes = (4 if self.fitq_n64_major else n16) * tile_bytes
         n_kblocks = k_size // 128
 
         r_smem = base + Int32(meta_off + 64)
@@ -290,7 +307,12 @@ class CoopSM120A8Mixin:
         magic = Uint32(A8_MAGIC_BITS)
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
         qc = fitq2_k8_lane_consts(lane, kind, lean=mb_per_warp >= 4)
-        t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(
+                w_n * Int32(2), tile_bytes, slab_k16s=8
+            )
+        else:
+            t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
 
 
         if cutlass.const_expr(pref >= 3):
@@ -696,10 +718,18 @@ class CoopSM120A8Mixin:
                 if dt == Int32(0):
                     bits_d = self.ws_bits[0]
                     tu_d = Int64(8 * bits_d)
-                    b_row0_d = get_ptr_as_int64(t0_w, Int64(0)) + (
-                        Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d
-                        + Int64(nt) * Int64(n16) * tu_d
-                    ) * Int64(4)
+                    if cutlass.const_expr(self.fitq_n64_major):
+                        b_row0_d = get_ptr_as_int64(t0_w, Int64(0)) + (
+                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d
+                            + fitq2_n64_major_tile_offset_u32(
+                                Int64(0), Int64(nt) * Int64(n16), k_size // 16, n_total // 16, 8 * bits_d
+                            )
+                        ) * Int64(4)
+                    else:
+                        b_row0_d = get_ptr_as_int64(t0_w, Int64(0)) + (
+                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d
+                            + Int64(nt) * Int64(n16) * tu_d
+                        ) * Int64(4)
                     self._coop_fc2_kloop_q_a8(
                         bits_d, lay, k_size, n_total, acc, iacc, base,
                         tid, w_n, lane, a_src, b_row0_d, warp_has_rows, accum_shift,
@@ -707,10 +737,18 @@ class CoopSM120A8Mixin:
                 else:
                     bits_d1 = self.ws_bits[1]
                     tu_d1 = Int64(8 * bits_d1)
-                    b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
-                        Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
-                        + Int64(nt) * Int64(n16) * tu_d1
-                    ) * Int64(4)
+                    if cutlass.const_expr(self.fitq_n64_major):
+                        b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
+                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
+                            + fitq2_n64_major_tile_offset_u32(
+                                Int64(0), Int64(nt) * Int64(n16), k_size // 16, n_total // 16, 8 * bits_d1
+                            )
+                        ) * Int64(4)
+                    else:
+                        b_row0_d1 = get_ptr_as_int64(t1_w, Int64(0)) + (
+                            Int64(dl) * k16_total_i64 * n16_total_i64 * tu_d1
+                            + Int64(nt) * Int64(n16) * tu_d1
+                        ) * Int64(4)
                     self._coop_fc2_kloop_q_a8(
                         bits_d1, lay, k_size, n_total, acc, iacc, base,
                         tid, w_n, lane, a_src, b_row0_d1, warp_has_rows, accum_shift,

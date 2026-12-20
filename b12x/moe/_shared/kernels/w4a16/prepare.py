@@ -9,6 +9,9 @@ import torch
 
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
+    FITQ2_N64_TILES_PER_GROUP,
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
     FITQ_CODES,
     FITQ_Q4K6_KEY,
     MCG,
@@ -19,6 +22,7 @@ from b12x.moe._shared.trellis_codebooks import (
     SQG_E4M3,
     SQG_FP16,
     normalize_codebook,
+    normalize_fitq2_tile_order,
     trellis_tile_u32,
     validate_codebook_bits,
 )
@@ -159,6 +163,7 @@ class TrellisWeightState:
     down_svh: torch.Tensor | None = None
     coupled_hadamard: bool = False
     tile_config: tuple[int, int, int, int] | None = None
+    tile_order: str = FITQ2_TILE_ORDER_INPUT_MAJOR
 
 
 @dataclass(frozen=True)
@@ -243,6 +248,14 @@ class PreparedW4A16MoeWeights:
     @property
     def tile_config(self) -> tuple[int, int, int, int] | None:
         return None if self.trellis is None else self.trellis.tile_config
+
+    @property
+    def tile_order(self) -> str:
+        return (
+            FITQ2_TILE_ORDER_INPUT_MAJOR
+            if self.trellis is None
+            else self.trellis.tile_order
+        )
 
 
 @dataclass(frozen=True)
@@ -1652,6 +1665,192 @@ def _fitq2_stage_code(fitq: bool, trellis_bits: int) -> str | None:
     return {4: "fitq_t4", FITQ_Q4K6_KEY: "fitq_q4k6"}.get(int(trellis_bits))
 
 
+def _check_fitq2_n64_major_geometry(n: int, k: int, tile_bytes: int) -> int:
+    """Validate N64-major geometry matching CuteAFD #1061 ``check_n64_major_geometry``."""
+    n = int(n)
+    k = int(k)
+    tile_bytes = int(tile_bytes)
+    if tile_bytes <= 0:
+        raise ValueError(f"FITQ 2.0 n64_major requires positive tile_bytes, got {tile_bytes}")
+    if n <= 0 or n % 64 != 0:
+        raise ValueError(
+            f"FITQ 2.0 n64_major requires N to be a positive multiple of 64 (never pads), got N={n}"
+        )
+    if k <= 0 or k % 16 != 0:
+        raise ValueError(
+            f"FITQ 2.0 n64_major requires K to be a positive multiple of 16, got K={k}"
+        )
+    return (k // 16) * (n // 16) * tile_bytes
+
+
+def restage_fitq2_expert_n64_major(
+    tiles,
+    *,
+    n: int | None = None,
+    k: int | None = None,
+    tile_bytes: int | None = None,
+):
+    """Reorder FITQ 2.0 routed expert tiles from input-major ``[..., K/16, N/16, W]``
+    into N64-major ``[..., N/64, K/16, 4, W]`` (exact cross-repo match to CuteAFD #1061
+    ``restage_expert_n64_major_into``).
+
+    Pure in-expert byte permutation: zero extra resident memory, fails closed if
+    ``N % 64 != 0`` (never pads). Also accepts flat 1D byte buffers (``bytes``/``bytearray``/
+    ``memoryview`` or 1D ``uint8`` array/tensor) when ``n``, ``k``, and ``tile_bytes`` are given.
+    """
+    if isinstance(tiles, (bytes, bytearray, memoryview)):
+        if n is None or k is None or tile_bytes is None:
+            raise ValueError("flat byte buffer restaging requires explicit n, k, and tile_bytes")
+        total = _check_fitq2_n64_major_geometry(n, k, tile_bytes)
+        raw = bytes(tiles)
+        if len(raw) != total:
+            raise ValueError(
+                f"FITQ 2.0 n64_major byte extent mismatch: expected {total} bytes, got {len(raw)}"
+            )
+        k_tiles = int(k) // 16
+        n_groups = int(n) // 64
+        group_bytes = FITQ2_N64_TILES_PER_GROUP * int(tile_bytes)
+        src_row_bytes = n_groups * group_bytes
+        dst = bytearray(total)
+        for kt in range(k_tiles):
+            row_base = kt * src_row_bytes
+            for ng in range(n_groups):
+                src_off = row_base + ng * group_bytes
+                dst_off = (ng * k_tiles + kt) * group_bytes
+                dst[dst_off : dst_off + group_bytes] = raw[src_off : src_off + group_bytes]
+        return bytes(dst)
+
+    is_torch = isinstance(tiles, torch.Tensor)
+    shape = tuple(int(dim) for dim in tiles.shape)
+    elem_bytes = int(tiles.element_size()) if is_torch else int(tiles.dtype.itemsize)
+    if len(shape) == 1:
+        if n is None or k is None or tile_bytes is None:
+            raise ValueError("1D FITQ 2.0 n64_major restaging requires explicit n, k, and tile_bytes")
+        total = _check_fitq2_n64_major_geometry(n, k, tile_bytes)
+        if int(tile_bytes) % elem_bytes != 0:
+            raise ValueError(
+                f"tile_bytes={tile_bytes} is not divisible by element size {elem_bytes}"
+            )
+        actual_bytes = shape[0] * elem_bytes
+        if actual_bytes != total:
+            raise ValueError(
+                f"FITQ 2.0 n64_major byte extent mismatch: expected {total} bytes, got {actual_bytes}"
+            )
+        k_tiles = int(k) // 16
+        n_tiles = int(n) // 16
+        w_elems = int(tile_bytes) // elem_bytes
+        reshaped = tiles.reshape(k_tiles, n_tiles, w_elems)
+        restaged = restage_fitq2_expert_n64_major(reshaped, n=n, k=k, tile_bytes=tile_bytes)
+        return restaged.reshape(-1)
+
+    if len(shape) < 3:
+        raise ValueError(
+            f"FITQ 2.0 n64_major expects shape [..., K/16, N/16, W] (rank >= 3), got {shape}"
+        )
+    prefix = shape[:-3]
+    k_tiles, n_tiles, w_elems = shape[-3], shape[-2], shape[-1]
+    inferred_n = n_tiles * 16
+    inferred_k = k_tiles * 16
+    inferred_tile_bytes = w_elems * elem_bytes
+    if n is not None and int(n) != inferred_n:
+        raise ValueError(f"explicit n={n} disagrees with tensor N={inferred_n}")
+    if k is not None and int(k) != inferred_k:
+        raise ValueError(f"explicit k={k} disagrees with tensor K={inferred_k}")
+    if tile_bytes is not None and int(tile_bytes) != inferred_tile_bytes:
+        raise ValueError(
+            f"explicit tile_bytes={tile_bytes} disagrees with tensor tile_bytes={inferred_tile_bytes}"
+        )
+    _check_fitq2_n64_major_geometry(inferred_n, inferred_k, inferred_tile_bytes)
+    n_groups = n_tiles // FITQ2_N64_TILES_PER_GROUP
+    grouped = tiles.reshape(*prefix, k_tiles, n_groups, FITQ2_N64_TILES_PER_GROUP, w_elems)
+    if is_torch:
+        return grouped.transpose(-4, -3).contiguous()
+    import numpy as np
+
+    return np.ascontiguousarray(np.swapaxes(grouped, -4, -3))
+
+
+def unstage_fitq2_expert_n64_major(
+    tiles,
+    *,
+    n: int | None = None,
+    k: int | None = None,
+    tile_bytes: int | None = None,
+):
+    """Exact inverse of :func:`restage_fitq2_expert_n64_major`:
+    ``[..., N/64, K/16, 4, W]`` -> ``[..., K/16, N/16, W]``."""
+    if isinstance(tiles, (bytes, bytearray, memoryview)):
+        if n is None or k is None or tile_bytes is None:
+            raise ValueError("flat byte buffer unstaging requires explicit n, k, and tile_bytes")
+        total = _check_fitq2_n64_major_geometry(n, k, tile_bytes)
+        raw = bytes(tiles)
+        if len(raw) != total:
+            raise ValueError(
+                f"FITQ 2.0 n64_major byte extent mismatch: expected {total} bytes, got {len(raw)}"
+            )
+        k_tiles = int(k) // 16
+        n_groups = int(n) // 64
+        group_bytes = FITQ2_N64_TILES_PER_GROUP * int(tile_bytes)
+        dst_row_bytes = n_groups * group_bytes
+        dst = bytearray(total)
+        for kt in range(k_tiles):
+            row_base = kt * dst_row_bytes
+            for ng in range(n_groups):
+                src_off = (ng * k_tiles + kt) * group_bytes
+                dst_off = row_base + ng * group_bytes
+                dst[dst_off : dst_off + group_bytes] = raw[src_off : src_off + group_bytes]
+        return bytes(dst)
+
+    is_torch = isinstance(tiles, torch.Tensor)
+    shape = tuple(int(dim) for dim in tiles.shape)
+    elem_bytes = int(tiles.element_size()) if is_torch else int(tiles.dtype.itemsize)
+    if len(shape) == 1:
+        if n is None or k is None or tile_bytes is None:
+            raise ValueError("1D FITQ 2.0 n64_major unstaging requires explicit n, k, and tile_bytes")
+        total = _check_fitq2_n64_major_geometry(n, k, tile_bytes)
+        if int(tile_bytes) % elem_bytes != 0:
+            raise ValueError(
+                f"tile_bytes={tile_bytes} is not divisible by element size {elem_bytes}"
+            )
+        actual_bytes = shape[0] * elem_bytes
+        if actual_bytes != total:
+            raise ValueError(
+                f"FITQ 2.0 n64_major byte extent mismatch: expected {total} bytes, got {actual_bytes}"
+            )
+        k_tiles = int(k) // 16
+        n_groups = int(n) // 64
+        w_elems = int(tile_bytes) // elem_bytes
+        reshaped = tiles.reshape(n_groups, k_tiles, FITQ2_N64_TILES_PER_GROUP, w_elems)
+        unstaged = unstage_fitq2_expert_n64_major(reshaped, n=n, k=k, tile_bytes=tile_bytes)
+        return unstaged.reshape(-1)
+
+    if len(shape) < 4 or shape[-2] != FITQ2_N64_TILES_PER_GROUP:
+        raise ValueError(
+            "FITQ 2.0 n64_major unstage expects shape [..., N/64, K/16, 4, W], "
+            f"got {shape}"
+        )
+    prefix = shape[:-4]
+    n_groups, k_tiles, _, w_elems = shape[-4], shape[-3], shape[-2], shape[-1]
+    inferred_n = n_groups * 64
+    inferred_k = k_tiles * 16
+    inferred_tile_bytes = w_elems * elem_bytes
+    if n is not None and int(n) != inferred_n:
+        raise ValueError(f"explicit n={n} disagrees with tensor N={inferred_n}")
+    if k is not None and int(k) != inferred_k:
+        raise ValueError(f"explicit k={k} disagrees with tensor K={inferred_k}")
+    if tile_bytes is not None and int(tile_bytes) != inferred_tile_bytes:
+        raise ValueError(
+            f"explicit tile_bytes={tile_bytes} disagrees with tensor tile_bytes={inferred_tile_bytes}"
+        )
+    _check_fitq2_n64_major_geometry(inferred_n, inferred_k, inferred_tile_bytes)
+    n_tiles = n_groups * FITQ2_N64_TILES_PER_GROUP
+    if is_torch:
+        return tiles.transpose(-4, -3).contiguous().reshape(*prefix, k_tiles, n_tiles, w_elems)
+    import numpy as np
+
+    return np.ascontiguousarray(np.swapaxes(tiles, -4, -3)).reshape(*prefix, k_tiles, n_tiles, w_elems)
+
+
 def _trellis256_flat_native_view(
     tensor: torch.Tensor,
     *,
@@ -1660,6 +1859,7 @@ def _trellis256_flat_native_view(
     trellis_bits: int,
     device: torch.device,
     stage_code: str | None = None,
+    tile_order: str = FITQ2_TILE_ORDER_INPUT_MAJOR,
 ) -> torch.Tensor:
     trellis_bits = int(trellis_bits)
     tile_u32 = trellis_tile_u32(trellis_bits)
@@ -1695,6 +1895,8 @@ def _trellis256_flat_native_view(
         from b12x.gemm.trellis_linear._fitq2 import fitq2_stage_dense_words
 
         view = fitq2_stage_dense_words(view, stage_code).contiguous()
+    if tile_order == FITQ2_TILE_ORDER_N64_MAJOR:
+        view = restage_fitq2_expert_n64_major(view)
     return view.reshape(-1)
 
 
@@ -1723,6 +1925,7 @@ def prepare_trellis256_moe_weights(
     down_svh: torch.Tensor | None = None,
     tile_config: tuple[int, int, int, int] | None = None,
     workspace: torch.Tensor | None = None,
+    tile_order: str = FITQ2_TILE_ORDER_INPUT_MAJOR,
 ) -> PreparedW4A16MoeWeights:
     """Wrap or synthesize native ``trellis_t256`` tiles for any codebook.
 
@@ -1754,6 +1957,11 @@ def prepare_trellis256_moe_weights(
     # ``codebook="mul1"`` (or ``mul1=`` marker) also admits EXL3 half-rate K=2.5
     # (KA=2, MASK=0xAAAA, width key 25, 40 int16 = 20 u32 per tile).
     fitq = isinstance(codebook, str) and codebook.strip().lower() == FITQ
+    tile_order = normalize_fitq2_tile_order(tile_order)
+    if tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR and not fitq:
+        raise ValueError(
+            f"trellis_t256 tile_order={tile_order!r} is supported only for FITQ 2.0 routed experts (codebook='fitq')"
+        )
     if fitq and (mcg is not None or mul1 is not None):
         raise ValueError("fitq trellis tiles take no mcg=/mul1= marker")
     mul1_hint = (
@@ -1828,6 +2036,13 @@ def prepare_trellis256_moe_weights(
             "trellis_t256 has no FC2 logical-tail path: "
             f"FC2_N={hidden_size} must be divisible by fc2_tile_n={fc2_tile_n}"
         )
+    if tile_order == FITQ2_TILE_ORDER_N64_MAJOR:
+        fc1_proj_n = intermediate_size if w13_layout == "trellis_t256_proj" else w13_rows
+        if fc1_proj_n % 64 != 0 or hidden_size % 64 != 0:
+            raise ValueError(
+                "FITQ 2.0 tile_order='n64_major' requires FC1 projection N and hidden_size "
+                f"to be multiples of 64 (never pads), got FC1_N={fc1_proj_n}, H={hidden_size}"
+            )
     normalized_codebook = FITQ if fitq else resolve_exl3_checkpoint_codebook(
         mcg=mcg,
         mul1=mul1,
@@ -1892,6 +2107,9 @@ def prepare_trellis256_moe_weights(
 
             raw_w13 = fitq2_stage_dense_words(raw_w13, stage_code).contiguous()
             raw_w2 = fitq2_stage_dense_words(raw_w2, stage_code).contiguous()
+        if tile_order == FITQ2_TILE_ORDER_N64_MAJOR:
+            raw_w13 = restage_fitq2_expert_n64_major(raw_w13)
+            raw_w2 = restage_fitq2_expert_n64_major(raw_w2)
         packed_w13 = raw_w13.reshape(-1)
         packed_w2 = raw_w2.reshape(-1)
     else:
@@ -1967,6 +2185,7 @@ def prepare_trellis256_moe_weights(
             trellis_bits=resolved_trellis_bits,
             device=resolved_device,
             stage_code=stage_code,
+            tile_order=tile_order,
         )
         packed_w2 = _trellis256_flat_native_view(
             w2,
@@ -1975,6 +2194,7 @@ def prepare_trellis256_moe_weights(
             trellis_bits=resolved_trellis_bits,
             device=resolved_device,
             stage_code=stage_code,
+            tile_order=tile_order,
         )
 
     have_gate_suh = gate_suh is not None
@@ -2142,6 +2362,7 @@ def prepare_trellis256_moe_weights(
             intermediate_rotations=intermediate_rotations,
             down_svh=down_svh,
             tile_config=tile_config,
+            tile_order=tile_order,
         ),
     )
 
@@ -2673,6 +2894,9 @@ __all__ = [
     "W4A16ModelOptWeights",
     "W4A16PackedWeights",
     "make_w4a16_packed_buffers",
+    "normalize_fitq2_tile_order",
+    "restage_fitq2_expert_n64_major",
+    "unstage_fitq2_expert_n64_major",
     "prepare_trellis256_moe_weights",
     "prepare_trellis256_dense_weight",
     "prepare_trellis256_pair_dense_weight",

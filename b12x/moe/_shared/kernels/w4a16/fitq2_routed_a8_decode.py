@@ -96,6 +96,7 @@ from .fitq2_routed import (
     fitq2_k8_load_shared,
     fitq2_k8_to_s8x4x2,
     fitq2_kind,
+    fitq2_n64_major_tile_offset_u32,
 )
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
@@ -421,13 +422,28 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                    k16: Int32, n16: Int32, tile_words: cutlass.Constexpr) -> Int64:
         """Global byte address of K16 row ``k16``, N16 tile ``n16`` of tier-local expert ``local`` (FC1: projection
         ``proj`` of the projection-major ``[2, E_gate, H/16, I/16, W]`` W13; FC2: ``[E, I/16, H/16, W]`` W2)."""
-        if cutlass.const_expr(is_fc1):
-            tile = ((Int64(proj) * Int64(gate_cnt) + Int64(local)) * Int64(self.hidden_size // 16)
-                    + Int64(k16)) * Int64(self.intermediate_size // 16) + Int64(n16)
+        addr = w_base
+        if cutlass.const_expr(self.fitq_n64_major):
+            if cutlass.const_expr(is_fc1):
+                k_tiles = self.hidden_size // 16
+                n_tiles = self.intermediate_size // 16
+                expert_u32 = (Int64(proj) * Int64(gate_cnt) + Int64(local)) * Int64(k_tiles * n_tiles * tile_words)
+            else:
+                k_tiles = self.intermediate_size // 16
+                n_tiles = self.hidden_size // 16
+                expert_u32 = Int64(local) * Int64(k_tiles * n_tiles * tile_words)
+            addr = w_base + (
+                expert_u32 + fitq2_n64_major_tile_offset_u32(k16, n16, k_tiles, n_tiles, tile_words)
+            ) * Int64(4)
         else:
-            tile = (Int64(local) * Int64(self.intermediate_size // 16) + Int64(k16)) \
-                * Int64(self.hidden_size // 16) + Int64(n16)
-        return w_base + tile * Int64(4 * tile_words)
+            if cutlass.const_expr(is_fc1):
+                tile = ((Int64(proj) * Int64(gate_cnt) + Int64(local)) * Int64(self.hidden_size // 16)
+                        + Int64(k16)) * Int64(self.intermediate_size // 16) + Int64(n16)
+            else:
+                tile = (Int64(local) * Int64(self.intermediate_size // 16) + Int64(k16)) \
+                    * Int64(self.hidden_size // 16) + Int64(n16)
+            addr = w_base + tile * Int64(4 * tile_words)
+        return addr
 
     # ------------------------------------------------------------------ 1. rotation + quantisation
     @cute.kernel

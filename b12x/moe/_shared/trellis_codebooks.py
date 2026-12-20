@@ -173,3 +173,31 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
             f"fitq routed experts require a FITQ 2.0 marker, got {bits}")
+
+
+FITQ2_TILE_ORDER_INPUT_MAJOR = "input_major"
+FITQ2_TILE_ORDER_N64_MAJOR = "n64_major"
+FITQ2_TILE_ORDERS: tuple[str, ...] = (
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
+)
+FITQ2_N64_TILES_PER_GROUP = 4
+
+
+def normalize_fitq2_tile_order(tile_order: str | None) -> str:
+    """Validate and canonicalize a FITQ 2.0 routed expert tile order."""
+    if tile_order is None:
+        return FITQ2_TILE_ORDER_INPUT_MAJOR
+    if not isinstance(tile_order, str):
+        raise ValueError(
+            f"unsupported FITQ 2.0 tile_order {tile_order!r}; "
+            f"expected one of {FITQ2_TILE_ORDERS}"
+        )
+    normalized = tile_order.strip().lower()
+    if normalized not in FITQ2_TILE_ORDERS:
+        raise ValueError(
+            f"unsupported FITQ 2.0 tile_order {tile_order!r}; "
+            f"expected one of {FITQ2_TILE_ORDERS}"
+        )
+    return normalized
+

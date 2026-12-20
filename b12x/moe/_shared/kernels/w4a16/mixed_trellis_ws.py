@@ -135,6 +135,8 @@ from .fitq2_routed import (
     fitq2_k8_to_half2x4,
     fitq2_k8_to_s8x4x2,
     fitq2_load_lane_codes_shared,
+    fitq2_n64_major_tile_offset_u32,
+    fitq2_n64_major_ws_smem_tile_offset,
     fitq2_native_s8_shared,
     fitq2_ws_transpose_4_f16x2,
 )
@@ -679,6 +681,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
+        if self.fitq_n64_major and (tile_fc1 % 64 != 0 or tile_fc2 % 64 != 0):
+            raise ValueError(
+                f"FITQ 2.0 n64_major WS requires tile_n divisible by 64, got ({tile_fc1}, {tile_fc2})"
+            )
         # MUL1 half-rate K=2.5 (key 25): 80-byte tiles, decoded in the consumers
         # like the integer rates (two ring words per lane).
         self.ws_k2p5 = not self.ws_fitq and MUL1_K2P5_BITS in (
@@ -2264,7 +2270,34 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 tile_u32 = Int64(trellis_tile_u32(self.ws_bits[1]))
                 row_bytes = Int32(self.ws_n16 * trellis_tile_bytes(self.ws_bits[1]))
         local_n16 = Int64(0)
-        if cutlass.const_expr(is_fc1):
+        if cutlass.const_expr(self.fitq_n64_major):
+            k16_total = Int64(k_size // 16)
+            if cutlass.const_expr(is_fc1 and self.driver.activation_is_gated):
+                half_n16 = Int64(n_total // 32)
+                proj = Int64(0)
+                if nt >= n_tiles // Int32(2):
+                    proj = Int64(1)
+                local_n16 = Int64(nt) * Int64(self.ws_n16) - proj * half_n16
+                proj_expert_u32 = k16_total * half_n16 * tile_u32
+                plane_u32 = gate_count.to(Int64) * proj_expert_u32
+                first_u32 = (
+                    proj * plane_u32
+                    + Int64(local) * proj_expert_u32
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0), local_n16, k_size // 16, n_total // 32, tile_u32
+                    )
+                )
+            else:
+                n16_total = Int64(n_total // 16)
+                local_n16 = Int64(nt) * Int64(self.ws_n16)
+                first_u32 = (
+                    Int64(local) * k16_total * n16_total * tile_u32
+                    + fitq2_n64_major_tile_offset_u32(
+                        Int64(0), local_n16, k_size // 16, n_total // 16, tile_u32
+                    )
+                )
+            stride_u32 = k16_total * Int64(4) * tile_u32
+        elif cutlass.const_expr(is_fc1):
             if cutlass.const_expr(self.driver.activation_is_gated):
                 # Projection-major W13: [gate plane | up plane], each [E, K16, N16/2].
                 half_n16 = Int64(n_total // 32)
@@ -2337,33 +2370,59 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         later block rereads them, and the gathered input rows stay cached."""
         bar = base + Int32(self.ws_bar_bc_full) + slot * Int32(_BARRIER_BYTES)
         dst = base + Int32(self.ws_bc_off) + slot * Int32(self.ws_bc_slot)
-        smem_row_bytes = row_bytes
-        if cutlass.const_expr(self.compact_weights and self.ws_n == 192):
-            bits = Int32(self.ws_bits[0])
-            if ctier == Int32(1):
-                bits = Int32(self.ws_bits[1])
-            smem_row_bytes = Int32(self.ws_n16 * 32) * bits
-        _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
-        if last_reader != Int32(0):
-            policy = create_l2_evict_first_policy()
-            for q in cutlass.range_constexpr(4):
-                k16 = unit * Int32(4) + Int32(q)
-                cp_async_bulk_g2s_mbar_l2hint(
-                    dst + Int32(q) * smem_row_bytes,
-                    wrow0 + Int64(k16) * wstride,
-                    row_bytes,
-                    bar,
-                    policy,
-                )
+        if cutlass.const_expr(self.fitq_n64_major):
+            n_groups = self.ws_n16 // 4
+            group_slab_bytes = Int32(16 * trellis_tile_bytes(self.ws_bits[0]))
+            if cutlass.const_expr(self.ws_bits[0] != self.ws_bits[1]):
+                if ctier == Int32(1):
+                    group_slab_bytes = Int32(16 * trellis_tile_bytes(self.ws_bits[1]))
+            _mbar_arrive_expect_tx(bar, Int32(n_groups) * group_slab_bytes)
+            if last_reader != Int32(0):
+                policy = create_l2_evict_first_policy()
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                        policy,
+                    )
+            else:
+                for g in cutlass.range_constexpr(n_groups):
+                    cp_async_bulk_g2s_mbar(
+                        dst + Int32(g) * group_slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                        group_slab_bytes,
+                        bar,
+                    )
         else:
-            for q in cutlass.range_constexpr(4):
-                k16 = unit * Int32(4) + Int32(q)
-                cp_async_bulk_g2s_mbar(
-                    dst + Int32(q) * smem_row_bytes,
-                    wrow0 + Int64(k16) * wstride,
-                    row_bytes,
-                    bar,
-                )
+            smem_row_bytes = row_bytes
+            if cutlass.const_expr(self.compact_weights and self.ws_n == 192):
+                bits = Int32(self.ws_bits[0])
+                if ctier == Int32(1):
+                    bits = Int32(self.ws_bits[1])
+                smem_row_bytes = Int32(self.ws_n16 * 32) * bits
+            _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
+            if last_reader != Int32(0):
+                policy = create_l2_evict_first_policy()
+                for q in cutlass.range_constexpr(4):
+                    k16 = unit * Int32(4) + Int32(q)
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(q) * smem_row_bytes,
+                        wrow0 + Int64(k16) * wstride,
+                        row_bytes,
+                        bar,
+                        policy,
+                    )
+            else:
+                for q in cutlass.range_constexpr(4):
+                    k16 = unit * Int32(4) + Int32(q)
+                    cp_async_bulk_g2s_mbar(
+                        dst + Int32(q) * smem_row_bytes,
+                        wrow0 + Int64(k16) * wstride,
+                        row_bytes,
+                        bar,
+                    )
 
     @cute.jit
     def _ws_last_block(self, block_expert_ids: cute.Tensor, rb: Int32, route_blocks: Int32):
@@ -3497,8 +3556,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         wa = Uint32(0)
         wb = Uint32(0)
         if cutlass.const_expr(gemm.fitq):
+            if cutlass.const_expr(self.fitq_n64_major):
+                tile_addr = row_addr + fitq2_n64_major_ws_smem_tile_offset(
+                    n16, tile_u32 * 4, slab_k16s=4
+                )
+            else:
+                tile_addr = row_addr + tbase * Int32(4)
             wa, wb = fitq2_load_lane_codes_shared(
-                row_addr + tbase * Int32(4), lane, gemm.fitq_code
+                tile_addr, lane, gemm.fitq_code
             )
         elif cutlass.const_expr(bits == MUL1_K2P5_BITS):
             ia, ib, s2 = gemm._trellis256_lane_geom_k2p5(lane)
@@ -3677,11 +3742,21 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
         tile_bytes = trellis_tile_bytes(bits)
         jj_count = self.ws_jj
-        for jj in cutlass.range_constexpr(jj_count):
-            tile = row_addr + (cw * Int32(jj_count) + Int32(jj)) * Int32(tile_bytes)
-            c0, c1, f0, f1 = fitq2_k8_load_shared(tile, c_off, f_off, kind)
-            b_frag = fitq2_k8_to_half2x4(c0, c1, f0, f1, consts, kind)
-            self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        if cutlass.const_expr(self.fitq_n64_major):
+            warp_off = fitq2_n64_major_ws_smem_tile_offset(
+                cw * Int32(jj_count), tile_bytes, slab_k16s=4
+            )
+            for jj in cutlass.range_constexpr(jj_count):
+                tile = row_addr + warp_off + Int32(jj * tile_bytes)
+                c0, c1, f0, f1 = fitq2_k8_load_shared(tile, c_off, f_off, kind)
+                b_frag = fitq2_k8_to_half2x4(c0, c1, f0, f1, consts, kind)
+                self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        else:
+            for jj in cutlass.range_constexpr(jj_count):
+                tile = row_addr + (cw * Int32(jj_count) + Int32(jj)) * Int32(tile_bytes)
+                c0, c1, f0, f1 = fitq2_k8_load_shared(tile, c_off, f_off, kind)
+                b_frag = fitq2_k8_to_half2x4(c0, c1, f0, f1, consts, kind)
+                self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
 
     @cute.jit
     def _ws_kloop_a16_pair(
@@ -3715,14 +3790,19 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         mb_count = self.ws_mb
         blocks = Int32(k_size // 128)
         tile_bytes = trellis_tile_bytes(bits)
-        row_bytes = self.ws_n16 * tile_bytes
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
 
         fast_k8 = fitq2_is_k8(kind)
         jj_count = self.ws_jj
-        t_off = cw * Int32(jj_count * tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off = fitq2_n64_major_ws_smem_tile_offset(
+                cw * Int32(jj_count), tile_bytes, slab_k16s=4
+            )
+        else:
+            t_off = cw * Int32(jj_count * tile_bytes)
         if cutlass.const_expr(fast_k8):
             c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
             mixed = self.ws_bits[0] != self.ws_bits[1]
@@ -3819,7 +3899,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         nc = self.ws_bc_stages
         mb_count = self.ws_mb
         blocks = Int32(k_size // 128)
-        row_bytes = self.ws_n16 * trellis_tile_bytes(bits)
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * trellis_tile_bytes(bits)
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
@@ -3913,7 +3993,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         blocks = Int32(k_size // 128)
         if cutlass.const_expr(header_blocks is not None):
             blocks = header_blocks
-        row_bytes = self.ws_n16 * trellis_tile_bytes(bits)
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * trellis_tile_bytes(bits)
         lrow = (lane & Int32(7)) | (((lane >> Int32(3)) & Int32(1)) << Int32(3))
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
@@ -3970,7 +4050,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         (q1 % 4) * row_bytes
                     )
                     for jj in cutlass.range_constexpr(2):
-                        t_off = (cw * Int32(2) + Int32(jj)) * Int32(tile_bytes)
+                        if cutlass.const_expr(self.fitq_n64_major):
+                            t_off = fitq2_n64_major_ws_smem_tile_offset(
+                                cw * Int32(2), tile_bytes, slab_k16s=4
+                            ) + Int32(jj * tile_bytes)
+                        else:
+                            t_off = (cw * Int32(2) + Int32(jj)) * Int32(tile_bytes)
                         t0 = row_addr0 + t_off
                         t1 = row_addr1 + t_off
                         if cutlass.const_expr(fast_k8):
@@ -4146,7 +4231,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         nc = self.ws_bc_stages
         mb_count = self.ws_mb
         blocks = Int32(k_size // 128)
-        row_bytes = self.ws_n16 * trellis_tile_bytes(bits)
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * trellis_tile_bytes(bits)
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
