@@ -253,3 +253,85 @@ def a16_permute(x: torch.Tensor) -> torch.Tensor:
     k = x.shape[-1]
     perm = (torch.arange(k // 16)[:, None] * 16 + torch.tensor(A16_K_PERM)).flatten()
     return x[..., perm]
+
+
+# ------------------------------------------------------------------------------------- dense kernel payloads (#1037)
+# The dense kernels keep the codebook ids as program keys; their tiles are FITQ 2.0 tiles, staged by the loader.
+DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_plain8": PLAIN8,
+              "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5", "fitq_q3k5p5": "fq5p5"}
+DENSE_BITS = {"fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
+              "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+# Loader staging of fq6 tiles (#1036 ``c_il``, a whole-word interleave): per lane group g the words
+# C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]. fq4 and the planar codes are staged as stored.
+FQ6_STAGED_ORDER = [w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g, 17 + 4 * g, 19 + 4 * g)]
+
+
+def dense_tile_words(codebook: str) -> int:
+    code = DENSE_CODE[codebook]
+    return 64 if code == PLAIN8 else CODES[code].words
+
+
+def dense_stage(words: np.ndarray, codebook: str) -> np.ndarray:
+    """Planar 2.0 tile words ``[tiles, W]`` in the kernel's staged order."""
+    return words[:, FQ6_STAGED_ORDER] if DENSE_CODE[codebook] == "fq6" else words
+
+
+def dense_tiles(rng, count: int, codebook: str, words: np.ndarray | None = None):
+    """``count`` random FITQ 2.0 tiles (or the given planar ``words``): the staged payload bytes and the unsigned
+    codes ``[count, 256]`` in 2.0 value order. plain8 tiles hold random bytes in 2.0 order and are staged in lane
+    order (:func:`plain8_lane_tiles`)."""
+    code = DENSE_CODE[codebook]
+    if code == PLAIN8:
+        q = rng.integers(0, 256, (count, 256), dtype=np.uint8)
+        staged = q.reshape(count, 64, 4)[:, LANE_STEPS.flatten().numpy(), :]
+        return np.ascontiguousarray(staged).tobytes(), torch.from_numpy(q.astype(np.int64))
+    if words is None:
+        words = rng.integers(0, 1 << 32, (count, CODES[code].words), dtype=np.uint32)
+    q = decode_codes(words.astype(np.int64), code)
+    return np.ascontiguousarray(dense_stage(words, codebook)).astype("<u4").tobytes(), q
+
+
+def dense_engine_tiles(q: torch.Tensor, codebook: str) -> torch.Tensor:
+    """Exact bf16/f16 fragment integers of tiles ``q [count, 256]`` as ``[count, 16 inputs, 16 outputs]``."""
+    return bf16_fragment(q, DENSE_CODE[codebook]).reshape(-1, 16, 16).transpose(1, 2)
+
+
+def unit_matrix(tiles: torch.Tensor, projection: str, hidden: int) -> torch.Tensor:
+    """Per-tile ``[16 inputs, 16 outputs]`` values of one 128-wide native shard to ``[k, n]`` (the outer tile order,
+    unchanged from MC)."""
+    if projection in ("gate", "up"):
+        return tiles.reshape(hidden // 16, 8, 16, 16).permute(0, 2, 1, 3).reshape(hidden, 128)
+    if projection == "down":
+        return tiles.reshape(hidden // 128, 8, 8, 16, 16).permute(1, 3, 0, 2, 4).reshape(128, hidden)
+    raise ValueError(projection)
+
+
+def dense_matrix(q: torch.Tensor, codebook: str, k: int, n: int, side: int) -> torch.Tensor:
+    """Fragment integers ``[k, n]`` of a dense payload's tiles (128-wide shards on ``side``)."""
+    tiles = dense_engine_tiles(q, codebook)
+    if side == 1:
+        return torch.cat([unit_matrix(t, "gate", k) for t in tiles.reshape(n // 128, -1, 16, 16)], dim=1)
+    return torch.cat([unit_matrix(t, "down", n) for t in tiles.reshape(k // 128, -1, 16, 16)], dim=0)
+
+
+def a16_perm_index(k: int) -> torch.Tensor:
+    """Index ``[K]``: position ``j`` of a producer-ordered activation row holds physical input ``index[j]``."""
+    return (torch.arange(k // 16)[:, None] * 16 + torch.tensor(A16_K_PERM)).flatten()
+
+
+def fq6_max_tile() -> np.ndarray:
+    """Planar fq6 words of a tile that holds the largest code, 240 (one value in about two million of random tiles):
+    step 3's state has every nibble of byte 3 of ``x*K0`` and ``x*K1`` at 15, and its fine nibble is 15. (Byte 0 can
+    never: the multipliers' low bytes are odd, so each fixes the state's low byte, to different values.)"""
+    rng = np.random.default_rng(240)
+    while True:
+        x = rng.integers(0, 1 << 32, 1 << 20, dtype=np.uint64)
+        a, b = ((x * K0[3]) & M32) >> 24, ((x * K1[3]) & M32) >> 24
+        hit = np.flatnonzero((a == 0xFF) & (b == 0xFF))
+        if hit.size:
+            break
+    words = np.zeros(CODES["fq6"].words, dtype=np.uint32)
+    # Step 3 reads stream bits 0..31 (end 8 * 4 = 32): the first coarse word, MSB first.
+    words[0] = int(x[hit[0]])
+    words[16 + 1] = 0xF0000000  # F[t >> 1 = 1], nibble 4 * (t & 1) of byte 3
+    return words

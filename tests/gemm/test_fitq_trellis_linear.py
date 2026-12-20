@@ -1,11 +1,12 @@
-"""MC-FITQ native trellis linear against the independent Torch CPU oracle."""
+"""FITQ 2.0 dense trellis linear against the independent Torch CPU oracle (2.0 tile order, #1037)."""
 import numpy as np
 import pytest
 import torch
 
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref
 
 CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8")
+DENSE_PLANAR = ("fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5")
 
 
 def _sm12x_available() -> bool:
@@ -18,32 +19,33 @@ def _sm12x_available() -> bool:
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 
 
-def _fragments(raw, codebook, k, n, side):
-    """Integer fragments ``[k, n]`` of a native payload (128-wide shards on ``side``)."""
-    def unit(chunk, projection, hidden):
-        tiles = ref.tile_matrix(ref.engine_fragments(chunk.tobytes(), codebook))
-        return ref.unit_matrix(tiles, projection, hidden)
-    if side == 1:
-        return torch.cat([unit(chunk, "gate", k) for chunk in raw.reshape(n // 128, -1)], dim=1)
-    return torch.cat([unit(chunk, "down", n) for chunk in raw.reshape(k // 128, -1)], dim=0)
+def produce(x, out=None):
+    """Activations as the producer writes them for FITQ 2.0 A16 consumers: each 16-wide chunk in the m16n8k16 logical
+    k order (``ref.A16_K_PERM``)."""
+    index = ref.a16_perm_index(x.shape[-1]).to(x.device)
+    return torch.index_select(x, -1, index, out=out) if out is not None else torch.index_select(x, -1, index)
 
 
 class Weight:
-    """One random FITQ operand: tiles, row scales, and the oracle's rotated weight."""
+    """One random FITQ 2.0 operand: staged tiles, row scales, and the oracle's rotated weight."""
 
     def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float16):
-        self.raw = rng.integers(0, 256, k * n // 256 * ref.TILE_WORDS[codebook] * 4, dtype=np.uint8)
+        raw, q = ref.dense_tiles(rng, k * n // 256, codebook)
+        self.raw = np.frombuffer(raw, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
-        self.fragments = _fragments(self.raw, codebook, k, n, side)
-        self.scale = ref.engine_scale(self.srow, codebook)
+        self.fragments = ref.dense_matrix(q, codebook, k, n, side)
+        self.scale = ref.engine_scale(self.srow, ref.DENSE_CODE[codebook])
 
     def exact(self):
         return self.fragments.double() * self.scale.double()[None, :]
 
 
 class Case:
+    """``x`` / ``other_x`` hold natural-order activations (tests edit them); ``launch`` writes the producer order into
+    the rotated buffers the program reads."""
+
     def __init__(self, codebook, k=1152, n=256, side=1, rows=512, input_dtype="bf16",
                  live_rows=False, block_scales=True, srow_dtype=torch.float16):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
@@ -53,15 +55,15 @@ class Case:
         dtype = torch.bfloat16 if input_dtype == "bf16" else torch.float16
         self.x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
         self.other_x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
-        self.inputs = torch.tensor([self.other_x.data_ptr(), self.x.data_ptr()], dtype=torch.int64, device="cuda")
+        self.xk, self.other_xk = torch.empty_like(self.x), torch.empty_like(self.x)
+        self.inputs = torch.tensor([self.other_xk.data_ptr(), self.xk.data_ptr()], dtype=torch.int64, device="cuda")
         blocks = rng.uniform(.5, 2, k // 128) if block_scales else np.ones(k // 128)
         self.scales = torch.tensor(blocks, dtype=torch.float16, device="cuda")
         self.partial = torch.empty((rows, (k + 1023) // 1024, n), dtype=torch.float32, device="cuda")
         self.output = torch.empty((rows, n), dtype=torch.float32, device="cuda")
         self.live_rows = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.program = compile_trellis_linear_aot(
-            input_features=k, output_features=n, sharded_side=side,
-            bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]),
+            input_features=k, output_features=n, sharded_side=side, bits=ref.DENSE_BITS[codebook],
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
             live_rows=live_rows, fitq_srow_bytes=self.w.srow.element_size())
 
@@ -69,7 +71,12 @@ class Case:
         weight = self.w.exact() * self.scales.cpu().double().repeat_interleave(128)[:, None]
         return x.cpu().double() @ weight
 
+    def produce(self):
+        produce(self.x, self.xk)
+        produce(self.other_x, self.other_xk)
+
     def launch(self, rows, limit=188 * 4, rotation=1, live=None):
+        self.produce()
         tail = ()
         if self.live:
             self.live_rows.fill_(rows if live is None else live)
@@ -79,69 +86,76 @@ class Case:
                             scalars=(rows, rotation, limit))
 
 
-def _decode_probe(codebook, staged):
+def _decode_probe(codebook, dtype):
+    """Every lane's fragments of 4096 staged tiles through the dense kernels' decode (``_fitq2``)."""
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32, Int64
     from cutlass.cute.runtime import from_dlpack
     from cuda.bindings import driver as cuda
-    from b12x._lib.intrinsics import ld_global_nc_u32
-    from b12x.gemm.trellis_linear._fitq import (
-        fitq_k6_pair_words_to_half2x4, fitq_t4_own_word_to_half2x4)
-    from b12x.gemm.trellis_linear._native import _dequant_k8_words_to_half2x4, decode_tile
+    from b12x._lib.intrinsics import ld_global_nc_v2_u32
+    from b12x.gemm.trellis_linear._fitq import fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4
+    from b12x.gemm.trellis_linear._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
 
-    bits = ref.BITS[codebook]
+    tile_bytes = 4 * ref.dense_tile_words(codebook)
 
     @cute.kernel
     def decode(payload: cute.Tensor, output: cute.Tensor):
         lane, _, _ = cute.arch.thread_idx()
         tile, _, _ = cute.arch.block_idx()
         lane, tile = Int32(lane), Int32(tile)
-        base = Int64(payload.iterator.toint()) + tile.to(Int64) * Int64(32 * bits)
-        if cutlass.const_expr(not staged):
-            values = decode_tile(Int64(payload.iterator.toint()), tile, lane, bits, False, codebook)
-        elif cutlass.const_expr(bits == 4):
-            # The K4 producers hold one tile word per lane.
-            values = fitq_t4_own_word_to_half2x4(ld_global_nc_u32(base + lane.to(Int64) * Int64(4)), lane)
-        elif cutlass.const_expr(bits == 6):
-            # The K6 producers hold tile words 3j + (l & 1) and the next one.
-            first = base + ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))).to(Int64) * Int64(4)
-            values = fitq_k6_pair_words_to_half2x4(
-                ld_global_nc_u32(first), ld_global_nc_u32(first + Int64(4)), lane, codebook)
+        base = Int64(payload.iterator.toint()) + tile.to(Int64) * Int64(tile_bytes)
+        first, second = fitq2_lane_word_offsets(lane, codebook)
+        u0, u1 = ld_global_nc_v2_u32(base + first.to(Int64))
+        if cutlass.const_expr(codebook == "fitq_plain8"):
+            if cutlass.const_expr(dtype == "bf16"):
+                values = fitq_plain8_to_bf16x2x4(u0, u1)
+            else:
+                values = fitq_plain8_to_half2x4(u0, u1)
         else:
-            u0 = ld_global_nc_u32(base + lane.to(Int64) * Int64(8))
-            u1 = ld_global_nc_u32(base + lane.to(Int64) * Int64(8) + Int64(4))
-            values = _dequant_k8_words_to_half2x4(u0, u0, u1, codebook)
-        for j in cutlass.range_constexpr(4):
-            output[tile * 128 + lane * 4 + j] = values[j]
+            f0, f1 = ld_global_nc_v2_u32(base + second.to(Int64))
+            values = fitq2_split_decode(u0, u1, f0, f1, fitq2_lane_consts(lane, codebook), codebook, dtype)
+        for j in cutlass.range_constexpr(len(values)):
+            output[tile * Int32(32 * len(values)) + lane * Int32(len(values)) + Int32(j)] = values[j]
 
     @cute.jit
     def probe(payload: cute.Tensor, output: cute.Tensor, stream):
         decode(payload, output).launch(grid=(4096, 1, 1), block=(32, 1, 1), stream=stream)
 
-    raw = np.random.default_rng(444).integers(0, 256, 4096 * 32 * bits, dtype=np.uint8)
+    rng = np.random.default_rng(444)
+    words = None
     if codebook == "fitq_q4k6":
-        # Code 240 is too rare for random tiles (about one value in two million): decode the tiles that hold it.
-        golden = np.frombuffer(ref.q4k6_golden()["trellis_i16"], dtype=np.uint8)
-        raw[:golden.size] = golden
-    p = torch.tensor(raw, device="cuda")
-    out = torch.empty(4096 * 128, dtype=torch.uint32, device="cuda")
+        # Code 240 is too rare for random tiles (about one value in two million): tile 0 holds it.
+        words = rng.integers(0, 1 << 32, (4096, ref.dense_tile_words(codebook)), dtype=np.uint32)
+        words[0] = ref.fq6_max_tile()
+    raw, q = ref.dense_tiles(rng, 4096, codebook, words)
+    regs = 2 if dtype == "s8" else 4
+    p = torch.tensor(np.frombuffer(raw, dtype=np.uint8), device="cuda")
+    out = torch.empty(4096 * 32 * regs, dtype=torch.uint32, device="cuda")
     pv, ov = from_dlpack(p), from_dlpack(out)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cute.compile(probe, pv, ov, stream)(pv, ov, stream)
-    return raw, out.view(torch.float16).cpu().reshape(4096, 256)
+    return q, out.view(torch.int32).cpu().to(torch.int64).reshape(4096, 32, regs) & 0xFFFFFFFF
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
-@pytest.mark.parametrize("staged", [False, True])
-def test_decoded_fragments_bitwise_equal_reference(codebook, staged):
-    raw, values = _decode_probe(codebook, staged)
-    expected = ref.engine_fragments(raw.tobytes(), codebook)
-    # Fragment halves are in the tile's value order: p = 8 * lane + half.
-    assert torch.equal(values.view(torch.int16), expected.to(torch.float16).view(torch.int16))
+@pytest.mark.parametrize("dtype", ["f16", "bf16", "bf16_i2f", "s8"])
+def test_decoded_fragments_bitwise_equal_reference(codebook, dtype):
+    if codebook == "fitq_plain8" and dtype in ("bf16_i2f", "s8"):
+        pytest.skip("plain8 keeps its MC lane primitives (lane-order staging)")
+    q, regs = _decode_probe(codebook, dtype)
+    code = ref.DENSE_CODE[codebook]
+    want = ref.lane_fragments(q, code)
+    if dtype == "s8":
+        assert torch.equal(regs, want["s8"])
+    elif dtype == "f16":
+        steps = ref.bf16_fragment(q, code).reshape(4096, 64, 4)[:, ref.LANE_STEPS, :].to(torch.float16)
+        halves = steps.view(torch.int16).to(torch.int64) & 0xFFFF
+        assert torch.equal(regs, (halves[..., 0::2] | (halves[..., 1::2] << 16)).flatten(-2))
+    else:
+        assert torch.equal(regs, want["bf16"])
     # The whole code range of the code type is exercised.
-    codes = ref.decode_codes(raw.tobytes(), codebook)
-    assert (int(codes.min()), int(codes.max())) == (0, {"fitq_t4": 57, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
+    assert (int(q.min()), int(q.max())) == (0, {"fitq_t4": 57, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
@@ -161,7 +175,7 @@ def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype):
         assert torch.isnan(c.output[rows:]).all()
 
 
-@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype):
@@ -215,7 +229,7 @@ def test_graph_replay_and_invalid_launch(codebook):
         assert torch.isnan(c.output).all()
 
 
-@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 def test_live_128_graph_matches_single_rows(codebook, side):
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -285,11 +299,12 @@ def test_grouped_matches_standalone_bitwise_with_graph_replay(codebook, side, in
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
 
     rng = np.random.default_rng(273)
-    k, n, max_rows, bits = 1152, 256, 512, ref.BITS[codebook]
+    k, n, max_rows, bits = 1152, 256, 512, ref.DENSE_BITS[codebook]
     splits = (k + 1023) // 1024
     dtype = torch.bfloat16 if input_dtype == "bf16" else torch.float16
     rotations = [torch.tensor(rng.normal(0, 0.1, (max_rows, k)), device="cuda", dtype=dtype) for _ in range(4)]
-    inputs = torch.tensor([t.data_ptr() for t in rotations], device="cuda", dtype=torch.int64)
+    produced = [produce(t) for t in rotations]
+    inputs = torch.tensor([t.data_ptr() for t in produced], device="cuda", dtype=torch.int64)
     weights = [Weight(rng, k, n, side, codebook) for _ in range(4)]
     payloads = [w.payload for w in weights]
     scales = [torch.tensor(rng.uniform(0.5, 2.0, k // 128), device="cuda", dtype=torch.float16) for _ in range(4)]
@@ -349,9 +364,10 @@ def test_grouped_live_rows_match_exact_rows(codebook):
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
 
     rng = np.random.default_rng(316)
-    k, n, max_rows, bits = 1152, 256, 64, ref.BITS[codebook]
+    k, n, max_rows, bits = 1152, 256, 64, ref.DENSE_BITS[codebook]
     splits = (k + 1023) // 1024
-    rotations = [torch.tensor(rng.normal(0, 0.1, (max_rows, k)), device="cuda", dtype=torch.bfloat16) for _ in range(4)]
+    rotations = [produce(torch.tensor(rng.normal(0, 0.1, (max_rows, k)), device="cuda", dtype=torch.bfloat16))
+                 for _ in range(4)]
     inputs = torch.tensor([t.data_ptr() for t in rotations], device="cuda", dtype=torch.int64)
     payloads = [Weight(rng, k, n, 1, codebook).payload for _ in range(4)]
     scales = [torch.tensor(rng.uniform(0.5, 2.0, k // 128), device="cuda", dtype=torch.float16) for _ in range(4)]
@@ -422,7 +438,7 @@ def _route_rows(geometry, max_rows):
     return sorted(r for r in {1, max_rows} | edges | {e + 1 for e in edges} if r <= max_rows)
 
 
-@pytest.mark.parametrize("codebook", (*CODEBOOKS, *ref.DENSE_PLANAR))
+@pytest.mark.parametrize("codebook", (*CODEBOOKS, *DENSE_PLANAR))
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("live_rows", [False, True])
@@ -433,7 +449,7 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
 
     rng = np.random.default_rng(1212)
-    k, n, bits = 1152, 256, ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook])
+    k, n, bits = 1152, 256, ref.DENSE_BITS[codebook]
     max_rows = 128 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
                   rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",
@@ -450,7 +466,7 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
     for pick in picks:
         x = torch.zeros((max_rows, k), device="cuda", dtype=torch.bfloat16)
         x[torch.arange(max_rows), pick.cuda()] = 1.0
-        xs.append(x)
+        xs.append(produce(x))
     inputs = torch.tensor([x.data_ptr() for x in xs], device="cuda", dtype=torch.int64)
     ones = [torch.ones(k // 128, device="cuda", dtype=torch.float16) for _ in range(groups)]
     partial = torch.empty((groups, max_rows, (k + 1023) // 1024, n), device="cuda", dtype=torch.float32)

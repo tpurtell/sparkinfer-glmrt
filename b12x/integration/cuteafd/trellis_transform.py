@@ -17,6 +17,11 @@ For TP2 K-split projections, the caller normally reduces F32 core outputs
 before this transform; alternatively transform each rank then reduce BF16
 outputs (with that extra rounding). Apply svh exactly once either way.
 
+FITQ 2.0 dense A16 cores read their activations in the m16n8k16 logical k order
+(SparkInfer ``_fitq2.FITQ2_A16_K_PERM``): compile the input transform with
+``fitq2_order=True`` for them, and each 16-wide chunk of ``rotated`` then holds
+physical inputs (0,1,4,5,8,9,12,13, 2,3,6,7,10,11,14,15). Block scales are unchanged.
+
 Features are stored extents. For kv_a compile N640, transform all 640 channels,
 and let the caller trim to logical N576 afterwards, before norm/rope. This is
 not equivalent to padding a logical H576 rotation: the quantizer must calibrate
@@ -37,9 +42,19 @@ from .pointwise import _mul
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
 
+def _pair_offsets(offset: Int64, lane: Int32, fitq2_order: cutlass.Constexpr):
+    """Store offsets of a lane's value pairs (0, 1) and (2, 3): adjacent, or the FITQ 2.0 A16 producer order (physical
+    inputs 4c, 4c+1 at chunk positions 2c, 2c+1 and 4c+2, 4c+3 at 8+2c, 9+2c, c = lane & 3)."""
+    if cutlass.const_expr(fitq2_order):
+        first = offset - ((lane & Int32(3)) * Int32(2)).to(Int64)
+        return first, first + Int64(8)
+    return offset, offset + Int64(2)
+
+
 class _Transform:
-    def __init__(self, features, max_rows, ingress, *, relu2=False, fixed_schedule=False):
+    def __init__(self, features, max_rows, ingress, *, relu2=False, fixed_schedule=False, fitq2_order=False):
         self.features, self.max_rows, self.ingress = features, max_rows, ingress
+        self.fitq2_order = fitq2_order
         self.relu2 = relu2
         # ReLU² belongs to the fixed-schedule, BF16-rounded expert transform.
         self.allow_wide = not (fixed_schedule or relu2)
@@ -97,8 +112,9 @@ class _Transform:
             h2 = cutlass.max(BFloat16(h2).to(Float32), Float32(0.0))
             h3 = cutlass.max(BFloat16(h3).to(Float32), Float32(0.0))
             h0, h1, h2, h3 = _mul(h0,h0), _mul(h1,h1), _mul(h2,h2), _mul(h3,h3)
-        y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
-        y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+        lo, hi = _pair_offsets(offset, lane, self.fitq2_order)
+        y[lo], y[lo + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+        y[hi], y[hi + Int64(1)] = h2.to(y.element_type), h3.to(y.element_type)
         if cutlass.const_expr(self.ingress):
             if row == Int32(0) and lane == Int32(0):
                 b[block] = Float16(1.)
@@ -169,13 +185,15 @@ class _Transform:
                 h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
                 if cutlass.const_expr(not self.ingress):
                     h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
-                y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
-                y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+                lo, hi = _pair_offsets(offset, lane, self.fitq2_order)
+                y[lo], y[lo + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+                y[hi], y[hi + Int64(1)] = h2.to(y.element_type), h3.to(y.element_type)
                 nh0, nh1, nh2, nh3 = _w4a8_had128_quad(nv0, nv1, nv2, nv3, lane)
                 if cutlass.const_expr(not self.ingress):
                     nh0, nh1, nh2, nh3 = nh0 * s0, nh1 * s1, nh2 * s2, nh3 * s3
-                y[offset1], y[offset1 + Int64(1)] = nh0.to(y.element_type), nh1.to(y.element_type)
-                y[offset1 + Int64(2)], y[offset1 + Int64(3)] = nh2.to(y.element_type), nh3.to(y.element_type)
+                lo, hi = _pair_offsets(offset1, lane, self.fitq2_order)
+                y[lo], y[lo + Int64(1)] = nh0.to(y.element_type), nh1.to(y.element_type)
+                y[hi], y[hi + Int64(1)] = nh2.to(y.element_type), nh3.to(y.element_type)
                 done += Int32(2)
                 offset = offset1 + row_stride
             if done < count:
@@ -186,8 +204,9 @@ class _Transform:
                 h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
                 if cutlass.const_expr(not self.ingress):
                     h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
-                y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
-                y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+                lo, hi = _pair_offsets(offset, lane, self.fitq2_order)
+                y[lo], y[lo + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+                y[hi], y[hi + Int64(1)] = h2.to(y.element_type), h3.to(y.element_type)
 
 
 GROUP_NAMES = ("q", "k", "v", "g")
@@ -230,8 +249,9 @@ class _OutputLive:
 
 
 class _GroupedTransform:
-    def __init__(self, features, max_rows, ingress):
+    def __init__(self, features, max_rows, ingress, *, fitq2_order=False):
         self.features, self.max_rows, self.ingress = features, max_rows, ingress
+        self.fitq2_order = fitq2_order
         self.blocks = features // 128
 
     @cute.jit
@@ -313,14 +333,15 @@ class _GroupedTransform:
                 h0, h1, h2, h3 = h0*s0, h1*s1, h2*s2, h3*s3
             e0, e1 = h0.to(y0.element_type), h1.to(y0.element_type)
             e2, e3 = h2.to(y0.element_type), h3.to(y0.element_type)
+            lo, hi = _pair_offsets(offset, lane, self.fitq2_order)
             if proj == Int32(0):
-                y0[offset], y0[offset + Int64(1)], y0[offset + Int64(2)], y0[offset + Int64(3)] = e0, e1, e2, e3
+                y0[lo], y0[lo + Int64(1)], y0[hi], y0[hi + Int64(1)] = e0, e1, e2, e3
             elif proj == Int32(1):
-                y1[offset], y1[offset + Int64(1)], y1[offset + Int64(2)], y1[offset + Int64(3)] = e0, e1, e2, e3
+                y1[lo], y1[lo + Int64(1)], y1[hi], y1[hi + Int64(1)] = e0, e1, e2, e3
             elif proj == Int32(2):
-                y2[offset], y2[offset + Int64(1)], y2[offset + Int64(2)], y2[offset + Int64(3)] = e0, e1, e2, e3
+                y2[lo], y2[lo + Int64(1)], y2[hi], y2[hi + Int64(1)] = e0, e1, e2, e3
             else:
-                y3[offset], y3[offset + Int64(1)], y3[offset + Int64(2)], y3[offset + Int64(3)] = e0, e1, e2, e3
+                y3[lo], y3[lo + Int64(1)], y3[hi], y3[hi + Int64(1)] = e0, e1, e2, e3
             if cutlass.const_expr(self.ingress):
                 # At live_rows == 0 the loop runs zero iterations and leaves
                 # block_scales unwritten; downstream *_g4_live cores also exit
@@ -338,8 +359,8 @@ class _GroupedTransform:
 
 
 class _GroupedInput:
-    def __init__(self, features, max_rows):
-        self.core = _GroupedTransform(features, max_rows, True)
+    def __init__(self, features, max_rows, fitq2_order=False):
+        self.core = _GroupedTransform(features, max_rows, True, fitq2_order=fitq2_order)
 
     @cute.jit
     def __call__(self, input: cute.Pointer,
@@ -358,8 +379,8 @@ class _GroupedInput:
 
 
 class _GroupedInputLive:
-    def __init__(self, features, max_rows):
-        self.core = _GroupedTransform(features, max_rows, True)
+    def __init__(self, features, max_rows, fitq2_order=False):
+        self.core = _GroupedTransform(features, max_rows, True, fitq2_order=fitq2_order)
 
     @cute.jit
     def __call__(self, input: cute.Pointer,
@@ -425,9 +446,9 @@ def _geometry(features, max_rows, groups=1):
 
 
 def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, output_dtype="f16", groups=1,
-                              live_rows: bool = False):
+                              live_rows: bool = False, fitq2_order: bool = False):
     """Start ``rotated`` on a 64 KiB boundary: ``trellis_linear`` at 9..16 rows of 4096 features reads other
-    placements up to 16% slower."""
+    placements up to 16% slower. ``fitq2_order`` writes the FITQ 2.0 A16 activation order (module docstring)."""
     _geometry(features, max_rows, groups)
     if input_dtype not in ("bf16", "f32"):
         raise ValueError("trellis input transform requires bf16/f32")
@@ -438,17 +459,19 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
         g["output_dtype"] = output_dtype
     if groups != 1:
         g["groups"] = groups
+    if fitq2_order:
+        g["k_order"] = "fitq2"
     in_dt = torch.bfloat16 if input_dtype == "bf16" else torch.float32
     out_dt = torch.float16 if output_dtype == "f16" else torch.bfloat16
     if groups == 1:
-        core = _Transform(features, max_rows, True)
+        core = _Transform(features, max_rows, True, fitq2_order=fitq2_order)
         launch = _TransformLive(core) if live_rows else core
         operands = with_live_rows((Operand("input", in_dt, f"[rows,{features}]"),
                     Operand("suh", torch.float16, f"[{features}]"),
                     Operand("rotated", out_dt, f"[rows,{features}]", "out"),
                     Operand("input_block_scales", torch.float16, f"[{features//128}]", "out")), live_rows)
     else:
-        launch = _GroupedInputLive(features, max_rows) if live_rows else _GroupedInput(features, max_rows)
+        launch = (_GroupedInputLive if live_rows else _GroupedInput)(features, max_rows, fitq2_order)
         operands = with_live_rows((Operand("input", in_dt, f"[rows,{features}]"),
                     *(Operand(f"{p}_suh", torch.float16, f"[{features}]") for p in GROUP_NAMES),
                     *(Operand(f"{p}_rotated", out_dt, f"[rows,{features}]", "out") for p in GROUP_NAMES),

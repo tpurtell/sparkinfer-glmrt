@@ -299,3 +299,169 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
     """The four FP32 output factors ``fp32(s_row[col + j]) * unit_factor`` (one ``load_srow_quad``)."""
     unit = Float32(struct.unpack("<f", struct.pack("<I", fitq2_output_unit_bits(kind)))[0])
     return tuple(Float32(s) * unit for s in load_srow_quad(srow_ptr, col, width))
+
+
+# ------------------------------------------------------------------------------------------------- dense kernels
+# The dense kernels (#1037) read FITQ 2.0 tiles in place of MC tiles. Their program keys stay the codebook ids
+# (``fitq_t4`` = fq4, ``fitq_q4k6`` = fq6, ``fitq_plain8`` = plain8, the planar ``fitq_q3k4p5`` / ``fitq_q3k5`` /
+# ``fitq_q3k5p5`` = fq4p5 / fq5 / fq5p5); tile sizes and the outer tile order are unchanged.
+#
+# Operand order. Every A16 consumer reads activations in the m16n8k16 logical k order, which the activation producer
+# writes (:data:`FITQ2_A16_K_PERM` per 16-wide chunk), so A16 activation loads (ldmatrix or direct) are today's.
+# INT8 consumers read natural order: the A8 quantizer of a producer-ordered BF16 input applies today's IMMA
+# permutation (the inverse of :data:`FITQ2_A16_K_PERM`), and a quantizer of natural input stores natural bytes.
+# Epilogues: MMA n-half ``h`` column ``j`` is physical output ``2j + h``, so a lane's accumulators ``(half, v)`` of
+# an n16 tile are outputs ``4c + 2v + h`` (:func:`fitq2_epilogue_quad` order: ``h0v0, h1v0, h0v1, h1v1``).
+#
+# Staged words. fq4 is read planar (two 8-byte loads: ``C[2g..2g+1]`` and ``F[2g..2g+1]``). fq6 is staged by the
+# loader with the whole-word interleave :data:`FITQ2_FQ6_STAGED_ORDER` (#1036 ``c_il``; no format change): per lane
+# group ``g`` the words ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``, so a lane reads ``C[2g..2g+1]`` and
+# ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads. plain8 tiles are the lane-order re-tile.
+FITQ2_DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
+                    "fitq_q3k5p5": "fq5p5"}
+FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g,
+                                                              17 + 4 * g, 19 + 4 * g))
+_FITQ2_T4, _FITQ2_Q4K6, _FITQ2_PLAIN8 = "fitq_t4", "fitq_q4k6", "fitq_plain8"
+
+
+def fitq2_stage_dense_words(words, codebook: str):
+    """Kernel word order of planar 2.0 tile words ``[..., W]`` (numpy or torch): the fq6 interleave, else as is."""
+    if codebook == _FITQ2_Q4K6:
+        return words[..., list(FITQ2_FQ6_STAGED_ORDER)]
+    return words
+
+
+def fitq2_lane_word_offsets(lane: Int32, codebook: str):
+    """Byte offsets of the lane's 8-byte word loads in a staged dense tile: ``(coarse pair, fine pair)`` for fq4 and
+    fq6, ``(lane bytes, None)`` for plain8."""
+    g, c = lane >> Int32(2), lane & Int32(3)
+    if codebook == _FITQ2_PLAIN8:
+        return lane * Int32(8), None
+    if codebook == _FITQ2_T4:
+        return g * Int32(8), Int32(64) + g * Int32(8)
+    if codebook == _FITQ2_Q4K6:
+        base = g * Int32(24)
+        return base, base + Int32(8) + (c >> Int32(1)) * Int32(8)
+    raise ValueError(f"{codebook!r} is not a split dense FITQ code")
+
+
+def fitq2_lane_consts(lane: Int32, codebook: str):
+    """Hoisted per-lane constants of the split dense decode ``(prev_lane, k0, k1, sck, sh, fsh)``: both steps share
+    phase ``c``, so one multiplier pair (``sck = 3 * (K0 + K1)``, fq6 only, else None) and one coarse shift serve
+    both; ``fsh`` is the fine shift (fq4 ``2c``, fq6 ``4 * (c & 1)``)."""
+    c = lane & Int32(3)
+    prev_lane = (lane + Int32(28)) & Int32(31)
+    k0, k1 = _sel4(c, FITQ_K0), _sel4(c, FITQ_K1)
+    sh = Int32(24) - c * Int32(8)
+    if codebook == _FITQ2_T4:
+        return prev_lane, k0, k1, None, sh, c * Int32(2)
+    if codebook == _FITQ2_Q4K6:
+        sck = _sel4(c, tuple(3 * (a + b) & 0xFFFFFFFF for a, b in zip(FITQ_K0, FITQ_K1)))
+        return prev_lane, k0, k1, sck, sh, (c & Int32(1)) * Int32(4)
+    raise ValueError(f"{codebook!r} is not a split dense FITQ code")
+
+
+def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[str]:
+    """PTX of the lane's two split-code steps from ``(prev, c0, c1, f0, f1)`` to ``target`` (outputs ``$0..``)."""
+    from ._fitq import _half_const, _q4k6_bf16_ptx, _q4k6_i2f_ptx
+
+    lines = ["{ .reg .b32 x, A, B, t, c, f, r, p, hi, kexp, kneg; .reg .s32 v; .reg .b16 h0, h1;"]
+    t4 = codebook == _FITQ2_T4
+    if t4 and target == "f16":
+        lines += ["mov.b32 kexp, 0x64646464;", f"mov.b32 kneg, {_half_const(57):#x};"]
+    elif t4 and target in ("bf16", "bf16_i2f"):
+        lines += ["mov.b32 kexp, 0x43434343;", "mov.b32 kneg, 0xc339c339;"]
+    elif not t4 and target == "f16":
+        lines += ["mov.b32 kexp, 0x64646464;", f"mov.b32 kneg, {_half_const(120):#x};"]
+    elif not t4 and target == "bf16":
+        lines += ["mov.b32 kexp, 0x0000c343;"]
+    for s in range(2):
+        coarse, prev = (op["c0"], op["prev"]) if s == 0 else (op["c1"], op["c0"])
+        fw = op["f0"] if s == 0 else op["f1"]
+        lines += [f"shf.r.wrap.b32 x, {coarse}, {prev}, {op['sh']};",
+                  f"mul.lo.u32 A, x, {op['k0']};", f"mul.lo.u32 B, x, {op['k1']};",
+                  f"shr.u32 f, {fw}, {op['fsh']};", "shl.b32 f, f, 2;"]
+        if t4:
+            # q = nib(x*K0) + low(x*K1) + 4f, f = 2 fine bits.
+            lines += ["shr.u32 t, A, 4;", "and.b32 t, t, 0x0f0f0f0f;", "mad.lo.u32 c, t, 0xfffffff1, A;",
+                      "and.b32 B, B, 0x0f0f0f0f;", "add.u32 c, c, B;", "and.b32 f, f, 0x0c0c0c0c;",
+                      "add.u32 r, c, f;"]
+            if target == "s8":
+                lines += ["shl.b32 r, r, 1;", "add.u32 r, r, 0x47474747;", f"xor.b32 ${s}, r, 0x80808080;"]
+                continue
+            add = "add.rn.f16x2" if target == "f16" else "add.bf16x2"
+            lines.append("shl.b32 r, r, 1;")
+            for pair, selector in enumerate((0x4140, 0x4342)):
+                lines += [f"prmt.b32 p, r, kexp, {selector:#x};", f"{add} ${2 * s + pair}, p, kneg;"]
+            continue
+        # fq6: q = 3*(nib(A) + nib(B)) + 4f = sck*x - 45*t + 4f, t = the high nibbles of A and B (mod 2^32).
+        lines += ["shr.u32 B, B, 4;", "and.b32 B, B, 0x0f0f0f0f;", "and.b32 A, A, 0xf0f0f0f0;", "shr.u32 A, A, 4;",
+                  "add.u32 t, A, B;", "and.b32 f, f, 0x3c3c3c3c;", "mad.lo.u32 f, t, 0xffffffd3, f;",
+                  f"mad.lo.u32 r, x, {op['sck']}, f;"]
+        if target == "f16":
+            for pair, selector in enumerate((0x4140, 0x4342)):
+                lines += [f"prmt.b32 p, r, kexp, {selector:#x};", f"add.rn.f16x2 ${2 * s + pair}, p, kneg;"]
+            continue
+        lines.append("add.u32 r, r, 0x08080808;")  # u = q + 8 (no carry: q <= 240)
+        if target == "s8":
+            lines.append(f"xor.b32 ${s}, r, 0x80808080;")
+        elif target == "bf16":
+            lines += _q4k6_bf16_ptx(s, "$")
+        else:
+            lines += _q4k6_i2f_ptx(s, "$")
+    return lines + ["}"]
+
+
+@dsl_user_op
+def _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook: str, target: str, *, loc=None, ip=None):
+    n_out = 2 if target == "s8" else 4
+    named = [("prev", Uint32(prev)), ("c0", Uint32(c0)), ("c1", Uint32(c1)), ("f0", Uint32(f0)),
+             ("f1", Uint32(f1)), ("k0", Uint32(k0)), ("k1", Uint32(k1))]
+    if codebook == _FITQ2_Q4K6:
+        named.append(("sck", Uint32(sck)))
+    named += [("sh", Int32(sh)), ("fsh", Int32(fsh))]
+    op = {name: f"${n_out + i}" for i, (name, _) in enumerate(named)}
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * n_out), [v.ir_value(loc=loc, ip=ip) for _, v in named],
+        "\n".join(_fitq2_split_lines(codebook, target, op)), ",".join(["=&r"] * n_out + ["r"] * len(named)),
+        has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(n_out))
+
+
+def fitq2_split_decode(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, codebook: str, target: str):
+    """The lane's two fq4/fq6 steps (2.0 order) from its four staged words, one shuffle for ``C[2g-1]`` (all lanes
+    must call). ``target``: ``"f16"`` / ``"bf16"`` / ``"bf16_i2f"`` give four 16-bit pairs ``(half 0 b0, half 0 b1,
+    half 1 b0, half 1 b1)``; ``"s8"`` gives the two INT8x4 B registers ``(half 0, half 1)``. Exact integers as the MC
+    primitives (fq4 ``2q - 57``, fq6 ``q - 120``)."""
+    prev_lane, k0, k1, sck, sh, fsh = consts
+    prev = _shfl_idx(c1, prev_lane)
+    return _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook, target)
+
+
+def fitq2_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
+    """2.0-order replacement of ``_fitq.fitq_a16_codes`` for the planar dense codes: packed bytes of the lane's two
+    steps, ``2q`` for Q3 codes whose doubled centre fits a byte, else ``q`` (the input of
+    ``fitq_q_codes_to_half2x4``)."""
+    from ._fitq import FITQ_A16_CODES
+
+    code = FITQ2_DENSE_CODE[kind]
+    r0, r1 = fitq2_lane_codes(*fitq2_lane_states(base, lane, code, global_tile=global_tile), lane, code)
+    spec = FITQ_A16_CODES[kind]
+    if spec.q3 and spec.centre2 <= 127:
+        return r0 + r0, r1 + r1
+    return r0, r1
+
+
+def fitq2_native_s8(base, lane: Int32, kind: str, *, global_tile: bool = False):
+    """2.0-order replacement of ``_fitq.fitq_native_s8``: the two INT8 B registers (half 0, half 1) of a planar code
+    (wide codes hold ``q - floor(centre)`` and need the per-block row correction, as today)."""
+    from ._fitq import FITQ_A16_CODES
+
+    spec = FITQ_A16_CODES[kind]
+    a, b = fitq2_a16_codes(base, lane, kind, global_tile=global_tile)
+    if not spec.q3:
+        a, b = a + a, b + b
+    centre = spec.centre2 if spec.centre2 <= 127 else spec.centre2 // 2
+    bias = Uint32((128 - centre) * 0x01010101)
+    sign = Uint32(0x80808080)
+    return (a + bias) ^ sign, (b + bias) ^ sign

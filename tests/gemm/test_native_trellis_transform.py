@@ -70,6 +70,37 @@ def test_companion_bit_exact_rows_graph(dtype, features, output_dtype):
             assert torch.equal(output[:64].view(torch.int16), expected_out[:64].view(torch.int16))
 
 
+@pytest.mark.parametrize("groups", [1, 4])
+@pytest.mark.parametrize("live_rows", [False, True])
+def test_fitq2_order_is_the_natural_transform_permuted(groups, live_rows):
+    """``fitq2_order`` writes each 16-wide chunk in the FITQ 2.0 A16 order and changes nothing else (both kernels)."""
+    require_b12x()
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
+    from tests._reference.fitq2_trellis import a16_perm_index
+
+    features, rows = 2048, 1024
+    x = (torch.randn((rows, features), device="cuda") * .03).to(torch.bfloat16)
+    suh = [(torch.randn(features, device="cuda") * .2).half() for _ in range(groups)]
+    common = dict(features=features, input_dtype="bf16", max_rows=rows, output_dtype="bf16", groups=groups,
+                  live_rows=live_rows)
+    natural, ordered = compile_trellis_input_aot(**common), compile_trellis_input_aot(fitq2_order=True, **common)
+    count = torch.tensor([rows - 3], dtype=torch.int32, device="cuda")
+    index = a16_perm_index(features).cuda()
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    for launched in (rows - 3, 7):
+        outs = []
+        for program in (natural, ordered):
+            rotated = [torch.full_like(x, float("nan")) for _ in range(groups)]
+            blocks = [torch.empty(features // 128, device="cuda", dtype=torch.float16) for _ in range(groups)]
+            program.launch(x, *suh, *rotated, *blocks, *((count,) if live_rows else ()),
+                           scalars=(launched if not live_rows else rows, limit))
+            outs.append(rotated)
+        valid = rows - 3 if live_rows else launched
+        for a, b in zip(*outs):
+            assert torch.equal(b[:valid].view(torch.int16), a[:valid].index_select(-1, index).view(torch.int16))
+            assert torch.isnan(b[valid:]).all()
+
+
 def _export_ingress_programs(destination):
     """Runs in the spawned sm120 offline compiler; writes one export per program."""
     from b12x.integration.cuteafd import exportable_compilation
