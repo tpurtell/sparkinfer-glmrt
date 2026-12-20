@@ -1,13 +1,28 @@
 """FITQ 2.0 Option-C decode, A16 activation-permute, and epilogue helpers for routed MoE kernels.
 
-Storage (FITQ 2.0): every routed trellis code (``fq2..fq6``) stores planar U32 words ``[C][F]``
-per 16x16 tile, with value ``p = 0..255`` at output ``p >> 4``, input ``p & 15`` (row-major over
-``[N, K]``). Step ``t`` (4 values) is output ``t >> 2``, inputs ``4(t & 3)..+3``.
+Unified storage contract (shared with dense C5 :mod:`b12x.gemm.trellis_linear._fitq2`):
+- On disk (FITQ 2.0), every trellis code (``fq2..fq6``) stores planar U32 words ``[C][F]`` per
+  16x16 tile, with value ``p = 0..255`` at output ``p >> 4``, input ``p & 15`` (row-major over
+  ``[N, K]``). Step ``t`` (4 values) is output ``t >> 2``, inputs ``4(t & 3)..+3``.
+- At load / staging time (CuteAFD loader or :func:`fitq2_stage_routed_words` /
+  :func:`b12x.moe._shared.kernels.w4a16.prepare.prepare_trellis256_moe_weights`), ``fitq_q4k6``
+  (``fq6``, marker ``1046``) tiles are whole-word interleaved into
+  :data:`b12x.gemm.trellis_linear._fitq2.FITQ2_FQ6_STAGED_ORDER` (per lane group ``g = 0..7``:
+  ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``), identical to dense C5 under key
+  ``fitq_q4k6``. Both dense and routed ``fq6`` kernels read ``(C[2g..2g+1])`` and
+  ``(F[4g + (c >> 1)], F[4g + 2 + (c >> 1)])`` via two 8-byte loads using
+  :func:`b12x.gemm.trellis_linear._fitq2.fitq2_lane_word_offsets`. All other trellis codes
+  (``fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5``) stay planar as stored.
 
 Option C (locked by C4 #1036): lane ``l`` with ``g = l >> 2``, ``c = l & 3`` decodes steps
 ``8g + c`` (physical output ``2g``, MMA n-half 0) and ``8g + 4 + c`` (physical output ``2g + 1``,
 MMA n-half 1), inputs ``4c..4c+3``. Both steps share phase ``c`` (one multiplier pair, one shift).
 
+- ``fq4`` / ``fq6`` delegate directly to ``_fitq2`` (``fitq2_lane_word_offsets``,
+  ``fitq2_lane_consts``, ``fitq2_split_decode``, and ``_fitq2_split_lines`` for 1-reg lean mode).
+- ``fq2`` / ``fq3`` layer routed-only fast kS=8 PTX decoders alongside ``_fitq2``.
+- Non-k8 codes (``fq2p5, fq3p5, fq4p5, fq5, fq5p5``) reuse ``_fitq2.fitq2_lane_states``,
+  ``_fitq2.fitq2_lane_codes``, and ``_fitq2.fitq2_codes_to_s8x4x2``.
 - A16 (FP16 ``m16n8k16``): producers permute each 16-wide chunk of rotated activations into
   ``FITQ2_A16_K_PERM = (0,1,4,5,8,9,12,13, 2,3,6,7,10,11,14,15)`` so consumers keep ``ldmatrix``
   unchanged (:func:`fitq2_a16_permute_quad_f16x2`, :func:`fitq2_a16_permute_oct_f16x2`).
@@ -34,9 +49,17 @@ from b12x.gemm.trellis_linear._fitq import (
 )
 from b12x.gemm.trellis_linear._fitq2 import (
     FITQ2_CODES,
+    FITQ2_FQ6_STAGED_ORDER,
+    _FITQ2_FQ6_SCK,
+    _fitq2_split_lines,
+    _sel4,
     fitq2_codes_to_s8x4x2,
     fitq2_lane_codes,
+    fitq2_lane_consts,
     fitq2_lane_states,
+    fitq2_lane_word_offsets,
+    fitq2_split_decode,
+    fitq2_stage_dense_words,
 )
 
 # Routed internal code names (trellis_codebooks.py) -> FITQ 2.0 canonical names (_fitq2.py).
@@ -62,12 +85,26 @@ ROUTED_TO_FITQ2: dict[str, str] = {
 }
 
 FITQ2_K8_KINDS = ("fq2", "fq3", "fq4", "fq6")
-_FQ6_SCK = tuple(3 * (a + b) & 0xFFFFFFFF for a, b in zip(FITQ_K0, FITQ_K1))
+_SPLIT_CODEBOOK: dict[str, str] = {"fq4": "fitq_t4", "fq6": "fitq_q4k6"}
 
 
 def fitq2_kind(code: str) -> str:
     """Resolve a routed or canonical FITQ code name to its FITQ 2.0 name (``fq2..fq6``)."""
-    return ROUTED_TO_FITQ2[code]
+    kind2 = ROUTED_TO_FITQ2.get(code)
+    if kind2 is None:
+        raise ValueError(f"unknown FITQ 2.0 code {code!r}")
+    return kind2
+
+
+def _require_k8_kind(code: str) -> str:
+    """Validate that ``code`` is one of the fast kS = 8 codes (``fq2, fq3, fq4, fq6``)."""
+    kind2 = fitq2_kind(code)
+    if kind2 not in FITQ2_K8_KINDS:
+        raise ValueError(
+            f"unsupported FITQ 2.0 k8 code {code!r} (resolved {kind2!r}); "
+            f"expected one of {FITQ2_K8_KINDS}"
+        )
+    return kind2
 
 
 def fitq2_is_k8(code: str) -> bool:
@@ -75,13 +112,16 @@ def fitq2_is_k8(code: str) -> bool:
     return fitq2_kind(code) in FITQ2_K8_KINDS
 
 
-def _sel4(c: Int32, values) -> Uint32:
-    a, b, d, e = (Uint32(v) for v in values)
-    return cutlass.select_(
-        c < Int32(2),
-        cutlass.select_(c == Int32(0), a, b),
-        cutlass.select_(c == Int32(2), d, e),
-    )
+def fitq2_stage_routed_words(words, code: str):
+    """Stage planar FITQ 2.0 tile words ``[..., W]`` (numpy or torch) into kernel word order.
+
+    ``fq6`` (``fitq_q4k6``) uses the exact same :data:`FITQ2_FQ6_STAGED_ORDER` whole-word
+    interleave as dense C5 (:func:`fitq2_stage_dense_words`); all other codes stay planar.
+    """
+    kind2 = fitq2_kind(code)
+    if kind2 == "fq6":
+        return fitq2_stage_dense_words(words, "fitq_q4k6")
+    return words
 
 
 @dsl_user_op
@@ -104,8 +144,8 @@ def _asm(n_out: int, ins, lines: list[str], *, loc=None, ip=None):
     return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(n_out))
 
 
-_REGS = (
-    "{ .reg .b32 x0, x1, A, B, t, f, r0, r1, p, hi, ke, kn, k0, k1, sck, sh, fsh, fsh1;"
+_Q23_REGS = (
+    "{ .reg .b32 x0, x1, A, B, t, f, r0, r1, p, hi, ke, kn, k0, k1, sh, fsh, fsh1;"
     " .reg .pred p0, p1;"
 )
 
@@ -127,39 +167,15 @@ def _nib(x: str, k0: str, out: str) -> list[str]:
     ]
 
 
-def _codes_q3(x: str, k0: str, k1: str, fine_lines: list[str], out: str) -> list[str]:
-    return (
-        _nib(x, k0, out)
-        + [
-            f"mul.lo.u32 B, {x}, {k1};",
-            "and.b32 B, B, 0x0f0f0f0f;",
-            f"add.u32 {out}, {out}, B;",
-        ]
-        + fine_lines
-        + ([f"add.u32 {out}, {out}, f;"] if fine_lines else [])
-    )
+def _codes_fq2(x: str, k0: str, k1: str, out: str) -> list[str]:
+    return _nib(x, k0, out) + [
+        f"mul.lo.u32 B, {x}, {k1};",
+        "and.b32 B, B, 0x0f0f0f0f;",
+        f"add.u32 {out}, {out}, B;",
+    ]
 
 
-def _codes_fq6(x: str, k0: str, k1: str, sck: str, fine_lines: list[str], out: str) -> list[str]:
-    return (
-        [
-            f"mul.lo.u32 A, {x}, {k0};",
-            f"mul.lo.u32 B, {x}, {k1};",
-            "shr.u32 B, B, 4;",
-            "and.b32 B, B, 0x0f0f0f0f;",
-            "and.b32 A, A, 0xf0f0f0f0;",
-            "shr.u32 A, A, 4;",
-            "add.u32 t, A, B;",
-        ]
-        + fine_lines
-        + [
-            "mad.lo.u32 f, t, 0xffffffd3, f;",
-            f"mad.lo.u32 {out}, {x}, {sck}, f;",
-        ]
-    )
-
-
-def _convert_f16_ptx(kind2: str, r: str, o0: str, o1: str) -> list[str]:
+def _convert_q23_f16_ptx(kind2: str, r: str, o0: str, o1: str) -> list[str]:
     if kind2 == "fq3":
         return [
             "mov.b32 ke, 0x68686868;",
@@ -169,98 +185,171 @@ def _convert_f16_ptx(kind2: str, r: str, o0: str, o1: str) -> list[str]:
             f"prmt.b32 p, {r}, ke, 0x4342;",
             f"add.rn.f16x2 {o1}, p, kn;",
         ]
-    if kind2 == "fq6":
+    if kind2 == "fq2":
+        centre2 = FITQ2_CODES["fq2"].centre2
         return [
             "mov.b32 ke, 0x64646464;",
-            f"mov.b32 kn, {_half_const(120):#x};",
+            f"mov.b32 kn, {_half_const(centre2):#x};",
+            f"shl.b32 {r}, {r}, 1;",
             f"prmt.b32 p, {r}, ke, 0x4140;",
             f"add.rn.f16x2 {o0}, p, kn;",
             f"prmt.b32 p, {r}, ke, 0x4342;",
             f"add.rn.f16x2 {o1}, p, kn;",
         ]
-    # fq2 (centre2=45), fq4 (centre2=57): exact 2*q - centre2
-    centre2 = FITQ2_CODES[kind2].centre2
-    return [
-        "mov.b32 ke, 0x64646464;",
-        f"mov.b32 kn, {_half_const(centre2):#x};",
-        f"shl.b32 {r}, {r}, 1;",
-        f"prmt.b32 p, {r}, ke, 0x4140;",
-        f"add.rn.f16x2 {o0}, p, kn;",
-        f"prmt.b32 p, {r}, ke, 0x4342;",
-        f"add.rn.f16x2 {o1}, p, kn;",
-    ]
+    raise ValueError(f"expected fq2 or fq3, got {kind2!r}")
 
 
-def _convert_s8_ptx(kind2: str, r: str, out: str) -> list[str]:
-    if kind2 == "fq6":
-        return [f"add.u32 {r}, {r}, 0x08080808;", f"xor.b32 {out}, {r}, 0x80808080;"]
+def _convert_q23_s8_ptx(kind2: str, r: str, out: str) -> list[str]:
+    if kind2 not in ("fq2", "fq3"):
+        raise ValueError(f"expected fq2 or fq3, got {kind2!r}")
     centre2 = FITQ2_CODES[kind2].centre2
     bias = (128 - centre2) * 0x01010101
     return [f"mad.lo.u32 {r}, {r}, 2, {bias:#x};", f"xor.b32 {out}, {r}, 0x80808080;"]
 
 
 def fitq2_k8_lane_consts(lane: Int32, code: str, *, lean: bool = False):
-    """Hoisted (or 1-reg ``lean``) Option-C per-lane constants for ``fq2, fq3, fq4, fq6``."""
-    kind2 = fitq2_kind(code)
+    """Hoisted (or 1-reg ``lean``) Option-C per-lane constants for ``fq2, fq3, fq4, fq6``.
+
+    ``fq4`` and ``fq6`` delegate directly to :func:`_fitq2.fitq2_lane_consts` when
+    ``lean=False`` (returning the 6-tuple ``(prev_lane, k0, k1, sck, sh, fsh)``).
+    """
+    kind2 = _require_k8_kind(code)
     c = lane & Int32(3)
     prev_lane = (lane + Int32(28)) & Int32(31)
     if lean:
         return (prev_lane, c)
+    if kind2 in _SPLIT_CODEBOOK:
+        return fitq2_lane_consts(lane, _SPLIT_CODEBOOK[kind2])
     k0 = _sel4(c, FITQ_K0)
     sh = Int32(24) - c * Int32(8)
     if kind2 == "fq3":
         return (prev_lane, k0, sh, Int32(3) - c, c + Int32(1))
-    k1 = _sel4(c, FITQ_K1)
     if kind2 == "fq2":
-        return (prev_lane, k0, k1, sh)
-    if kind2 == "fq4":
-        return (prev_lane, k0, k1, sh, (c * Int32(2) - Int32(2)) & Int32(31))
-    # fq6
-    sck = _sel4(c, _FQ6_SCK)
-    return (prev_lane, k0, k1, sck, sh, Int32(30) - (c & Int32(1)) * Int32(28))
+        return (prev_lane, k0, _sel4(c, FITQ_K1), sh)
+    raise ValueError(f"unsupported FITQ 2.0 k8 code {code!r}")
 
 
 def fitq2_k8_lane_offsets(lane: Int32, code: str):
-    """SMEM byte offsets ``(c_off, f_off)`` for planar ``[C][F]`` tiles of ``fq2, fq3, fq4, fq6``.
+    """SMEM byte offsets ``(c_off, f_off)`` for ``fq2, fq3, fq4, fq6`` tiles.
 
-    - Coarse pair ``C[2g], C[2g+1]`` at ``c_off = g * 8`` (one aligned 8-byte ``LDS.64``).
-    - Fine: ``fq2`` None; ``fq3`` ``64 + g * 4`` (one ``LDS.32``); ``fq4`` ``64 + g * 8``
-      (one ``LDS.64``); ``fq6`` ``64 + (4g + (c >> 1)) * 4`` (two ``LDS.32`` at ``+0, +8``).
+    - ``fq4`` / ``fq6``: delegates directly to :func:`_fitq2.fitq2_lane_word_offsets`
+      (``fq4`` planar ``(8g, 64 + 8g)``; ``fq6`` staged ``FITQ2_FQ6_STAGED_ORDER``
+      ``(24g, 24g + 8 + 8*(c >> 1))``, both 2x aligned 8-byte ``LDS.64``).
+    - ``fq2``: ``(8g, None)`` (one ``LDS.64``).
+    - ``fq3``: ``(8g, 64 + 4g)`` (one ``LDS.64`` + one ``LDS.32``).
     """
-    kind2 = fitq2_kind(code)
+    kind2 = _require_k8_kind(code)
+    if kind2 in _SPLIT_CODEBOOK:
+        return fitq2_lane_word_offsets(lane, _SPLIT_CODEBOOK[kind2])
     g = lane >> Int32(2)
-    c = lane & Int32(3)
     c_off = g * Int32(8)
     if kind2 == "fq2":
         return c_off, None
     if kind2 == "fq3":
         return c_off, Int32(64) + g * Int32(4)
-    if kind2 == "fq4":
-        return c_off, Int32(64) + g * Int32(8)
-    # fq6
-    return c_off, Int32(64) + (g * Int32(4) + (c >> Int32(1))) * Int32(4)
+    raise ValueError(f"unsupported FITQ 2.0 k8 code {code!r}")
 
 
 def fitq2_k8_load_shared(tile_base: Int32, c_off: Int32, f_off, code: str):
-    """Load planar ``(c0, c1, f0, f1)`` words of one ``fq2, fq3, fq4, fq6`` tile from SMEM."""
-    kind2 = fitq2_kind(code)
+    """Load ``(c0, c1, f0, f1)`` words of one ``fq2, fq3, fq4, fq6`` tile from SMEM.
+
+    Both ``fq4`` (planar) and ``fq6`` (staged ``FITQ2_FQ6_STAGED_ORDER``) execute
+    two 8-byte ``ld.shared.v2.u32`` loads matching dense C5.
+    """
+    kind2 = _require_k8_kind(code)
     c0, c1 = ld_shared_v2_u32(tile_base + c_off)
     if kind2 == "fq2":
         return c0, c1, Uint32(0), Uint32(0)
     if kind2 == "fq3":
         f0 = ld_shared_u32(tile_base + f_off)
         return c0, c1, f0, Uint32(0)
-    if kind2 == "fq4":
+    if kind2 in ("fq4", "fq6"):
         f0, f1 = ld_shared_v2_u32(tile_base + f_off)
         return c0, c1, f0, f1
-    # fq6
-    f0 = ld_shared_u32(tile_base + f_off)
-    f1 = ld_shared_u32(tile_base + f_off + Int32(8))
-    return c0, c1, f0, f1
+    raise ValueError(f"unsupported FITQ 2.0 k8 code {code!r}")
 
 
-def _k8_decode_ptx(kind2: str, c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, mode: str):
-    """Single-PTX-block Option-C decode for ``fq2, fq3, fq4, fq6`` to ``codes``, ``f16``, or ``s8``."""
+@dsl_user_op
+def _fitq2_split_lean_asm(
+    prev: Uint32,
+    c0: Uint32,
+    c1: Uint32,
+    f0: Uint32,
+    f1: Uint32,
+    c_reg: Int32,
+    codebook: str,
+    target: str,
+    *,
+    loc=None,
+    ip=None,
+):
+    """1-register-state (``c = lane & 3``) wrapper over ``_fitq2._fitq2_split_lines``."""
+    if codebook not in ("fitq_t4", "fitq_q4k6"):
+        raise ValueError(f"{codebook!r} is not a split FITQ code")
+    if target not in ("f16", "bf16", "bf16_i2f", "s8", "codes"):
+        raise ValueError(f"unsupported split decode target {target!r}")
+    n_out = 2 if target in ("s8", "codes") else 4
+    c_op = f"${n_out + 5}"
+    op = {
+        "prev": f"${n_out + 0}",
+        "c0": f"${n_out + 1}",
+        "c1": f"${n_out + 2}",
+        "f0": f"${n_out + 3}",
+        "f1": f"${n_out + 4}",
+        "k0": "k0_r",
+        "k1": "k1_r",
+        "sck": "sck_r",
+        "sh": "sh_r",
+        "fsh": "fsh_r",
+    }
+    body = _fitq2_split_lines(codebook, target, op)
+    prelude = [
+        "{ .reg .b32 x, A, B, t, c, f, r, p, hi, kexp, kneg, k0_r, k1_r, sck_r, sh_r, fsh_r;"
+        " .reg .s32 v; .reg .b16 h0, h1; .reg .pred p0, p1;",
+        f"and.b32 t, {c_op}, 1;",
+        "setp.ne.u32 p0, t, 0;",
+        f"and.b32 t, {c_op}, 2;",
+        "setp.ne.u32 p1, t, 0;",
+        f"shl.b32 t, {c_op}, 3;",
+        "sub.u32 sh_r, 24, t;",
+    ]
+    prelude += _sel4_ptx("k0_r", FITQ_K0)
+    prelude += _sel4_ptx("k1_r", FITQ_K1)
+    if codebook == "fitq_t4":
+        prelude.append(f"shl.b32 fsh_r, {c_op}, 1;")
+    else:
+        prelude += _sel4_ptx("sck_r", _FITQ2_FQ6_SCK)
+        prelude.append("selp.u32 fsh_r, 4, 0, p0;")
+    # body[0] is the standard register declaration line; body[1:] is the exact _fitq2 PTX body + "}".
+    lines = prelude + body[1:]
+    values = [
+        Uint32(prev).ir_value(loc=loc, ip=ip),
+        Uint32(c0).ir_value(loc=loc, ip=ip),
+        Uint32(c1).ir_value(loc=loc, ip=ip),
+        Uint32(f0).ir_value(loc=loc, ip=ip),
+        Uint32(f1).ir_value(loc=loc, ip=ip),
+        Int32(c_reg).ir_value(loc=loc, ip=ip),
+    ]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * n_out),
+        values,
+        "\n".join(lines),
+        ",".join(["=&r"] * n_out + ["r"] * len(values)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(n_out))
+
+
+def _k8_q23_decode_ptx(kind2: str, c0: Uint32, c1: Uint32, f0: Uint32, consts, mode: str):
+    """Single-PTX-block Option-C decode for routed-only ``fq2`` and ``fq3``."""
+    if kind2 not in ("fq2", "fq3"):
+        raise ValueError(f"expected fq2 or fq3, got {kind2!r}")
+    if mode not in ("codes", "f16", "s8"):
+        raise ValueError(f"unsupported decode mode {mode!r}")
     lean = len(consts) == 2
     prev_lane = consts[0]
     prev = _shfl_idx(c1, prev_lane)
@@ -271,15 +360,12 @@ def _k8_decode_ptx(kind2: str, c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, c
         if kind2 == "fq2":
             ins = [prev, c0, c1, c_reg]
             names = ("prev", "c0", "c1", "c")
-        elif kind2 == "fq3":
+        else:
             ins = [prev, c0, c1, f0, c_reg]
             names = ("prev", "c0", "c1", "f0", "c")
-        else:
-            ins = [prev, c0, c1, f0, f1, c_reg]
-            names = ("prev", "c0", "c1", "f0", "f1", "c")
         op = {name: f"${n_out + i}" for i, name in enumerate(names)}
         lines = [
-            _REGS,
+            _Q23_REGS,
             f"and.b32 t, {op['c']}, 1;",
             "setp.ne.u32 p0, t, 0;",
             f"and.b32 t, {op['c']}, 2;",
@@ -288,38 +374,24 @@ def _k8_decode_ptx(kind2: str, c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, c
             "sub.u32 sh, 24, t;",
         ]
         lines += _sel4_ptx("k0", FITQ_K0)
-        if kind2 != "fq3":
+        if kind2 == "fq2":
             lines += _sel4_ptx("k1", FITQ_K1)
-        if kind2 == "fq6":
-            lines += _sel4_ptx("sck", _FQ6_SCK)
-            lines.append("selp.u32 fsh, 2, 30, p0;")
-        elif kind2 == "fq4":
-            lines += [f"shl.b32 t, {op['c']}, 1;", "sub.u32 fsh, t, 2;"]
-        elif kind2 == "fq3":
+        else:
             lines += [f"sub.u32 fsh, 3, {op['c']};", f"add.u32 fsh1, {op['c']}, 1;"]
-        k0_op, k1_op, sck_op, sh_op, fsh_op, fsh1_op = "k0", "k1", "sck", "sh", "fsh", "fsh1"
+        k0_op, k1_op, sh_op, fsh_op, fsh1_op = "k0", "k1", "sh", "fsh", "fsh1"
     else:
         if kind2 == "fq2":
             _, k0_v, k1_v, sh_v = consts
             ins = [prev, c0, c1, k0_v, k1_v, sh_v]
             names = ("prev", "c0", "c1", "k0", "k1", "sh")
-        elif kind2 == "fq3":
+        else:
             _, k0_v, sh_v, fsh0_v, fsh1_v = consts
             ins = [prev, c0, c1, f0, k0_v, sh_v, fsh0_v, fsh1_v]
             names = ("prev", "c0", "c1", "f0", "k0", "sh", "fsh", "fsh1")
-        elif kind2 == "fq4":
-            _, k0_v, k1_v, sh_v, fsh_v = consts
-            ins = [prev, c0, c1, f0, f1, k0_v, k1_v, sh_v, fsh_v]
-            names = ("prev", "c0", "c1", "f0", "f1", "k0", "k1", "sh", "fsh")
-        else:
-            _, k0_v, k1_v, sck_v, sh_v, fsh_v = consts
-            ins = [prev, c0, c1, f0, f1, k0_v, k1_v, sck_v, sh_v, fsh_v]
-            names = ("prev", "c0", "c1", "f0", "f1", "k0", "k1", "sck", "sh", "fsh")
         op = {name: f"${n_out + i}" for i, name in enumerate(names)}
-        lines = [_REGS]
+        lines = [_Q23_REGS]
         k0_op = op["k0"]
         k1_op = op.get("k1", "")
-        sck_op = op.get("sck", "")
         sh_op = op["sh"]
         fsh_op = op.get("fsh", "")
         fsh1_op = op.get("fsh1", "")
@@ -330,45 +402,54 @@ def _k8_decode_ptx(kind2: str, c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, c
     ]
     for s, (x, rr) in enumerate((("x0", "r0"), ("x1", "r1"))):
         if kind2 == "fq2":
-            lines += _codes_q3(x, k0_op, k1_op, [], rr)
-        elif kind2 == "fq3":
+            lines += _codes_fq2(x, k0_op, k1_op, rr)
+        else:
             fine = (
                 [f"shl.b32 f, {op['f0']}, {fsh_op};"]
                 if s == 0
                 else [f"shr.u32 f, {op['f0']}, {fsh1_op};"]
             ) + ["and.b32 f, f, 0x08080808;"]
             lines += _nib(x, k0_op, rr) + fine + [f"add.u32 {rr}, {rr}, f;"]
-        elif kind2 == "fq4":
-            fw = op["f0"] if s == 0 else op["f1"]
-            fine = [f"shf.r.wrap.b32 f, {fw}, {fw}, {fsh_op};", "and.b32 f, f, 0x0c0c0c0c;"]
-            lines += _codes_q3(x, k0_op, k1_op, fine, rr)
-        else:
-            fw = op["f0"] if s == 0 else op["f1"]
-            fine = [f"shf.r.wrap.b32 f, {fw}, {fw}, {fsh_op};", "and.b32 f, f, 0x3c3c3c3c;"]
-            lines += _codes_fq6(x, k0_op, k1_op, sck_op, fine, rr)
 
     if mode == "codes":
         lines += ["mov.b32 $0, r0;", "mov.b32 $1, r1;"]
     elif mode == "s8":
-        lines += _convert_s8_ptx(kind2, "r0", "$0") + _convert_s8_ptx(kind2, "r1", "$1")
+        lines += _convert_q23_s8_ptx(kind2, "r0", "$0") + _convert_q23_s8_ptx(kind2, "r1", "$1")
     else:
-        lines += _convert_f16_ptx(kind2, "r0", "$0", "$1") + _convert_f16_ptx(kind2, "r1", "$2", "$3")
+        lines += _convert_q23_f16_ptx(kind2, "r0", "$0", "$1") + _convert_q23_f16_ptx(kind2, "r1", "$2", "$3")
     return _asm(n_out, ins, lines + ["}"])
+
+
+def _k8_decode(code: str, c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, mode: str):
+    """Unified kS = 8 Option-C decode: ``fq4``/``fq6`` via ``_fitq2``, ``fq2``/``fq3`` via routed PTX."""
+    kind2 = _require_k8_kind(code)
+    if mode not in ("codes", "f16", "s8"):
+        raise ValueError(f"unsupported FITQ 2.0 k8 decode mode {mode!r}")
+    if kind2 in _SPLIT_CODEBOOK:
+        codebook = _SPLIT_CODEBOOK[kind2]
+        if len(consts) == 2:
+            prev_lane, c_reg = consts
+            prev = _shfl_idx(c1, prev_lane)
+            return _fitq2_split_lean_asm(prev, c0, c1, f0, f1, c_reg, codebook, mode)
+        if len(consts) != 6:
+            raise ValueError(f"unexpected split consts length {len(consts)} for {code!r}")
+        return fitq2_split_decode(c0, c1, f0, f1, consts, codebook, mode)
+    return _k8_q23_decode_ptx(kind2, c0, c1, f0, consts, mode)
 
 
 def fitq2_k8_to_codes(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, code: str):
     """Option-C packed u8x4 raw ``q`` codes ``(r0, r1)`` for ``fq2, fq3, fq4, fq6``."""
-    return _k8_decode_ptx(fitq2_kind(code), c0, c1, f0, f1, consts, "codes")
+    return _k8_decode(code, c0, c1, f0, f1, consts, "codes")
 
 
 def fitq2_k8_to_half2x4(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, code: str):
     """Option-C exact FP16 pairs ``(h0 b0, h0 b1, h1 b0, h1 b1)`` for ``fq2, fq3, fq4, fq6``."""
-    return _k8_decode_ptx(fitq2_kind(code), c0, c1, f0, f1, consts, "f16")
+    return _k8_decode(code, c0, c1, f0, f1, consts, "f16")
 
 
 def fitq2_k8_to_s8x4x2(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, code: str):
     """Option-C exact INT8x4 registers ``(h0, h1)`` for ``fq2, fq3, fq4, fq6``."""
-    return _k8_decode_ptx(fitq2_kind(code), c0, c1, f0, f1, consts, "s8")
+    return _k8_decode(code, c0, c1, f0, f1, consts, "s8")
 
 
 def fitq2_load_lane_codes_shared(tile_base: Int32, lane: Int32, code: str):

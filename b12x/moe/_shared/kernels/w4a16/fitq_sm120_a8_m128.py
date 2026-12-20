@@ -63,6 +63,7 @@ from b12x.moe._shared.kernels.activations import (
 
 from .fitq2_routed import (
     fitq2_a16_unpermute_quad_f16x2,
+    fitq2_is_k8,
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_to_s8x4x2,
@@ -922,6 +923,23 @@ class CoopSM120M128A8Mixin:
                 iacc[n, 0], iacc[n, 1], iacc[n, 2], iacc[n, 3], s0, s1,
             )
 
+    def _m128_k8_kind(self, bits: int) -> str:
+        """Resolve and validate a k8 FITQ 2.0 tier code for SM120 M128 A8 (fail closed)."""
+        ws_codes = getattr(self, "ws_codes", None)
+        ws_bits = getattr(self, "ws_bits", ())
+        if ws_codes is not None and bits in ws_bits:
+            kind = ws_codes[ws_bits.index(bits)]
+        elif bits in (2, 3):
+            kind = self.ws_q_kinds[ws_bits.index(bits)]
+        else:
+            kind = self.fitq_code_of(bits)
+        if not isinstance(kind, str) or not fitq2_is_k8(kind):
+            raise ValueError(
+                f"SM120 M128 A8 requires a k8 FITQ 2.0 tier (fq2/fq3/fq4/fq6), "
+                f"got {kind!r} (bits={bits})"
+            )
+        return kind
+
     @cute.jit
     def _ws_m128_consume_mb0_decode(
         self,
@@ -955,11 +973,7 @@ class CoopSM120M128A8Mixin:
         t_off1 = t_off0 + Int32(tile_bytes)
         meta_q = a_base + Int32(32 * 128)
 
-        kind = (
-            self.ws_q_kinds[self.ws_bits.index(bits)]
-            if cutlass.const_expr(bits in (2, 3))
-            else self.fitq_code_of(bits)
-        )
+        kind = self._m128_k8_kind(bits)
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
         qc = fitq2_k8_lane_consts(lane, kind, lean=True)
         c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
@@ -1977,11 +1991,7 @@ class CoopSM120M128A8Mixin:
         meta_base = a_base + Int32(a_meta_off)
 
 
-        kind = (
-            self.ws_q_kinds[self.ws_bits.index(bits)]
-            if cutlass.const_expr(bits in (2, 3))
-            else self.fitq_code_of(bits)
-        )
+        kind = self._m128_k8_kind(bits)
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
         qc = fitq2_k8_lane_consts(lane, kind, lean=bits in (2, 3))
         c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(

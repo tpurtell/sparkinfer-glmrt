@@ -1753,7 +1753,7 @@ def test_paired_a16_m1_order():
                 assert_bitwise_equal(actual, singles[:live], f"paired A16 m{cap} live={live}")
 
 
-@pytest.mark.parametrize("marker", [2020, 10325, 2030, 10235, 4, 10345, 1035])
+@pytest.mark.parametrize("marker", [2020, 10325, 2030, 10235, 4, 10345, 1035, 1046])
 def test_flat_a8_native_imma(marker):
     """The actual SM120 consumer, one K128 block with unit activation scales.
 
@@ -1763,6 +1763,7 @@ def test_flat_a8_native_imma(marker):
     """
     from cutlass import Uint32
     from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_stage_routed_words
     from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import FitqMixedTrellisSM120WSA8Kernel
     from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import _mbar_init, _mbar_arrive, _fence_mbar_init
 
@@ -1776,17 +1777,18 @@ def test_flat_a8_native_imma(marker):
     rows = torch.arange(64)[:, None]
     payload = packed[rows, (rows ^ torch.arange(8)) % 8].view(torch.int32).flatten()
     meta = torch.stack([torch.ones(64).view(torch.int32), x.sum(1).int()], dim=1)
-    staged = torch.cat([payload, meta.flatten(), proj.trellis.view(torch.int32).flatten()]).cuda()
+    w_staged = fitq2_stage_routed_words(proj.trellis.view(torch.int32), code).contiguous().flatten()
+    staged = torch.cat([payload, meta.flatten(), w_staged]).cuda()
     out = torch.empty(64 * 32, dtype=torch.float32, device="cuda")
     n = staged.numel()
 
     class Probe(FitqMixedTrellisSM120WSA8Kernel):
         def __init__(self):
             self.ws_codes = (code, code)
-            self.ws_q = marker != 4
+            self.ws_q = marker not in (4, 1046)
             self.ws_flat_t4 = marker == 4
             self.ws_bits = (marker, marker)
-            self.ws_native = marker not in (2020, 2030, 4)
+            self.ws_native = marker not in (2020, 2030, 4, 1046)
             self.ws_wide = marker == 1035
             self.ws_tile_words = (words, words)
             self.ws_n16 = 2

@@ -574,7 +574,7 @@ def _consume_slab_fitq(
     kind: cutlass.Constexpr[str],
     acc,
 ):
-    """Consume one K128 SMEM slab of FITQ 2.0 Option-C planar K4/K6 tiles."""
+    """Consume one K128 SMEM slab of FITQ 2.0 Option-C K4/K6 tiles (fq6 staged in FITQ2_FQ6_STAGED_ORDER)."""
     cta_n_blocks = tile_n // 16
     tile_bytes = 32 * bits
     k16_bytes = cta_n_blocks * tile_bytes

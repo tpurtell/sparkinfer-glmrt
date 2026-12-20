@@ -316,12 +316,14 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
 # Staged words. fq4 is read planar (two 8-byte loads: ``C[2g..2g+1]`` and ``F[2g..2g+1]``). fq6 is staged by the
 # loader with the whole-word interleave :data:`FITQ2_FQ6_STAGED_ORDER` (#1036 ``c_il``; no format change): per lane
 # group ``g`` the words ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``, so a lane reads ``C[2g..2g+1]`` and
-# ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads. plain8 tiles are the lane-order re-tile.
+# ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads (shared by both dense C5 and routed C6 under
+# ``fitq_q4k6``). plain8 tiles are the lane-order re-tile.
 FITQ2_DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
                     "fitq_q3k5p5": "fq5p5"}
 FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g,
                                                               17 + 4 * g, 19 + 4 * g))
 _FITQ2_T4, _FITQ2_Q4K6, _FITQ2_PLAIN8 = "fitq_t4", "fitq_q4k6", "fitq_plain8"
+_FITQ2_FQ6_SCK = tuple(3 * (a + b) & 0xFFFFFFFF for a, b in zip(FITQ_K0, FITQ_K1))
 
 
 def fitq2_stage_dense_words(words, codebook: str):
@@ -356,7 +358,7 @@ def fitq2_lane_consts(lane: Int32, codebook: str):
     if codebook == _FITQ2_T4:
         return prev_lane, k0, k1, None, sh, c * Int32(2)
     if codebook == _FITQ2_Q4K6:
-        sck = _sel4(c, tuple(3 * (a + b) & 0xFFFFFFFF for a, b in zip(FITQ_K0, FITQ_K1)))
+        sck = _sel4(c, _FITQ2_FQ6_SCK)
         return prev_lane, k0, k1, sck, sh, (c & Int32(1)) * Int32(4)
     raise ValueError(f"{codebook!r} is not a split dense FITQ code")
 
@@ -365,6 +367,10 @@ def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[s
     """PTX of the lane's two split-code steps from ``(prev, c0, c1, f0, f1)`` to ``target`` (outputs ``$0..``)."""
     from ._fitq import _half_const, _q4k6_bf16_ptx, _q4k6_i2f_ptx
 
+    if codebook not in (_FITQ2_T4, _FITQ2_Q4K6):
+        raise ValueError(f"{codebook!r} is not a split FITQ code")
+    if target not in ("f16", "bf16", "bf16_i2f", "s8", "codes"):
+        raise ValueError(f"unsupported split decode target {target!r}")
     lines = ["{ .reg .b32 x, A, B, t, c, f, r, p, hi, kexp, kneg; .reg .s32 v; .reg .b16 h0, h1;"]
     t4 = codebook == _FITQ2_T4
     if t4 and target == "f16":
@@ -386,6 +392,9 @@ def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[s
             lines += ["shr.u32 t, A, 4;", "and.b32 t, t, 0x0f0f0f0f;", "mad.lo.u32 c, t, 0xfffffff1, A;",
                       "and.b32 B, B, 0x0f0f0f0f;", "add.u32 c, c, B;", "and.b32 f, f, 0x0c0c0c0c;",
                       "add.u32 r, c, f;"]
+            if target == "codes":
+                lines.append(f"mov.b32 ${s}, r;")
+                continue
             if target == "s8":
                 lines += ["shl.b32 r, r, 1;", "add.u32 r, r, 0x47474747;", f"xor.b32 ${s}, r, 0x80808080;"]
                 continue
@@ -398,6 +407,9 @@ def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[s
         lines += ["shr.u32 B, B, 4;", "and.b32 B, B, 0x0f0f0f0f;", "and.b32 A, A, 0xf0f0f0f0;", "shr.u32 A, A, 4;",
                   "add.u32 t, A, B;", "and.b32 f, f, 0x3c3c3c3c;", "mad.lo.u32 f, t, 0xffffffd3, f;",
                   f"mad.lo.u32 r, x, {op['sck']}, f;"]
+        if target == "codes":
+            lines.append(f"mov.b32 ${s}, r;")
+            continue
         if target == "f16":
             for pair, selector in enumerate((0x4140, 0x4342)):
                 lines += [f"prmt.b32 p, r, kexp, {selector:#x};", f"add.rn.f16x2 ${2 * s + pair}, p, kneg;"]
@@ -414,7 +426,7 @@ def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[s
 
 @dsl_user_op
 def _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook: str, target: str, *, loc=None, ip=None):
-    n_out = 2 if target == "s8" else 4
+    n_out = 2 if target in ("s8", "codes") else 4
     named = [("prev", Uint32(prev)), ("c0", Uint32(c0)), ("c1", Uint32(c1)), ("f0", Uint32(f0)),
              ("f1", Uint32(f1)), ("k0", Uint32(k0)), ("k1", Uint32(k1))]
     if codebook == _FITQ2_Q4K6:
@@ -431,8 +443,10 @@ def _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook: str, 
 def fitq2_split_decode(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, codebook: str, target: str):
     """The lane's two fq4/fq6 steps (2.0 order) from its four staged words, one shuffle for ``C[2g-1]`` (all lanes
     must call). ``target``: ``"f16"`` / ``"bf16"`` / ``"bf16_i2f"`` give four 16-bit pairs ``(half 0 b0, half 0 b1,
-    half 1 b0, half 1 b1)``; ``"s8"`` gives the two INT8x4 B registers ``(half 0, half 1)``. Exact integers as the MC
-    primitives (fq4 ``2q - 57``, fq6 ``q - 120``)."""
+    half 1 b0, half 1 b1)``; ``"s8"`` gives the two INT8x4 B registers ``(half 0, half 1)``; ``"codes"`` gives the
+    two packed u8x4 raw ``q`` code words. Exact integers as the MC primitives (fq4 ``2q - 57``, fq6 ``q - 120``)."""
+    if codebook not in (_FITQ2_T4, _FITQ2_Q4K6):
+        raise ValueError(f"{codebook!r} is not a split FITQ code")
     prev_lane, k0, k1, sck, sh, fsh = consts
     prev = _shfl_idx(c1, prev_lane)
     return _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook, target)

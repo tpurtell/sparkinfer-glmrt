@@ -4584,7 +4584,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         c_off: Int32,
         f_off,
     ):
-        """Load planar FITQ 2.0 Option-C words of one N16 record in two K16 rows."""
+        """Load FITQ 2.0 Option-C words (fq6 staged in FITQ2_FQ6_STAGED_ORDER) of one N16 record in two K16 rows."""
         c00, c01, f00, f01 = fitq2_k8_load_shared(row_addr0 + t_off, c_off, f_off, kind)
         c10, c11, f10, f11 = fitq2_k8_load_shared(row_addr1 + t_off, c_off, f_off, kind)
         return c00, c01, f00, f01, c10, c11, f10, f11

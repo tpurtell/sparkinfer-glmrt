@@ -1645,7 +1645,68 @@ def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
 
 
 def test_compact_m128_rejects_unknown_split_code():
-    from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_kind
+    """Fail-closed ValueError checks on fitq2_routed k8 dispatchers and SM120 M128 A8."""
+    from types import SimpleNamespace
 
-    with pytest.raises(KeyError):
+    import numpy as np
+
+    from b12x.gemm.trellis_linear._fitq2 import FITQ2_FQ6_STAGED_ORDER, fitq2_stage_dense_words
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        fitq2_k8_lane_consts,
+        fitq2_k8_lane_offsets,
+        fitq2_k8_load_shared,
+        fitq2_k8_to_codes,
+        fitq2_k8_to_half2x4,
+        fitq2_k8_to_s8x4x2,
+        fitq2_kind,
+        fitq2_stage_routed_words,
+    )
+    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import CoopSM120M128A8Mixin
+
+    with pytest.raises(ValueError, match="unknown FITQ 2.0 code"):
         fitq2_kind("fitq_unknown")
+
+    for bad in ("fitq_unknown", "fq5", "fitq_q3k5", "fq2p5", "fq3p5", "fq4p5", "fq5p5"):
+        with pytest.raises(ValueError):
+            fitq2_k8_lane_offsets(0, bad)
+        with pytest.raises(ValueError):
+            fitq2_k8_lane_consts(0, bad, lean=False)
+        with pytest.raises(ValueError):
+            fitq2_k8_lane_consts(0, bad, lean=True)
+        with pytest.raises(ValueError):
+            fitq2_k8_load_shared(0, 0, 0, bad)
+        with pytest.raises(ValueError):
+            fitq2_k8_to_codes(0, 0, 0, 0, (0, 0), bad)
+        with pytest.raises(ValueError):
+            fitq2_k8_to_half2x4(0, 0, 0, 0, (0, 0), bad)
+        with pytest.raises(ValueError):
+            fitq2_k8_to_s8x4x2(0, 0, 0, 0, (0, 0), bad)
+
+    # M128 explicitly rejects non-k8 tiers (e.g. fq5 / fitq_q3k5) with ValueError instead of
+    # silently decoding as fq6.
+    class _DummyM128(CoopSM120M128A8Mixin):
+        def __init__(self, ws_bits, ws_codes):
+            self.ws_bits = ws_bits
+            self.ws_codes = ws_codes
+            self.ws_q_kinds = ws_codes
+
+        def fitq_code_of(self, bits):
+            return self.ws_codes[self.ws_bits.index(bits)]
+
+    dummy_ok = _DummyM128((4, 6), ("fitq_t4", "fitq_q4k6"))
+    assert dummy_ok._m128_k8_kind(4) == "fitq_t4"
+    assert dummy_ok._m128_k8_kind(6) == "fitq_q4k6"
+    dummy_fq5 = _DummyM128((4, 1035), ("fitq_t4", "fitq_q3k5"))
+    with pytest.raises(ValueError, match="k8 FITQ 2.0 tier"):
+        dummy_fq5._m128_k8_kind(1035)
+    dummy_frac = _DummyM128((10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5"))
+    with pytest.raises(ValueError, match="k8 FITQ 2.0 tier"):
+        dummy_frac._m128_k8_kind(10325)
+
+    # Verify routed and dense fq6 share the exact same FITQ2_FQ6_STAGED_ORDER staging contract.
+    words = np.arange(48, dtype=np.uint32).reshape(1, 48)
+    staged_routed = fitq2_stage_routed_words(words, "fitq_q4k6")
+    staged_dense = fitq2_stage_dense_words(words, "fitq_q4k6")
+    assert np.array_equal(staged_routed, staged_dense)
+    assert tuple(int(v) for v in staged_routed[0]) == FITQ2_FQ6_STAGED_ORDER
+    assert np.array_equal(fitq2_stage_routed_words(words[:, :32], "fitq_t4"), words[:, :32])

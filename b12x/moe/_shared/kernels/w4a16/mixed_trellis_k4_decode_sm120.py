@@ -490,9 +490,12 @@ def _consume_slab_sm120_k4(
     if cutlass.const_expr(codebook == FITQ):
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
         consts = (
-            (prev_lane, fk0, fk1, fsh, ffsh)
-            if cutlass.const_expr(bits == 4)
-            else (prev_lane, fk0, fk1, fsck, fsh, ffsh)
+            prev_lane,
+            fk0,
+            fk1,
+            None if cutlass.const_expr(bits == 4) else fsck,
+            fsh,
+            ffsh,
         )
 
         if cutlass.const_expr(bits == 4 and n_frags <= 2):
@@ -1801,10 +1804,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         fsh = ffsh = Int32(0)
         g0_off = g1_off = g2_off = g3_off = g_s0 = g_s1 = Int32(0)
         if cutlass.const_expr(self.is_fitq):
-            if cutlass.const_expr(bits == 4):
-                prev_lane, fk0, fk1, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits))
-            else:
-                prev_lane, fk0, fk1, fsck, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits))
+            prev_lane, fk0, fk1, fsck_opt, fsh, ffsh = fitq2_k8_lane_consts(
+                lane, self.fitq_code_of(bits)
+            )
+            fsck = Uint32(0) if cutlass.const_expr(fsck_opt is None) else fsck_opt
         else:
             prev_lane = (lane + Int32(31)) & Int32(31)
             if cutlass.const_expr(bits == 5):
@@ -2060,10 +2063,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         fsh = ffsh = Int32(0)
         g0_off = g1_off = g2_off = g3_off = g_s0 = g_s1 = Int32(0)
         if cutlass.const_expr(self.is_fitq):
-            if cutlass.const_expr(bits == 4):
-                prev_lane, fk0, fk1, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits))
-            else:
-                prev_lane, fk0, fk1, fsck, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits))
+            prev_lane, fk0, fk1, fsck_opt, fsh, ffsh = fitq2_k8_lane_consts(
+                lane, self.fitq_code_of(bits)
+            )
+            fsck = Uint32(0) if cutlass.const_expr(fsck_opt is None) else fsck_opt
         else:
             prev_lane = (lane + Int32(31)) & Int32(31)
             if cutlass.const_expr(bits == 5):
@@ -3717,10 +3720,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     fsh = ffsh = Int32(0)
                                     g0_off = g1_off = g2_off = g3_off = g_s0 = g_s1 = Int32(0)
                                     if cutlass.const_expr(self.is_fitq):
-                                        if cutlass.const_expr(bits_t == 4):
-                                            prev_lane, fk0, fk1, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits_t))
-                                        else:
-                                            prev_lane, fk0, fk1, fsck, fsh, ffsh = fitq2_k8_lane_consts(lane, self.fitq_code_of(bits_t))
+                                        prev_lane, fk0, fk1, fsck_opt, fsh, ffsh = fitq2_k8_lane_consts(
+                                            lane, self.fitq_code_of(bits_t)
+                                        )
+                                        fsck = Uint32(0) if cutlass.const_expr(fsck_opt is None) else fsck_opt
                                     else:
                                         prev_lane = (lane + Int32(31)) & Int32(31)
                                         if cutlass.const_expr(bits_t == 5):

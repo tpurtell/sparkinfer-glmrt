@@ -38,6 +38,7 @@ from b12x._lib.intrinsics import (
 )
 
 from .fitq2_routed import (
+    fitq2_is_k8,
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_to_s8x4x2,
@@ -266,6 +267,10 @@ class CoopSM120A8Mixin:
         b_k16_stride_c = (n_total // 16) * (8 * bits) * 4
 
         kind = self.ws_q_kinds[self.ws_bits.index(bits)]
+        if cutlass.const_expr(not isinstance(kind, str) or not fitq2_is_k8(kind)):
+            raise ValueError(
+                f"SM120 cooperative A8 FC2 requires a k8 FITQ 2.0 tier, got {kind!r} (bits={bits})"
+            )
         tile_bytes = 32 * bits
         b_row_bytes = n16 * tile_bytes
         n_kblocks = k_size // 128
