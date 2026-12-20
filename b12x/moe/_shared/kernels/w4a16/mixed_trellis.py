@@ -2897,17 +2897,35 @@ def compile_mixed_trellis(
     fc2_dtype = str(fc2_dtype).strip().lower()
     if fc2_dtype not in ("fp16", "bf16"):
         raise ValueError(f"unsupported mixed Trellis fc2_dtype {fc2_dtype!r}")
+    from .v41_mul1_decode import (
+        SM121_MUL1_DECODE_SUPPORTED_ACTIVATIONS,
+        SM121_MUL1_DECODE_SUPPORTED_BITS,
+        _SM121_MUL1_ROUTED_DECODE_OVERRIDE,
+    )
     from .v41_mul1_n128_k64 import (
         SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS,
         SM120_MUL1_DECODE_SUPPORTED_BITS,
         _SM120_MUL1_ROUTED_DECODE_OVERRIDE,
     )
 
-    _mul1_routed_ovr = (
-        bool(_mul1_routed_decode_override)
-        if _mul1_routed_decode_override is not None
-        else _SM120_MUL1_ROUTED_DECODE_OVERRIDE.get()
-    )
+    _sm120_ctx_ovr = _SM120_MUL1_ROUTED_DECODE_OVERRIDE.get()
+    _sm121_ctx_ovr = _SM121_MUL1_ROUTED_DECODE_OVERRIDE.get()
+    if _mul1_routed_decode_override is not None:
+        _mul1_routed_ovr: bool | None = bool(_mul1_routed_decode_override)
+        _mul1_ovr_cc: tuple[int, int] | None = None
+    elif _sm120_ctx_ovr is not None and _sm121_ctx_ovr is not None:
+        raise ValueError(
+            "sm120_mul1_routed_decode_override and sm121_mul1_routed_decode_override cannot both be set"
+        )
+    elif _sm120_ctx_ovr is not None:
+        _mul1_routed_ovr = bool(_sm120_ctx_ovr)
+        _mul1_ovr_cc = (12, 0)
+    elif _sm121_ctx_ovr is not None:
+        _mul1_routed_ovr = bool(_sm121_ctx_ovr)
+        _mul1_ovr_cc = (12, 1)
+    else:
+        _mul1_routed_ovr = None
+        _mul1_ovr_cc = None
     if not is_gated:
         if activation not in ("relu2", CLAMPED_RELU2):
             raise ValueError(
@@ -3303,8 +3321,21 @@ def compile_mixed_trellis(
 
             _mul1_cc = _mul1_routed_target_cc()
             _mul1_reasons: list[str] = []
-            if _mul1_cc != (12, 0):
-                _mul1_reasons.append(f"target_cc={_mul1_cc} != (12, 0)")
+            if _mul1_ovr_cc is not None:
+                if _mul1_cc != _mul1_ovr_cc:
+                    _mul1_reasons.append(f"target_cc={_mul1_cc} != {_mul1_ovr_cc}")
+            elif _mul1_cc not in ((12, 0), (12, 1)):
+                _mul1_reasons.append(f"target_cc={_mul1_cc} not in ((12, 0), (12, 1))")
+            _supported_bits = (
+                SM121_MUL1_DECODE_SUPPORTED_BITS
+                if _mul1_cc == (12, 1)
+                else SM120_MUL1_DECODE_SUPPORTED_BITS
+            )
+            _supported_acts = (
+                SM121_MUL1_DECODE_SUPPORTED_ACTIVATIONS
+                if _mul1_cc == (12, 1)
+                else SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS
+            )
             if warp_specialized:
                 _mul1_reasons.append("warp_specialized=True")
             if _k4_decode_override is True:
@@ -3313,11 +3344,11 @@ def compile_mixed_trellis(
                 _mul1_reasons.append("_kimi_tp6_override=True conflicts")
             if trellis_codebook != MUL1:
                 _mul1_reasons.append(f"codebook={trellis_codebook!r} != 'mul1'")
-            if int(tier0_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
+            if int(tier0_bits) not in _supported_bits:
                 _mul1_reasons.append(f"tier0_bits={tier0_bits} unsupported")
-            if int(tier1_bits) not in SM120_MUL1_DECODE_SUPPORTED_BITS:
+            if int(tier1_bits) not in _supported_bits:
                 _mul1_reasons.append(f"tier1_bits={tier1_bits} unsupported")
-            if not is_gated or str(activation).strip().lower() not in SM120_MUL1_DECODE_SUPPORTED_ACTIVATIONS:
+            if not is_gated or str(activation).strip().lower() not in _supported_acts:
                 _mul1_reasons.append(f"activation={activation!r} unsupported")
             if compact_weights:
                 _mul1_reasons.append("compact_weights=True")
@@ -3331,6 +3362,8 @@ def compile_mixed_trellis(
                 _mul1_reasons.append(f"intermediate_size={intermediate_size} not 128-aligned")
             if not (1 <= int(top_k) <= 32):
                 _mul1_reasons.append(f"top_k={top_k} not in 1..32")
+            if int(total_experts) > 2048:
+                _mul1_reasons.append(f"total_experts={total_experts} > 2048")
             if int(moe_block_size) != 8:
                 _mul1_reasons.append(f"moe_block_size={moe_block_size} != 8")
             if rotation_input_dtype != "bf16":
@@ -3364,9 +3397,20 @@ def compile_mixed_trellis(
             ) or _w4a16_small_m_splitk_enabled():
                 _mul1_reasons.append("unsupported decode schedule or small_m_splitk")
             if _mul1_reasons:
+                _cc_tag = "SM121" if _mul1_cc == (12, 1) and _mul1_ovr_cc != (12, 0) else "SM120"
                 raise ValueError(
-                    "SM120 MUL1 routed decode override rejected: "
+                    f"{_cc_tag} MUL1 routed decode override rejected: "
                     + "; ".join(_mul1_reasons)
+                )
+            if _mul1_cc == (12, 1):
+                from .v41_mul1_decode import W4A16MixedTrellisV41Mul1SM121Decode
+
+                return W4A16MixedTrellisV41Mul1SM121Decode(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                    live_rows=live_rows,
                 )
             from .v41_mul1_n128_k64 import W4A16MixedTrellisV41Mul1SM120Decode
 
@@ -3743,7 +3787,6 @@ def compile_mixed_trellis(
             and (int(tier0_bits), int(tier1_bits)) == (MUL1_K2P5_BITS, 3)
             and is_gated
             and _k4_decode_override is not False
-            and _mul1_routed_ovr is not False
             and not compact_weights
             and not grouped_m8_fc2
             and str(activation).strip().lower() == "silu"
@@ -3778,7 +3821,11 @@ def compile_mixed_trellis(
             from .fitq_ws_a8 import _resolve_target_cc as _v41_mul1_target_cc
 
             _v41_cc = _v41_mul1_target_cc()
-            if _v41_cc == (12, 0) and int(intermediate_size) in (1152, 2304):
+            if (
+                _v41_cc == (12, 0)
+                and int(intermediate_size) in (1152, 2304)
+                and not (_mul1_routed_ovr is False and _mul1_ovr_cc in (None, (12, 0)))
+            ):
                 from .v41_mul1_n128_k64 import W4A16MixedTrellisV41Mul1SM120Decode
 
                 return W4A16MixedTrellisV41Mul1SM120Decode(
@@ -3788,7 +3835,11 @@ def compile_mixed_trellis(
                     descriptor_bits=descriptor_bits,
                     live_rows=live_rows,
                 )
-            if _v41_cc == (12, 1) and not live_rows and int(intermediate_size) in (384, 768, 1152):
+            if (
+                _v41_cc == (12, 1)
+                and int(intermediate_size) in (384, 768, 1152)
+                and not (_mul1_routed_ovr is False and _mul1_ovr_cc in (None, (12, 1)))
+            ):
                 from .v41_mul1_decode import W4A16MixedTrellisV41Mul1SM121Decode
 
                 return W4A16MixedTrellisV41Mul1SM121Decode(
@@ -3796,6 +3847,7 @@ def compile_mixed_trellis(
                     tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                     descriptor_bits=descriptor_bits,
+                    live_rows=live_rows,
                 )
         use_sm121_ungated_k4_decode = (
             _sm121_ungated_decode_eligible
