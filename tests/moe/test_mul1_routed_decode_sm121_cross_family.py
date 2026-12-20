@@ -28,6 +28,11 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.moe._shared.kernels.activations import (
+    SITU_DEFAULT_BETA,
+    SITU_DEFAULT_LINEAR_BETA,
+    normalize_swiglu_limit_for_activation,
+)
 from b12x.moe._shared.kernels.w4a16 import kernel as w4a16
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as _mt_mod
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
@@ -60,6 +65,10 @@ from tests.moe.test_mul1_routed_decode_cross_family import (
     _make_projection_bundle,
     _reference_cross_family_moe_f64,
 )
+from tests.moe.test_v41_mul1_decode import (
+    _had128_apply_f64,
+    _reconstruct_projection_f16,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -76,7 +85,8 @@ def _require_sm121() -> torch.device:
 # Real Spark SM121 MUL1 shapes for offline cuobjdump zero-spill audit:
 # (label, hidden, inter, route_E, top_k, (b0, b1), act, limit, out_dt, live_rows, use_ovr)
 SM121_AUDIT_SHAPES = (
-    ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, False),
+    ("v41_k2p53_i384", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", False, False),
+    ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, True),
     ("v41_k2p53_i768", 5120, 768, 384, 6, (25, 3), "silu", 10.0, "bf16", False, False),
     ("v41_k2p53_i1152", 5120, 1152, 384, 6, (25, 3), "silu", 10.0, "bf16", False, False),
     ("v41_k2p53_i512", 5120, 512, 384, 6, (25, 3), "silu", 10.0, "bf16", False, True),
@@ -96,6 +106,7 @@ SM121_AUDIT_SHAPES = (
     ("inkling2_k45_i384_situ", 4608, 384, 384, 8, (4, 5), "situ", None, "bf16", False, True),
     ("inkling2_k45_i768_situ", 4608, 768, 384, 8, (4, 5), "situ", None, "bf16", False, True),
     ("k35_postclamp", 2048, 512, 256, 8, (3, 5), "silu_post_clamp", 10.0, "bf16", False, True),
+    ("edge_h1152_e512_k32_silu_v41", 1152, 256, 512, 32, (3, 4), "silu_v41", 10.0, "bf16", True, True),
 )
 
 
@@ -170,7 +181,7 @@ def test_sm121_mul1_smem_fit_all_25_bit_pairs_and_class_invariants_cpu() -> None
     for b0 in sorted(SM121_MUL1_DECODE_SUPPORTED_BITS):
         for b1 in sorted(SM121_MUL1_DECODE_SUPPORTED_BITS):
             _, _, _, _, _, words = _smem_layout_mul1(
-                64, 64, 6, 6, 6, 16, True, 4, b0, b1, 2048
+                64, 64, 6, 6, 6, 16, True, 4, b0, b1
             )
             smem_bytes = words * 4 + 1024
             assert smem_bytes * 2 <= 102400, (
@@ -200,17 +211,21 @@ def test_sm121_mul1_smem_fit_all_25_bit_pairs_and_class_invariants_cpu() -> None
         (6144, 768, 8, 4, 5, 4, 2),
         (2048, 384, 10, 4, 5, 4, 3),
         (2048, 1024, 10, 4, 5, 2, 2),
+        (1152, 256, 32, 3, 4, 1, 3),
     ):
         ks = [_make_sm121_kernel(hidden=hidden, inter=inter, top_k=top_k, b0=b0, b1=b1, size_m=cap)
               for cap in (1, 16, 64, 80, 128)]
         assert {k.fc1_split_k for k in ks} == {exp_sk}, f"split_k mismatch for {(hidden, inter)}"
         assert {k.persistent_ctas_per_sm for k in ks} == {exp_ctas}, f"ctas mismatch for {(hidden, inter)}"
 
-    # State cache tag mask widens cleanly at size_m * top_k == 2048 (hy4f k=16, m=128).
+    # State cache tag mask widens cleanly at size_m * top_k >= 2048 (hy4f k=16, m=128 and top_k=32).
     k_small = _make_sm121_kernel(hidden=1536, inter=768, top_k=16, size_m=80)
     k_2048 = _make_sm121_kernel(hidden=1536, inter=768, top_k=16, size_m=128)
+    k_4096 = _make_sm121_kernel(hidden=1152, inter=256, top_k=32, size_m=128)
     assert k_small.sc_tag_mask == 0x7FF
     assert k_2048.sc_tag_mask == 0xFFFF
+    assert k_4096.sc_tag_mask == 0xFFFF
+    assert k_4096.fc1_split_k == 1
 
     # live_rows=False vs live_rows=True must produce distinct cache keys.
     k_exact = _make_sm121_kernel(live_rows=False)
@@ -220,6 +235,8 @@ def test_sm121_mul1_smem_fit_all_25_bit_pairs_and_class_invariants_cpu() -> None
     # All four activation contracts construct cleanly.
     assert not _make_sm121_kernel(activation="silu", swiglu_limit=None).has_swiglu_limit
     assert _make_sm121_kernel(activation="silu", swiglu_limit=10.0).has_swiglu_limit
+    k_v41 = _make_sm121_kernel(activation="silu_v41", swiglu_limit=None)
+    assert k_v41.has_swiglu_limit and k_v41.swiglu_limit == 10.0 and not k_v41.activation_is_post_clamp
     assert _make_sm121_kernel(activation="silu_post_clamp", swiglu_limit=10.0).activation_is_post_clamp
     assert _make_sm121_kernel(activation="situ", swiglu_limit=None).activation_is_situ
 
@@ -319,24 +336,123 @@ def test_sm121_mul1_override_conflict_and_cross_arch_false_isolation_cpu(monkeyp
         warp_specialized=False,
     )
 
-    # Setting both SM120 and SM121 context overrides simultaneously must fail closed.
-    with sm120_mul1_routed_decode_override(True), sm121_mul1_routed_decode_override(True):
-        with pytest.raises(ValueError, match="cannot both be set"):
-            compile_mixed_trellis(**v41_sm121_kw)
+    # (a) Default V4.1 SM121 auto-path preserves `not live_rows`: live_rows=True without
+    #     explicit SM121 opt-in fails closed, while live_rows=False keeps default auto-dispatch.
+    for inter in (384, 768, 1152):
+        kw_i = {**v41_sm121_kw, "intermediate_size": inter}
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_default = compile_mixed_trellis(**kw_i)
+        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+        assert res_default.v41_mul1_inline_route_pack
+        assert not res_default.live_rows
 
-    # sm120_mul1_routed_decode_override(False) must NOT disable V4.1 SM121 auto-dispatch.
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        with pytest.raises(ValueError, match="live_rows=True is not supported"):
+            compile_mixed_trellis(**kw_i, live_rows=True)
+
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_optin = compile_mixed_trellis(
+            **kw_i, live_rows=True, _sm121_mul1_routed_decode_override=True
+        )
+        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+        assert res_optin.v41_mul1_inline_route_pack
+        assert res_optin.live_rows
+
+        with sm121_mul1_routed_decode_override(True):
+            monkeypatch.setattr(_mt_mod, "_CACHE", {})
+            res_ctx = compile_mixed_trellis(**kw_i, live_rows=True)
+            assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+            assert res_ctx.live_rows
+
+    # (b) Backward-compatible behavior of sm120_mul1_routed_decode_override(False) /
+    #     _mul1_routed_decode_override=False: disables V4.1 SM121 auto-path unless explicit
+    #     SM121 opt-in overrides it.
     with sm120_mul1_routed_decode_override(False):
         monkeypatch.setattr(_mt_mod, "_CACHE", {})
         res = compile_mixed_trellis(**v41_sm121_kw)
-        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
-        assert res.v41_mul1_inline_route_pack
+        assert selected[-1] == "W4A16MixedTrellisKernel"
+        assert not res.v41_mul1_inline_route_pack
 
-    # sm121_mul1_routed_decode_override(False) DOES disable V4.1 SM121 auto-dispatch.
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_sm121_kw = compile_mixed_trellis(
+            **v41_sm121_kw, _sm121_mul1_routed_decode_override=True
+        )
+        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+        assert res_sm121_kw.v41_mul1_inline_route_pack
+
+        with sm121_mul1_routed_decode_override(True):
+            monkeypatch.setattr(_mt_mod, "_CACHE", {})
+            res_sm121_ctx = compile_mixed_trellis(**v41_sm121_kw)
+            assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+            assert res_sm121_ctx.v41_mul1_inline_route_pack
+
+    monkeypatch.setattr(_mt_mod, "_CACHE", {})
+    res_kw_false = compile_mixed_trellis(**v41_sm121_kw, _mul1_routed_decode_override=False)
+    assert selected[-1] == "W4A16MixedTrellisKernel"
+    assert not res_kw_false.v41_mul1_inline_route_pack
+
+    # sm121_mul1_routed_decode_override(False) / _sm121_mul1_routed_decode_override=False
+    # disables V4.1 SM121 auto-dispatch without affecting SM120 V4.1 auto-dispatch.
     with sm121_mul1_routed_decode_override(False):
         monkeypatch.setattr(_mt_mod, "_CACHE", {})
         res = compile_mixed_trellis(**v41_sm121_kw)
         assert selected[-1] == "W4A16MixedTrellisKernel"
         assert not res.v41_mul1_inline_route_pack
+
+    monkeypatch.setattr(_mt_mod, "_CACHE", {})
+    res_sm121_off = compile_mixed_trellis(
+        **v41_sm121_kw, _sm121_mul1_routed_decode_override=False
+    )
+    assert selected[-1] == "W4A16MixedTrellisKernel"
+    assert not res_sm121_off.v41_mul1_inline_route_pack
+
+    # (c) Strict SM120 vs SM121 opt-in isolation: neither keyword nor contextvar can
+    #     accidentally activate the wrong architecture, and setting both True fails closed.
+    with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+        compile_mixed_trellis(**v41_sm121_kw, _mul1_routed_decode_override=True)
+    with sm120_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
+            compile_mixed_trellis(**v41_sm121_kw)
+
+    with sm120_mul1_routed_decode_override(True), sm121_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match="cannot both be set"):
+            compile_mixed_trellis(**v41_sm121_kw)
+    with pytest.raises(ValueError, match="cannot both be set"):
+        compile_mixed_trellis(
+            **v41_sm121_kw,
+            _mul1_routed_decode_override=True,
+            _sm121_mul1_routed_decode_override=True,
+        )
+
+    # Ungated and warp_specialized reject _sm121_mul1_routed_decode_override=True.
+    with pytest.raises(ValueError, match="ungated"):
+        compile_mixed_trellis(
+            **{**v41_sm121_kw, "activation": "relu2", "swiglu_limit": None},
+            _sm121_mul1_routed_decode_override=True,
+        )
+    with pytest.raises(ValueError, match="warp_specialized"):
+        compile_mixed_trellis(
+            **{**v41_sm121_kw, "warp_specialized": True},
+            _sm121_mul1_routed_decode_override=True,
+        )
+
+    # On SM120: sm121 opt-in fails closed, while sm121 opt-out does NOT disable V4.1 SM120.
+    target_cc[0] = (12, 0)
+    v41_sm120_kw = {
+        **v41_sm121_kw,
+        "intermediate_size": 1152,
+        "full_rotation_output_dtype": "fp32",
+    }
+    with pytest.raises(ValueError, match=r"target_cc=\(12, 0\) != \(12, 1\)"):
+        compile_mixed_trellis(**v41_sm120_kw, _sm121_mul1_routed_decode_override=True)
+    with sm121_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match=r"target_cc=\(12, 0\) != \(12, 1\)"):
+            compile_mixed_trellis(**v41_sm120_kw)
+    with sm121_mul1_routed_decode_override(False):
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_sm120 = compile_mixed_trellis(**v41_sm120_kw)
+        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM120Decode"
+        assert res_sm120.v41_mul1_inline_route_pack
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +547,7 @@ with exportable_compilation():
             full_rotation_output_dtype=out_dt,
             warp_specialized=False,
             live_rows=live_rows,
-            _mul1_routed_decode_override=(True if use_ovr else None),
+            _sm121_mul1_routed_decode_override=(True if use_ovr else None),
         )
         assert launch.v41_mul1_inline_route_pack is True, f"{{label}} did not select SM121 MUL1 decode"
         assert launch.live_rows is live_rows, label
@@ -510,7 +626,7 @@ for r in rows:
         ("ernie55f_k45_i1024_situ", 2048, 1024, 512, 10, (4, 5), "situ", None, "fp32", False, True, torch.int32, "mixed"),
         ("inkling2_k45_i768_situ", 4608, 768, 384, 8, (4, 5), "situ", None, "bf16", False, True, torch.int32, "mixed"),
         ("k35_postclamp", 2048, 512, 256, 8, (3, 5), "silu_post_clamp", 10.0, "bf16", False, True, torch.int32, "mixed"),
-        ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, False, torch.int32, "mixed"),
+        ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, True, torch.int32, "mixed"),
         ("v41_k2p53_i512", 5120, 512, 384, 6, (25, 3), "silu", 10.0, "bf16", False, True, torch.int32, "mixed"),
     ],
 )
@@ -582,7 +698,7 @@ def test_mul1_routed_decode_sm121_cross_family_fp64_oracle_gpu(
         route_ids_dtype=route_dt,
         warp_specialized=False,
         live_rows=live_rows,
-        _mul1_routed_decode_override=(True if use_ovr else None),
+        _sm121_mul1_routed_decode_override=(True if use_ovr else None),
     )
     assert launch.v41_mul1_inline_route_pack is True, label
     assert launch.live_rows is live_rows, label
@@ -757,7 +873,7 @@ def test_mul1_routed_decode_sm121_bitwise_invariance_and_live_rows_graph_gpu(
             full_rotation_output_dtype=out_dt,
             warp_specialized=False,
             live_rows=live_rows,
-            _mul1_routed_decode_override=(True if use_ovr else None),
+            _sm121_mul1_routed_decode_override=(True if (use_ovr or live_rows) else None),
         )
         assert launch.v41_mul1_inline_route_pack is True, label
         binding = bind_mixed_trellis(
@@ -1056,7 +1172,7 @@ def test_mul1_routed_decode_sm121_big_offset_int64_addressing_gpu() -> None:
         rotation_input_dtype="bf16",
         full_rotation_output_dtype="fp32",
         warp_specialized=False,
-        _mul1_routed_decode_override=True,
+        _sm121_mul1_routed_decode_override=True,
     )
     assert launch.v41_mul1_inline_route_pack is True
     binding = bind_mixed_trellis(
@@ -1105,7 +1221,7 @@ def test_mul1_routed_decode_sm121_sanitizer_sweep_gpu() -> None:
         ("hy4f_k45_i768_live", 1536, 768, 512, 16, (4, 5), "silu", 10.0, "bf16", True, True, (0, 1, 19, 83, 128)),
         ("ernie55f_situ_exact", 2048, 1024, 512, 10, (4, 5), "situ", None, "fp32", False, True, (1, 17)),
         ("k35_postclamp_exact", 2048, 512, 256, 8, (3, 5), "silu_post_clamp", 10.0, "bf16", False, True, (1, 9)),
-        ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, False, (0, 7, 65)),
+        ("v41_k2p53_i384_live", 5120, 384, 384, 6, (25, 3), "silu", 10.0, "bf16", True, True, (0, 7, 65)),
     )
     cap = 128
     for ci, (label, hidden, inter, route_e, top_k, bits, act, limit, out_dt, live_rows, use_ovr, ms) in enumerate(cases):
@@ -1146,7 +1262,7 @@ def test_mul1_routed_decode_sm121_sanitizer_sweep_gpu() -> None:
             full_rotation_output_dtype=out_dt,
             warp_specialized=False,
             live_rows=live_rows,
-            _mul1_routed_decode_override=(True if use_ovr else None),
+            _sm121_mul1_routed_decode_override=(True if use_ovr else None),
         )
         assert launch.v41_mul1_inline_route_pack is True, label
         binding = bind_mixed_trellis(
@@ -1191,3 +1307,573 @@ def test_mul1_routed_decode_sm121_sanitizer_sweep_gpu() -> None:
                 )
                 torch.cuda.synchronize()
                 assert torch.isfinite(out).all(), f"{label} m={m}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Clamp ordering stress (silu_post_clamp vs pre-clamp silu & silu_v41)
+# ---------------------------------------------------------------------------
+
+
+def _reference_moe_f64_with_clamp_stats(
+    x_bf16: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    mapping: torch.Tensor,
+    gate_w_f16: list[torch.Tensor],
+    up_w_f16: list[torch.Tensor],
+    down_w_f16: list[torch.Tensor],
+    gate_suh: torch.Tensor,
+    up_suh: torch.Tensor,
+    inter_rot: torch.Tensor,
+    down_svh: torch.Tensor,
+    *,
+    activation: str,
+    swiglu_limit: float | None,
+) -> tuple[torch.Tensor, float, float]:
+    """Independent FP64 reference returning ``(out_f32, clipped_gate_frac, clipped_up_frac)``."""
+    m, hidden = x_bf16.shape
+    inter = gate_w_f16[0].shape[1]
+    x_f64 = x_bf16.detach().cpu().to(torch.float64)
+    raw_ids = topk_ids.detach().cpu().to(torch.int64)
+    map_cpu = mapping.detach().cpu().to(torch.int64)
+    route_num_experts = int(map_cpu.numel())
+    in_range = (raw_ids >= 0) & (raw_ids < route_num_experts)
+    mapped_ids = torch.full_like(raw_ids, -1)
+    mapped_ids[in_range] = map_cpu[raw_ids[in_range]]
+
+    wts_cpu = topk_weights.detach().cpu().to(torch.float64)
+    g_suh = gate_suh.detach().cpu().to(torch.float64)
+    u_suh = up_suh.detach().cpu().to(torch.float64)
+    irot = inter_rot.detach().cpu().to(torch.float64)
+    d_svh = down_svh.detach().cpu().to(torch.float64)
+
+    out = torch.zeros((m, hidden), dtype=torch.float64)
+    act_kind = str(activation).strip().lower()
+    norm_lim = normalize_swiglu_limit_for_activation(act_kind, swiglu_limit)
+    total_elems = 0
+    clipped_gate = 0
+    clipped_up = 0
+    for e in range(len(gate_w_f16)):
+        mask = mapped_ids == e
+        if not bool(mask.any()):
+            continue
+        rows_idx, slots_idx = mask.nonzero(as_tuple=True)
+        xr = x_f64[rows_idx]
+        xg = _had128_apply_f64(xr * g_suh[e])
+        xu = _had128_apply_f64(xr * u_suh[e])
+        g_pre = xg @ gate_w_f16[e].to(torch.float64)
+        u_pre = xu @ up_w_f16[e].to(torch.float64)
+        g_rot = _had128_apply_f64(g_pre) * irot[e, :inter]
+        u_rot = _had128_apply_f64(u_pre) * irot[e, inter : 2 * inter]
+        total_elems += int(g_rot.numel())
+        if act_kind == "situ":
+            beta = float(SITU_DEFAULT_BETA)
+            lin_beta = float(SITU_DEFAULT_LINEAR_BETA)
+            act = (
+                beta
+                * torch.tanh(g_rot / beta)
+                * torch.sigmoid(g_rot)
+                * lin_beta
+                * torch.tanh(u_rot / lin_beta)
+            )
+        elif act_kind == "silu_post_clamp":
+            assert norm_lim is not None
+            lim = float(norm_lim)
+            silu_g = g_rot * torch.sigmoid(g_rot)
+            clipped_gate += int((silu_g > lim).sum().item())
+            clipped_up += int((u_rot.abs() > lim).sum().item())
+            u_rot = torch.clamp(u_rot, min=-lim, max=lim)
+            act = torch.clamp(silu_g, max=lim) * u_rot
+        else:
+            if norm_lim is not None:
+                lim = float(norm_lim)
+                clipped_gate += int((g_rot > lim).sum().item())
+                clipped_up += int((u_rot.abs() > lim).sum().item())
+                g_rot = torch.clamp(g_rot, max=lim)
+                u_rot = torch.clamp(u_rot, min=-lim, max=lim)
+            act = g_rot * torch.sigmoid(g_rot) * u_rot
+        act_in = _had128_apply_f64(act * irot[e, 2 * inter : 3 * inter])
+        d_pre = act_in @ down_w_f16[e].to(torch.float64)
+        d_out = _had128_apply_f64(d_pre) * d_svh[e]
+        out.index_add_(0, rows_idx, d_out * wts_cpu[rows_idx, slots_idx].unsqueeze(1))
+    denom = max(total_elems, 1)
+    return out.to(torch.float32), clipped_gate / denom, clipped_up / denom
+
+
+@pytest.mark.parametrize(
+    "label,bits,act,limit,x_scale,alt_act,alt_limit,alt_min_rel_mult",
+    [
+        # Post-clamp at limit=2.0: ~44% gate clipped, ~88% up clipped; swapped pre-clamp
+        # ordering (`silu` with limit=2.0) diverges by ~9-12% (>> 5x rel_bar=8e-3).
+        ("silu_post_clamp_limit2", (3, 5), "silu_post_clamp", 2.0, 0.35, "silu", 2.0, 5.0),
+        # Pre-clamp (`silu`, identical kernel clamp branch as `silu_v41`) at limit=2.0:
+        # swapped post-clamp ordering (`silu_post_clamp` limit=2.0) diverges >> 5x rel_bar.
+        ("silu_pre_clamp_limit2", (3, 5), "silu", 2.0, 0.35, "silu_post_clamp", 2.0, 5.0),
+        # `silu_v41` mandates limit=10.0 (where silu(10) vs 10 differs by only 4.5e-5, below
+        # BF16 noise); stress heavy clipping (x_scale=0.45, >25% gate / >55% up clipped) and
+        # prove unclamped `silu` diverges >> 10x rel_bar.
+        ("silu_v41_limit10", (25, 3), "silu_v41", 10.0, 0.45, "silu", None, 10.0),
+    ],
+)
+def test_mul1_routed_decode_sm121_clamp_ordering_stress_gpu(
+    label: str,
+    bits: tuple[int, int],
+    act: str,
+    limit: float,
+    x_scale: float,
+    alt_act: str,
+    alt_limit: float | None,
+    alt_min_rel_mult: float,
+) -> None:
+    """Stress-test gate/up clamping and prove swapped pre/post clamp orderings fail loudly."""
+    device = _require_sm121()
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, route_e, top_k = 2048, 512, 256, 8
+    num_experts = 16
+    cap = 32
+    (
+        tiers,
+        mapping,
+        descriptor,
+        rotations,
+        slot_counts,
+        gate_counts,
+        up_counts,
+        g_dense,
+        u_dense,
+        d_dense,
+        tile_cfg,
+    ) = _build_mul1_fixture(
+        hidden=hidden,
+        intermediate=inter,
+        tier_bits=bits,
+        activation=act,
+        device=device,
+        seed=1026_700 + abs(hash(label)) % 10000,
+        num_experts=num_experts,
+        route_num_experts=route_e,
+        decode_dense=True,
+        assign="mixed",
+    )
+    slots = max_packed_route_slots(cap * top_k, 8, route_e)
+    launch = compile_mixed_trellis(
+        size_m=cap,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        tier0_num_experts=slot_counts[0],
+        tier1_num_experts=slot_counts[1],
+        route_num_experts=route_e,
+        top_k=top_k,
+        max_m_blocks=(slots + 7) // 8,
+        sms=int(props.multi_processor_count),
+        max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_cfg,
+        tier0_bits=bits[0],
+        tier1_bits=bits[1],
+        trellis_codebook="mul1",
+        swiglu_limit=limit,
+        activation=act,
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        warp_specialized=False,
+        live_rows=False,
+        _sm121_mul1_routed_decode_override=True,
+    )
+    assert launch.v41_mul1_inline_route_pack is True, label
+    binding = bind_mixed_trellis(
+        tiers[0],
+        tiers[1],
+        mapping,
+        descriptor,
+        rotations,
+        launch,
+        gate_experts=gate_counts,
+        up_experts=up_counts,
+    )
+    buffers = make_mixed_trellis_buffers(
+        launch, device=device, sms=int(props.multi_processor_count)
+    )
+
+    rng = np.random.default_rng(1026_750 + abs(hash(label)) % 10000)
+    live_m = 19
+    x_live = torch.from_numpy(
+        rng.normal(0.0, x_scale, size=(live_m, hidden)).astype(np.float32)
+    ).to(device=device, dtype=torch.bfloat16)
+    ids_live = torch.tensor(
+        [[(r * 3 + k) % num_experts for k in range(top_k)] for r in range(live_m)],
+        dtype=torch.int32,
+        device=device,
+    )
+    wts_live = torch.full((live_m, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+
+    out = run_bound_mixed_trellis(x_live, wts_live, ids_live, binding, buffers).clone()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all() and float(out.abs().max().item()) > 0.0, label
+
+    ref, clipped_gate_frac, clipped_up_frac = _reference_moe_f64_with_clamp_stats(
+        x_live,
+        ids_live,
+        wts_live,
+        mapping,
+        g_dense,
+        u_dense,
+        d_dense,
+        rotations.gate_suh,
+        rotations.up_suh,
+        rotations.intermediate,
+        rotations.down_svh,
+        activation=act,
+        swiglu_limit=limit,
+    )
+    assert clipped_gate_frac >= 0.01, (
+        f"{label}: expected >= 1% clipped gate elements, got {clipped_gate_frac:.4%}"
+    )
+    assert clipped_up_frac >= 0.01, (
+        f"{label}: expected >= 1% clipped up elements, got {clipped_up_frac:.4%}"
+    )
+
+    got_cpu = out.float().cpu()
+    rel_bar = 8e-3
+    cos_bar = 0.9997
+    rel = float(torch.linalg.vector_norm(got_cpu - ref) / torch.linalg.vector_norm(ref))
+    cos = float(torch.nn.functional.cosine_similarity(got_cpu.flatten(), ref.flatten(), dim=0))
+    assert cos > cos_bar and rel < rel_bar, (
+        f"{label}: cos={cos:.6f} rel={rel:.6e} "
+        f"(clipped_gate={clipped_gate_frac:.2%}, clipped_up={clipped_up_frac:.2%})"
+    )
+
+    # Alternative clamp ordering (or unclamped for silu_v41) MUST diverge far beyond tolerance.
+    ref_alt, _, _ = _reference_moe_f64_with_clamp_stats(
+        x_live,
+        ids_live,
+        wts_live,
+        mapping,
+        g_dense,
+        u_dense,
+        d_dense,
+        rotations.gate_suh,
+        rotations.up_suh,
+        rotations.intermediate,
+        rotations.down_svh,
+        activation=alt_act,
+        swiglu_limit=alt_limit,
+    )
+    rel_alt = float(torch.linalg.vector_norm(got_cpu - ref_alt) / torch.linalg.vector_norm(ref_alt))
+    assert rel_alt > alt_min_rel_mult * rel_bar, (
+        f"{label}: alternative ({alt_act}, limit={alt_limit}) did not diverge enough: "
+        f"rel_alt={rel_alt:.6e} <= {alt_min_rel_mult * rel_bar:.6e}"
+    )
+
+    # Also verify unclamped silu diverges far beyond tolerance for limit=2.0 cases.
+    if alt_limit is not None:
+        ref_unclamped, _, _ = _reference_moe_f64_with_clamp_stats(
+            x_live,
+            ids_live,
+            wts_live,
+            mapping,
+            g_dense,
+            u_dense,
+            d_dense,
+            rotations.gate_suh,
+            rotations.up_suh,
+            rotations.intermediate,
+            rotations.down_svh,
+            activation="silu",
+            swiglu_limit=None,
+        )
+        rel_unclamped = float(
+            torch.linalg.vector_norm(got_cpu - ref_unclamped)
+            / torch.linalg.vector_norm(ref_unclamped)
+        )
+        assert rel_unclamped > 10.0 * rel_bar, (
+            f"{label}: unclamped silu did not diverge enough: rel={rel_unclamped:.6e}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. Full claimed matrix GPU oracle: top_k=32, E=512 (per_t=4), H=1152 (sk=1), silu_v41
+# ---------------------------------------------------------------------------
+
+
+def test_mul1_routed_decode_sm121_full_matrix_edge_oracle_gpu() -> None:
+    """Verify claimed upper matrix corner on SM121 GPU: top_k=32, E=512 combined experts
+    (multi-expert-per-thread route-pack per_t=4), odd H/128=9 (H=1152 -> fc1_split_k=1),
+    widened >2047-route scheduler cache (sc_tag_mask=0xFFFF), and silu_v41."""
+    device = _require_sm121()
+    props = torch.cuda.get_device_properties(device)
+
+    hidden = 1152  # odd H/128 = 9 -> forces fc1_split_k = 1
+    inter = 256    # ctas_per_sm = 3, k_slabs = 2
+    num_experts = 512  # total_experts = 512 -> per_t = (512 + 127) >> 7 = 4 in route-pack
+    route_e = 512
+    top_k = 32     # maximum claimed top_k; cap=128 -> 4096 routes (> 2047 tag widening)
+    bits = (3, 4)
+    cap = 128
+    tile_cfg = (64, 128, 64, 128)
+    pool_n = 16
+
+    rng = np.random.default_rng(1026_800)
+    # Build 16 distinct MUL1 projections per tier and populate all 512 combined expert slots
+    # with unique per-expert suh/svh rotations so every one of the 512 experts is distinct.
+    pool_gate_t: list[list[torch.Tensor]] = [[], []]
+    pool_up_t: list[list[torch.Tensor]] = [[], []]
+    pool_down_t: list[list[torch.Tensor]] = [[], []]
+    pool_gate_d: list[list[torch.Tensor]] = [[], []]
+    pool_up_d: list[list[torch.Tensor]] = [[], []]
+    pool_down_d: list[list[torch.Tensor]] = [[], []]
+    for tid, b in enumerate(bits):
+        for _ in range(pool_n):
+            gt, _, _ = _make_projection_bundle(hidden, inter, b, rng=rng, device=device)
+            ut, _, _ = _make_projection_bundle(hidden, inter, b, rng=rng, device=device)
+            dt, _, _ = _make_projection_bundle(inter, hidden, b, rng=rng, device=device)
+            pool_gate_t[tid].append(gt)
+            pool_up_t[tid].append(ut)
+            pool_down_t[tid].append(dt)
+            pool_gate_d[tid].append(_reconstruct_projection_f16(gt, b))
+            pool_up_d[tid].append(_reconstruct_projection_f16(ut, b))
+            pool_down_d[tid].append(_reconstruct_projection_f16(dt, b))
+
+    g_tiers = tuple(e % 2 for e in range(num_experts))
+    u_tiers = tuple((e + 1) % 2 for e in range(num_experts))
+    d_tiers = tuple((e // 2) % 2 for e in range(num_experts))
+    assert sum(1 for t in g_tiers if t == 0) == 256
+    assert sum(1 for t in u_tiers if t == 0) == 256
+    assert sum(1 for t in d_tiers if t == 0) == 256
+
+    gate_t: list[torch.Tensor] = []
+    up_t: list[torch.Tensor] = []
+    down_t: list[torch.Tensor] = []
+    g_dense: list[torch.Tensor] = []
+    u_dense: list[torch.Tensor] = []
+    d_dense: list[torch.Tensor] = []
+    for e in range(num_experts):
+        pg = (e * 3 + 1) % pool_n
+        pu = (e * 5 + 2) % pool_n
+        pd = (e * 7 + 3) % pool_n
+        gate_t.append(pool_gate_t[g_tiers[e]][pg])
+        up_t.append(pool_up_t[u_tiers[e]][pu])
+        down_t.append(pool_down_t[d_tiers[e]][pd])
+        g_dense.append(pool_gate_d[g_tiers[e]][pg])
+        u_dense.append(pool_up_d[u_tiers[e]][pu])
+        d_dense.append(pool_down_d[d_tiers[e]][pd])
+
+    def _rand_rot(cols: int) -> torch.Tensor:
+        arr = (0.75 + 0.5 * rng.random((num_experts, cols))) * rng.choice(
+            np.array([-1.0, 1.0]), size=(num_experts, cols)
+        )
+        return torch.from_numpy(arr.astype(np.float16)).to(device=device)
+
+    rotations = MixedTrellisRotations(
+        intermediate=torch.cat((_rand_rot(inter), _rand_rot(inter), _rand_rot(inter)), dim=1).contiguous(),
+        gate_suh=_rand_rot(hidden),
+        up_suh=_rand_rot(hidden),
+        down_svh=_rand_rot(hidden),
+    )
+
+    tier_objs = []
+    for tid, b in enumerate(bits):
+        g_idx = [e for e in range(num_experts) if g_tiers[e] == tid]
+        u_idx = [e for e in range(num_experts) if u_tiers[e] == tid]
+        d_idx = [e for e in range(num_experts) if d_tiers[e] == tid]
+        w13_flat = (
+            torch.stack([gate_t[e] for e in g_idx] + [up_t[e] for e in u_idx], dim=0)
+            .contiguous()
+            .view(torch.int32)
+            .reshape(-1)
+        )
+        w2_flat = (
+            torch.stack([down_t[e] for e in d_idx], dim=0)
+            .contiguous()
+            .view(torch.int32)
+            .reshape(-1)
+        )
+        shell = prepare_trellis256_moe_weights(
+            hidden_size=hidden,
+            intermediate_size=inter,
+            num_experts=256,
+            activation="silu_v41",
+            fc1_tile_n=tile_cfg[1],
+            fc2_tile_n=tile_cfg[3],
+            device=device,
+            seed=1026_810 + tid,
+            params_dtype=torch.float16,
+            w13_layout="trellis_t256_proj",
+            trellis_bits=b,
+            mul1=MUL1_MULTIPLIER,
+            tile_config=tile_cfg,
+        )
+        tier_objs.append(
+            replace(
+                shell,
+                w13=w13_flat,
+                w2=w2_flat,
+                w2_global_scale=torch.ones((256,), dtype=torch.float32, device=device),
+            )
+        )
+
+    mapping, descriptor = build_projection_tiered_maps(
+        g_tiers, u_tiers, d_tiers, tier_slots=(256, 256), device=device
+    )
+
+    def _compile_and_bind(live_rows: bool):
+        slots = max_packed_route_slots(cap * top_k, 8, route_e)
+        launch = compile_mixed_trellis(
+            size_m=cap,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            tier0_num_experts=256,
+            tier1_num_experts=256,
+            route_num_experts=route_e,
+            top_k=top_k,
+            max_m_blocks=(slots + 7) // 8,
+            sms=int(props.multi_processor_count),
+            max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=tile_cfg,
+            tier0_bits=bits[0],
+            tier1_bits=bits[1],
+            trellis_codebook="mul1",
+            swiglu_limit=None,  # silu_v41 auto-normalizes None -> 10.0
+            activation="silu_v41",
+            moe_block_size=8,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+            warp_specialized=False,
+            live_rows=live_rows,
+            _sm121_mul1_routed_decode_override=True,
+        )
+        assert launch.v41_mul1_inline_route_pack is True
+        assert launch.v41_mul1_fc1_split_k == 1, (
+            f"Expected fc1_split_k=1 for odd H/128=9 (H=1152), got {launch.v41_mul1_fc1_split_k}"
+        )
+        assert launch.live_rows is live_rows
+        binding = bind_mixed_trellis(
+            tier_objs[0],
+            tier_objs[1],
+            mapping,
+            descriptor,
+            rotations,
+            launch,
+            gate_experts=(256, 256),
+            up_experts=(256, 256),
+        )
+        bufs = make_mixed_trellis_buffers(
+            launch, device=device, sms=int(props.multi_processor_count)
+        )
+        return launch, binding, bufs
+
+    _, bind_exact, bufs_exact = _compile_and_bind(False)
+    _, bind_live, bufs_live = _compile_and_bind(True)
+
+    # Use x_scale=0.55 (std(g_rot) ~ 18.7 at H=1152) so silu_v41's limit=10.0 clamp
+    # actively clips > 20% of gate elements and > 50% of up elements.
+    x_all = torch.from_numpy(
+        rng.normal(0.0, 0.55, size=(cap, hidden)).astype(np.float32)
+    ).to(device=device, dtype=torch.bfloat16)
+    # Spread routes deterministically across ALL 512 combined experts (hitting all 4
+    # per-thread expert positions in _inline_route_pack, including experts 508..511),
+    # and cluster rows 64..72 onto high experts 480..511 to also exercise g2 (>8 rows/block).
+    ids_np = np.array(
+        [
+            [(480 + k) if 64 <= r < 73 else ((r * top_k + k) % num_experts) for k in range(top_k)]
+            for r in range(cap)
+        ],
+        dtype=np.int32,
+    )
+    ids_np[16, 0] = -1
+    ids_np[16, 1] = num_experts + 3
+    ids_all = torch.from_numpy(ids_np).to(device=device)
+    wts_all = torch.tensor(
+        [[0.05 + 0.02 * ((r + k) % 7) for k in range(top_k)] for r in range(cap)],
+        dtype=torch.float32,
+        device=device,
+    )
+    wts_all = wts_all / wts_all.sum(dim=1, keepdim=True)
+
+    # Check M=1, M=17 (544 routes > 384 loop route-pack + OOB), and M=73 (2336 > 2047 routes
+    # exercising widened sc_tag_mask=0xFFFF and ALL 512 experts).
+    for live_m in (1, 17, 73):
+        if live_m == 73:
+            valid_ids = ids_np[:live_m]
+            valid_unique = set(int(v) for v in valid_ids[(valid_ids >= 0) & (valid_ids < num_experts)])
+            assert len(valid_unique) == num_experts, (
+                f"Expected all {num_experts} combined experts active at m={live_m}, got {len(valid_unique)}"
+            )
+        out = run_bound_mixed_trellis(
+            x_all[:live_m], wts_all[:live_m], ids_all[:live_m], bind_exact, bufs_exact
+        ).clone()
+        torch.cuda.synchronize()
+        assert out.dtype == torch.bfloat16
+        assert torch.isfinite(out).all() and float(out.abs().max().item()) > 0.0
+
+        ref, clipped_gate_frac, clipped_up_frac = _reference_moe_f64_with_clamp_stats(
+            x_all[:live_m],
+            ids_all[:live_m],
+            wts_all[:live_m],
+            mapping,
+            g_dense,
+            u_dense,
+            d_dense,
+            rotations.gate_suh,
+            rotations.up_suh,
+            rotations.intermediate,
+            rotations.down_svh,
+            activation="silu_v41",
+            swiglu_limit=None,
+        )
+        assert clipped_gate_frac >= 0.01 and clipped_up_frac >= 0.01, (
+            f"m={live_m}: silu_v41 clamp under-exercised "
+            f"(gate={clipped_gate_frac:.2%}, up={clipped_up_frac:.2%})"
+        )
+        got_cpu = out.float().cpu()
+        rel = float(torch.linalg.vector_norm(got_cpu - ref) / torch.linalg.vector_norm(ref))
+        cos = float(torch.nn.functional.cosine_similarity(got_cpu.flatten(), ref.flatten(), dim=0))
+        assert cos > 0.9997 and rel < 8e-3, (
+            f"full_matrix_edge m={live_m}: cos={cos:.6f} rel={rel:.6e}"
+        )
+        if live_m == 17:
+            ref_unclamped, _, _ = _reference_moe_f64_with_clamp_stats(
+                x_all[:live_m],
+                ids_all[:live_m],
+                wts_all[:live_m],
+                mapping,
+                g_dense,
+                u_dense,
+                d_dense,
+                rotations.gate_suh,
+                rotations.up_suh,
+                rotations.intermediate,
+                rotations.down_svh,
+                activation="silu",
+                swiglu_limit=None,
+            )
+            rel_unclamped = float(
+                torch.linalg.vector_norm(got_cpu - ref_unclamped)
+                / torch.linalg.vector_norm(ref_unclamped)
+            )
+            assert rel_unclamped > 10.0 * 8e-3, (
+                f"silu_v41 m={live_m}: unclamped divergence too small: {rel_unclamped:.6e}"
+            )
+
+    # Verify live_rows=True at live_m=65 (2080 > 2047 routes) matches exact bit-for-bit
+    # and leaves poisoned tail rows untouched.
+    live_m = 65
+    out_exact_65 = run_bound_mixed_trellis(
+        x_all[:live_m], wts_all[:live_m], ids_all[:live_m], bind_exact, bufs_exact
+    ).clone()
+    x_in = torch.full((cap, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    ids_in = torch.full((cap, top_k), route_e + 99, dtype=torch.int32, device=device)
+    wts_in = torch.full((cap, top_k), float("nan"), dtype=torch.float32, device=device)
+    x_in[:live_m].copy_(x_all[:live_m])
+    ids_in[:live_m].copy_(ids_all[:live_m])
+    wts_in[:live_m].copy_(wts_all[:live_m])
+    bufs_live.output.fill_(float("nan"))
+    live_dev = torch.tensor([live_m], dtype=torch.int32, device=device)
+    out_live = run_bound_mixed_trellis(
+        x_in, wts_in, ids_in, bind_live, bufs_live, live_rows_ptr=live_dev
+    ).clone()
+    torch.cuda.synchronize()
+    assert torch.all(torch.isnan(out_live[live_m:])), "live_rows=True wrote past live_m=65"
+    assert torch.equal(
+        out_live[:live_m].view(torch.int16), out_exact_65.view(torch.int16)
+    ), "live_rows=True diverged from exact at H=1152, E=512, top_k=32, live_m=65"
