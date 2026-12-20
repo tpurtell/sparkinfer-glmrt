@@ -230,6 +230,18 @@ def test_low_pair_ws_a8_prefill(bits, monkeypatch):
     assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
 
 
+@pytest.mark.parametrize("bits", [(MARKERS["fq0p5"], 2020), (MARKERS["fq1p5"], 4)], ids=["fq0p5+fq2", "fq1p5+fq4"])
+@pytest.mark.parametrize("ws_dynamic", [True, False], ids=["dynamic", "static"])
+def test_low_pair_ws_a8_prefill_block32(bits, ws_dynamic, monkeypatch):
+    """The 32-row route blocks of the Qwen4 m256 packages: on SM120 the subclass takes C6's non-pingpong FC2
+    store there, whose super() call recursed on a subclass instance until it named its class."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
+
+    selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
+    q._check_a8_replay(256, 32, ws_dynamic, None, QWEN, bits, _units(bits), torch.float16)
+    assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
+
+
 @pytest.mark.parametrize("bits", FQ6_PAIRS, ids=FQ6_IDS)
 @pytest.mark.parametrize(("capacity", "shape"), _DECODE)
 def test_low_fq6_pair_decode_bitwise(capacity, shape, bits, monkeypatch):
