@@ -368,16 +368,18 @@ def fitq2_split_decode_xchg(w0: Uint32, w1: Uint32, consts, codebook: str, targe
 def fitq2_lane_consts(lane: Int32, codebook: str):
     """Hoisted per-lane constants of the split dense decode ``(prev_lane, k0, k1, sck, sh, fsh)``: both steps share
     phase ``c``, so one multiplier pair (``sck = 3 * (K0 + K1)``, fq6 only, else None) and one coarse shift serve
-    both; ``fsh`` is the fine shift (fq4 ``2c``, fq6 ``4 * (c & 1)``)."""
+    both; ``fsh`` is the fine rotation: a left rotation by ``fsh`` brings the lane's fine bits (at ``2c`` in each
+    byte for fq4, ``4 * (c & 1)`` for fq6) to bit 2 of their byte, so ``fsh = (2 - 2c) mod 32`` (fq4) or
+    ``(2 - 4 * (c & 1)) mod 32`` (fq6)."""
     c = lane & Int32(3)
     prev_lane = (lane + Int32(28)) & Int32(31)
     k0, k1 = _sel4(c, FITQ_K0), _sel4(c, FITQ_K1)
     sh = Int32(24) - c * Int32(8)
     if codebook == _FITQ2_T4:
-        return prev_lane, k0, k1, None, sh, c * Int32(2)
+        return prev_lane, k0, k1, None, sh, (Int32(2) - c * Int32(2)) & Int32(31)
     if codebook == _FITQ2_Q4K6:
         sck = _sel4(c, _FITQ2_FQ6_SCK)
-        return prev_lane, k0, k1, sck, sh, (c & Int32(1)) * Int32(4)
+        return prev_lane, k0, k1, sck, sh, (Int32(2) - (c & Int32(1)) * Int32(4)) & Int32(31)
     raise ValueError(f"{codebook!r} is not a split dense FITQ code")
 
 
@@ -404,7 +406,7 @@ def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[s
         fw = op["f0"] if s == 0 else op["f1"]
         lines += [f"shf.r.wrap.b32 x, {coarse}, {prev}, {op['sh']};",
                   f"mul.lo.u32 A, x, {op['k0']};", f"mul.lo.u32 B, x, {op['k1']};",
-                  f"shr.u32 f, {fw}, {op['fsh']};", "shl.b32 f, f, 2;"]
+                  f"shf.l.wrap.b32 f, {fw}, {fw}, {op['fsh']};"]
         if t4:
             # q = nib(x*K0) + low(x*K1) + 4f, f = 2 fine bits.
             lines += ["shr.u32 t, A, 4;", "and.b32 t, t, 0x0f0f0f0f;", "mad.lo.u32 c, t, 0xfffffff1, A;",
