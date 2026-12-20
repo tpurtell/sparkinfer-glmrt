@@ -322,8 +322,9 @@ def test_a8_decode_n16_several_splits_per_warp(codebook: str):
 @pytest.mark.parametrize("knobs", ((True, 2), (True, 3), (False, 1)))
 def test_a8_decode_latency_knobs_same_bits(codebook: str, k: int, modes, knobs):
     """The RTX latency paths on both arches, forced: the N16 dynamic loop one block ahead (``dyn_pipe``; K22528 has
-    24 blocks per warp, its lookahead clamps at the warp's last block) and the shared-memory route's weight depth
-    (``s_ahead``), on the N16 and cross-CTA shared-memory routes: same bits as the reference."""
+    24 blocks per warp; split codes peel the warp's last block, plain8 branches around its lookahead) and the
+    shared-memory route's weight depth (``s_ahead``), on the N16 and cross-CTA shared-memory routes: same bits as the
+    reference."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
 
     n = 256
