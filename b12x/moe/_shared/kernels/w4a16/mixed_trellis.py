@@ -413,6 +413,7 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
     ABI_VERSION = 21
     _token_major_rotation = False
     compact_weights = False
+    fitq_n64_major = False
     COMPACT_DESCRIPTOR_ROWS = 7
 
     descriptor_bits = 9

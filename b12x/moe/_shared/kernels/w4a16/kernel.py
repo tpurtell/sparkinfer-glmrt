@@ -1126,6 +1126,8 @@ class FitqRowScaleMixin:
 
 
 class W4A16GemmKernel(FitqRowScaleMixin):
+    fitq_n64_major = False
+
     def __init__(
         self,
         *,
