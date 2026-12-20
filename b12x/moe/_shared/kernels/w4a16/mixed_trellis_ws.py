@@ -111,7 +111,12 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import FITQ_A16_CODES
-from b12x.moe._shared.trellis_codebooks import MUL1_K2P5_BITS, trellis_tile_bytes, trellis_tile_u32
+from b12x.moe._shared.trellis_codebooks import (
+    FITQ_LOW_LAYOUTS,
+    MUL1_K2P5_BITS,
+    trellis_tile_bytes,
+    trellis_tile_u32,
+)
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -682,10 +687,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError(
                 "half-rate K2.5 (key 25) warp-specialized prefill is MUL1 over resident weights")
         self.ws_q = any(bool(moe.fc1.fitq_q) for moe in (tier0, tier1))
+        # A code below 2 bits (#1052) also pairs with fq6 (fitq_q4k6, static unit like t4).
+        static_codes = ("fitq_t4", "fitq_q4k6") if any(
+            int(moe.trellis_bits) in FITQ_LOW_LAYOUTS for moe in (tier0, tier1)) else ("fitq_t4",)
         if self.ws_q and not all(
-            moe.fc1.fitq_q or moe.fc1.fitq_code == "fitq_t4" for moe in (tier0, tier1)
+            moe.fc1.fitq_q or moe.fc1.fitq_code in static_codes for moe in (tier0, tier1)
         ):
-            raise ValueError("a FITQ Q tier requires another Q tier or t4")
+            raise ValueError("a FITQ Q tier requires another Q tier or t4 (or fq6 beside a code below 2 bits)")
         if self.ws_q and (self.row_addresses or self.ws_wire):
             raise ValueError("fitq Q codes run the A16 warp-specialized kernel over BF16 rows only")
         self.ws_q = self.ws_q or self.ws_flat_t4

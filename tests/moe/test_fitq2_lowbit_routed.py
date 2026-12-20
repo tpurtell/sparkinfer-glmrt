@@ -33,11 +33,17 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 BITS = [(MARKERS[lo], HIGH_MARKERS[hi]) for lo, hi in DUEL_PAIRS]
+# fq4 and fq6 (1046) carry a static unit, every other code a runtime unit header.
+STATIC_UNIT = (4, 1046)
+# A low code with fq6, in both tier orders (review #3786 finding 5). prepare_trellis256_moe_weights stages the fq6
+# tiles as the CuteAFD loader does (fitq2_stage_dense_words); the kernels never stage.
+FQ6_PAIRS = [(MARKERS["fq1p5"], 1046), (1046, MARKERS["fq0p75"])]
+FQ6_IDS = ["fq1p5+fq6", "fq6+fq0p75"]
 QWEN = (2048, 512, (64, 256, 64, 256))
 
 
 def _units(bits):
-    return tuple(None if b == 4 else fitq_q_default_unit(base.CODES[b]) for b in bits)
+    return tuple(None if b in STATIC_UNIT else fitq_q_default_unit(base.CODES[b]) for b in bits)
 
 
 def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, assign=None):
@@ -61,7 +67,7 @@ def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, ass
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=block_m,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", direct_topk_routes=False,
         warp_specialized=ws is not None, ws_dynamic_tiles=ws == "dynamic")
-    assert launch.fitq_q_codes == tuple(None if b == 4 else base.CODES[b] for b in bits)
+    assert launch.fitq_q_codes == tuple(None if b in STATIC_UNIT else base.CODES[b] for b in bits)
     for projections, tier_ids in zip((gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):
         for proj, tier in zip(projections, tier_ids):
             if units[tier] is not None:
@@ -221,6 +227,99 @@ def test_low_pair_ws_a8_prefill(bits, monkeypatch):
     selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
     q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
     assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
+
+
+@pytest.mark.parametrize("bits", FQ6_PAIRS, ids=FQ6_IDS)
+@pytest.mark.parametrize(("capacity", "shape"), _DECODE)
+def test_low_fq6_pair_decode_bitwise(capacity, shape, bits, monkeypatch):
+    _check_decode(monkeypatch, capacity, shape, bits, 43)
+
+
+@pytest.mark.parametrize("bits", FQ6_PAIRS, ids=FQ6_IDS)
+def test_low_fq6_pair_ws_a16_prefill_bitwise(bits):
+    _check(256, 64, "static", QWEN, bits, seed_salt=47)
+
+
+@pytest.mark.parametrize("bits", FQ6_PAIRS, ids=FQ6_IDS)
+def test_low_fq6_pair_ws_a8_prefill(bits, monkeypatch):
+    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
+
+    selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
+    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
+    assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
+
+
+# ------------------------------------------------------------------------- flat low layers (uniform "same" form)
+# C6's uniform form: the same marker in both tiers, every expert in tier 0, tier 1 one dummy slot. Two lows:
+# fq0p75 (xchg mapping) and fq1p5 (split mapping).
+FLAT_LOWS = [(MARKERS["fq0p75"],) * 2, (MARKERS["fq1p5"],) * 2]
+FLAT_IDS = ["fq0p75-same", "fq1p5-same"]
+UNIFORM = ((0,) * 4,) * 3
+
+
+@pytest.mark.parametrize("bits", FLAT_LOWS, ids=FLAT_IDS)
+def test_flat_low_decode_bitwise(bits, monkeypatch):
+    """The SM120 decode shape of C6's uniform test (capacity 8, 512/512, N256 parents): the dedicated decode
+    subclass on SM120, the cooperative kernel on SM121; bitwise vs the oracle."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import W4A16MixedTrellisSM120FitqLowDecode
+
+    selected = _record_init(monkeypatch, W4A16MixedTrellisSM120FitqLowDecode)
+    _check(8, 8, None, (512, 512, (64, 256, 64, 256)), bits, seed_salt=53, assign=UNIFORM, rows_list=[1, 2, 5, 8])
+    assert selected == (["W4A16MixedTrellisSM120FitqLowDecode"] if q._is_sm120() else []), selected
+
+
+@pytest.mark.parametrize("bits", FLAT_LOWS, ids=FLAT_IDS)
+def test_flat_low_ws_a16_prefill_bitwise(bits):
+    _check(256, 64, "dynamic", (512, 512, (64, 256, 64, 256)), bits, seed_salt=59, assign=UNIFORM)
+
+
+def _check_uniform_a8(bits, capacity, block_m, shape):
+    """C6's test_fitq_q_uniform_layer_ws_a8 body: INT8 within the shipped bounds of the A16 result, which is
+    bitwise equal to the oracle."""
+    launches, bound, buffers, (x, weights, ids), (gate, up, down, rotations) = q._a8_pair(
+        capacity, block_m, True, shape, bits, assign=UNIFORM, units=_units(bits))
+    for rows in (17, capacity):
+        for buf in buffers:
+            buf.output.fill_(float("nan"))
+        want = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bound[0], buffers[0]).clone()
+        got = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], bound[1], buffers[1]).clone()
+        torch.cuda.synchronize(x.device)
+        if rows == 17:
+            expected = base.reference_fitq_routed_moe(
+                x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
+                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=shape[2][0])
+            assert_bitwise_equal(want, expected, f"flat low a16 {bits} rows{rows}")
+        rel_l2, cos, kl = q._a8_metrics(got, want)
+        assert torch.isfinite(got).all() and rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, (bits, rows, rel_l2, cos, kl)
+
+
+_FLAT_A8 = [(256, 32, (2048, 512, (64, 256, 64, 256))), (1024, 64, (2048, 512, (64, 256, 64, 256)))]
+
+
+@pytest.mark.parametrize("bits", FLAT_LOWS, ids=FLAT_IDS)
+@pytest.mark.parametrize(("capacity", "block_m", "shape"), _FLAT_A8, ids=["m256", "m1024"])
+def test_flat_low_ws_a8(bits, capacity, block_m, shape, monkeypatch):
+    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
+
+    selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
+    _check_uniform_a8(bits, capacity, block_m, shape)
+    assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
+
+
+@pytest.mark.parametrize("bits", FLAT_LOWS, ids=FLAT_IDS)
+def test_flat_low_on_c6_base_sm120_ws_a8(bits, monkeypatch):
+    """Diagnostic: C6's own FitqMixedTrellisSM120WSA8Kernel (what a flat low planned onto before the dedicated
+    subclass took it) on a flat low layer, forced by hiding the low-pair rule from the planner."""
+    if not q._is_sm120():
+        pytest.skip("C6's base SM120 INT8 prefill kernel is SM120 only")
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8_sm120
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+
+    monkeypatch.setattr(mt, "_fitq_sm120_low_pair", lambda bits: False)
+    monkeypatch.setattr(mt, "_CACHE", {})
+    selected = _record_init(monkeypatch, fitq_ws_a8_sm120.FitqMixedTrellisSM120WSA8Kernel)
+    _check_uniform_a8(bits, 256, 32, (2048, 512, (64, 256, 64, 256)))
+    assert selected == ["FitqMixedTrellisSM120WSA8Kernel"], selected
 
 
 # --------------------------------------------------------------------------------- INT8 prefill, CPU emulation

@@ -35,9 +35,10 @@ from tests.moe.test_mul1_routed_experts import (
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 CASES = [(20050, 2020), (20075, 2030), (20100, 10325), (20125, 2030), (20150, 2020), (20175, 2020),
-         (20175, 10325), (20150, 4), (2020, 2030), (4, 4)]
+         (20175, 10325), (20150, 4), (2020, 2030), (4, 4), (20150, 1046), (1046, 20075),
+         (20075, 20075), (20150, 20150)]
 IDS = ["fq0p5+fq2", "fq0p75+fq3", "fq1+fq2p5", "fq1p25+fq3", "fq1p5+fq2", "fq1p75+fq2", "fq1p75+fq2p5",
-       "fq1p5+fq4", "fq2+fq3", "fq4"]
+       "fq1p5+fq4", "fq2+fq3", "fq4", "fq1p5+fq6", "fq6+fq0p75", "fq0p75-same", "fq1p5-same"]
 QWEN = (2048, 512, (64, 256, 64, 256))
 DECODE = [(8, (256, 256, (64, 128, 64, 128)), [1, 2, 5, 8]), (64, QWEN, [1, 2, 8, 33, 64])]
 
