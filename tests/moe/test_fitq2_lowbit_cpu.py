@@ -27,6 +27,9 @@ HIGH_MARKERS = {"fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq4": 4}
 DUEL_PAIRS = [("fq0p5", "fq2"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"),
               ("fq1p5", "fq2"), ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq1p5", "fq4")]
 DUEL_IDS = [f"{lo}+{hi}" for lo, hi in DUEL_PAIRS]
+# Half-bit low+low neighbour pairs (the run-2 0.75 bpw package is fq0p5+fq1): generic kernels on both arches.
+LOW_LOW_PAIRS = [("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75")]
+LOW_LOW_IDS = [f"{lo}+{hi}" for lo, hi in LOW_LOW_PAIRS]
 
 
 def test_registry_matches_oracle():
@@ -277,6 +280,25 @@ def test_low_fq6_pairs_plan_every_path(monkeypatch, bits):
             fq6 = (kernel.tier0, kernel.tier1)[bits.index(1046)]
             assert (fq6.trellis_bits, fq6.fc1.fitq_code, fq6.trellis_tile_u32) == (6, "fitq_q4k6", 48)
             assert not fq6.fc1.fitq_q and fq6.fc1.fitq_output_unit is not None
+
+
+@pytest.mark.parametrize(("lo", "hi"), LOW_LOW_PAIRS, ids=LOW_LOW_IDS)
+def test_low_low_pairs_plan_every_path(monkeypatch, lo, hi):
+    """Two planar low codes (low in the high tier too) plan on every path of both arches; SM120 has no dedicated
+    low+low kernel, so it takes the generic decode and WS A8 kernels as SM121 does."""
+    from b12x._lib import aot_target
+    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
+
+    dispatch, _, _ = _aot_dispatcher(monkeypatch)
+    bits = (MARKERS[lo], MARKERS[hi])
+    for target in ("sm120", "sm121"):
+        want = _expected_kernels(target, False)
+        for path, kw in _PATHS.items():
+            kernel, _ = dispatch(aot_target.TARGETS[target], tier0_bits=bits[0], tier1_bits=bits[1], **kw)
+            assert type(kernel).__name__ == want[path], (target, path, type(kernel).__name__)
+            assert (kernel.tier0.trellis_tile_u32, kernel.tier1.trellis_tile_u32) == tuple(
+                trellis_tile_u32(b) for b in bits)
+            assert (kernel.tier0.fc1.fitq_code, kernel.tier1.fc1.fitq_code) == (f"fitq_{lo}", f"fitq_{hi}")
 
 
 def test_fq6_pairs_only_with_a_low_code_and_fq5_refusals(monkeypatch):

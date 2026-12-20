@@ -29,8 +29,8 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
-PAIRS = [(20050, 2020), (20075, 2030), (20150, 4)]
-PAIR_IDS = ["fq0p5+fq2", "fq0p75+fq3", "fq1p5+fq4"]
+PAIRS = [(20050, 2020), (20075, 2030), (20150, 4), (20050, 20100)]
+PAIR_IDS = ["fq0p5+fq2", "fq0p75+fq3", "fq1p5+fq4", "fq0p5+fq1"]
 QWEN = (2048, 512, (64, 256, 64, 256))
 GLMF = (4096, 2048, (64, 256, 64, 256))
 ENGINE_ROWS = [2048, 2752, 4096]
