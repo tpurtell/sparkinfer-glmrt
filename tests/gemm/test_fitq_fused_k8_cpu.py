@@ -57,6 +57,9 @@ def test_glmf_k8_routes_and_live_programs():
         common = dict(sharded_side=side, rotation_count=1, max_rows=64, input_dtype="bf16")
         fitq = geometry(k, n, bits=8, codebook="fitq_plain8", **common)
         mcg = geometry(k, n, bits=8, codebook="mcg", **common)
+        mul1 = geometry(k, n, bits=8, codebook="mul1", **common)
+        assert is_glmf_k8_mcg(mul1) and GlmfK8Decode(mul1).codec is True
+        assert not is_glmf_k8_mcg({**mul1, "rotation_count": 2})
         assert is_glmf_k8_mcg(fitq) and is_glmf_k8_mcg(mcg)
         assert GlmfK8Decode(fitq).codec == "fitq_plain8"
         assert GlmfK8Decode(mcg).codec is False

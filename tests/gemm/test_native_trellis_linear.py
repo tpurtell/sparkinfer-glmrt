@@ -745,26 +745,34 @@ def test_prefill_128_body_bitwise_equality(codebook, bits, k, n, side, monkeypat
     (4096, 1024, 1),
     (4096, 1536, 1),
 ])
-def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side, monkeypatch):
+def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side):
     require_b12x()
-    from b12x.gemm.trellis_linear import _glmf_k8
+    from b12x.gemm.trellis_linear._glmf_k8 import is_glmf_k8_mcg
     from b12x.integration.cuteafd import exportable_compilation
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
     from b12x._lib.runtime_control import kernel_resolution_guard
 
-    with exportable_compilation(), monkeypatch.context() as patch:
-        patch.setattr(_glmf_k8, "is_glmf_k8_mcg", lambda g: False)
-        base = Case(k=k, n=n, side=side, bits=8, rows=64, codebook="mul1", input_dtype="bf16")
+    # The stock program reads x from slot 1. The specialized route requires
+    # one rotation, so bind the same x in its only slot.
     with exportable_compilation():
-        cand = Case(k=k, n=n, side=side, bits=8, rows=64, codebook="mul1", input_dtype="bf16")
-    base.launch(64)
-    ref_64 = base.output.clone()
+        case = Case(k=k, n=n, side=side, bits=8, rows=64, codebook="mul1", input_dtype="bf16")
+        cand = compile_trellis_linear_aot(
+            input_features=k, output_features=n, sharded_side=side, bits=8,
+            codebook="mul1", rotation_count=1, max_rows=64, input_dtype="bf16",
+        )
+    assert not is_glmf_k8_mcg(case.program.geometry)
+    assert is_glmf_k8_mcg(cand.geometry)
+    case.launch(64)
+    ref_64 = case.output.clone()
+    inputs = case.inputs[1:].clone()
     with kernel_resolution_guard("glmf_k8 mul1 decode uses precompiled kernels"):
         for rows in (1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64):
-            cand.partial.fill_(float("nan"))
-            cand.output.fill_(float("nan"))
-            cand.launch(rows)
-            assert torch.equal(cand.output[:rows].view(torch.int32), ref_64[:rows].view(torch.int32)), (k, n, side, rows)
-            assert torch.isnan(cand.output[rows:]).all()
+            case.partial.fill_(float("nan"))
+            case.output.fill_(float("nan"))
+            cand.launch(inputs, case.payload, case.scales, case.partial.flatten(),
+                        case.output.flatten(), scalars=(rows, 0, 188*4))
+            assert torch.equal(case.output[:rows].view(torch.int32), ref_64[:rows].view(torch.int32)), (k, n, side, rows)
+            assert torch.isnan(case.output[rows:]).all()
 
 
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
