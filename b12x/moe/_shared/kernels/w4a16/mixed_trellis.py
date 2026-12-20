@@ -3198,7 +3198,8 @@ def compile_mixed_trellis(
                 or full_rotation_output_dtype not in ("fp32", "bf16")
                 or direct_topk_routes or broadcast_suh or paired_boundary is not None
                 or token_major_rotation or fused_input_rotation or _k4_decode_override is not None
-                or _kimi_tp6_override is not None or _mul1_routed_ovr is True):
+                or _kimi_tp6_override is not None
+                or _sm120_mul1_ovr is True or _sm121_mul1_ovr is True):
             raise ValueError("Ling fixed64 requires the canonical noncompact m1/m80 K64 decode program")
         ling_policy = ling3_fixed64_decode_policy(
             hidden_size=hidden_size, intermediate_size=intermediate_size, route_num_experts=route_num_experts,
