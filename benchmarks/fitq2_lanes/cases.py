@@ -93,6 +93,8 @@ def build_routed(kind: str, variant: str, n: int, k: int, blocks: int, valid: in
     x_dev = (x_int[..., perm] if perm is not None else x_int).to(torch.float16)
     x = _dev(x_dev, device)
     out = torch.zeros((blocks, 8, n), dtype=torch.float32, device=device)
+    # The routed producer binds the code unit into the row-scale table (``_fitq.py``): one FP32 factor per column.
+    srow = torch.stack([data.engine_scale(kind, r) for r in srow])
     sr = _dev(srow, device)
     args = (cute_tensor(w, cutlass.Uint32, True), cute_tensor(sr.flatten(), cutlass.Float32, True),
             cute_tensor(x.flatten(), cutlass.Float16, True), cute_tensor(out.flatten(), cutlass.Float32, True),
@@ -104,7 +106,7 @@ def build_routed(kind: str, variant: str, n: int, k: int, blocks: int, valid: in
     if check:
         want = torch.zeros((blocks, valid, n), dtype=torch.float32)
         for b in range(blocks):
-            want[b] = data.reference(x_int[b, :valid], mats[b], data.engine_scale(kind, srow[b]))
+            want[b] = data.reference(x_int[b, :valid], mats[b], srow[b])
     case = Case(f"routed/{kind}/{variant}/{n}x{k}/b{blocks}v{valid}", compiled, args, out, want,
                 view=lambda o: o[:, :valid], compile_s=secs)
     case.keep = (w, sr, x)
@@ -152,6 +154,8 @@ def build_prefill(kind: str, variant: str, n: int, k: int, experts: int, rows_e:
         x = _dev(xp.to(torch.float16), device)
         xt = cute_tensor(x.flatten(), cutlass.Float16, True)
     out = torch.zeros((experts, rows_pad, n), dtype=torch.float32, device=device)
+    # The routed producer binds the code unit into the row-scale table (``_fitq.py``): one FP32 factor per column.
+    srow = torch.stack([data.engine_scale(kind, r) for r in srow])
     sr = _dev(srow, device)
     args = (cute_tensor(w, cutlass.Uint32, True), cute_tensor(sr.flatten(), cutlass.Float32, True), xt,
             cute_tensor(out.flatten(), cutlass.Float32, True), cutlass.Int32(n), cutlass.Int32(k),
@@ -162,7 +166,7 @@ def build_prefill(kind: str, variant: str, n: int, k: int, experts: int, rows_e:
     want, view = None, None
     if check:
         idx = torch.cat([torch.arange(64 * rb, 64 * rb + 16 * active) for rb in range(bpe)])
-        want = torch.stack([data.reference(x_int[e, idx], mats[e], data.engine_scale(kind, srow[e]))
+        want = torch.stack([data.reference(x_int[e, idx], mats[e], srow[e])
                             for e in range(experts)])
         view = lambda o: o[:, idx.to(o.device)]
     case = Case(f"{'a8' if a8 else 'prefill'}/{kind}/{variant}/{n}x{k}/e{experts}r{rows_e}a{active}", compiled, args,
