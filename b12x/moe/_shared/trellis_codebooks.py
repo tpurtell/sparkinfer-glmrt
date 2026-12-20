@@ -43,7 +43,7 @@ FITQ_Q_STREAM_BITS: dict[int, int] = {2020: 2, 2030: 3}
 
 
 class FitqA16Layout(NamedTuple):
-    """A native coarse ring of 64 steps followed by packed fine words."""
+    """A native coarse ring of ``256 / v`` steps (``step`` coarse bits each) followed by packed fine words."""
     code: str
     step: int
     window: int
@@ -52,10 +52,11 @@ class FitqA16Layout(NamedTuple):
     scale: int
     delta: int
     centre2: int
+    v: int = 4  # values per step: 4 for fq2 and up; 4, 8 or 16 for the codes below 2 bits (#1052)
 
     @property
     def words(self) -> int:
-        return 2 * self.step + 8 * self.fine
+        return (256 // self.v) * self.step // 32 + 8 * self.fine
 
 
 # Native Q markers keep their own keys through planning and addressing.
@@ -65,6 +66,18 @@ FITQ_A16_LAYOUTS = {
     10345: FitqA16Layout("fitq_q3k4p5", 10, 32, 2, True, 1, 4, 57),
     1035: FitqA16Layout("fitq_q3k5", 8, 32, 3, True, 4, 7, 229),
 }
+# FITQ 2.0 codes below 2 bits (#1052; decoders in kernels/w4a16/fitq2_lowbit.py). Planar coarse rings, no fine
+# words; ``q3`` selects nothing for them (their decode family lives in fitq2_lowbit), so it is False. Markers
+# 20000 + 100K (FORMAT_2_DEV.md section 2 code ladder; the encoder #1051 and the CuteAFD loader #1061 use the same).
+FITQ_LOW_LAYOUTS = {
+    20050: FitqA16Layout("fitq_fq0p5", 8, 32, 0, False, 1, 0, 3, 16),
+    20075: FitqA16Layout("fitq_fq0p75", 12, 32, 0, False, 1, 0, 2, 16),
+    20100: FitqA16Layout("fitq_fq1", 8, 32, 0, False, 1, 0, 15, 8),
+    20125: FitqA16Layout("fitq_fq1p25", 10, 32, 0, False, 1, 0, 30, 8),
+    20150: FitqA16Layout("fitq_fq1p5", 12, 32, 0, False, 1, 0, 30, 8),
+    20175: FitqA16Layout("fitq_fq1p75", 7, 32, 0, False, 1, 0, 30, 4),
+}
+FITQ_A16_LAYOUTS.update(FITQ_LOW_LAYOUTS)
 FITQ_Q_WIDTHS.update({key: layout.code for key, layout in FITQ_A16_LAYOUTS.items()})
 FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The K6 marker uses a six-bit stream with an interleaved fine plane.

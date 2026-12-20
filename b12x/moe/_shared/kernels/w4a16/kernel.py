@@ -5658,7 +5658,10 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                 t256_expert_u32 = (
                     (self.size_k // 16) * t256_n16 * t256_tile_u32
                 )
-                t256_chunks_per_kt = self.cta_n_blocks * (t256_tile_u32 // 4)
+                # A K16 row's cta_n_blocks tiles are one contiguous run: count its 16-byte chunks as a whole
+                # (tiles of 6/10/14 words, the codes below 2 bits, are not 16-byte multiples on their own;
+                # identical for every code whose tile is a multiple of 4 words).
+                t256_chunks_per_kt = (self.cta_n_blocks * t256_tile_u32) // 4
                 t256_total_chunks = self.cta_k_blocks * t256_chunks_per_kt
                 if cutlass.const_expr(self.l2_evict_first_b):
                     b_l2_policy = create_l2_evict_first_policy()

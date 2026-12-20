@@ -63,6 +63,13 @@ from b12x.gemm.trellis_linear._fitq2 import (
     fitq2_split_decode,
     fitq2_stage_dense_words,
 )
+from b12x.moe._shared.kernels.w4a16.fitq2_lowbit import (
+    FITQ2_LOW_ROUTED,
+    fitq2_low_codes_to,
+    fitq2_low_kind,
+    fitq2_low_lane_codes_shared,
+    fitq2_low_native_s8_shared,
+)
 
 # Routed internal code names (trellis_codebooks.py) -> FITQ 2.0 canonical names (_fitq2.py).
 ROUTED_TO_FITQ2: dict[str, str] = {
@@ -84,6 +91,9 @@ ROUTED_TO_FITQ2: dict[str, str] = {
     "fq5": "fq5",
     "fq5p5": "fq5p5",
     "fq6": "fq6",
+    # Codes below 2 bits (#1052): decoded by fitq2_lowbit, never by the V=4 helpers here.
+    **FITQ2_LOW_ROUTED,
+    **{name: name for name in FITQ2_LOW_ROUTED.values()},
 }
 
 FITQ2_K8_KINDS = ("fq2", "fq3", "fq4", "fq6")
@@ -459,8 +469,10 @@ def fitq2_k8_to_s8x4x2(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, c
 
 
 def fitq2_load_lane_codes_shared(tile_base: Int32, lane: Int32, code: str):
-    """Load and decode any FITQ 2.0 code ``fq2..fq6`` from SMEM to raw u8x4 ``(r0, r1)``."""
+    """Load and decode any FITQ 2.0 code ``fq0p5..fq6`` from SMEM to raw u8x4 ``(r0, r1)``."""
     kind2 = fitq2_kind(code)
+    if fitq2_low_kind(kind2) is not None:
+        return fitq2_low_lane_codes_shared(tile_base, lane, kind2)
     if kind2 in FITQ2_K8_KINDS:
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind2)
         c0, c1, f0, f1 = fitq2_k8_load_shared(tile_base, c_off, f_off, kind2)
@@ -471,8 +483,10 @@ def fitq2_load_lane_codes_shared(tile_base: Int32, lane: Int32, code: str):
 
 
 def fitq2_native_s8_shared(tile_base: Int32, lane: Int32, code: str):
-    """Load and decode any FITQ 2.0 code ``fq2..fq6`` from SMEM to exact INT8x4 ``(h0, h1)``."""
+    """Load and decode any FITQ 2.0 code ``fq0p5..fq6`` from SMEM to exact INT8x4 ``(h0, h1)``."""
     kind2 = fitq2_kind(code)
+    if fitq2_low_kind(kind2) is not None:
+        return fitq2_low_native_s8_shared(tile_base, lane, kind2)
     if kind2 in FITQ2_K8_KINDS:
         c_off, f_off = fitq2_k8_lane_offsets(lane, kind2)
         c0, c1, f0, f1 = fitq2_k8_load_shared(tile_base, c_off, f_off, kind2)
@@ -490,6 +504,8 @@ def fitq2_codes_to_half2x4(r0: Uint32, r1: Uint32, code: str, *, loc=None, ip=No
     ``fq6`` produces ``q - 120``; every other code produces ``2q - centre2``.
     """
     kind2 = fitq2_kind(code)
+    if fitq2_low_kind(kind2) is not None:
+        return fitq2_low_codes_to(r0, r1, kind2, "f16")
     spec = FITQ2_CODES[kind2]
     if kind2 == "fq6":
         kexp, kneg = 0x64646464, _half_const(120)
