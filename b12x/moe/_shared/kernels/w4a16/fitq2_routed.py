@@ -5,14 +5,15 @@ Unified storage contract (shared with dense C5 :mod:`b12x.gemm.trellis_linear._f
   16x16 tile, with value ``p = 0..255`` at output ``p >> 4``, input ``p & 15`` (row-major over
   ``[N, K]``). Step ``t`` (4 values) is output ``t >> 2``, inputs ``4(t & 3)..+3``.
 - At load / staging time (CuteAFD loader or :func:`fitq2_stage_routed_words` /
-  :func:`b12x.moe._shared.kernels.w4a16.prepare.prepare_trellis256_moe_weights`), ``fitq_q4k6``
-  (``fq6``, marker ``1046``) tiles are whole-word interleaved into
-  :data:`b12x.gemm.trellis_linear._fitq2.FITQ2_FQ6_STAGED_ORDER` (per lane group ``g = 0..7``:
-  ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``), identical to dense C5 under key
-  ``fitq_q4k6``. Both dense and routed ``fq6`` kernels read ``(C[2g..2g+1])`` and
-  ``(F[4g + (c >> 1)], F[4g + 2 + (c >> 1)])`` via two 8-byte loads using
+  :func:`b12x.moe._shared.kernels.w4a16.prepare.prepare_trellis256_moe_weights`), ``fitq_t4``
+  (``fq4``) and ``fitq_q4k6`` (``fq6``, marker ``1046``) tiles are whole-word interleaved exactly as
+  dense (:func:`b12x.gemm.trellis_linear._fitq2.fitq2_stage_dense_words`), per lane group ``g = 0..7``:
+  fq4 :data:`~b12x.gemm.trellis_linear._fitq2.FITQ2_FQ4_STAGED_ORDER` ``C[2g], C[2g+1], F[2g], F[2g+1]``;
+  fq6 :data:`~b12x.gemm.trellis_linear._fitq2.FITQ2_FQ6_STAGED_ORDER`
+  ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``. Dense and routed kernels read the lane's coarse
+  pair and fine pair with two 8-byte loads at
   :func:`b12x.gemm.trellis_linear._fitq2.fitq2_lane_word_offsets`. All other trellis codes
-  (``fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5``) stay planar as stored.
+  (``fq2, fq2p5, fq3, fq3p5, fq4p5, fq5, fq5p5``) stay planar as stored.
 
 Option C (locked by C4 #1036): lane ``l`` with ``g = l >> 2``, ``c = l & 3`` decodes steps
 ``8g + c`` (physical output ``2g``, MMA n-half 0) and ``8g + 4 + c`` (physical output ``2g + 1``,
@@ -54,6 +55,7 @@ from b12x.gemm.trellis_linear._fitq2 import (
     _fitq2_split_lines,
     _sel4,
     fitq2_codes_to_s8x4x2,
+    fitq2_fine_rotation_table,
     fitq2_lane_codes,
     fitq2_lane_consts,
     fitq2_lane_states,
@@ -115,12 +117,13 @@ def fitq2_is_k8(code: str) -> bool:
 def fitq2_stage_routed_words(words, code: str):
     """Stage planar FITQ 2.0 tile words ``[..., W]`` (numpy or torch) into kernel word order.
 
-    ``fq6`` (``fitq_q4k6``) uses the exact same :data:`FITQ2_FQ6_STAGED_ORDER` whole-word
-    interleave as dense C5 (:func:`fitq2_stage_dense_words`); all other codes stay planar.
+    ``fq4`` (``fitq_t4``) and ``fq6`` (``fitq_q4k6``) use the exact same whole-word interleaves as dense
+    (:func:`fitq2_stage_dense_words`: :data:`FITQ2_FQ4_STAGED_ORDER`, :data:`FITQ2_FQ6_STAGED_ORDER`); all other
+    codes stay planar.
     """
     kind2 = fitq2_kind(code)
-    if kind2 == "fq6":
-        return fitq2_stage_dense_words(words, "fitq_q4k6")
+    if kind2 in _SPLIT_CODEBOOK:
+        return fitq2_stage_dense_words(words, _SPLIT_CODEBOOK[kind2])
     return words
 
 
@@ -233,8 +236,8 @@ def fitq2_k8_lane_offsets(lane: Int32, code: str):
     """SMEM byte offsets ``(c_off, f_off)`` for ``fq2, fq3, fq4, fq6`` tiles.
 
     - ``fq4`` / ``fq6``: delegates directly to :func:`_fitq2.fitq2_lane_word_offsets`
-      (``fq4`` planar ``(8g, 64 + 8g)``; ``fq6`` staged ``FITQ2_FQ6_STAGED_ORDER``
-      ``(24g, 24g + 8 + 8*(c >> 1))``, both 2x aligned 8-byte ``LDS.64``).
+      (``fq4`` staged ``FITQ2_FQ4_STAGED_ORDER`` ``(16g, 16g + 8)``; ``fq6`` staged
+      ``FITQ2_FQ6_STAGED_ORDER`` ``(24g, 24g + 8 + 8*(c >> 1))``, both 2x aligned 8-byte ``LDS.64``).
     - ``fq2``: ``(8g, None)`` (one ``LDS.64``).
     - ``fq3``: ``(8g, 64 + 4g)`` (one ``LDS.64`` + one ``LDS.32``).
     """
@@ -253,7 +256,7 @@ def fitq2_k8_lane_offsets(lane: Int32, code: str):
 def fitq2_k8_load_shared(tile_base: Int32, c_off: Int32, f_off, code: str):
     """Load ``(c0, c1, f0, f1)`` words of one ``fq2, fq3, fq4, fq6`` tile from SMEM.
 
-    Both ``fq4`` (planar) and ``fq6`` (staged ``FITQ2_FQ6_STAGED_ORDER``) execute
+    Both ``fq4`` and ``fq6`` (staged as dense) execute
     two 8-byte ``ld.shared.v2.u32`` loads matching dense C5.
     """
     kind2 = _require_k8_kind(code)
@@ -315,11 +318,14 @@ def _fitq2_split_lean_asm(
     ]
     prelude += _sel4_ptx("k0_r", FITQ_K0)
     prelude += _sel4_ptx("k1_r", FITQ_K1)
-    if codebook == "fitq_t4":
-        prelude.append(f"shl.b32 fsh_r, {c_op}, 1;")
-    else:
+    if codebook == "fitq_q4k6":
         prelude += _sel4_ptx("sck_r", _FITQ2_FQ6_SCK)
-        prelude.append("selp.u32 fsh_r, 4, 0, p0;")
+    # The fine rotation of the hoisted consts (one shared definition); fq6's depends on c & 1 only.
+    fsh = fitq2_fine_rotation_table(codebook)
+    if fsh[0] == fsh[2] and fsh[1] == fsh[3]:
+        prelude.append(f"selp.u32 fsh_r, {fsh[1]}, {fsh[0]}, p0;")
+    else:
+        prelude += _sel4_ptx("fsh_r", fsh)
     # body[0] is the standard register declaration line; body[1:] is the exact _fitq2 PTX body + "}".
     lines = prelude + body[1:]
     values = [

@@ -376,19 +376,34 @@ def fitq2_split_decode_xchg(w0: Uint32, w1: Uint32, consts, codebook: str, targe
 def fitq2_lane_consts(lane: Int32, codebook: str):
     """Hoisted per-lane constants of the split dense decode ``(prev_lane, k0, k1, sck, sh, fsh)``: both steps share
     phase ``c``, so one multiplier pair (``sck = 3 * (K0 + K1)``, fq6 only, else None) and one coarse shift serve
-    both; ``fsh`` is the fine rotation: a left rotation by ``fsh`` brings the lane's fine bits (at ``2c`` in each
-    byte for fq4, ``4 * (c & 1)`` for fq6) to bit 2 of their byte, so ``fsh = (2 - 2c) mod 32`` (fq4) or
-    ``(2 - 4 * (c & 1)) mod 32`` (fq6)."""
+    both; ``fsh`` is the fine rotation (:func:`fitq2_fine_rotation`)."""
     c = lane & Int32(3)
     prev_lane = (lane + Int32(28)) & Int32(31)
     k0, k1 = _sel4(c, FITQ_K0), _sel4(c, FITQ_K1)
     sh = Int32(24) - c * Int32(8)
     if codebook == _FITQ2_T4:
-        return prev_lane, k0, k1, None, sh, (Int32(2) - c * Int32(2)) & Int32(31)
+        return prev_lane, k0, k1, None, sh, fitq2_fine_rotation(c, codebook)
     if codebook == _FITQ2_Q4K6:
         sck = _sel4(c, _FITQ2_FQ6_SCK)
-        return prev_lane, k0, k1, sck, sh, (Int32(2) - (c & Int32(1)) * Int32(4)) & Int32(31)
+        return prev_lane, k0, k1, sck, sh, fitq2_fine_rotation(c, codebook)
     raise ValueError(f"{codebook!r} is not a split dense FITQ code")
+
+
+def fitq2_fine_rotation(c, codebook: str, num=Int32):
+    """The split decode's fine rotation ``fsh`` of lane phase ``c``: a left rotation by it brings the lane's fine bits
+    to bit 2 of their byte (fq4 ``(2 - 2c) mod 32``, fq6 ``(2 - 4 * (c & 1)) mod 32``). The one definition: the
+    hoisted :func:`fitq2_lane_consts` (``num=Int32``) and the per-call PTX of the routed lean decode
+    (:func:`fitq2_fine_rotation_table`, ``num=int``) both evaluate it."""
+    if codebook == _FITQ2_T4:
+        return (num(2) - c * num(2)) & num(31)
+    if codebook == _FITQ2_Q4K6:
+        return (num(2) - (c & num(1)) * num(4)) & num(31)
+    raise ValueError(f"{codebook!r} is not a split dense FITQ code")
+
+
+def fitq2_fine_rotation_table(codebook: str) -> tuple[int, int, int, int]:
+    """:func:`fitq2_fine_rotation` of the phases ``c = 0..3``."""
+    return tuple(fitq2_fine_rotation(c, codebook, int) for c in range(4))
 
 
 def _fitq2_split_lines(codebook: str, target: str, op: dict[str, str]) -> list[str]:

@@ -1650,7 +1650,11 @@ def test_compact_m128_rejects_unknown_split_code():
 
     import numpy as np
 
-    from b12x.gemm.trellis_linear._fitq2 import FITQ2_FQ6_STAGED_ORDER, fitq2_stage_dense_words
+    from b12x.gemm.trellis_linear._fitq2 import (
+        FITQ2_FQ4_STAGED_ORDER,
+        FITQ2_FQ6_STAGED_ORDER,
+        fitq2_stage_dense_words,
+    )
     from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
         fitq2_k8_lane_consts,
         fitq2_k8_lane_offsets,
@@ -1703,10 +1707,28 @@ def test_compact_m128_rejects_unknown_split_code():
     with pytest.raises(ValueError, match="k8 FITQ 2.0 tier"):
         dummy_frac._m128_k8_kind(10325)
 
-    # Verify routed and dense fq6 share the exact same FITQ2_FQ6_STAGED_ORDER staging contract.
-    words = np.arange(48, dtype=np.uint32).reshape(1, 48)
-    staged_routed = fitq2_stage_routed_words(words, "fitq_q4k6")
-    staged_dense = fitq2_stage_dense_words(words, "fitq_q4k6")
-    assert np.array_equal(staged_routed, staged_dense)
-    assert tuple(int(v) for v in staged_routed[0]) == FITQ2_FQ6_STAGED_ORDER
-    assert np.array_equal(fitq2_stage_routed_words(words[:, :32], "fitq_t4"), words[:, :32])
+    # Routed and dense fq4 / fq6 share the exact same staged word orders; other codes stay planar.
+    for code, n_words, order in (("fitq_q4k6", 48, FITQ2_FQ6_STAGED_ORDER), ("fitq_t4", 32, FITQ2_FQ4_STAGED_ORDER)):
+        words = np.arange(n_words, dtype=np.uint32).reshape(1, n_words)
+        staged_routed = fitq2_stage_routed_words(words, code)
+        assert np.array_equal(staged_routed, fitq2_stage_dense_words(words, code))
+        assert tuple(int(v) for v in staged_routed[0]) == order
+    words = np.arange(24, dtype=np.uint32).reshape(1, 24)
+    assert np.array_equal(fitq2_stage_routed_words(words, "fitq_fq3"), words)
+
+
+def test_fitq2_fine_rotation_table_brings_fine_bits_to_bit_two():
+    """The one fine-rotation definition (hoisted consts and the routed lean PTX both use it): rotating left by
+    ``fsh`` moves lane phase ``c``'s fine bits of every byte (fq4 2 bits at ``2c``, fq6 4 bits at ``4 * (c & 1)``)
+    to bit 2 of the same byte."""
+    from b12x.gemm.trellis_linear._fitq2 import fitq2_fine_rotation_table
+
+    def rotl(x, n):
+        return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF if n else x
+
+    for code, width, pos in (("fitq_t4", 2, lambda c: 2 * c), ("fitq_q4k6", 4, lambda c: 4 * (c & 1))):
+        table = fitq2_fine_rotation_table(code)
+        field = (1 << width) - 1
+        for c in range(4):
+            src = sum(field << (8 * b + pos(c)) for b in range(4))
+            assert rotl(src, table[c]) == sum(field << (8 * b + 2) for b in range(4)), (code, c, table)

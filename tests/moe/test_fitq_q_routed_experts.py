@@ -251,8 +251,8 @@ def test_fitq_q_lane_decode_exact_fragments(code2, variant):
     expected_codes = frags_ref["codes"].to(torch.int64).reshape(count, 32, 2)
 
     staged_np = fitq2_stage_routed_words(words_np, code2)
-    if code2 == "fq6":
-        assert np.array_equal(staged_np, ref2.dense_stage(words_np, "fitq_q4k6"))
+    if code2 in ("fq4", "fq6"):
+        assert np.array_equal(staged_np, ref2.dense_stage(words_np, {"fq4": "fitq_t4", "fq6": "fitq_q4k6"}[code2]))
     device = torch.device("cuda", torch.cuda.current_device())
     words = torch.from_numpy(staged_np.astype(np.int64).astype(np.int32).reshape(-1)).to(device)
     is_k8 = fitq2_is_k8(code2)
@@ -792,7 +792,7 @@ def test_fitq_q_big_offset_int64_addressing(bits):
 @pytest.mark.parametrize("target", ["f16", "bf16", "s8"])
 def test_fitq2_routed_and_dense_split_decoders_equal_every_lane(codebook, code2, target):
     """Verify dense (_fitq2) and routed (fitq2_routed, hoisted + lean) consume the exact
-    same staged word layout (FITQ2_FQ6_STAGED_ORDER for fq6, planar for fq4) and produce
+    same staged word layout (FITQ2_FQ4_STAGED_ORDER / FITQ2_FQ6_STAGED_ORDER) and produce
     bit-identical outputs on ALL 32 lanes (lane = 0..31)."""
     from b12x._lib.intrinsics import ld_shared_v2_u32, shared_ptr_to_u32
     from b12x.gemm.trellis_linear._fitq2 import (

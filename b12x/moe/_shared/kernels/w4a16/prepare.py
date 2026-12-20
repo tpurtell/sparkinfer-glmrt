@@ -1645,6 +1645,13 @@ def _trellis256_bits_from_native_tensor(
     return bits
 
 
+def _fitq2_stage_code(fitq: bool, trellis_bits: int) -> str | None:
+    """The dense codebook whose staged word order routed tiles of this width take (fq4, fq6), else None."""
+    if not fitq:
+        return None
+    return {4: "fitq_t4", FITQ_Q4K6_KEY: "fitq_q4k6"}.get(int(trellis_bits))
+
+
 def _trellis256_flat_native_view(
     tensor: torch.Tensor,
     *,
@@ -1652,7 +1659,7 @@ def _trellis256_flat_native_view(
     expected_prefix_shape: tuple[int, ...],
     trellis_bits: int,
     device: torch.device,
-    stage_fq6: bool = False,
+    stage_code: str | None = None,
 ) -> torch.Tensor:
     trellis_bits = int(trellis_bits)
     tile_u32 = trellis_tile_u32(trellis_bits)
@@ -1683,11 +1690,11 @@ def _trellis256_flat_native_view(
             f"trellis_t256 {name} must be at least 16-byte aligned for cp.async"
         )
     view = tensor.view(torch.int32)
-    if stage_fq6:
-        # Unify routed fitq_q4k6 (fq6) staging with dense C5 (FITQ2_FQ6_STAGED_ORDER).
+    if stage_code is not None:
+        # Routed fq4 / fq6 use the dense staged word orders (FITQ2_FQ4_STAGED_ORDER, FITQ2_FQ6_STAGED_ORDER).
         from b12x.gemm.trellis_linear._fitq2 import fitq2_stage_dense_words
 
-        view = fitq2_stage_dense_words(view, "fitq_q4k6").contiguous()
+        view = fitq2_stage_dense_words(view, stage_code).contiguous()
     return view.reshape(-1)
 
 
@@ -1720,10 +1727,10 @@ def prepare_trellis256_moe_weights(
     """Wrap or synthesize native ``trellis_t256`` tiles for any codebook.
 
     Supplying both ``w13`` and ``w2`` is the production path: non-``fq6`` tiles
-    are zero-copy views as contiguous int32 words; FITQ 2.0 ``fitq_q4k6``
-    (marker ``1046``) tiles are staged from planar ``[C][F]`` into
-    ``FITQ2_FQ6_STAGED_ORDER`` (matching dense C5 ``fitq2_stage_dense_words`` so
-    dense and routed ``fitq_q4k6`` share one unified staged word contract).  Omitting both tensors is the deterministic full-GEMM-oracle
+    are zero-copy views as contiguous int32 words; FITQ 2.0 ``fitq_t4`` and
+    ``fitq_q4k6`` (marker ``1046``) tiles are staged from planar ``[C][F]`` into
+    ``FITQ2_FQ4_STAGED_ORDER`` / ``FITQ2_FQ6_STAGED_ORDER`` (dense
+    ``fitq2_stage_dense_words``, so dense and routed share one staged word contract).  Omitting both tensors is the deterministic full-GEMM-oracle
     path selected by ``device`` and ``seed``.  ``gate_suh`` and ``up_suh`` are
     optional zero-copy bindings for the two projection-specific input
     rotations; when supplied, both must be contiguous fp16 ``[E,H]`` tensors on
@@ -1879,11 +1886,12 @@ def prepare_trellis256_moe_weights(
         raw_w2 = _trellis256_random_native_tensor(
             w2_i32_shape, device=resolved_device, generator=generator
         )
-        if fitq and resolved_trellis_bits == FITQ_Q4K6_KEY:
+        stage_code = _fitq2_stage_code(fitq, resolved_trellis_bits)
+        if stage_code is not None:
             from b12x.gemm.trellis_linear._fitq2 import fitq2_stage_dense_words
 
-            raw_w13 = fitq2_stage_dense_words(raw_w13, "fitq_q4k6").contiguous()
-            raw_w2 = fitq2_stage_dense_words(raw_w2, "fitq_q4k6").contiguous()
+            raw_w13 = fitq2_stage_dense_words(raw_w13, stage_code).contiguous()
+            raw_w2 = fitq2_stage_dense_words(raw_w2, stage_code).contiguous()
         packed_w13 = raw_w13.reshape(-1)
         packed_w2 = raw_w2.reshape(-1)
     else:
@@ -1951,14 +1959,14 @@ def prepare_trellis256_moe_weights(
             intermediate_size // 16,
             hidden_size // 16,
         )
-        stage_fq6 = fitq and resolved_trellis_bits == FITQ_Q4K6_KEY
+        stage_code = _fitq2_stage_code(fitq, resolved_trellis_bits)
         packed_w13 = _trellis256_flat_native_view(
             w13,
             name="w13",
             expected_prefix_shape=expected_w13_prefix,
             trellis_bits=resolved_trellis_bits,
             device=resolved_device,
-            stage_fq6=stage_fq6,
+            stage_code=stage_code,
         )
         packed_w2 = _trellis256_flat_native_view(
             w2,
@@ -1966,7 +1974,7 @@ def prepare_trellis256_moe_weights(
             expected_prefix_shape=expected_w2_prefix,
             trellis_bits=resolved_trellis_bits,
             device=resolved_device,
-            stage_fq6=stage_fq6,
+            stage_code=stage_code,
         )
 
     have_gate_suh = gate_suh is not None
