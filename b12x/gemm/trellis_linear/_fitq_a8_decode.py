@@ -142,11 +142,34 @@ def _pick_b_sub(splits: int, tb_n: int, target: int) -> int:
     return 1
 
 
-def a8d_routes(k: int, targets=(16, 16, 8, 8, 8)):
-    """``(rows bucket, 8-token blocks, b_sub)`` per decode bucket; ``targets`` caps the warps per CTA."""
+def _table_b_sub(splits: int, tb_n: int, n_tiles: int, sm121: bool):
+    """Measured sub-warp counts for rows <= 16 (#1057 route sweeps, RTX PRO 6000 at 425 W and GB10); None: the
+    shared-memory rule with up to 8 warps."""
+    if tb_n == 1:
+        if splits <= 2:
+            return 8 if sm121 else 2
+        return 4 if splits <= 4 else 1
+    if tb_n == 2:
+        if splits <= 2:
+            return 8 if sm121 else 2
+        if splits <= 4:
+            return 4 if not sm121 and n_tiles * splits <= 1024 else 1
+        return 1
+    return None
+
+
+def a8d_routes(k: int, n: int = 0, *, sm121: bool = False, targets=None):
+    """``(rows bucket, 8-token blocks, b_sub)`` per decode bucket. ``targets`` (warps-per-CTA caps per bucket)
+    replaces the measured table, for sweeps. Routes never change the bits."""
     splits = (k + 1023) // 1024
-    return tuple((rows, (rows + 7) // 8, _pick_b_sub(splits, (rows + 7) // 8, t))
-                 for rows, t in zip(A8D_BUCKETS, targets))
+    routes = []
+    for i, rows in enumerate(A8D_BUCKETS):
+        tb_n = (rows + 7) // 8
+        b = None if targets is not None else _table_b_sub(splits, tb_n, n // 16, sm121)
+        if b is None:
+            b = _pick_b_sub(splits, tb_n, targets[i] if targets is not None else 8)
+        routes.append((rows, tb_n, b))
+    return tuple(routes)
 
 
 # --------------------------------------------------------------------------------------------- PTX helpers
@@ -297,7 +320,10 @@ class Fitq2A8Decode:
         self.aq_off, self.asc_off, self.s_off, self.scratch_bytes = a8d_scratch_layout(self.max_rows, self.k)
         self.q_warps = min(16, self.nkb)
         self.q_iters = (self.nkb + self.q_warps - 1) // self.q_warps
-        routes = tuple(routes) if routes is not None else a8d_routes(self.k)
+        if routes is None:
+            from ._sm120_decode import resolve_target_cc
+            routes = a8d_routes(self.k, self.n, sm121=resolve_target_cc() == (12, 1))
+        routes = tuple(routes)
         # Buckets up to the first that holds max_rows.
         self.routes = tuple(r for i, r in enumerate(routes) if i == 0 or routes[i - 1][0] < self.max_rows)
 
