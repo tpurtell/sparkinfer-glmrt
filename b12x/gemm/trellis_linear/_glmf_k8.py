@@ -567,68 +567,76 @@ class GlmfK8Decode:
                 if kb < Int32(self.k // 128):
                     acc = cute.make_rmem_tensor((active, 2, 4), Float32)
                     acc.fill(Float32(0.0))
-                    kb_bytes = kb.to(Int64) * Int64(256)
-                    x_base_kb = x_base + kb_bytes
-                    x_last0_kb = x_last0 + kb_bytes
-                    x_last1_kb = x_last1 + kb_bytes
                     tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + n16_sub
                     if cutlass.const_expr(self.input_units):
                         tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + n16_sub
-                    w_kb = w_base + tile_kb.to(Int64) * Int64(256)
 
-                    for ko in cutlass.range_constexpr(8 // prefetch_k16):
-                        k_base = ko * prefetch_k16
-                        u0_buf = cute.make_rmem_tensor((prefetch_k16,), Uint32)
-                        u1_buf = cute.make_rmem_tensor((prefetch_k16,), Uint32)
-                        for ki in cutlass.range_constexpr(prefetch_k16):
-                            u0, u1 = _ld_l2_v2_off_pf(w_kb, (k_base + ki) * 2048, policy)
-                            u0_buf[ki], u1_buf[ki] = u0, u1
+                    # Split-K MUL1 M48 needs three resident CTAs. Keep only four
+                    # K16 fragments live at once, carrying the same MMA accumulator
+                    # across both halves of K128 before applying the block scale.
+                    stages = 2 if self.codec is True and not fuse_splits and active == 3 else 1
+                    for stage in cutlass.range(stages, unroll=1):
+                        kb_bytes = kb.to(Int64) * Int64(256)
+                        w_kb = w_base + tile_kb.to(Int64) * Int64(256)
+                        if cutlass.const_expr(stages == 2):
+                            kb_bytes += stage.to(Int64) * Int64(4 * 32)
+                            w_kb += stage.to(Int64) * Int64(4 * 2048)
+                        x_base_kb = x_base + kb_bytes
+                        x_last0_kb = x_last0 + kb_bytes
+                        x_last1_kb = x_last1 + kb_bytes
+                        for ko in cutlass.range_constexpr(8 // prefetch_k16 // stages):
+                            k_base = ko * prefetch_k16
+                            u0_buf = cute.make_rmem_tensor((prefetch_k16,), Uint32)
+                            u1_buf = cute.make_rmem_tensor((prefetch_k16,), Uint32)
+                            for ki in cutlass.range_constexpr(prefetch_k16):
+                                u0, u1 = _ld_l2_v2_off_pf(w_kb, (k_base + ki) * 2048, policy)
+                                u0_buf[ki], u1_buf[ki] = u0, u1
 
-                        for ki in cutlass.range_constexpr(prefetch_k16):
-                            k_off = (k_base + ki) * 32
-                            if cutlass.const_expr(active == 1):
-                                a0 = ld_global_nc_u32_offset(x_last0_kb, k_off)
-                                a2 = ld_global_nc_u32_offset(x_last0_kb, k_off + 16)
-                                a1 = ld_global_nc_u32_offset(x_last1_kb, k_off)
-                                a3 = ld_global_nc_u32_offset(x_last1_kb, k_off + 16)
-                            else:
-                                a0 = ld_global_nc_u32_offset(x_base_kb, k_off)
-                                a2 = ld_global_nc_u32_offset(x_base_kb, k_off + 16)
-                                a1 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off)
-                                a3 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off + 16)
+                            for ki in cutlass.range_constexpr(prefetch_k16):
+                                k_off = (k_base + ki) * 32
+                                if cutlass.const_expr(active == 1):
+                                    a0 = ld_global_nc_u32_offset(x_last0_kb, k_off)
+                                    a2 = ld_global_nc_u32_offset(x_last0_kb, k_off + 16)
+                                    a1 = ld_global_nc_u32_offset(x_last1_kb, k_off)
+                                    a3 = ld_global_nc_u32_offset(x_last1_kb, k_off + 16)
+                                else:
+                                    a0 = ld_global_nc_u32_offset(x_base_kb, k_off)
+                                    a2 = ld_global_nc_u32_offset(x_base_kb, k_off + 16)
+                                    a1 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off)
+                                    a3 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off + 16)
 
-                            b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
-                            )
-
-                            for mb in cutlass.range_constexpr(active):
-                                na0, na1, na2, na3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                                if cutlass.const_expr(mb + 1 < active):
-                                    if cutlass.const_expr(mb + 1 == active - 1):
-                                        na0 = ld_global_nc_u32_offset(x_last0_kb, k_off)
-                                        na2 = ld_global_nc_u32_offset(x_last0_kb, k_off + 16)
-                                        na1 = ld_global_nc_u32_offset(x_last1_kb, k_off)
-                                        na3 = ld_global_nc_u32_offset(x_last1_kb, k_off + 16)
-                                    else:
-                                        p0 = x_base_kb + Int64((mb + 1) * 16 * self.k * 2)
-                                        p1 = x_base_kb + Int64(((mb + 1) * 16 + 8) * self.k * 2)
-                                        na0 = ld_global_nc_u32_offset(p0, k_off)
-                                        na2 = ld_global_nc_u32_offset(p0, k_off + 16)
-                                        na1 = ld_global_nc_u32_offset(p1, k_off)
-                                        na3 = ld_global_nc_u32_offset(p1, k_off + 16)
-
-                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
-                                    a0, a1, a2, a3, b0, b1,
+                                b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                    u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
                                 )
-                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
-                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
-                                    a0, a1, a2, a3, b2, b3,
-                                )
-                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
-                                if cutlass.const_expr(mb + 1 < active):
-                                    a0, a1, a2, a3 = na0, na1, na2, na3
+
+                                for mb in cutlass.range_constexpr(active):
+                                    na0, na1, na2, na3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                                    if cutlass.const_expr(mb + 1 < active):
+                                        if cutlass.const_expr(mb + 1 == active - 1):
+                                            na0 = ld_global_nc_u32_offset(x_last0_kb, k_off)
+                                            na2 = ld_global_nc_u32_offset(x_last0_kb, k_off + 16)
+                                            na1 = ld_global_nc_u32_offset(x_last1_kb, k_off)
+                                            na3 = ld_global_nc_u32_offset(x_last1_kb, k_off + 16)
+                                        else:
+                                            p0 = x_base_kb + Int64((mb + 1) * 16 * self.k * 2)
+                                            p1 = x_base_kb + Int64(((mb + 1) * 16 + 8) * self.k * 2)
+                                            na0 = ld_global_nc_u32_offset(p0, k_off)
+                                            na2 = ld_global_nc_u32_offset(p0, k_off + 16)
+                                            na1 = ld_global_nc_u32_offset(p1, k_off)
+                                            na3 = ld_global_nc_u32_offset(p1, k_off + 16)
+
+                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                        a0, a1, a2, a3, b0, b1,
+                                    )
+                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                        a0, a1, a2, a3, b2, b3,
+                                    )
+                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                                    if cutlass.const_expr(mb + 1 < active):
+                                        a0, a1, a2, a3 = na0, na1, na2, na3
 
                     if cutlass.const_expr(b_sub == 1):
                         scale = _side_value(scales.iterator.toint(), kb)
@@ -997,9 +1005,9 @@ class GlmfK8Decode:
                 )
                 smem_bytes = smem_slots * active * 1024
                 min_bmp = 3 if (warps <= 4 and active >= 3 and smem_bytes <= 28 * 1024) else (2 if warps <= 4 else 1)
-                # Split-K MUL1 M48/M64 spills at the three-CTA register
-                # limit (168). Allow two resident CTAs for these buckets.
-                if cutlass.const_expr(self.codec is True and not fuse and active >= 3):
+                # Split-K MUL1 M64 spills at the three-CTA register
+                # limit (168). Allow two resident CTAs for this bucket.
+                if cutlass.const_expr(self.codec is True and not fuse and active == 4):
                     min_bmp = 2
                 self.multiply_wide(
                     inputs, payload, scales, partial, output, rows, rotation_id, active, fuse, b_sub
