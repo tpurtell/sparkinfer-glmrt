@@ -85,6 +85,13 @@ FITQ_Q4K6_KEY = 1046
 FITQ_CODES[FITQ_Q4K6_KEY] = "fitq_q4k6"
 # Width keys that are code ids -> stored bits per weight K (such a key's tile holds 8 * K words).
 FITQ_STREAM_BITS: dict[int, int] = {**FITQ_Q_STREAM_BITS, FITQ_Q4K6_KEY: 6}
+
+
+def fitq_stored_width(key: int) -> int:
+    """A FITQ tier key in stored-width form: code ids with a stream width (fq2, fq3, fq6) become that width; widths
+    and the native A16 layout markers (fq2p5 ... and the codes below 2 bits) are already in it. Idempotent."""
+    key = int(key)
+    return FITQ_STREAM_BITS.get(key, key)
 # u32 stream words per 16x16 tile of the width keys that are not bits per
 # weight (16 * rate int16); every other key K holds 8 * K words.
 _TILE_U32_BY_KEY: dict[int, int] = {

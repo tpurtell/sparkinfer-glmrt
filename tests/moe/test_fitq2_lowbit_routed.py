@@ -255,11 +255,14 @@ def test_low_fq6_pair_ws_a16_prefill_bitwise(bits):
 
 @pytest.mark.parametrize("bits", FQ6_PAIRS, ids=FQ6_IDS)
 def test_low_fq6_pair_ws_a8_prefill(bits, monkeypatch):
-    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
+    """The INT8 launch is a WS A8 kernel in both tier orders (review #3805): the SM120 low subclass, SM121's generic
+    FitqMixedTrellisWSA8Kernel; recorded at the base __init__, which every WS A8 kernel runs."""
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
 
-    selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
+    selected = _record_init(monkeypatch, FitqMixedTrellisWSA8Kernel)
     q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
-    assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
+    want = "FitqMixedTrellisSM120LowWSA8Kernel" if q._is_sm120() else "FitqMixedTrellisWSA8Kernel"
+    assert selected and set(selected) == {want}, selected
 
 
 # ------------------------------------------------------------------- low+low neighbour pairs (generic kernels)

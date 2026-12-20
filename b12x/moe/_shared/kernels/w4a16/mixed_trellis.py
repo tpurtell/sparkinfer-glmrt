@@ -57,7 +57,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_LOW_LAYOUTS,
     FITQ_Q4K6_KEY,
     FITQ_Q_STREAM_BITS,
-    FITQ_STREAM_BITS,
+    fitq_stored_width,
     MCG,
     MUL1,
     MUL1_K2P5_BITS,
@@ -3149,7 +3149,7 @@ def compile_mixed_trellis(
         elif not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         # fq2/fq3 schedule at widths 2/3 and fq6 (1046) at 6; native markers keep their keys.
-        q_stream = tuple(FITQ_STREAM_BITS.get(value, value) for value in bits)
+        q_stream = tuple(fitq_stored_width(value) for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
             raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
         if compact_weights or row_addresses:
@@ -3161,7 +3161,7 @@ def compile_mixed_trellis(
         tier0_bits, tier1_bits = q_stream
     elif trellis_codebook == FITQ:
         # Normalize marker 1046 to the K6 storage width after dispatch.
-        tier0_bits, tier1_bits = (FITQ_STREAM_BITS.get(value, value) for value in bits)
+        tier0_bits, tier1_bits = (fitq_stored_width(value) for value in bits)
         if flat_t4 and not native_a8 and (activations != "a16" or row_addresses):
             raise ValueError("flat FITQ t4 requires resident A16")
         if tier0_bits == tier1_bits and not flat_t4:
