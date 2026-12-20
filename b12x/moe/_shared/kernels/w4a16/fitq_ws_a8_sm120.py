@@ -55,6 +55,7 @@ from .fitq2_routed import (
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_to_s8x4x2,
+    fitq2_n64_major_ws_smem_tile_offset,
     fitq2_native_s8_shared,
     fitq2_ws_transpose_4_f16x2,
 )
@@ -816,7 +817,7 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         wide = self.ws_wide
         fast_k8 = fitq2_is_k8(kind)
         tile_bytes = 4 * self.ws_tile_words[tier_idx]
-        row_bytes = self.ws_n16 * tile_bytes
+        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         na = self.ws_a_stages
@@ -825,7 +826,12 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
 
-        t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
+        if cutlass.const_expr(self.fitq_n64_major):
+            t_off_base = fitq2_n64_major_ws_smem_tile_offset(
+                cw * Int32(2), tile_bytes, slab_k16s=4
+            )
+        else:
+            t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
         if cutlass.const_expr(fast_k8):
             c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
             mixed = self.ws_bits[0] != self.ws_bits[1]

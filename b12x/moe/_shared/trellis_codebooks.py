@@ -173,3 +173,98 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
             f"fitq routed experts require a FITQ 2.0 marker, got {bits}")
+
+
+FITQ2_TILE_ORDER_INPUT_MAJOR = "input_major"
+FITQ2_TILE_ORDER_N64_MAJOR = "n64_major"
+FITQ2_TILE_ORDERS: tuple[str, ...] = (
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
+)
+FITQ2_N64_TILES_PER_GROUP = 4
+
+FITQ2_ROUTED_LAYOUT_INPUT_MAJOR = "option_c_input_major"
+FITQ2_ROUTED_LAYOUT_N64_MAJOR = "option_c_n64_major"
+FITQ2_ROUTED_LAYOUTS: tuple[str, ...] = (
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+)
+
+_FITQ2_TILE_ORDER_ALIASES: dict[str, str] = {
+    FITQ2_TILE_ORDER_INPUT_MAJOR: FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR: FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR: FITQ2_TILE_ORDER_N64_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR: FITQ2_TILE_ORDER_N64_MAJOR,
+}
+
+
+def normalize_fitq2_tile_order(
+    tile_order: str | None = None,
+    *,
+    fitq_n64_major: bool | None = None,
+) -> str:
+    """Validate and canonicalize a FITQ 2.0 routed expert tile order.
+
+    Accepts both short names (``"input_major"`` / ``"n64_major"``) and Option-C
+    layout names (``"option_c_input_major"`` / ``"option_c_n64_major"``), as
+    well as the boolean ``fitq_n64_major`` axis. If both ``tile_order`` and
+    ``fitq_n64_major`` are provided and disagree, fails closed with ``ValueError``.
+    """
+    if fitq_n64_major is not None and not isinstance(fitq_n64_major, bool):
+        raise ValueError(
+            f"fitq_n64_major must be a bool or None, got {fitq_n64_major!r}"
+        )
+    if tile_order is None:
+        if fitq_n64_major is True:
+            return FITQ2_TILE_ORDER_N64_MAJOR
+        return FITQ2_TILE_ORDER_INPUT_MAJOR
+    if not isinstance(tile_order, str):
+        raise ValueError(
+            f"unsupported FITQ 2.0 tile_order {tile_order!r}; "
+            f"expected one of {FITQ2_TILE_ORDERS + FITQ2_ROUTED_LAYOUTS}"
+        )
+    normalized = _FITQ2_TILE_ORDER_ALIASES.get(tile_order.strip().lower())
+    if normalized is None:
+        raise ValueError(
+            f"unsupported FITQ 2.0 tile_order {tile_order!r}; "
+            f"expected one of {FITQ2_TILE_ORDERS + FITQ2_ROUTED_LAYOUTS}"
+        )
+    if fitq_n64_major is not None:
+        expected = (
+            FITQ2_TILE_ORDER_N64_MAJOR
+            if fitq_n64_major
+            else FITQ2_TILE_ORDER_INPUT_MAJOR
+        )
+        if normalized != expected:
+            raise ValueError(
+                f"conflicting FITQ 2.0 tile_order={tile_order!r} and "
+                f"fitq_n64_major={fitq_n64_major!r}"
+            )
+    return normalized
+
+
+def fitq2_tile_order_is_n64_major(
+    tile_order: str | None = None,
+    *,
+    fitq_n64_major: bool | None = None,
+) -> bool:
+    """Return ``True`` iff the normalized FITQ 2.0 tile order is N64-major."""
+    return (
+        normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+        == FITQ2_TILE_ORDER_N64_MAJOR
+    )
+
+
+def fitq2_routed_layout_tag(
+    codebook: str | int,
+    tile_order: str | None = None,
+    *,
+    fitq_n64_major: bool | None = None,
+) -> str | None:
+    """Return the Option-C routed manifest layout tag for FITQ 2.0, or ``None`` for EXL3."""
+    if normalize_mixed_codebook(codebook) != FITQ:
+        return None
+    normalized = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+    if normalized == FITQ2_TILE_ORDER_N64_MAJOR:
+        return FITQ2_ROUTED_LAYOUT_N64_MAJOR
+    return FITQ2_ROUTED_LAYOUT_INPUT_MAJOR

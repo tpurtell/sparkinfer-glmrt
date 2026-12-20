@@ -51,17 +51,23 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    FITQ2_TILE_ORDER_INPUT_MAJOR,
+    FITQ2_TILE_ORDER_N64_MAJOR,
     FITQ_CODES,
     FITQ_Q_WIDTHS,
     FITQ_A16_LAYOUTS,
     FITQ_LOW_LAYOUTS,
     FITQ_Q4K6_KEY,
     FITQ_Q_STREAM_BITS,
+    fitq2_routed_layout_tag,
     fitq_stored_width,
     MCG,
     MUL1,
     MUL1_K2P5_BITS,
     normalize_codebook,
+    normalize_fitq2_tile_order,
     normalize_mixed_codebook,
     trellis_tile_u32,
     validate_codebook_bits,
@@ -156,6 +162,10 @@ class MixedTrellisCompileResult:
     broadcast_suh: bool
     broadcast_svh: bool
     fitq_srow_bytes: int = field(default=2, kw_only=True)
+    tile_order: str = field(default=FITQ2_TILE_ORDER_INPUT_MAJOR, kw_only=True)
+    # Option-C routed manifest layout tag ("option_c_input_major" / "option_c_n64_major")
+    # for FITQ 2.0 exports; None for EXL3 (MCG/MUL1/SQG).
+    fitq2_routed_layout: str | None = field(default=None, kw_only=True)
     paired_boundary: str | None = field(default=None, kw_only=True)
     compact_weights: bool = field(default=False, kw_only=True)
     # FC1 rotates staged token rows itself; nothing writes rotation_up.
@@ -211,6 +221,21 @@ class MixedTrellisCompileResult:
     v41_mul1_inline_route_pack: bool = field(default=False, kw_only=True)
     # Opt-in routed INT8 decode (fitq2_routed_a8_decode, #1052 / #1057 part B): activations == "a8" on a decode plan.
     fitq_a8_decode: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        normalized_order = normalize_fitq2_tile_order(self.tile_order)
+        if normalized_order != self.tile_order:
+            object.__setattr__(self, "tile_order", normalized_order)
+        expected_layout = fitq2_routed_layout_tag(self.trellis_codebook, normalized_order)
+        if self.fitq2_routed_layout is None:
+            if expected_layout is not None:
+                object.__setattr__(self, "fitq2_routed_layout", expected_layout)
+        elif self.fitq2_routed_layout != expected_layout:
+            raise ValueError(
+                f"inconsistent fitq2_routed_layout {self.fitq2_routed_layout!r} for "
+                f"codebook={self.trellis_codebook!r}, tile_order={normalized_order!r}; "
+                f"expected {expected_layout!r}"
+            )
 
     def side_claim_binding(self, workspace: torch.Tensor) -> tuple[str, int]:
         """Pointer slot and byte offset from workspace for the second flat launch.
@@ -409,6 +434,7 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
     ABI_VERSION = 21
     _token_major_rotation = False
     compact_weights = False
+    fitq_n64_major = False
     COMPACT_DESCRIPTOR_ROWS = 7
 
     descriptor_bits = 9
@@ -423,6 +449,8 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
         paired_boundary: str | None = None,
         compact_weights: bool = False,
         token_major_rotation: bool = False,
+        tile_order: str | None = None,
+        fitq_n64_major: bool | None = None,
     ):
         for name, moe in (("driver", driver), ("tier0", tier0), ("tier1", tier1)):
             if not moe.full_rotation or not moe.intermediate_rotation:
@@ -444,6 +472,7 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
             "rotation_input_dtype",
             "broadcast_suh",
             "trellis_codebook",
+            "tile_order",
             "direct_topk_routes",
             "cta_threads",
             "sms",
@@ -509,6 +538,24 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
         self.paired_boundary = paired_boundary
         self._token_major_rotation = bool(token_major_rotation)
         self.fitq_srow_bytes = driver.fitq_srow_bytes if driver.trellis_codebook == FITQ else 2
+        if tile_order is not None or fitq_n64_major is not None:
+            requested_order = normalize_fitq2_tile_order(
+                tile_order, fitq_n64_major=fitq_n64_major
+            )
+            if requested_order != driver.tile_order:
+                raise ValueError(
+                    f"mixed Trellis tile_order {requested_order!r} disagrees with "
+                    f"driver tile_order {driver.tile_order!r}"
+                )
+        self.tile_order = driver.tile_order
+        self.fitq_n64_major = bool(driver.fc1.fitq_n64_major)
+        self.fitq2_routed_layout = fitq2_routed_layout_tag(
+            driver.trellis_codebook, self.tile_order
+        )
+        if self.fitq_n64_major and self.compact_weights:
+            raise ValueError("FITQ 2.0 tile_order='n64_major' does not support compact_weights")
+        if self.fitq_n64_major and self.paired_boundary is not None:
+            raise ValueError("FITQ 2.0 tile_order='n64_major' does not support paired_boundary")
         self.driver = driver
         self.tier0 = tier0
         self.tier1 = tier1
@@ -1945,6 +1992,10 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if getattr(moe, "tile_order", FITQ2_TILE_ORDER_INPUT_MAJOR) != FITQ2_TILE_ORDER_INPUT_MAJOR:
+                raise ValueError(
+                    f"three-tier mixed Trellis does not support tile_order={moe.tile_order!r}"
+                )
         for attr in (
             "size_m",
             "hidden_size",
@@ -2869,6 +2920,8 @@ def compile_mixed_trellis(
     tier1_bits: int = 4,
     trellis_codebook: str | int = MCG,
     fitq_srow_bytes: int = 2,
+    tile_order: str | None = None,
+    fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
     activation: str = "silu",
     moe_block_size: int = 8,
@@ -2907,6 +2960,7 @@ def compile_mixed_trellis(
 ) -> MixedTrellisCompileResult:
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
+    tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
     a8_decode = bool(a8_decode)
     if a8_decode:
         # Opt-in routed INT8 decode: refuse everything it does not run, then plan the A16 decode, whose two
@@ -3066,6 +3120,16 @@ def compile_mixed_trellis(
     if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
         raise ValueError("fitq_srow_bytes must be 2 or 4")
     _norm_cb = normalize_mixed_codebook(trellis_codebook)
+    if tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR:
+        if _norm_cb != FITQ:
+            raise ValueError(
+                f"tile_order={tile_order!r} requires trellis_codebook='fitq', got {_norm_cb!r}"
+            )
+        if int(hidden_size) % 64 != 0 or int(intermediate_size) % 64 != 0:
+            raise ValueError(
+                "FITQ 2.0 tile_order='n64_major' requires hidden_size and intermediate_size "
+                f"divisible by 64 (never pads), got H={hidden_size}, I={intermediate_size}"
+            )
     if _norm_cb != FITQ and fitq_srow_bytes != 2:
         raise ValueError("fitq_srow_bytes=4 requires a FITQ codebook")
     _sm121_ungated_decode_eligible = (
@@ -3281,6 +3345,7 @@ def compile_mixed_trellis(
             trellis_codebook=trellis_codebook,
             mixed_fitq_row_scales=trellis_codebook == FITQ,
             fitq_srow_bytes=fitq_srow_bytes,
+            tile_order=tile_order,
             intermediate_rotation=True,
             full_rotation=True,
             workspace_sms=workspace_sms,
@@ -3372,6 +3437,7 @@ def compile_mixed_trellis(
                 tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                 descriptor_bits=descriptor_bits,
                 live_rows=live_rows,
+                tile_order=tile_order,
             )
         if _sm120_mul1_ovr is True or _sm121_mul1_ovr is True:
             from .fitq_ws_a8 import _resolve_target_cc as _mul1_routed_target_cc
@@ -4227,6 +4293,8 @@ def compile_mixed_trellis(
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
         fitq_srow_bytes=kernel.fitq_srow_bytes,
+        tile_order=tile_order,
+        fitq2_routed_layout=fitq2_routed_layout_tag(trellis_codebook, tile_order),
         fc1_tile_k=fc1_tile_k,
         fc1_tile_n=kernel.ws_tiles[0] if warp_specialized else fc1_tile_n,
         fc2_tile_k=fc2_tile_k,
@@ -4315,8 +4383,16 @@ def compile_mixed_trellis3(
     route_num_experts: int | None = None,
     workspace_sms: int | None = None,
     decode_schedule: str | None = None,
+    tile_order: str | None = None,
+    fitq_n64_major: bool | None = None,
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
+
+    tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+    if tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR:
+        raise ValueError(
+            f"three-tier mixed Trellis does not support tile_order={tile_order!r}"
+        )
 
     if not is_gated_moe_activation(normalize_moe_activation(activation)):
         raise ValueError("three-tier mixed Trellis requires a gated activation")
@@ -4544,6 +4620,9 @@ def compile_mixed_trellis3(
         tier1_bits=bits[1],
         tier2_bits=bits[2],
         trellis_codebook=trellis_codebook,
+        fitq2_routed_layout=fitq2_routed_layout_tag(
+            trellis_codebook, FITQ2_TILE_ORDER_INPUT_MAJOR
+        ),
         fc1_tile_k=fc1_tile_k,
         fc1_tile_n=fc1_tile_n,
         fc2_tile_k=fc2_tile_k,
@@ -5658,6 +5737,25 @@ def bind_mixed_trellis(
                 f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
                 f"expected the launch-plan codebook {launch.trellis_codebook!r}"
             )
+        launch_tile_order = normalize_fitq2_tile_order(
+            getattr(launch, "tile_order", FITQ2_TILE_ORDER_INPUT_MAJOR)
+        )
+        launch_layout = getattr(launch, "fitq2_routed_layout", None)
+        expected_layout = fitq2_routed_layout_tag(launch.trellis_codebook, launch_tile_order)
+        if launch_layout is not None and launch_layout != expected_layout:
+            raise ValueError(
+                f"mixed Trellis launch fitq2_routed_layout {launch_layout!r} disagrees with "
+                f"codebook {launch.trellis_codebook!r} / tile_order {launch_tile_order!r} "
+                f"(expected {expected_layout!r})"
+            )
+        tier_tile_order = normalize_fitq2_tile_order(
+            getattr(tier, "tile_order", FITQ2_TILE_ORDER_INPUT_MAJOR)
+        )
+        if tier_tile_order != launch_tile_order:
+            raise ValueError(
+                f"mixed Trellis tier{tier_id} uses tile_order {tier_tile_order!r}, "
+                f"expected the launch-plan tile_order {launch_tile_order!r}"
+            )
         fc2_counts_list.append(
             _validate_mixed_trellis_tier_storage(
                 name=f"tier{tier_id}",
@@ -6605,6 +6703,25 @@ def bind_mixed_trellis3(
             raise ValueError(
                 f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
                 f"expected the launch-plan codebook {launch.trellis_codebook!r}"
+            )
+        launch_tile_order = normalize_fitq2_tile_order(
+            getattr(launch, "tile_order", FITQ2_TILE_ORDER_INPUT_MAJOR)
+        )
+        launch_layout = getattr(launch, "fitq2_routed_layout", None)
+        expected_layout = fitq2_routed_layout_tag(launch.trellis_codebook, launch_tile_order)
+        if launch_layout is not None and launch_layout != expected_layout:
+            raise ValueError(
+                f"mixed Trellis launch fitq2_routed_layout {launch_layout!r} disagrees with "
+                f"codebook {launch.trellis_codebook!r} / tile_order {launch_tile_order!r} "
+                f"(expected {expected_layout!r})"
+            )
+        tier_tile_order = normalize_fitq2_tile_order(
+            getattr(tier, "tile_order", FITQ2_TILE_ORDER_INPUT_MAJOR)
+        )
+        if tier_tile_order != launch_tile_order:
+            raise ValueError(
+                f"mixed Trellis tier{tier_id} uses tile_order {tier_tile_order!r}, "
+                f"expected the launch-plan tile_order {launch_tile_order!r}"
             )
         fc2_counts_list.append(
             _validate_mixed_trellis_tier_storage(

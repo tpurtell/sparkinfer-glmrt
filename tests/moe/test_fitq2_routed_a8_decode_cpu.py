@@ -276,3 +276,189 @@ def test_a8_decode_validate_plan_accepts_live_rows_and_ungated(activation, live_
 @pytest.mark.parametrize(("lo", "hi"), CASES)
 def test_case_set_is_accepted(lo, hi):
     assert a8r.a8r_tier_kinds((MARKERS[lo], MARKERS[hi])) == (lo, hi)
+
+
+# ------------------------------------------------------------------------------------------------- #1053(n) N64-major & launch bounds
+def test_a8_decode_route_min_blocks_per_mp_targets():
+    """Pinned ``min_blocks_per_mp`` matches SM120/SM121 hardware occupancy targets across all 13 codes & routes."""
+    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+
+    all_tws = [trellis_tile_u32(MARKERS[c]) for c in a8r.A8R_CODES]
+    for tw in all_tws:
+        # Coop nt=8 (256 threads): always 3 CTAs/SM (REG <= 80).
+        mb8 = a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (tw, tw))
+        assert mb8 == 3 and a8r.a8r_route_reg_cap(mb8, 256) == 80
+        # Coop nt=4 (128 threads): 6 CTAs/SM for <= fq2p5 (REG <= 80), 5 for fq3/fq3p5/fq4p5 (<= 96), 4 for fq4/fq6 (<= 128).
+        mb4 = a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (tw, tw))
+        assert 4 <= mb4 <= 6
+        assert a8r.a8r_route_reg_cap(mb4, 128) >= 80
+        # Split-K q4 FC1@1 (nt=2, splits=2, b_sub=2 -> 256 threads): 3 CTAs/SM when smem fits, else 2.
+        mb_sp = a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw, tw))
+        assert mb_sp in (2, 3)
+        assert a8r.a8r_route_reg_cap(mb_sp, 256) >= 80
+
+    # Mixed non-monotonic stage-depth pair (fq4 + fq4p5): max SMEM comes from fq4 (21248 B -> 4 CTAs/SM at nt=4).
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (32, 36)) == 4
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (32, 48)) == 3
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (32, 48)) == 2
+
+
+@pytest.mark.parametrize(
+    ("hidden", "inter", "activation", "tile_n"),
+    [
+        (2048, 512, "silu", 256),
+        (4096, 1536, "clamped_relu2", 256),
+        (5120, 1152, "silu", 128),
+    ],
+    ids=["qwen4", "nemo_nano_ungated", "non_pow2_h5120_i1152"],
+)
+@pytest.mark.parametrize("live_rows", [False, True])
+def test_a8_decode_kernel_tile_order_axis_and_cache_keys(hidden, inter, activation, tile_n, live_rows):
+    """W4A16MixedTrellisFitqA8Decode wires tile_order / fitq_n64_major / fitq2_routed_layout cleanly across
+    gated, ungated, non-pow2, and live_rows=True shapes with zero input_major cache-key drift."""
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
+
+    def _mk(n_exp, bits, **kw):
+        return W4A16FusedMoeKernel(
+            size_m=64, hidden_size=hidden, intermediate_size=inter, num_experts=n_exp, top_k=8,
+            activation=activation, apply_router_weight_on_input=False, zero_fc2_output=False,
+            fc1_tile_n=tile_n, fc1_tile_k=64, fc2_tile_n=tile_n, fc2_tile_k=64,
+            moe_block_size=8, max_m_blocks=64, element_dtype="fp16", weight_layout="trellis_t256",
+            scale_format="e4m3_k32", w13_layout="trellis_t256_proj", trellis_bits=bits,
+            trellis_codebook="fitq", mixed_fitq_row_scales=True, intermediate_rotation=True,
+            full_rotation=True, rotation_input_dtype="bf16", schedule_whole_tiles=True, **kw,
+        )
+
+    k_def = a8r.W4A16MixedTrellisFitqA8Decode(
+        driver=_mk(8, 20175), tier0=_mk(4, 20175), tier1=_mk(4, 10325), live_rows=live_rows,
+    )
+    k_in = a8r.W4A16MixedTrellisFitqA8Decode(
+        driver=_mk(8, 20175, tile_order="option_c_input_major"),
+        tier0=_mk(4, 20175, tile_order="input_major"),
+        tier1=_mk(4, 10325, fitq_n64_major=False),
+        live_rows=live_rows,
+        tile_order="option_c_input_major",
+        fitq_n64_major=False,
+    )
+    k_n64 = a8r.W4A16MixedTrellisFitqA8Decode(
+        driver=_mk(8, 20175, tile_order="option_c_n64_major"),
+        tier0=_mk(4, 20175, tile_order="n64_major"),
+        tier1=_mk(4, 10325, fitq_n64_major=True),
+        live_rows=live_rows,
+        tile_order="option_c_n64_major",
+        fitq_n64_major=True,
+    )
+    assert not k_def.fitq_n64_major and k_def.tile_order == "input_major"
+    assert k_def.fitq2_routed_layout == "option_c_input_major"
+    assert k_def.__cache_key__ == k_in.__cache_key__
+    assert k_n64.fitq_n64_major and k_n64.tile_order == "n64_major"
+    assert k_n64.fitq2_routed_layout == "option_c_n64_major"
+    assert k_n64.__cache_key__ != k_in.__cache_key__
+    with pytest.raises(ValueError, match="conflicting"):
+        a8r.W4A16MixedTrellisFitqA8Decode(
+            driver=_mk(8, 20175, tile_order="option_c_n64_major"),
+            tier0=_mk(4, 20175, tile_order="option_c_n64_major"),
+            tier1=_mk(4, 10325, tile_order="option_c_n64_major"),
+            tile_order="option_c_n64_major",
+            fitq_n64_major=False,
+        )
+    with pytest.raises(ValueError, match="disagrees with driver tile_order"):
+        a8r.W4A16MixedTrellisFitqA8Decode(
+            driver=_mk(8, 20175, tile_order="option_c_n64_major"),
+            tier0=_mk(4, 20175, tile_order="option_c_n64_major"),
+            tier1=_mk(4, 10325, tile_order="option_c_n64_major"),
+            tile_order="option_c_input_major",
+        )
+
+
+@pytest.mark.parametrize("code", a8r.A8R_CODES)
+@pytest.mark.parametrize(("k", "n"), [(256, 128), (512, 1152), (128, 320)])
+def test_a8_decode_n64_major_coop_and_split_slab_indexing_exact(code, k, n):
+    """Exact CPU byte-level proof of ``_coop_tier_tile`` (nt=2/4/8) and ``_split_tier_tile`` N64-major
+    staging & consumer SMEM indexing against ``restage_fitq2_expert_n64_major`` across all 13 INT8 codes."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        fitq2_n64_major_tile_offset,
+        restage_fitq2_expert_n64_major,
+    )
+    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+
+    tw = trellis_tile_u32(MARKERS[code])
+    tb = 4 * tw
+    k_tiles, n_tiles = k // 16, n // 16
+    raw = np.arange(k_tiles * n_tiles * tw, dtype=np.uint32).reshape(k_tiles, n_tiles, tw)
+    staged_bytes = np.ascontiguousarray(restage_fitq2_expert_n64_major(raw)).view(np.uint8).reshape(-1)
+    raw_bytes = raw.view(np.uint8).reshape(k_tiles, n_tiles, tb)
+
+    # 1. Cooperative nt=2, 4, 8 (testing every nt that divides n_tiles).
+    for nt in (2, 4, 8):
+        if n_tiles % nt != 0:
+            continue
+        cta_threads = 32 * nt
+        b_slab_bytes = 8 * nt * tb
+        for group in (0, n_tiles // nt - 1):
+            for kb in (0, k // 128 - 1):
+                smem = np.zeros(b_slab_bytes, dtype=np.uint8)
+                if nt in (4, 8):
+                    group_slab_bytes = 8 * 4 * tb
+                    group_chunks = group_slab_bytes // 16
+                    group_passes = (group_chunks + 127) // 128
+                    g0_base = fitq2_n64_major_tile_offset(0, group * nt, k_tiles, n_tiles, tb)
+                    ng_stride = k_tiles * 4 * tb
+                    for tid in range(cta_threads):
+                        g_idx = tid >> 7 if nt == 8 else 0
+                        g_tid = tid & 127 if nt == 8 else tid
+                        b_group_kb = g0_base + g_idx * ng_stride + g_tid * 16 + kb * group_slab_bytes
+                        smem_g = g_idx * group_slab_bytes + g_tid * 16
+                        for p in range(group_passes):
+                            if p * 128 + g_tid < group_chunks:
+                                off = p * 128 * 16
+                                smem[smem_g + off : smem_g + off + 16] = staged_bytes[
+                                    b_group_kb + off : b_group_kb + off + 16
+                                ]
+                    row_stride = 4 * tb
+                    for warp in range(nt):
+                        warp_off = ((warp >> 2) * group_slab_bytes + (warp & 3) * tb) if nt == 8 else warp * tb
+                        for t in range(8):
+                            got = smem[warp_off + t * row_stride : warp_off + t * row_stride + tb]
+                            want = raw_bytes[8 * kb + t, group * nt + warp]
+                            assert np.array_equal(got, want), (code, nt, group, kb, warp, t)
+                else:
+                    # nt == 2: single N64 group, k16 stride = 4 * tb.
+                    k16_chunks = (2 * tb) // 16
+                    b_total_chunks = 8 * k16_chunks
+                    b_passes = (b_total_chunks + cta_threads - 1) // cta_threads
+                    b_base = fitq2_n64_major_tile_offset(0, group * 2, k_tiles, n_tiles, tb) + kb * (8 * 4 * tb)
+                    for tid in range(cta_threads):
+                        for p in range(b_passes):
+                            ch = tid + p * cta_threads
+                            if ch < b_total_chunks:
+                                t_row = ch // k16_chunks
+                                col_ch = ch - t_row * k16_chunks
+                                src = b_base + t_row * (4 * tb) + col_ch * 16
+                                dst = ch * 16
+                                smem[dst : dst + 16] = staged_bytes[src : src + 16]
+                    for warp in range(2):
+                        for t in range(8):
+                            off = warp * tb + t * (2 * tb)
+                            assert np.array_equal(smem[off : off + tb], raw_bytes[8 * kb + t, group * 2 + warp])
+
+    # 2. Split-K per-warp N16 staging (_stage_block_split_n64).
+    for n16 in (0, 3, 4, n_tiles - 1):
+        n16_base = fitq2_n64_major_tile_offset(0, n16, k_tiles, n_tiles, tb)
+        for kb in (0, k // 128 - 1):
+            slot = np.zeros(8 * tb, dtype=np.uint8)
+            blk_base = n16_base + kb * (8 * 4 * tb)
+            chunk_b = 16 if tw % 4 == 0 else 8
+            per_t = tb // chunk_b
+            n_ch = 8 * per_t
+            for lane in range(32):
+                for it in range((n_ch + 31) // 32):
+                    ch = lane + 32 * it
+                    if ch < n_ch:
+                        t_row = ch // per_t
+                        w = ch - t_row * per_t
+                        dst = t_row * tb + w * chunk_b
+                        src = blk_base + t_row * (4 * tb) + w * chunk_b
+                        slot[dst : dst + chunk_b] = staged_bytes[src : src + chunk_b]
+            for t in range(8):
+                assert np.array_equal(slot[t * tb : (t + 1) * tb], raw_bytes[8 * kb + t, n16])
