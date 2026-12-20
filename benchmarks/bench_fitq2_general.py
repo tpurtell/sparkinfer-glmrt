@@ -859,7 +859,38 @@ def n_inputs(path: str, rows: int) -> int:
     return 2 if path.endswith("p") else 16 if rows == 1 else 8
 
 
-def time_arms(graphs: dict[str, list], replays: int, runs: int, flush: torch.Tensor, alias: dict[str, str]):
+class Nvml:
+    """Clock-event reasons of the timed GPU, sampled after every timed run (COMMON section 5: RTX allows idle, app
+    clock and power cap bits; Spark only idle and app clock). Without pynvml the rows say "not sampled"."""
+
+    ALLOWED = {"sm120": 0x1 | 0x2 | 0x4, "sm121": 0x1 | 0x2}
+
+    def __init__(self, arch: str):
+        self.allowed, self.h, self.masks = self.ALLOWED[arch], None, []
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            self.nv = pynvml
+            self.h = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("BENCH_NVML_INDEX", "0")))
+        except Exception:  # noqa: BLE001
+            self.h = None
+
+    def sample(self):
+        if self.h is not None:
+            get = getattr(self.nv, "nvmlDeviceGetCurrentClocksEventReasons", None) or \
+                self.nv.nvmlDeviceGetCurrentClocksThrottleReasons
+            self.masks.append(int(get(self.h)))
+
+    def take(self) -> dict:
+        if self.h is None:
+            return {"nvml": "not sampled"}
+        masks, self.masks = sorted(set(self.masks)), []
+        return {"reasons": [hex(m) for m in masks], "nvml_ok": not any(m & ~self.allowed for m in masks)}
+
+
+def time_arms(graphs: dict[str, list], replays: int, runs: int, flush: torch.Tensor, alias: dict[str, str],
+              sample=None):
     """{arm: median of per-run medians (us)}; arms interleaved replay by replay (start rotating), L2 flushed
     before each replay outside the timed events. ``alias``: arms timed with another arm's graphs (A/A copies)."""
     names = list(graphs) + list(alias)
@@ -879,6 +910,8 @@ def time_arms(graphs: dict[str, list], replays: int, runs: int, flush: torch.Ten
                 samples[k].append(start.elapsed_time(end) * 1000.0)
         for k in names:
             per_run[k].append(statistics.median(samples[k]))
+        if sample is not None:
+            sample()
     return {k: statistics.median(v) for k, v in per_run.items()}, per_run
 
 
@@ -1009,6 +1042,7 @@ class Runner:
         live = aligned((1,), torch.int32, dev, lambda t: t.fill_(1))
         weights: dict[str, Weights] = {}
         last_set = None
+        nvml = Nvml(self.arch)
         from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_buffers, run_bound_mixed_trellis
 
         for model, set_name, path, rows, dist in self.planned():
@@ -1101,7 +1135,7 @@ class Runner:
             tries = []
             for attempt in range(1 + max(a.confirm, 0)):
                 us, runs = time_arms(graphs, a.replays if not path.endswith("p") else a.prefill_replays, a.runs,
-                                     flush, alias)
+                                     flush, alias, nvml.sample)
                 cells = self._score(g, us, inputs, rows)
                 tries.append((us, runs, cells))
                 if attempt >= a.confirm or not any(needs_confirm(c) for c in cells.values()):
@@ -1117,7 +1151,7 @@ class Runner:
                             c[k] = round(statistics.mean(vals), 4)
                             c["verdict_" + k] = verdict(c[k], statistics.mean(aas))
             head = dict(model=model, path=path, set=set_name, rows=rows, dist=dist, capacity=cap, arch=self.arch,
-                        tries=len(tries))
+                        tries=len(tries), **nvml.take())
             for name in list(graphs) + list(alias):
                 self.write(kind="arm", **head, arm=name, us=round(us[name], 3), runs_us=[round(v, 3) for v in runs[name]],
                            **meta.get(alias.get(name, name), {}))
