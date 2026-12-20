@@ -5786,46 +5786,121 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                         t256_n16,
                         t256_tile_u32,
                     )
-                for i in cutlass.range_constexpr(self.b_sh_wr_iters_var):
-                    t256_chunk = Int32(i * self.cta_threads) + tid
-                    if cutlass.const_expr(t256_n_groups == 1):
-                        t256_grp = Int32(0)
-                        t256_in_grp = t256_chunk
-                    elif cutlass.const_expr(t256_pow2_grp):
-                        gsh = t256_chunks_per_grp_slab.bit_length() - 1
-                        t256_grp = t256_chunk >> Int32(gsh)
-                        t256_in_grp = t256_chunk & Int32(
-                            t256_chunks_per_grp_slab - 1
-                        )
-                    else:
-                        t256_grp = t256_chunk // Int32(t256_chunks_per_grp_slab)
-                        t256_in_grp = (
-                            t256_chunk - t256_grp * Int32(t256_chunks_per_grp_slab)
-                        )
-                    b_dst = (
+                t256_threads_per_grp = (
+                    self.cta_threads // t256_n_groups
+                    if self.cta_threads % t256_n_groups == 0
+                    else 0
+                )
+                t256_grp_warp_aligned = (
+                    t256_threads_per_grp >= 32
+                    and (t256_threads_per_grp & (t256_threads_per_grp - 1)) == 0
+                )
+                if cutlass.const_expr(t256_grp_warp_aligned):
+                    # Assign whole warps to each N64 group: zero divisions, zero cross-group
+                    # warp splits, and a single hoisted group base address per K-tile.
+                    tpg_sh = t256_threads_per_grp.bit_length() - 1
+                    t256_grp = (
+                        Int32(0)
+                        if cutlass.const_expr(t256_n_groups == 1)
+                        else (tid >> Int32(tpg_sh))
+                    )
+                    t256_lane_in_grp = (
+                        tid
+                        if cutlass.const_expr(t256_n_groups == 1)
+                        else (tid & Int32(t256_threads_per_grp - 1))
+                    )
+                    b_grp_src_u32 = b_slab_base_u32 + Int64(t256_grp) * Int64(
+                        t256_ng_stride_u32
+                    )
+                    b_grp_dst_base = (
                         smem_base
                         + Int32(self.sh_b_off * 16)
                         + pipe * Int32(self.b_sh_stage_bytes)
-                        + t256_chunk * Int32(16)
+                        + t256_grp * Int32(t256_chunks_per_grp_slab * 16)
                     )
-                    b_src_i64 = (
-                        b_slab_base_u32
-                        + Int64(t256_grp) * Int64(t256_ng_stride_u32)
-                        + Int64(t256_in_grp) * Int64(4)
-                    )
-                    if cutlass.const_expr(self.l2_evict_first_b):
-                        cp_async4_shared_global_pred_l2hint(
-                            b_dst,
-                            get_ptr_as_int64(b_i32_flat, b_src_i64),
-                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
-                            b_l2_policy,
+                    grp_iters = (
+                        t256_chunks_per_grp_slab + t256_threads_per_grp - 1
+                    ) // t256_threads_per_grp
+                    for p in cutlass.range_constexpr(grp_iters):
+                        t256_in_grp = t256_lane_in_grp + Int32(
+                            p * t256_threads_per_grp
                         )
-                    else:
-                        cp_async4_shared_global_pred(
-                            b_dst,
-                            get_ptr_as_int64(b_i32_flat, b_src_i64),
-                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                        b_dst = b_grp_dst_base + t256_in_grp * Int32(16)
+                        b_src_i64 = b_grp_src_u32 + Int64(t256_in_grp) * Int64(4)
+                        full_pass = (
+                            (p + 1) * t256_threads_per_grp <= t256_chunks_per_grp_slab
                         )
+                        if cutlass.const_expr(full_pass):
+                            if cutlass.const_expr(self.l2_evict_first_b):
+                                cp_async4_shared_global_pred_l2hint(
+                                    b_dst,
+                                    get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                    Int32(1),
+                                    b_l2_policy,
+                                )
+                            else:
+                                cp_async4_shared_global(
+                                    b_dst,
+                                    get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                )
+                        else:
+                            pred_ok = (
+                                t256_in_grp < Int32(t256_chunks_per_grp_slab)
+                            ).to(Int32)
+                            if cutlass.const_expr(self.l2_evict_first_b):
+                                cp_async4_shared_global_pred_l2hint(
+                                    b_dst,
+                                    get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                    pred_ok,
+                                    b_l2_policy,
+                                )
+                            else:
+                                cp_async4_shared_global_pred(
+                                    b_dst,
+                                    get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                    pred_ok,
+                                )
+                else:
+                    for i in cutlass.range_constexpr(self.b_sh_wr_iters_var):
+                        t256_chunk = Int32(i * self.cta_threads) + tid
+                        if cutlass.const_expr(t256_n_groups == 1):
+                            t256_grp = Int32(0)
+                            t256_in_grp = t256_chunk
+                        elif cutlass.const_expr(t256_pow2_grp):
+                            gsh = t256_chunks_per_grp_slab.bit_length() - 1
+                            t256_grp = t256_chunk >> Int32(gsh)
+                            t256_in_grp = t256_chunk & Int32(
+                                t256_chunks_per_grp_slab - 1
+                            )
+                        else:
+                            t256_grp = t256_chunk // Int32(t256_chunks_per_grp_slab)
+                            t256_in_grp = (
+                                t256_chunk - t256_grp * Int32(t256_chunks_per_grp_slab)
+                            )
+                        b_dst = (
+                            smem_base
+                            + Int32(self.sh_b_off * 16)
+                            + pipe * Int32(self.b_sh_stage_bytes)
+                            + t256_chunk * Int32(16)
+                        )
+                        b_src_i64 = (
+                            b_slab_base_u32
+                            + Int64(t256_grp) * Int64(t256_ng_stride_u32)
+                            + Int64(t256_in_grp) * Int64(4)
+                        )
+                        if cutlass.const_expr(self.l2_evict_first_b):
+                            cp_async4_shared_global_pred_l2hint(
+                                b_dst,
+                                get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                                b_l2_policy,
+                            )
+                        else:
+                            cp_async4_shared_global_pred(
+                                b_dst,
+                                get_ptr_as_int64(b_i32_flat, b_src_i64),
+                                (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                            )
             else:
                 t256_tile_u32 = self.trellis_tile_u32
                 t256_expert_u32 = (

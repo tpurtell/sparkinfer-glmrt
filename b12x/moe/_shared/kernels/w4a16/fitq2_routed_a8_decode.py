@@ -618,28 +618,49 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
     @cute.jit
     def _stage_block(self, slot: Int32, w_base: Int64, is_fc1: cutlass.Constexpr, proj: Int32, local: Int32,
                      gate_cnt: Int32, kb: Int32, n16: Int32, lane: Int32, nkb: cutlass.Constexpr,
-                     tile_words: cutlass.Constexpr):
+                     tile_words: cutlass.Constexpr, n16_base: Int64 = Int64(0)):
         """``cp.async`` the warp's 8 K16 tiles of block ``kb`` (column ``n16``) into ``slot`` (tile ``t`` at
         ``t * 4W``), 8-byte chunks over each whole tile, then commit (an empty group past the last block)."""
         half = tile_words // 2
         n_ch = 8 * half
         if kb < Int32(nkb):
-            for it in cutlass.range_constexpr((n_ch + 31) // 32):
-                ch = lane + Int32(32 * it)
-                if cutlass.const_expr((it + 1) * 32 <= n_ch):
-                    t = ch // Int32(half)
-                    w = ch - t * Int32(half)
-                    src = self._tile_addr(w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16, tile_words)
-                    cp_async_u64_shared_global(slot + t * Int32(4 * tile_words) + w * Int32(8),
-                                               src + Int64(w) * Int64(8))
-                else:
-                    if ch < Int32(n_ch):
+            if cutlass.const_expr(self.fitq_n64_major):
+                k16_stride_bytes = 16 * tile_words
+                blk_base = n16_base + Int64(kb) * Int64(8 * k16_stride_bytes)
+                for it in cutlass.range_constexpr((n_ch + 31) // 32):
+                    ch = lane + Int32(32 * it)
+                    if cutlass.const_expr((it + 1) * 32 <= n_ch):
                         t = ch // Int32(half)
                         w = ch - t * Int32(half)
-                        src = self._tile_addr(w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16,
-                                              tile_words)
+                        cp_async_u64_shared_global(
+                            slot + t * Int32(4 * tile_words) + w * Int32(8),
+                            blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(8)),
+                        )
+                    else:
+                        if ch < Int32(n_ch):
+                            t = ch // Int32(half)
+                            w = ch - t * Int32(half)
+                            cp_async_u64_shared_global(
+                                slot + t * Int32(4 * tile_words) + w * Int32(8),
+                                blk_base + Int64(t * Int32(k16_stride_bytes) + w * Int32(8)),
+                            )
+            else:
+                for it in cutlass.range_constexpr((n_ch + 31) // 32):
+                    ch = lane + Int32(32 * it)
+                    if cutlass.const_expr((it + 1) * 32 <= n_ch):
+                        t = ch // Int32(half)
+                        w = ch - t * Int32(half)
+                        src = self._tile_addr(w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16, tile_words)
                         cp_async_u64_shared_global(slot + t * Int32(4 * tile_words) + w * Int32(8),
                                                    src + Int64(w) * Int64(8))
+                    else:
+                        if ch < Int32(n_ch):
+                            t = ch // Int32(half)
+                            w = ch - t * Int32(half)
+                            src = self._tile_addr(w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16,
+                                                  tile_words)
+                            cp_async_u64_shared_global(slot + t * Int32(4 * tile_words) + w * Int32(8),
+                                                       src + Int64(w) * Int64(8))
         cute.arch.cp_async_commit_group()
 
     @cute.jit
@@ -681,9 +702,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         else:
             unit = Float32(self.static_units[tier])
         kb0 = split * Int32(8) + sub * Int32(bps)
+        n16_base = Int64(0)
+        if cutlass.const_expr(self.fitq_n64_major):
+            n16_base = self._tile_addr(w_base, is_fc1, proj, local, gate_cnt, Int32(0), n16, tile_words)
         for b in cutlass.range_constexpr(stages):
             self._stage_block(ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                              kb0 + Int32(b), n16, lane, nkb, tile_words)
+                              kb0 + Int32(b), n16, lane, nkb, tile_words, n16_base)
         # The previous kernel's INT8 rows and factors are visible from here.
         cute.arch.griddepcontrol_wait()
         row_b = cute.arch.shuffle_sync(route_lane, g)
@@ -729,7 +753,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             cute.arch.sync_warp()
             if cutlass.const_expr(b + stages < bps):
                 self._stage_block(ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                                  kb0 + Int32(b + stages), n16, lane, nkb, tile_words)
+                                  kb0 + Int32(b + stages), n16, lane, nkb, tile_words, n16_base)
 
         # Sub-warps' raw sums, ascending after the leader's own blocks: one chain per split.
         if cutlass.const_expr(b_sub > 1):
