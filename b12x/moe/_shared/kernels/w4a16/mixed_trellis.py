@@ -3296,6 +3296,24 @@ def compile_mixed_trellis(
 
         use_fitq_ws_a16_af = _fitq_ws_af_cc() == (12, 1)
 
+    use_fitq2_ws_a16_sm121 = False
+    if (
+        warp_specialized
+        and is_gated
+        and fc2_dtype == "fp16"
+        and not use_fitq_ws_a8
+        and trellis_codebook == FITQ
+        and (fitq_q or flat_t4)
+        and activations == "a16"
+        and input_format == "bf16"
+        and not compact_weights
+        and not row_addresses
+        and int(top_k) <= 16
+    ):
+        from .fitq_ws_a8 import _resolve_target_cc as _fitq2_ws_cc
+
+        use_fitq2_ws_a16_sm121 = _fitq2_ws_cc() == (12, 1)
+
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
         if _mul1_routed_ovr is True:
@@ -3439,6 +3457,17 @@ def compile_mixed_trellis(
                 row_addresses=row_addresses,
                 fc2_dtype=fc2_dtype,
             )
+            if use_fitq2_ws_a16_sm121:
+                from .fitq2_ws_a16_sm121 import W4A16MixedTrellisFitq2WSAFSM121Kernel
+
+                return W4A16MixedTrellisFitq2WSAFSM121Kernel(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    full_rotation_output_dtype=full_rotation_output_dtype,
+                    broadcast_svh=broadcast_svh,
+                    **{**ws_args, "dynamic_tiles": True},
+                )
             if use_fitq_ws_a16_af:
                 # SM121 FITQ A16: the FC2 finalizes the top-k sum where it fits
                 # (dynamic claims: the same results, any claim order).
@@ -3738,6 +3767,52 @@ def compile_mixed_trellis(
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                     descriptor_bits=descriptor_bits,
                 )
+            if (
+                _q_dec_cc == (12, 1)
+                and not live_rows
+                and not compact_weights
+                and rotation_input_dtype == "bf16"
+                and full_rotation_output_dtype in ("fp32", "bf16")
+                and fc2_dtype == "fp16"
+                and 1 <= int(size_m) <= 128
+                and int(moe_block_size) == 8
+                and not grouped_m8_fc2
+                and not direct_topk_routes
+                and not broadcast_suh
+                and paired_boundary is None
+                and not token_major_rotation
+                and not fused_input_rotation
+                and activations == "a16"
+                and input_format == "bf16"
+                and not row_addresses
+                and str(activation).strip().lower()
+                in ("silu", "silu_post_clamp", "situ")
+                and int(fc1_tile_k) == 64
+                and int(fc2_tile_k) == 64
+                and int(fc1_tile_n) in (128, 256)
+                and int(fc2_tile_n) in (128, 256)
+                and int(hidden_size) % 128 == 0
+                and int(intermediate_size) % 128 == 0
+                and 1 <= int(top_k) <= 32
+                and int(tier0_num_experts) + int(tier1_num_experts) <= 2048
+                and schedule
+                in (
+                    None,
+                    MixedTrellisDecodeSchedule(),
+                    MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+                )
+                and not _w4a16_small_m_splitk_enabled()
+            ):
+                from .mixed_trellis_fitq_decode_sm121 import (
+                    W4A16MixedTrellisSM121FitqDecode,
+                )
+
+                return W4A16MixedTrellisSM121FitqDecode(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                )
         if (
             trellis_codebook == MUL1
             and (int(tier0_bits), int(tier1_bits)) == (MUL1_K2P5_BITS, 3)
@@ -3840,7 +3915,7 @@ def compile_mixed_trellis(
         )
         _apply_mixed_residency(kernel, force_blocks_per_sm, max_shared_mem)
     # The FITQ WS A16 kernels whose FC2 writes the output (no top-k sum kernel).
-    fitq_ws_a16_af = use_fitq_ws_a16_af and bool(
+    fitq_ws_a16_af = (use_fitq_ws_a16_af or use_fitq2_ws_a16_sm121) and bool(
         getattr(kernel, "ws_fc2_in_kernel_finalize", False)
     )
     fitq_ws_a16_fused_out = fitq_ws_a16_af
@@ -3887,6 +3962,11 @@ def compile_mixed_trellis(
     use_v41_mul1_decode = type(kernel).__name__ in (
         "W4A16MixedTrellisV41Mul1SM120Decode",
         "W4A16MixedTrellisV41Mul1SM121Decode",
+        "W4A16MixedTrellisSM121FitqDecode",
+    )
+    use_sm121_fitq2_routed_sum = type(kernel).__name__ in (
+        "W4A16MixedTrellisSM121FitqDecode",
+        "W4A16MixedTrellisFitq2WSAFSM121Kernel",
     )
     if use_fitq_ws_a8:
         from .fitq_ws_a8 import compile_fitq_topk_sum_a8
@@ -3909,7 +3989,7 @@ def compile_mixed_trellis(
             row_addresses=row_addresses,
         )
     else:
-        if use_v41_mul1_decode or fitq_ws_a16_af:
+        if use_v41_mul1_decode or fitq_ws_a16_af or use_sm121_fitq2_routed_sum:
             from .routed_topk_sum import compile_routed_topk_sum
 
             topk_sum = compile_routed_topk_sum(
@@ -3923,6 +4003,10 @@ def compile_mixed_trellis(
                 broadcast_svh=broadcast_svh,
                 in_kernel_finalize=bool(getattr(kernel, "ws_fc2_in_kernel_finalize", False)),
                 live_rows=bool(live_rows),
+                discard_fc2=bool(
+                    use_sm121_fitq2_routed_sum
+                    and not getattr(kernel, "ws_fc2_in_kernel_finalize", False)
+                ),
             )
         else:
             topk_sum = compile_w4a16_topk_sum(

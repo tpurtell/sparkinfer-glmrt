@@ -34,6 +34,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 
 from .fitq_ws_a8 import _st_global_v4_f32_l2hint
+from .fitq_ws_fc2_arrive import _discard_l2_line_pred
 from .kernel import (
     W4A16TopKSumCompileResult,
     W4A16TopKSumKernel,
@@ -66,6 +67,7 @@ class W4A16RoutedTopKSumKernel(W4A16TopKSumKernel):
         broadcast_svh: bool = False,
         in_kernel_finalize: bool = False,
         live_rows: bool = False,
+        discard_fc2: bool = False,
     ):
         super().__init__(
             topk=topk,
@@ -90,6 +92,7 @@ class W4A16RoutedTopKSumKernel(W4A16TopKSumKernel):
         self.routed_cta_threads = self.routed_warps_per_cta * 32
         self.routed_1warp_max_units = 256
         self.in_kernel_finalize = bool(in_kernel_finalize)
+        self.discard_fc2 = bool(discard_fc2)
 
     @cute.jit
     def __call__(
@@ -312,6 +315,24 @@ class W4A16RoutedTopKSumKernel(W4A16TopKSumKernel):
                     p01_cur = p01_nxt
                     p23_cur = p23_nxt
 
+            if cutlass.const_expr(self.discard_fc2):
+                fc2_aligned = (
+                    (get_ptr_as_int64(fc2_flat, Int64(0)) & Int64(127)) == Int64(0)
+                ).to(Int32)
+                blk_d = unit - token * nblk
+                for i in cutlass.range_constexpr((2 * self.topk + 31) // 32):
+                    li = lane + Int32(32 * i)
+                    r_d = li >> Int32(1)
+                    v_d = Int32(0)
+                    if li < Int32(2 * self.topk):
+                        v_d = Int32((valid_mask >> Uint32(r_d)) & Uint32(1)) & fc2_aligned
+                    line = (
+                        (Int64(token) * Int64(self.topk) + Int64(r_d)) * Int64(self.hidden_size)
+                        + Int64(blk_d * Int32(128))
+                        + Int64((li & Int32(1)) * Int32(64))
+                    )
+                    _discard_l2_line_pred(get_ptr_as_int64(fc2_flat, line), v_d)
+
             out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
             if cutlass.const_expr(self.full_rotation_output_bf16):
                 st_global_v2_u32_l2hint(
@@ -386,6 +407,7 @@ def compile_routed_topk_sum(
     broadcast_svh: bool = False,
     in_kernel_finalize: bool = False,
     live_rows: bool = False,
+    discard_fc2: bool = False,
 ) -> W4A16TopKSumCompileResult:
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("top-k route expert ids must be int32 or int64")
@@ -406,6 +428,8 @@ def compile_routed_topk_sum(
     )
     if live_rows:
         cache_key = (*cache_key, "live_rows", True)
+    if discard_fc2:
+        cache_key = (*cache_key, "discard_fc2", True)
     mem_key = (_routed_topk_target_cc(), cache_key)
     cached = _ROUTED_TOPK_SUM_CACHE.get(mem_key)
     if cached is not None:
@@ -427,6 +451,7 @@ def compile_routed_topk_sum(
         broadcast_svh=broadcast_svh,
         in_kernel_finalize=in_kernel_finalize,
         live_rows=live_rows,
+        discard_fc2=discard_fc2,
     )
     route_cutlass_dtype = cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     route_ids_align = 4 if route_ids_dtype == torch.int32 else 8
