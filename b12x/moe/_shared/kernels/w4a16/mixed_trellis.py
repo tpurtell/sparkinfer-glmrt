@@ -55,6 +55,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_Q_WIDTHS,
     FITQ_A16_LAYOUTS,
     FITQ_LOW_LAYOUTS,
+    FITQ_Q4K6_KEY,
     FITQ_Q_STREAM_BITS,
     FITQ_STREAM_BITS,
     MCG,
@@ -3139,13 +3140,16 @@ def compile_mixed_trellis(
             # Each half-bit increment adds four u32 words to a 256-weight tile.
             # Validate the markers before comparing their physical sizes.
             # A code below 2 bits pairs with any FITQ 2.0 routed code (#1052 paired layers).
+            # Its partner may also be fq6 (marker 1046, the K6 tile with a static unit, as T4).
             low_pair = any(value in FITQ_LOW_LAYOUTS for value in bits)
-            if (not set(bits) <= {4, *FITQ_Q_WIDTHS}
+            partners = {4, *FITQ_Q_WIDTHS, *((FITQ_Q4K6_KEY,) if low_pair else ())}
+            if (not set(bits) <= partners
                     or (not low_pair and abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8)):
                 raise ValueError("expected a FITQ pair at most one bit apart")
         elif not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
-        q_stream = tuple(FITQ_Q_STREAM_BITS.get(value, value) for value in bits)
+        # fq2/fq3 schedule at widths 2/3 and fq6 (1046) at 6; native markers keep their keys.
+        q_stream = tuple(FITQ_STREAM_BITS.get(value, value) for value in bits)
         if q_stream[0] == q_stream[1] and bits[0] != bits[1]:
             raise ValueError("distinct fitq Q code tiers must differ in bits per weight")
         if compact_weights or row_addresses:
@@ -3482,6 +3486,17 @@ def compile_mixed_trellis(
                 from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel, _resolve_target_cc
 
                 if (
+                    fitq_q
+                    and not ws_shared_fc1_rotation
+                    and _resolve_target_cc() == (12, 0)
+                    and _fitq_sm120_low_pair(bits)
+                ):
+                    # A code below 2 bits with fq2/fq2p5/fq3/fq4/fq6, or a flat low layer (#1052): C6's SM120
+                    # kernel at native widths (ahead of the flat native rule, which would take (X, X)).
+                    from .fitq2_lowbit_sm120 import (
+                        FitqMixedTrellisSM120LowWSA8Kernel as _FitqWSA8Cls,
+                    )
+                elif (
                     flat_native_a8 or fitq_q
                     and int(tier0_bits) in (2, 3)
                     and int(tier1_bits) in (2, 3)
@@ -3494,16 +3509,6 @@ def compile_mixed_trellis(
                         )
                     else:
                         _FitqWSA8Cls = FitqMixedTrellisWSA8Kernel
-                elif (
-                    fitq_q
-                    and not ws_shared_fc1_rotation
-                    and _resolve_target_cc() == (12, 0)
-                    and _fitq_sm120_low_pair(bits)
-                ):
-                    # A code below 2 bits with fq2/fq2p5/fq3/fq4 (#1052): C6's SM120 kernel at native widths.
-                    from .fitq2_lowbit_sm120 import (
-                        FitqMixedTrellisSM120LowWSA8Kernel as _FitqWSA8Cls,
-                    )
                 elif row_addresses:
                     from .fitq_ws_a8 import FitqMixedTrellisWSA8SegmentsKernel as _FitqWSA8Cls
                 else:

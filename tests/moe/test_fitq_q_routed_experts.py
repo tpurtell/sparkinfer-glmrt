@@ -369,7 +369,8 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
         launches += (compile_mixed_trellis(**common, activations="a8", ws_prerotate=False),)
         assert not launches[2].fitq_ws_a8_prerotate
     assert launches[1].fitq_ws_a8_fused_reduce
-    assert launches[1].fitq_q_codes == tuple(None if b == 4 else base.CODES[b] for b in bits)
+    # fq4 and fq6 (1046, beside a code below 2 bits) carry a static unit: no Q code.
+    assert launches[1].fitq_q_codes == tuple(None if b in (4, 1046) else base.CODES[b] for b in bits)
     if units is not None:
         for projections, tier_ids in zip(
                 (gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):

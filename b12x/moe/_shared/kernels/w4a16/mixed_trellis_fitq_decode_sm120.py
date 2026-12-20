@@ -288,7 +288,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
         ovr = _SM120_Q_DECODE_OVERRIDE.get() or {}
         # Both Q and T4 return centered fragments. Only Q has a runtime unit header.
         tiers = (self.tier0.fc1, self.tier1.fc1)
-        if not all(t.fitq_q or t.fitq_code == FITQ_T4 for t in tiers):
+        if not all(t.fitq_q or t.fitq_code in self._sm120_static_codes() for t in tiers):
             raise ValueError("SM120 FITQ decode requires Q or T4 tiers")
         self.kind_by_bits = {
             int(self.tier0.trellis_bits): self.tier0.fc1.fitq_code,
@@ -370,6 +370,10 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
 
     def _sm120_tier_widths_supported(self) -> bool:
         return self.tier0.trellis_bits in (2, 3, 4) and self.tier1.trellis_bits in (2, 3, 4)
+
+    def _sm120_static_codes(self) -> tuple[str, ...]:
+        """Tier codes with a static output unit (no runtime unit header) this kernel decodes."""
+        return (FITQ_T4,)
 
     def _sm120_sizing_bits(self) -> int:
         """Bits that pick the tile N, the M1 A slab and the T4 ring rules."""
@@ -2489,7 +2493,9 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                     t_b = t0_b if cutlass.const_expr(t_idx == 0) else t1_b
                                     t_g = t0_global if cutlass.const_expr(t_idx == 0) else t1_global
                                     gate_cnt = tier0_bound0 if cutlass.const_expr(t_idx == 0) else tier1_bound0
-                                    if cutlass.const_expr(bits_t != 4):
+                                    t_unit = self.t0_fitq_unit if cutlass.const_expr(t_idx == 0) else self.t1_fitq_unit
+                                    if cutlass.const_expr(t_unit is None):
+                                        # Q tiers: the table's runtime unit / 2 (four bytes before its first row).
                                         unit_f32 = ld_global_nc_f32(get_ptr_as_int64(t_g, Int64(0)) - Int64(4))
                                     else:
                                         unit_f32 = cutlass.Float32(
