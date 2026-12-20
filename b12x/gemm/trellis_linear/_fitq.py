@@ -867,7 +867,9 @@ def fitq_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
         x1 = _funnel_left(cutlass.select_(cross, b, a), cutlass.select_(cross, c, b), o1)
 
     fine = Uint32(0)
-    if fine_bits == 2:
+    if fine_bits == 1:
+        fine = load(Int32(2 * step) + (lane >> Int32(2))) >> ((lane & Int32(3)) * Int32(2))
+    elif fine_bits == 2:
         fine = load(Int32(2 * step) + (lane >> Int32(1))) >> ((lane & Int32(1)) * Int32(4))
     elif fine_bits == 4:
         fine = load(Int32(2 * step) + lane)
@@ -1162,3 +1164,361 @@ def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=N
         "\n".join(lines + ["}"]), "=&r,=&r,=&r,=&r,r,r", has_side_effects=False,
         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+# ---------------------------------------------------------------------------
+# Hoisted, software-pipelineable table-driven PTX decoders for all FITQ_A16_CODES
+# (2.5, 3.5, 4.5, 5, 5.5, and any future FitqA16Layout added to the table).
+# ---------------------------------------------------------------------------
+
+
+@dsl_user_op
+def _fitq_fine3_select(
+    u: Uint32, v: Uint32, w: Uint32, pair: Int32, *, loc=None, ip=None
+) -> Uint32:
+    """Fold three 3-bit fine words ``(u, v, w)`` into the lane's 6-bit-per-byte fine word."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(u).ir_value(loc=loc, ip=ip),
+                Uint32(v).ir_value(loc=loc, ip=ip),
+                Uint32(w).ir_value(loc=loc, ip=ip),
+                Int32(pair).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .b32 h, t; .reg .pred p0, p1, p2;\n"
+            "setp.eq.s32 p0, $4, 0;\n"
+            "setp.eq.s32 p1, $4, 1;\n"
+            "setp.eq.s32 p2, $4, 2;\n"
+            "shr.u32 h, $1, 6;\n"
+            "and.b32 h, h, 0x03030303;\n"
+            "shr.u32 t, $2, 4;\n"
+            "lop3.b32 h, h, t, 0x0c0c0c0c, 0xf8;\n"
+            "shr.u32 t, $3, 2;\n"
+            "lop3.b32 h, h, t, 0x30303030, 0xf8;\n"
+            "selp.b32 h, $3, h, p2;\n"
+            "selp.b32 h, $2, h, p1;\n"
+            "selp.b32 $0, $1, h, p0; }",
+            "=r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def fitq_native_lane_geom(lane: Int32, kind: str, lean: bool = False, for_s8: bool = True):
+    """Hoisted per-lane byte offsets and decode constants for any ``FitqA16Layout``.
+
+    Computed once outside the K loop so inner tile iterations perform zero modulo
+    or ring-index arithmetic. When ``lean=True``, shift/cross/parity/fine-shift
+    pack into a single ``meta`` register and multipliers select from immediates
+    on lane parity, minimizing live registers in wide/mixed kernels.
+    """
+    spec = FITQ_A16_CODES[kind]
+    step, fine_bits = spec.step, spec.fine
+    w0, w1, w2, o0, o1, cross = _ring_layout(lane, step)
+    w0_b = w0 * Int32(4)
+    w1_b = w1 * Int32(4)
+    w2_b = None if cutlass.const_expr(step == 8) else w2 * Int32(4)
+    cross_i32 = Int32(0) if cutlass.const_expr(step == 8) else cross.to(Int32)
+
+    if cutlass.const_expr(fine_bits == 0):
+        f_off = None
+        fsh = Int32(0)
+    elif cutlass.const_expr(fine_bits == 1):
+        f_off = (Int32(2 * step) + (lane >> Int32(2))) * Int32(4)
+        fsh = (lane & Int32(3)) * Int32(2)
+    elif cutlass.const_expr(fine_bits == 2):
+        f_off = (Int32(2 * step) + (lane >> Int32(1))) * Int32(4)
+        fsh = (lane & Int32(1)) * Int32(4)
+    elif cutlass.const_expr(fine_bits == 3):
+        f_off = (Int32(2 * step) + (lane >> Int32(2)) * Int32(3)) * Int32(4)
+        fsh = lane & Int32(3)  # pair in 0..3
+    elif cutlass.const_expr(fine_bits == 4):
+        f_off = (Int32(2 * step) + lane) * Int32(4)
+        fsh = Int32(0)
+    else:
+        raise ValueError(f"unsupported FITQ fine_bits={fine_bits}")
+
+    odd_i32 = lane & Int32(1)
+    if cutlass.const_expr(lean):
+        # Pack o0 (6b), o1 (6b), cross (1b), odd (1b), fsh/pair (4b) into 1 register.
+        meta = (
+            o0
+            | (o1 << Int32(6))
+            | (cross_i32 << Int32(12))
+            | (odd_i32 << Int32(13))
+            | (fsh << Int32(14))
+        )
+        return (w0_b, w1_b, w2_b, f_off, fsh, meta, None, None, None, None, None, None, None)
+
+    odd = odd_i32 != Int32(0)
+    k0_0 = cutlass.select_(odd, Uint32(FITQ_K0[2]), Uint32(FITQ_K0[0]))
+    k0_1 = cutlass.select_(odd, Uint32(FITQ_K0[3]), Uint32(FITQ_K0[1]))
+    wide = spec.centre2 > 127
+    scale_eff = spec.scale if fine_bits > 0 else 1
+    if cutlass.const_expr(for_s8):
+        mult_c = scale_eff * (1 if wide else 2)
+    else:
+        doubled = spec.q3 and not wide
+        mult_c = scale_eff * (2 if doubled else 1)
+    k1_0 = None
+    k1_1 = None
+    if cutlass.const_expr(spec.q3):
+        k1_tbl = [(2 * v) & 0xFFFFFFFF for v in FITQ_K1] if cutlass.const_expr(mult_c == 2) else FITQ_K1
+        k1_0 = cutlass.select_(odd, Uint32(k1_tbl[2]), Uint32(k1_tbl[0]))
+        k1_1 = cutlass.select_(odd, Uint32(k1_tbl[3]), Uint32(k1_tbl[1]))
+    return (w0_b, w1_b, w2_b, f_off, fsh, None, o0, o1, cross_i32, k0_0, k0_1, k1_0, k1_1)
+
+
+@cute.jit
+def fitq_native_load_tile(tile_addr: Int32, geom, kind: str):
+    """Load one lane's coarse + fine words for a single native SMEM tile."""
+    spec = FITQ_A16_CODES[kind]
+    w0_b, w1_b, w2_b, f_off, fsh = geom[0], geom[1], geom[2], geom[3], geom[4]
+    cw0 = ld_shared_u32(tile_addr + w0_b)
+    cw1 = ld_shared_u32(tile_addr + w1_b)
+    cw2 = cw1
+    if cutlass.const_expr(w2_b is not None):
+        cw2 = ld_shared_u32(tile_addr + w2_b)
+    fine = Uint32(0)
+    if cutlass.const_expr(spec.fine in (1, 2, 4)):
+        fine = ld_shared_u32(tile_addr + f_off)
+    elif cutlass.const_expr(spec.fine == 3):
+        u = ld_shared_u32(tile_addr + f_off)
+        v = ld_shared_u32(tile_addr + f_off + Int32(4))
+        w = ld_shared_u32(tile_addr + f_off + Int32(8))
+        fine = _fitq_fine3_select(u, v, w, fsh)
+    return cw0, cw1, cw2, fine
+
+
+@cute.jit
+def fitq_native_load_pair(row_addr0: Int32, row_addr1: Int32, geom, kind: str):
+    """Load one lane's native words for the same N16 column across two K16 rows."""
+    a0, b0, c0, f0 = fitq_native_load_tile(row_addr0, geom, kind)
+    a1, b1, c1, f1 = fitq_native_load_tile(row_addr1, geom, kind)
+    return a0, b0, c0, f0, a1, b1, c1, f1
+
+
+@dsl_user_op
+def _fitq_native_decode_ptx(
+    cw0: Uint32,
+    cw1: Uint32,
+    cw2: Uint32,
+    fine: Uint32,
+    geom,
+    kind: str,
+    target: str,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Table-driven inline PTX decode for any ``FitqA16Layout`` into ``s8`` or ``codes``."""
+    spec = FITQ_A16_CODES[kind]
+    step, window, fine_bits = spec.step, spec.window, spec.fine
+    wide = spec.centre2 > 127
+    scale_eff = spec.scale if fine_bits > 0 else 1
+    if target == "s8":
+        mult_c = scale_eff * (1 if wide else 2)
+        mult_f = spec.delta * (1 if wide else 2)
+        centre = (spec.centre2 // 2) if wide else spec.centre2
+        bias = ((128 - centre) & 0xFF) * 0x01010101
+        xor_sign = True
+    elif target == "codes":
+        doubled = spec.q3 and not wide
+        mult_c = scale_eff * (2 if doubled else 1)
+        mult_f = spec.delta * (2 if doubled else 1)
+        bias = 0
+        xor_sign = False
+    else:
+        raise ValueError(f"unexpected target {target!r}")
+
+    fast_q3_x2 = spec.q3 and (mult_c == 2)
+    meta = geom[5]
+    lean = meta is not None
+
+    named: list[tuple[str, object]] = [("cw0", Uint32(cw0)), ("cw1", Uint32(cw1))]
+    if step != 8:
+        named.append(("cw2", Uint32(cw2)))
+    if fine_bits > 0:
+        named.append(("fine", Uint32(fine)))
+    if lean:
+        named.append(("meta", Int32(meta)))
+    else:
+        _, _, _, _, fsh, _, o0, o1, cross_i32, k0_0, k0_1, k1_0, k1_1 = geom
+        named += [("o0", Int32(o0)), ("o1", Int32(o1))]
+        if step != 8:
+            named.append(("cross", Int32(cross_i32)))
+        if fine_bits in (1, 2):
+            named.append(("fsh", Int32(fsh)))
+        named += [("k0_0", Uint32(k0_0)), ("k0_1", Uint32(k0_1))]
+        if spec.q3:
+            named += [("k1_0", Uint32(k1_0)), ("k1_1", Uint32(k1_1))]
+
+    ops = {name: f"${2 + i}" for i, (name, _) in enumerate(named)}
+    inputs = [val.ir_value(loc=loc, ip=ip) for _, val in named]
+
+    lines = [
+        "{ .reg .b32 x0, x1, A, B, t, c, f, r, fs, hi1, lo1, km, mo0, mo1, mfsh;",
+        ".reg .pred pc, po;",
+    ]
+    if lean:
+        lines += [
+            f"and.b32 mo0, {ops['meta']}, 0x3f;",
+            f"bfe.u32 mo1, {ops['meta']}, 6, 6;",
+        ]
+        if step != 8:
+            lines += [
+                f"and.b32 t, {ops['meta']}, 0x1000;",
+                "setp.ne.u32 pc, t, 0;",
+            ]
+        lines += [
+            f"and.b32 t, {ops['meta']}, 0x2000;",
+            "setp.ne.u32 po, t, 0;",
+        ]
+        if fine_bits in (1, 2):
+            lines += [
+                f"shr.u32 mfsh, {ops['meta']}, 14;",
+                f"shr.u32 fs, {ops['fine']}, mfsh;",
+            ]
+        elif fine_bits in (3, 4):
+            lines.append(f"mov.b32 fs, {ops['fine']};")
+        o0_op, o1_op = "mo0", "mo1"
+    else:
+        if step != 8:
+            lines.append(f"setp.ne.s32 pc, {ops['cross']}, 0;")
+        if fine_bits in (1, 2):
+            lines.append(f"shr.u32 fs, {ops['fine']}, {ops['fsh']};")
+        elif fine_bits in (3, 4):
+            lines.append(f"mov.b32 fs, {ops['fine']};")
+        o0_op, o1_op = ops["o0"], ops["o1"]
+
+    lines.append(f"shf.l.clamp.b32 x0, {ops['cw1']}, {ops['cw0']}, {o0_op};")
+    if step == 8:
+        lines.append(f"shf.l.clamp.b32 x1, {ops['cw1']}, {ops['cw0']}, {o1_op};")
+    else:
+        lines += [
+            f"selp.b32 hi1, {ops['cw1']}, {ops['cw0']}, pc;",
+            f"selp.b32 lo1, {ops['cw2']}, {ops['cw1']}, pc;",
+            f"shf.l.clamp.b32 x1, lo1, hi1, {o1_op};",
+        ]
+
+    k1_tbl = [(2 * v) & 0xFFFFFFFF for v in FITQ_K1] if fast_q3_x2 else FITQ_K1
+    fmask_raw = ((1 << fine_bits) - 1) * 0x01010101 if fine_bits > 0 else 0
+    mult_f_pow2 = (mult_f > 0) and ((mult_f & (mult_f - 1)) == 0)
+    log2_mf = (mult_f.bit_length() - 1) if mult_f_pow2 else 0
+
+    for s in range(2):
+        xop = f"x{s}"
+        if window < 32:
+            lines.append(f"and.b32 {xop}, {xop}, {(1 << window) - 1:#x};")
+        if lean:
+            lines += [
+                f"selp.u32 km, {FITQ_K0[s + 2]:#x}, {FITQ_K0[s]:#x}, po;",
+                f"mul.lo.u32 A, {xop}, km;",
+            ]
+            if spec.q3:
+                lines += [
+                    f"selp.u32 km, {k1_tbl[s + 2]:#x}, {k1_tbl[s]:#x}, po;",
+                    f"mul.lo.u32 B, {xop}, km;",
+                ]
+        else:
+            lines.append(f"mul.lo.u32 A, {xop}, {ops[f'k0_{s}']};")
+            if spec.q3:
+                lines.append(f"mul.lo.u32 B, {xop}, {ops[f'k1_{s}']};")
+
+        lines += [
+            "shr.u32 t, A, 4;",
+            "and.b32 t, t, 0x0f0f0f0f;",
+            "mad.lo.u32 c, t, 0xfffffff1, A;",
+        ]
+
+        # Extract fine term (pre-scaled if power-of-2 multiplier fits in byte).
+        f_scaled = False
+        if fine_bits > 0 and mult_f > 0:
+            if mult_f_pow2 and ((((1 << fine_bits) - 1) << log2_mf) <= 0xFF):
+                net_sh = log2_mf - s * fine_bits
+                shifted_mask = (fmask_raw << log2_mf) & 0xFFFFFFFF
+                if net_sh > 0:
+                    lines += [f"shl.b32 f, fs, {net_sh};", f"and.b32 f, f, {shifted_mask:#x};"]
+                elif net_sh < 0:
+                    lines += [f"shr.u32 f, fs, {-net_sh};", f"and.b32 f, f, {shifted_mask:#x};"]
+                else:
+                    lines.append(f"and.b32 f, fs, {shifted_mask:#x};")
+                f_scaled = True
+            else:
+                if s == 0:
+                    lines.append(f"and.b32 f, fs, {fmask_raw:#x};")
+                else:
+                    lines += [f"shr.u32 f, fs, {s * fine_bits};", f"and.b32 f, f, {fmask_raw:#x};"]
+
+        if fast_q3_x2:
+            # B holds (x * 2*K1) & 0x1e1e1e1e = 2 * q3_term; output = 2*c + B + mult_f*f + bias.
+            lines.append("and.b32 B, B, 0x1e1e1e1e;")
+            if fine_bits > 0 and mult_f > 0:
+                if f_scaled:
+                    lines.append("add.u32 B, B, f;")
+                else:
+                    lines.append(f"mad.lo.u32 B, f, {mult_f}, B;")
+            if bias:
+                lines.append(f"add.u32 B, B, {bias:#x};")
+            lines.append("mad.lo.u32 r, c, 2, B;")
+        else:
+            if spec.q3:
+                lines += [
+                    "and.b32 B, B, 0x0f0f0f0f;",
+                    "add.u32 c, c, B;",
+                ]
+            if fine_bits > 0 and mult_f > 0:
+                if f_scaled:
+                    if bias:
+                        lines.append(f"add.u32 r, f, {bias:#x};")
+                    else:
+                        lines.append("mov.b32 r, f;")
+                else:
+                    lines.append(f"mad.lo.u32 r, f, {mult_f}, {bias:#x};")
+                if mult_c == 1:
+                    lines.append("add.u32 r, c, r;")
+                else:
+                    lines.append(f"mad.lo.u32 r, c, {mult_c}, r;")
+            else:
+                if mult_c == 1:
+                    lines.append(f"add.u32 r, c, {bias:#x};" if bias else "mov.b32 r, c;")
+                else:
+                    lines.append(f"mad.lo.u32 r, c, {mult_c}, {bias:#x};")
+
+        if xor_sign:
+            lines.append(f"xor.b32 ${s}, r, 0x80808080;")
+        else:
+            lines.append(f"mov.b32 ${s}, r;")
+
+    lines.append("}")
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        inputs,
+        "\n".join(lines),
+        "=&r,=&r," + ",".join(["r"] * len(inputs)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+def fitq_native_to_s8x4x2_ptx(cw0: Uint32, cw1: Uint32, cw2: Uint32, fine: Uint32, geom, kind: str):
+    """Hoisted PTX decode of any ``FitqA16Layout`` into IMMA-order signed INT8x4 pair."""
+    return _fitq_native_decode_ptx(cw0, cw1, cw2, fine, geom, kind, "s8")
+
+
+def fitq_native_to_codes_ptx(cw0: Uint32, cw1: Uint32, cw2: Uint32, fine: Uint32, geom, kind: str):
+    """Hoisted PTX decode of any ``FitqA16Layout`` into ``fitq_q_codes_to_half2x4`` u8x4 words."""
+    return _fitq_native_decode_ptx(cw0, cw1, cw2, fine, geom, kind, "codes")

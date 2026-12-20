@@ -3387,10 +3387,9 @@ def compile_mixed_trellis(
                 from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel, _resolve_target_cc
 
                 if (
-                    flat_native_a8 or fitq_q
-                    and int(tier0_bits) in (2, 3)
-                    and int(tier1_bits) in (2, 3)
+                    (flat_native_a8 or fitq_q or flat_t4)
                     and not ws_shared_fc1_rotation
+                    and not row_addresses
                 ):
                     target_cc = _resolve_target_cc()
                     if target_cc == (12, 0):
@@ -3421,7 +3420,7 @@ def compile_mixed_trellis(
                 if general_a8:
                     a8_kwargs["shared_fc1_rotation"] = ws_shared_fc1_rotation
                     a8_kwargs["row_addresses"] = row_addresses
-                if general_a8 or flat_t4:
+                if general_a8 or flat_t4 or fitq_q or flat_native_a8:
                     a8_kwargs["route_num_experts"] = route_num_experts
                 return _FitqWSA8Cls(**a8_kwargs)
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
@@ -3454,6 +3453,33 @@ def compile_mixed_trellis(
                 )
                 if af_kernel.ws_fc2_in_kernel_finalize:
                     return af_kernel
+            if (
+                trellis_codebook == FITQ
+                and (fitq_q or flat_t4)
+                and activations == "a16"
+                and not compact_weights
+                and not row_addresses
+                and not broadcast_suh
+                and input_format == "bf16"
+                and rotation_input_dtype == "bf16"
+                and int(moe_block_size) == 64
+                and is_gated
+                and int(intermediate_size) % 256 == 0
+                and int(hidden_size) % 128 == 0
+                and str(activation).strip().lower() in ("silu", "silu_post_clamp", "situ")
+                and not use_fitq_ws_a16_af
+            ):
+                from .fitq_ws_a8 import _resolve_target_cc
+
+                if _resolve_target_cc() == (12, 0):
+                    from .fitq_sm120_a16 import FitqMixedTrellisSM120WSA16Kernel
+
+                    return FitqMixedTrellisSM120WSA16Kernel(
+                        driver=make_kernel(total_experts, tier0_bits, **common),
+                        tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                        tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                        **ws_args,
+                    )
             return W4A16MixedTrellisWSKernel(
                 driver=make_kernel(total_experts, tier0_bits, **common),
                 tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),

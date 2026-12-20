@@ -598,6 +598,22 @@ def _fast_sigmoid_f32(x: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _opaque_i32(val: Int32, *, loc=None, ip=None) -> Int32:
+    """Opaque scalar barrier preventing PTXAS from full-unrolling short K loops into spills."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int32(val).ir_value(loc=loc, ip=ip)],
+            "mov.s32 $0, $1;",
+            "=r,r",
+            side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _warp_all_i32(cond: Int32, *, loc=None, ip=None) -> Int32:
     """Warp-uniform predicate via ``vote.sync.all.pred``."""
     return Int32(
@@ -2173,12 +2189,29 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             and (hidden, inter, int(d.top_k)) in _SM120_SHARED_SUH_DECODE_SHAPES
             and shared_suh_routes > _SM120_SHARED_SUH_DECODE_MIN_ROUTES
         )
+        # SM120 FITQ 2.0 M=128 weight-decode sharing across all 7 widths & 11 pairs
+        # (with exact FP16 gate and 2-CTA/SM M=128 FC2). Initial crossover at size_m >= 2048;
+        # tunable via _SM120_M128_A8_OVERRIDE for matched A/B timing sweeps.
+        fitq2_sm120_m128 = (
+            cc == (12, 0)
+            and self.ws_launch_geometry
+            and block == 64
+            and self.broadcast_suh
+            and is_gated
+            and not self.ws_shared_rot
+            and not self.row_addresses
+            and int(d.size_m) >= 2048
+        )
         m128_ovr = _SM120_M128_A8_OVERRIDE.get() or {}
         m128_fc2_tile_n = int(m128_ovr.get("fc2_tile_n", 128))
         m128_fc1_req = bool(
             m128_ovr.get(
                 "m128_fc1",
-                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_narrow_q else 128)))
+                (
+                    fitq2_sm120_m128
+                    or shared_suh_decode
+                    or (long_sm120 and avg_routes >= (256 if self.ws_narrow_q else 128))
+                )
                 and self.ws_prerotate_a8
                 and not self.ws_shared_rot
                 and not self.row_addresses
@@ -2188,7 +2221,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         m128_fc2_req = bool(
             m128_ovr.get(
                 "m128_fc2",
-                (shared_suh_decode or (long_sm120 and avg_routes >= (256 if self.ws_narrow_q else 64)))
+                (
+                    fitq2_sm120_m128
+                    or shared_suh_decode
+                    or (long_sm120 and avg_routes >= (256 if self.ws_narrow_q else 64))
+                )
                 and not self.ws_fc2_in_kernel_finalize
                 and self.ws_fc2_n_slices == 1
                 and not self.ws_fc2_split
@@ -2196,8 +2233,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 and hidden % m128_fc2_tile_n == 0,
             )
         )
-        if (not is_gated) or self.ws_native or (self.ws_q and 4 in self.ws_bits) or (self.ws_flat_t4 and not shared_suh_decode):
-            # Extended layouts and ungated FC1 lack an M128 decoder. Keep flat T4 out of the generic long-SM policy.
+        if not is_gated:
+            # Ungated FC1 lacks an M128 epilogue.
             m128_fc1_req = m128_fc2_req = False
         self.ws_m128_fc1 = False
         self._m128_fc1_layout = None
@@ -2210,12 +2247,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             and block == 64
             and inter % 256 == 0
         ):
-            # Flat T4 uses the Q FP16 gate, unlike the K4/K6 s10 gate.
-            m128_fp16_gate = bool(m128_ovr.get("fp16_gate", self.ws_narrow_q or self.ws_flat_t4))
+            # All FITQ 2.0 tiers use exact FP16 gate; (4, 6) keeps its s10 gate unchanged.
+            m128_fp16_gate = bool(m128_ovr.get("fp16_gate", self.ws_launch_geometry))
             lay_m128_fc1 = compute_sm120_m128_fc1_layout(
                 block_m=block,
                 tile_n=256,
                 max_bits=self.ws_max_bits,
+                max_tile_words=max(self.ws_tile_words),
                 use_fp16_gate=m128_fp16_gate,
                 max_shared_mem=int(max_shared_mem),
             )
@@ -2239,6 +2277,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 block_m=block,
                 tile_n=m128_fc2_tile_n,
                 max_bits=self.ws_max_bits,
+                max_tile_words=max(self.ws_tile_words),
                 max_shared_mem=int(max_shared_mem),
             )
             if lay_m128_fc2 is not None:
@@ -2286,7 +2325,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         ) + (("gather_routes_v2",) if self.ws_gather_routes else ()) + (
             (
                 (
-                    "ws_m128_fc1_v8",
+                    "ws_m128_fc1_v9",
                     self._m128_fc1_layout["tile_n"],
                     self._m128_fc1_layout["a_stages"],
                     self._m128_fc1_layout["bc_stages"],
@@ -2298,7 +2337,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         ) + (
             (
                 (
-                    "coop_m128_fc2_v8",
+                    "coop_m128_fc2_v9",
                     self._m128_fc2_layout["tile_n"],
                     self._m128_fc2_layout["ctas_per_sm"],
                     self._m128_fc2_layout["ep_rows"],
@@ -2870,8 +2909,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # With row sums, let each quad rotate one projection to retire X
         # before quantization and keep the transform in registers.
         is_gated = self.driver.activation_is_gated
+        split_proj = is_gated and (self.ws_flat_rotation or self.ws_needs_row_sum)
         total = active_m * nblk
-        if cutlass.const_expr(is_gated and self.ws_flat_rotation):
+        if cutlass.const_expr(split_proj):
             total = total * Int32(2)
         h_i64 = Int64(self.hidden_size)
         meta_row_b = Int64(self.hidden_size // (8 if is_gated else 16))
@@ -2885,7 +2925,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
-            if cutlass.const_expr(is_gated and self.ws_flat_rotation):
+            if cutlass.const_expr(split_proj):
                 which = tok & Int32(1)
                 tok = tok >> Int32(1)
             blk_col = Int64(kb) * Int64(128) + part_col
@@ -2909,10 +2949,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             )
             row_meta = meta_base + Int64(tok) * meta_row_b + Int64(kb) * Int64(8)
             if cutlass.const_expr(is_gated):
-                for proj in cutlass.range_constexpr(1 if self.ws_flat_rotation else 2):
+                for proj in cutlass.range_constexpr(1 if split_proj else 2):
                     suh = suh_bases[proj]
                     plane = Int64(proj)
-                    if cutlass.const_expr(self.ws_flat_rotation):
+                    if cutlass.const_expr(split_proj):
                         suh = cutlass.select_(which == Int32(0), suh_bases[0], suh_bases[1])
                         plane = Int64(which)
                     sw = []
