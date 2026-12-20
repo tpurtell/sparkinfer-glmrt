@@ -154,7 +154,12 @@ def _restage_tier_n64(tier, hidden: int, intermediate: int, bits: int):
     ).reshape(-1)
     assert w13_n64.nbytes == tier.w13.nbytes and w2_n64.nbytes == tier.w2.nbytes
     if is_dataclass(tier):
-        return replace(tier, w13=w13_n64, w2=w2_n64, tile_order=FITQ2_TILE_ORDER_N64_MAJOR)
+        new_trellis = (
+            replace(tier.trellis, tile_order=FITQ2_TILE_ORDER_N64_MAJOR)
+            if tier.trellis is not None
+            else None
+        )
+        return replace(tier, w13=w13_n64, w2=w2_n64, trellis=new_trellis)
     return SimpleNamespace(**{**vars(tier), "w13": w13_n64, "w2": w2_n64, "tile_order": FITQ2_TILE_ORDER_N64_MAJOR})
 
 
