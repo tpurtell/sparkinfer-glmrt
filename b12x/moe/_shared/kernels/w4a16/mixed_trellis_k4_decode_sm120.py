@@ -3055,7 +3055,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 a_stride_bytes = Int32(self.intermediate_size * 2)
                                 c_tensor_base = fc2_base_ptr
                                 c_stride_elem = Int32(self.hidden_size)
-                                k_slabs = live_width >> Int32(7)
+                                if cutlass.const_expr(self.fitq_n64_major):
+                                    k_slabs = Int32(self.intermediate_size // 128)
+                                else:
+                                    k_slabs = live_width >> Int32(7)
                                 n_chunk = fc2_chunk
                                 wait_dep = ((arg2 & Int32(1)) == Int32(0)).to(Int32)
                                 dep_mask = Int32(_HALF_ACT_READY_BIT) << rb_sh
@@ -3827,14 +3830,17 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 )
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
-                                    fb_n64_k_tiles = (
-                                        (self.hidden_size // 16 if is_fc1 else self.intermediate_size // 16)
-                                        if self.fitq_n64_major
-                                        else 0
-                                    )
-                                    b_base_addr, b_offs, b_valids = self._hoist_b_slab_offsets(
-                                        bits_t, tile_n, b_tensor_base, b_tile_base, b_k16_stride, tid, fb_n64_k_tiles
-                                    )
+                                    if cutlass.const_expr(self.fitq_n64_major):
+                                        fb_n64_k_tiles = (
+                                            self.hidden_size // 16 if is_fc1 else self.intermediate_size // 16
+                                        )
+                                        b_base_addr, b_offs, b_valids = self._hoist_b_slab_offsets(
+                                            bits_t, tile_n, b_tensor_base, b_tile_base, b_k16_stride, tid, fb_n64_k_tiles
+                                        )
+                                    else:
+                                        b_base_addr, b_offs, b_valids = self._hoist_b_slab_offsets(
+                                            bits_t, tile_n, b_tensor_base, b_tile_base, b_k16_stride, tid
+                                        )
 
                                     fk0 = fk1 = fsck = Uint32(0)
                                     fsh = ffsh = Int32(0)

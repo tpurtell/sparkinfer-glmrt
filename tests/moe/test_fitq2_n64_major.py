@@ -20,6 +20,8 @@ import torch
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
     FITQ2_TILE_ORDER_INPUT_MAJOR,
     FITQ2_TILE_ORDER_N64_MAJOR,
     restage_fitq2_expert_n64_major,
@@ -248,11 +250,13 @@ def _compare_bitwise(
     ws_row_addresses: bool = False,
     asymmetric: bool = False,
     graph_check: bool = False,
+    sms_override: int | None = None,
     extra_compile_kw: dict | None = None,
 ):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
-    sms = int(props.multi_processor_count)
+    device_sms = int(props.multi_processor_count)
+    sms = device_sms if sms_override is None else int(sms_override)
     smem = int(props.shared_memory_per_block_optin)
     is_ungated = activation == CLAMPED_RELU2
 
@@ -308,11 +312,13 @@ def _compare_bitwise(
     launch_n64 = compile_mixed_trellis(**kw, tile_order=FITQ2_TILE_ORDER_N64_MAJOR)
     assert launch_in.tile_order == FITQ2_TILE_ORDER_INPUT_MAJOR
     assert launch_n64.tile_order == FITQ2_TILE_ORDER_N64_MAJOR
+    assert launch_in.fitq2_routed_layout == FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+    assert launch_n64.fitq2_routed_layout == FITQ2_ROUTED_LAYOUT_N64_MAJOR
 
     binding_in = bind_mixed_trellis(tiers_in[0], tiers_in[1], mapping, desc, rots, launch_in, **bind_kw)
     binding_n64 = bind_mixed_trellis(tiers_n64[0], tiers_n64[1], mapping, desc, rots, launch_n64, **bind_kw)
-    bufs_in = make_mixed_trellis_buffers(launch_in, device=device, sms=sms)
-    bufs_n64 = make_mixed_trellis_buffers(launch_n64, device=device, sms=sms)
+    bufs_in = make_mixed_trellis_buffers(launch_in, device=device, sms=device_sms)
+    bufs_n64 = make_mixed_trellis_buffers(launch_n64, device=device, sms=device_sms)
 
     gen = torch.Generator(device="cpu").manual_seed(seed + 777 + cap)
     x = (torch.randn((cap, hidden), generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
@@ -588,3 +594,177 @@ def test_fitq2_n64_major_gpu_bind_mismatch_fails_closed():
         bind_mixed_trellis(tiers_in[0], tiers_n64[1], mapping, desc, rots, launch_n64)
     with pytest.raises(ValueError, match="tile_order"):
         bind_mixed_trellis(tiers_n64[0], tiers_in[1], mapping, desc, rots, launch_in)
+
+
+def _is_sm120() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 0)
+
+
+def _record_kernel_inits(monkeypatch, cls):
+    """Record instantiated objects of ``cls`` (subclasses included) for SM120 dispatch verification."""
+    instances = []
+    orig_init = cls.__init__
+
+    def _wrapped(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        instances.append(self)
+
+    monkeypatch.setattr(cls, "__init__", _wrapped)
+    return instances
+
+
+@pytest.mark.parametrize(
+    ("mode", "bits", "expected_sm120_cls"),
+    [
+        pytest.param("dec", (2020, 2030), "W4A16MixedTrellisSM120FitqDecode", id="dec_fq2_fq3"),
+        pytest.param("dec", (2030, 4), "W4A16MixedTrellisSM120FitqDecode", id="dec_fq3_fq4"),
+        pytest.param("dec", (20175, 2030), "W4A16MixedTrellisSM120FitqLowDecode", id="dec_fq1p75_fq3"),
+        pytest.param("dec", (4, 1046), "W4A16MixedTrellisSM120K4Decode", id="dec_fq4_fq6"),
+        pytest.param("wsa16", (20175, 2030), "W4A16MixedTrellisWSKernel", id="wsa16_fq1p75_fq3"),
+        pytest.param("wsa8", (2020, 2030), "FitqMixedTrellisSM120WSA8Kernel", id="wsa8_fq2_fq3"),
+        pytest.param("wsa8", (20175, 2030), "FitqMixedTrellisSM120LowWSA8Kernel", id="wsa8_fq1p75_fq3"),
+    ],
+)
+def test_fitq2_n64_major_non_pow2_production_shape_h5120_i1152(mode, bits, expected_sm120_cls, monkeypatch):
+    """Production shape with non-power-of-two N64 group counts (H=5120 -> 80 groups, I=1152 -> 18 groups)
+    across SM120 dedicated decode, low-bit decode, K4 decode, WS A16, and SM120 WS A8."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt_mod
+
+    seen = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+    ws = mode != "dec"
+    act = "a8" if mode == "wsa8" else "a16"
+    block = 64 if ws else 8
+    cap = 128 if ws else 16
+    lives = (17, 128) if ws else (1, 4, 16)
+    tile = (64, 128, 64, 256) if ws else (64, 128, 64, 128)
+    _compare_bitwise(
+        hidden=5120, inter=1152, experts=8, top_k=4, bits=bits,
+        cap=cap, lives=lives, block=block, tile=tile,
+        seed=1060_700 + bits[0] + (1 if ws else 0) + (2 if act == "a8" else 0),
+        srow_bytes=4, ws=ws, activations=act,
+        bcast_suh=False, shared_rot=False,
+        graph_check=(mode in ("dec", "wsa8") and bits in ((20175, 2030), (4, 1046))),
+    )
+    if _is_sm120() and seen:
+        n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
+        assert expected_sm120_cls in n64_names, (mode, bits, expected_sm120_cls, n64_names)
+
+
+@pytest.mark.parametrize(
+    "bits",
+    [
+        pytest.param((20075, 2030), id="fq0p75_fq3"),
+        pytest.param((20125, 4), id="fq1p25_fq4"),
+        pytest.param((20175, 1046), id="fq1p75_fq6"),
+    ],
+)
+@pytest.mark.parametrize("fallback", [False, True], ids=["persistent", "fallback_n128"])
+def test_fitq2_n64_major_sm120_lowbit_decode_copy_plans(bits, fallback, monkeypatch):
+    """Exercises SM120 ``W4A16MixedTrellisSM120FitqLowDecode`` for non-64B-multiple lowbit copy plans
+    (fq0p75=96B, fq1p25=160B, fq1p75=224B) in BOTH persistent (N64/N32) and fallback N128 modes."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt_mod
+
+    seen = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+    # sms_override=4 forces max_m_blocks + 4 > 4 * sms -> multi-kernel N128 fallback (_b_slab_setup).
+    cap = 32 if fallback else 1
+    lives = (7, 32) if fallback else (1,)
+    _compare_bitwise(
+        hidden=512, inter=256, experts=16, top_k=4, bits=bits,
+        cap=cap, lives=lives, block=8, tile=(64, 128, 64, 128),
+        seed=1060_750 + bits[0] + (50 if fallback else 0),
+        srow_bytes=4, sms_override=(4 if fallback else None),
+    )
+    if _is_sm120() and seen:
+        n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
+        assert "W4A16MixedTrellisSM120FitqLowDecode" in n64_names, (bits, fallback, n64_names)
+
+
+@pytest.mark.parametrize(
+    ("bits", "expected_sm120_cls"),
+    [
+        pytest.param((2020, 2030), "W4A16MixedTrellisSM120FitqDecode", id="q_fallback_fq2_fq3"),
+        pytest.param((2030, 4), "W4A16MixedTrellisSM120FitqDecode", id="q_fallback_fq3_fq4"),
+        pytest.param((4, 1046), "W4A16MixedTrellisSM120K4Decode", id="k4_fallback_fq4_fq6"),
+    ],
+)
+def test_fitq2_n64_major_sm120_decode_fallback_n128_and_narrow_t4(bits, expected_sm120_cls, monkeypatch):
+    """Exercises SM120 fallback N128 path (``_b_slab_setup`` / ``_hoist_b_slab_offsets`` with tile_n=128)
+    and narrow_t4 persistent tile_n=32 path at m=1."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt_mod
+
+    seen = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+    # 1) Fallback N128 (sms=4 forces max_m_blocks + 4 > 4 * sms).
+    _compare_bitwise(
+        hidden=512, inter=256, experts=16, top_k=4, bits=bits,
+        cap=32, lives=(5, 32), block=8, tile=(64, 128, 64, 128),
+        seed=1060_800 + bits[0], srow_bytes=4, sms_override=4,
+    )
+    # 2) Persistent m=1 (exercises narrow_t4 tile_n=32 for (2030, 4) and (4, 1046)).
+    _compare_bitwise(
+        hidden=512, inter=256, experts=16, top_k=4, bits=bits,
+        cap=1, lives=(1,), block=8, tile=(64, 128, 64, 128),
+        seed=1060_810 + bits[0], srow_bytes=4,
+    )
+    if _is_sm120() and seen:
+        n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
+        assert expected_sm120_cls in n64_names, (bits, expected_sm120_cls, n64_names)
+
+
+@pytest.mark.parametrize(
+    "bits",
+    [
+        pytest.param((20075, 2030), id="fq0p75_fq3"),
+        pytest.param((20125, 4), id="fq1p25_fq4"),
+        pytest.param((20175, 1046), id="fq1p75_fq6"),
+    ],
+)
+def test_fitq2_n64_major_sm120_lowbit_ws_a8(bits, monkeypatch):
+    """Exercises SM120 ``FitqMixedTrellisSM120LowWSA8Kernel`` (shared_rot=False) for fq0p75/fq1p25/fq1p75."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt_mod
+
+    seen = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+    _compare_bitwise(
+        hidden=1024, inter=512, experts=16, top_k=4, bits=bits,
+        cap=128, lives=(17, 128), block=64, tile=(64, 256, 64, 256),
+        seed=1060_850 + bits[0], srow_bytes=4, ws=True, activations="a8",
+        bcast_suh=False, shared_rot=False,
+    )
+    if _is_sm120() and seen:
+        n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
+        assert "FitqMixedTrellisSM120LowWSA8Kernel" in n64_names, (bits, n64_names)
+
+
+def test_fitq2_n64_major_sm120_ws_a8_coop_fc2_and_m128(monkeypatch):
+    """Exercises SM120 ``CoopSM120A8Mixin`` (ws_coop_fc2) and ``CoopSM120M128A8Mixin`` (ws_m128_fc1 + ws_m128_fc2)."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt_mod
+
+    # 1) SM120 Coop FC2 (size_m=1024, non-long_sm120 shape -> ws_coop_fc2=True, ws_m128=False).
+    seen_coop = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+    _compare_bitwise(
+        hidden=512, inter=256, experts=16, top_k=4, bits=(2020, 2030),
+        cap=1024, lives=(64, 1024), block=64, tile=(64, 128, 64, 128),
+        seed=1060_900, srow_bytes=4, ws=True, activations="a8",
+        bcast_suh=False, shared_rot=False,
+    )
+    if _is_sm120() and seen_coop:
+        n64_coop = [k for k in seen_coop if getattr(k, "fitq_n64_major", False)]
+        assert any(type(k).__name__ == "FitqMixedTrellisSM120WSA8Kernel" and k.ws_coop_fc2 for k in n64_coop), [
+            (type(k).__name__, getattr(k, "ws_coop_fc2", None)) for k in n64_coop
+        ]
+
+    # 2) SM120 M128 FC1 + FC2 (long_sm120 shape H=2048, I=512, top_k=8, cap=1024, avg_routes=512 >= 256).
+    for bits in ((4, 1046), (2020, 2030)):
+        seen_m128 = _record_kernel_inits(monkeypatch, mt_mod.W4A16MixedTrellisKernel)
+        _compare_bitwise(
+            hidden=2048, inter=512, experts=16, top_k=8, bits=bits,
+            cap=1024, lives=(64, 1024), block=64, tile=(64, 256, 64, 256),
+            seed=1060_910 + bits[0], srow_bytes=4, ws=True, activations="a8",
+            bcast_suh=False, shared_rot=False,
+            graph_check=(bits == (4, 1046)),
+        )
+        if _is_sm120() and seen_m128:
+            n64_m128 = [k for k in seen_m128 if getattr(k, "fitq_n64_major", False)]
+            assert any(getattr(k, "ws_m128_fc1", False) and getattr(k, "ws_m128_fc2", False) for k in n64_m128), [
+                (type(k).__name__, getattr(k, "ws_m128_fc1", None), getattr(k, "ws_m128_fc2", None))
+                for k in n64_m128
+            ]

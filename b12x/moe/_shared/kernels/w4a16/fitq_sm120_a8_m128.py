@@ -1983,9 +1983,11 @@ class CoopSM120M128A8Mixin:
         kb: Int32,
         tid: Int32,
         b_row0: Int64,
-        b_k16_stride_c: cutlass.Constexpr,
+        b_outer_stride_c: cutlass.Constexpr,
         evict_b: Int32,
     ):
+        """Issue one K128 B slab via cp.async; ``b_outer_stride_c`` is the N64-group stride under
+        ``fitq_n64_major`` and the K16-row stride under ``input_major``."""
         b_row_chunks = ((tile_n // 16) * 32 * bits) // 16
         b_chunks_per_slab = 8 * b_row_chunks
         b_passes = b_chunks_per_slab // threads
@@ -2001,7 +2003,7 @@ class CoopSM120M128A8Mixin:
                 else:
                     grp_i = idx // Int32(chunks_per_grp_slab)
                     ig_i = idx - grp_i * Int32(chunks_per_grp_slab)
-                b_off_i = Int64(grp_i) * Int64(b_k16_stride_c) + Int64(ig_i * 16)
+                b_off_i = Int64(grp_i) * Int64(b_outer_stride_c) + Int64(ig_i * 16)
                 b_dst_i = b_dst + idx * Int32(16)
                 if evict_b != Int32(0):
                     b_policy = create_l2_evict_first_policy()
@@ -2009,7 +2011,7 @@ class CoopSM120M128A8Mixin:
                 else:
                     cp_async4_shared_global(b_dst_i, b_slab_base + b_off_i)
         else:
-            b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_k16_stride_c)
+            b_slab_base = b_row0 + Int64(kb) * Int64(8 * b_outer_stride_c)
             for pi in cutlass.range_constexpr(b_passes):
                 idx = tid + Int32(pi * threads)
                 if cutlass.const_expr((b_row_chunks & (b_row_chunks - 1)) == 0):
@@ -2019,7 +2021,7 @@ class CoopSM120M128A8Mixin:
                 else:
                     k16_i = idx // Int32(b_row_chunks)
                     c_i = idx - k16_i * Int32(b_row_chunks)
-                b_off_i = Int64(k16_i) * Int64(b_k16_stride_c) + Int64(c_i * 16)
+                b_off_i = Int64(k16_i) * Int64(b_outer_stride_c) + Int64(c_i * 16)
                 b_dst_i = b_dst + idx * Int32(16)
                 if evict_b != Int32(0):
                     b_policy = create_l2_evict_first_policy()
@@ -2433,7 +2435,8 @@ class CoopSM120M128A8Mixin:
         wt_smem = base + Int32(lay["wt_off"])
         emax_smem = base + Int32(lay["emax_off"])
         zr_smem = base + Int32(lay["zr_off"])
-        b_k16_stride_c = (
+        # Input-major: K16 row stride; N64-major: N64 group stride.
+        b_outer_stride_c = (
             (k_size // 16) * 4 * (32 * bits)
             if self.fitq_n64_major
             else (n_total // 16) * (8 * bits) * 4
@@ -2451,7 +2454,7 @@ class CoopSM120M128A8Mixin:
         ev_p = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
         if has_blk1 != Int32(0):
             self._m128_issue_a64_fc2(threads, k_size, a0, Int32(0), Int32(0), tid, a_src, routes_smem)
-            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_k16_stride_c, ev_p)
+            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_outer_stride_c, ev_p)
             cute.arch.cp_async_commit_group()
             self._m128_issue_a64_fc2(threads, k_size, a1, Int32(64), Int32(0), tid, a_src, routes_smem)
             cute.arch.cp_async_commit_group()
@@ -2473,7 +2476,7 @@ class CoopSM120M128A8Mixin:
                 if has_nxt != Int32(0):
                     ev_k = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
                     self._m128_issue_b_k128(
-                        bits, tile_n, threads, b_nxt, kb + Int32(1), tid, b_row0, b_k16_stride_c, ev_k
+                        bits, tile_n, threads, b_nxt, kb + Int32(1), tid, b_row0, b_outer_stride_c, ev_k
                     )
                     cute.arch.cp_async_commit_group()
 
@@ -2508,12 +2511,12 @@ class CoopSM120M128A8Mixin:
                     cute.arch.cp_async_commit_group()
         else:
             self._m128_issue_a64_fc2(threads, k_size, a0, Int32(0), Int32(0), tid, a_src, routes_smem)
-            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_k16_stride_c, ev_p)
+            self._m128_issue_b_k128(bits, tile_n, threads, b0_base, Int32(0), tid, b_row0, b_outer_stride_c, ev_p)
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(n_kblocks > 1):
                 self._m128_issue_a64_fc2(threads, k_size, a1, Int32(0), Int32(1), tid, a_src, routes_smem)
                 self._m128_issue_b_k128(
-                    bits, tile_n, threads, b0_base + Int32(b_slot), Int32(1), tid, b_row0, b_k16_stride_c, ev_p
+                    bits, tile_n, threads, b0_base + Int32(b_slot), Int32(1), tid, b_row0, b_outer_stride_c, ev_p
                 )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
@@ -2547,7 +2550,7 @@ class CoopSM120M128A8Mixin:
                         ev_k = ld_shared_i32_relaxed(base + Int32(meta_off + 44))
                         self._m128_issue_a64_fc2(threads, k_size, a_cur, Int32(0), kb + Int32(2), tid, a_src, routes_smem)
                         self._m128_issue_b_k128(
-                            bits, tile_n, threads, b_cur, kb + Int32(2), tid, b_row0, b_k16_stride_c, ev_k
+                            bits, tile_n, threads, b_cur, kb + Int32(2), tid, b_row0, b_outer_stride_c, ev_k
                         )
                         cute.arch.cp_async_commit_group()
 

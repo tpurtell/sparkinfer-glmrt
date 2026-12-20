@@ -1259,7 +1259,6 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         lane: Int32,
         use_evict_first: Int32,
         b_l2_policy: Uint64,
-        ng_stride_bytes: Int64 = Int64(0),
     ):
         cta_n_blocks = tile_n // 16
         chunks_per_k16 = cta_n_blocks * 2 * bits
@@ -1269,49 +1268,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         slab_base_u32 = b_tile_base_u32 + Int64(slab) * Int64(8) * b_k16_stride_u32
         b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
 
-        if cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
-            chunks_per_grp_slab = 8 * 8 * bits
-            slab_base_addr = b_tensor_base + slab_base_u32 * Int64(4)
-            if use_evict_first != Int32(0):
-                for i in cutlass.range_constexpr(iters):
-                    chunk = Int32(i * cta_threads) + tid
-                    grp = chunk // Int32(chunks_per_grp_slab)
-                    in_grp = chunk - grp * Int32(chunks_per_grp_slab)
-                    dst = b_dst_tid + Int32(i * cta_threads * 16)
-                    src_addr = (
-                        slab_base_addr
-                        + Int64(grp) * ng_stride_bytes
-                        + Int64(in_grp) * Int64(16)
-                    )
-                    if cutlass.const_expr(exact):
-                        _cp_async4_l2hint(dst, src_addr, b_l2_policy)
-                    else:
-                        _cp_async4_pred_l2hint(
-                            dst,
-                            src_addr,
-                            (chunk < Int32(total_chunks)).to(Int32),
-                            b_l2_policy,
-                        )
-            else:
-                for i in cutlass.range_constexpr(iters):
-                    chunk = Int32(i * cta_threads) + tid
-                    grp = chunk // Int32(chunks_per_grp_slab)
-                    in_grp = chunk - grp * Int32(chunks_per_grp_slab)
-                    dst = b_dst_tid + Int32(i * cta_threads * 16)
-                    src_addr = (
-                        slab_base_addr
-                        + Int64(grp) * ng_stride_bytes
-                        + Int64(in_grp) * Int64(16)
-                    )
-                    if cutlass.const_expr(exact):
-                        cp_async4_shared_global(dst, src_addr)
-                    else:
-                        cp_async4_shared_global_pred(
-                            dst,
-                            src_addr,
-                            (chunk < Int32(total_chunks)).to(Int32),
-                        )
-        elif use_evict_first != Int32(0):
+        if use_evict_first != Int32(0):
             for i in cutlass.range_constexpr(iters):
                 chunk = Int32(i * cta_threads) + tid
                 k16 = chunk // Int32(chunks_per_k16)
@@ -1405,6 +1362,73 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
 
     @cute.jit
+    def _fetch_b_slab_generic_n64(
+        self,
+        bits: cutlass.Constexpr[int],
+        tile_n: cutlass.Constexpr[int],
+        cta_threads: cutlass.Constexpr[int],
+        b_tensor_base: Int64,
+        b_stage_base: Int32,
+        b_tile_base_u32: Int64,
+        b_k16_stride_u32: Int64,
+        slab: Int32,
+        tid: Int32,
+        lane: Int32,
+        use_evict_first: Int32,
+        b_l2_policy: Uint64,
+        ng_stride_bytes: Int64,
+    ):
+        """N64-major ``tile_n == 128`` generic B-slab loader (strictly gated under ``fitq_n64_major``)."""
+        cta_n_blocks = tile_n // 16
+        chunks_per_k16 = cta_n_blocks * 2 * bits
+        total_chunks = 8 * chunks_per_k16
+        iters = (total_chunks + cta_threads - 1) // cta_threads
+        exact = (total_chunks % cta_threads) == 0
+        slab_base_u32 = b_tile_base_u32 + Int64(slab) * Int64(8) * b_k16_stride_u32
+        b_dst_tid = cute.arch.shuffle_sync(b_stage_base + tid * Int32(16), lane)
+        chunks_per_grp_slab = 8 * 8 * bits
+        slab_base_addr = b_tensor_base + slab_base_u32 * Int64(4)
+        if use_evict_first != Int32(0):
+            for i in cutlass.range_constexpr(iters):
+                chunk = Int32(i * cta_threads) + tid
+                grp = chunk // Int32(chunks_per_grp_slab)
+                in_grp = chunk - grp * Int32(chunks_per_grp_slab)
+                dst = b_dst_tid + Int32(i * cta_threads * 16)
+                src_addr = (
+                    slab_base_addr
+                    + Int64(grp) * ng_stride_bytes
+                    + Int64(in_grp) * Int64(16)
+                )
+                if cutlass.const_expr(exact):
+                    _cp_async4_l2hint(dst, src_addr, b_l2_policy)
+                else:
+                    _cp_async4_pred_l2hint(
+                        dst,
+                        src_addr,
+                        (chunk < Int32(total_chunks)).to(Int32),
+                        b_l2_policy,
+                    )
+        else:
+            for i in cutlass.range_constexpr(iters):
+                chunk = Int32(i * cta_threads) + tid
+                grp = chunk // Int32(chunks_per_grp_slab)
+                in_grp = chunk - grp * Int32(chunks_per_grp_slab)
+                dst = b_dst_tid + Int32(i * cta_threads * 16)
+                src_addr = (
+                    slab_base_addr
+                    + Int64(grp) * ng_stride_bytes
+                    + Int64(in_grp) * Int64(16)
+                )
+                if cutlass.const_expr(exact):
+                    cp_async4_shared_global(dst, src_addr)
+                else:
+                    cp_async4_shared_global_pred(
+                        dst,
+                        src_addr,
+                        (chunk < Int32(total_chunks)).to(Int32),
+                    )
+
+    @cute.jit
     def _fetch_b_slab(
         self,
         bits: cutlass.Constexpr[int],
@@ -1437,6 +1461,22 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 use_evict_first,
                 b_l2_policy,
             )
+        elif cutlass.const_expr(self.fitq_n64_major and tile_n == 128):
+            self._fetch_b_slab_generic_n64(
+                bits,
+                tile_n,
+                cta_threads,
+                b_tensor_base,
+                b_stage_base,
+                b_tile_base_u32,
+                b_k16_stride_u32,
+                slab,
+                tid,
+                lane,
+                use_evict_first,
+                b_l2_policy,
+                b_iter_step_bytes,
+            )
         else:
             self._fetch_b_slab_generic(
                 bits,
@@ -1451,7 +1491,6 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 lane,
                 use_evict_first,
                 b_l2_policy,
-                b_iter_step_bytes,
             )
 
     @cute.jit

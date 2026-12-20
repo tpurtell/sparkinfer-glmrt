@@ -183,6 +183,13 @@ FITQ2_TILE_ORDERS: tuple[str, ...] = (
 )
 FITQ2_N64_TILES_PER_GROUP = 4
 
+FITQ2_ROUTED_LAYOUT_INPUT_MAJOR = "option_c_input_major"
+FITQ2_ROUTED_LAYOUT_N64_MAJOR = "option_c_n64_major"
+FITQ2_ROUTED_LAYOUTS: tuple[str, ...] = (
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+)
+
 
 def normalize_fitq2_tile_order(tile_order: str | None) -> str:
     """Validate and canonicalize a FITQ 2.0 routed expert tile order."""
@@ -200,4 +207,17 @@ def normalize_fitq2_tile_order(tile_order: str | None) -> str:
             f"expected one of {FITQ2_TILE_ORDERS}"
         )
     return normalized
+
+
+def fitq2_routed_layout_tag(
+    codebook: str | int,
+    tile_order: str | None = FITQ2_TILE_ORDER_INPUT_MAJOR,
+) -> str | None:
+    """Return the Option-C routed manifest layout tag for FITQ 2.0, or ``None`` for EXL3."""
+    if normalize_mixed_codebook(codebook) != FITQ:
+        return None
+    normalized = normalize_fitq2_tile_order(tile_order)
+    if normalized == FITQ2_TILE_ORDER_N64_MAJOR:
+        return FITQ2_ROUTED_LAYOUT_N64_MAJOR
+    return FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
 

@@ -469,13 +469,13 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
             b3_off0 = Int64(0)
             b3_off1 = Int64(0)
             b3_off2 = Int64(0)
-            ng_stride_u32 = Int64(n64_k_tiles * 4 * self._tier_tile_u32(bits)) if n64_k_tiles > 0 else Int64(0)
             if bits != 3:
                 chunk_shift = 5 if bits == 2 else 6
                 k16_0 = tid >> Int32(chunk_shift)
                 in_k16_0 = tid & Int32((1 << chunk_shift) - 1)
                 b2_iter_step_bytes = Int64(16 if bits == 2 else 8) * b_k16_stride_u32
                 if self.fitq_n64_major and n64_k_tiles > 0:
+                    ng_stride_u32 = Int64(n64_k_tiles * 4 * self._tier_tile_u32(bits))
                     grp_shift = 4 if bits == 2 else 5
                     grp_0 = in_k16_0 >> Int32(grp_shift)
                     in_grp_0 = in_k16_0 & Int32((1 << grp_shift) - 1)
@@ -502,6 +502,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                 k16_2 = c2 // Int32(48)
                 in_k16_2 = c2 - k16_2 * Int32(48)
                 if self.fitq_n64_major and n64_k_tiles > 0:
+                    ng_stride_u32 = Int64(n64_k_tiles * 4 * self._tier_tile_u32(bits))
                     g0 = in_k16_0 // Int32(24)
                     ig0 = in_k16_0 - g0 * Int32(24)
                     b3_off0 = (Int64(g0) * ng_stride_u32 + Int64(k16_0) * b_k16_stride_u32 + Int64(ig0 * 4)) * Int64(4)

@@ -1741,30 +1741,16 @@ def test_fitq2_fine_rotation_table_brings_fine_bits_to_bit_two():
             assert rotl(src, table[c]) == sum(field << (8 * b + 2) for b in range(4)), (code, c, table)
 
 
-def _cuteafd_1061_ref_restage_expert_n64_major(
-    src: bytes, n: int, k: int, tile_bytes: int
-) -> bytes:
-    """Exact reference mirror of CuteAFD #1061 ``restage_expert_n64_major_into``
-    (``cuteafd-loader-io/src/formats/fitq2/transform.rs``)."""
-    assert n > 0 and n % 64 == 0 and k > 0 and k % 16 == 0 and tile_bytes > 0
-    k_tiles = k // 16
-    n_tiles = n // 16
-    total = k_tiles * n_tiles * tile_bytes
-    assert len(src) == total
-    dst = bytearray(total)
-    for kt in range(k_tiles):
-        for nt in range(n_tiles):
-            ng = nt >> 2
-            sub = nt & 3
-            src_off = (kt * n_tiles + nt) * tile_bytes
-            dst_off = ((ng * k_tiles + kt) * 4 + sub) * tile_bytes
-            dst[dst_off : dst_off + tile_bytes] = src[src_off : src_off + tile_bytes]
-    return bytes(dst)
+def test_fitq2_n64_major_matches_cuteafd_1061_golden_sha256():
+    """Verify 100% exact SHA-256 parity against the cross-repo golden emitted by CuteAFD's
+    production Rust ``cuteafd-loader-io::formats::fitq2::restage_expert_k16_row_n64_major_into``
+    across all 16 FITQ 2.0 tile widths (``fq0p5..fq6 + plain8``), explicit ``fq4`` / ``fq6``
+    staged-word transforms, and both power-of-two (``N=128, K=32``) and non-power-of-two
+    (``N=192, K=48`` -> 3 groups x 3 K-tiles) geometries."""
+    import hashlib
+    import json
+    from pathlib import Path
 
-
-def test_fitq2_n64_major_matches_cuteafd_1061_byte_for_byte():
-    """Verify byte-for-byte equivalence with CuteAFD #1061 across all 16 FITQ 2.0 tile widths
-    (fq0p5..fq6 including fq5p5=176B, plus plain8=256B), tensor ranks, and staged fq4/fq6 words."""
     from b12x.gemm.trellis_linear._fitq2 import (
         FITQ2_FQ4_STAGED_ORDER,
         FITQ2_FQ6_STAGED_ORDER,
@@ -1778,120 +1764,247 @@ def test_fitq2_n64_major_matches_cuteafd_1061_byte_for_byte():
         unstage_fitq2_expert_n64_major,
     )
 
-    # All 16 FITQ 2.0 tile widths (fq0p5=16B .. fq6=192B, including dense-only fq5p5=176B) + plain8=256B.
-    all_tile_bytes = (
+    golden_path = Path(__file__).parent / "data" / "fitq2_n64_major_golden.json"
+    golden = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert golden["schema"] == "fitq2.n64_major.parity_golden.v1"
+    assert golden["producer"] == "cuteafd-loader-io::formats::fitq2::restage_expert_k16_row_n64_major_into"
+    cases = golden["cases"]
+    # 16 planar widths + 2 staged-word transforms (fq4, fq6) x 2 shapes (128x32, 192x48) = 36 cases.
+    assert len(cases) == 36
+    assert {c["tile_bytes"] for c in cases} == {
         16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 256
-    )
-    rng = np.random.default_rng(1060)
+    }
+    assert {(c["n"], c["k"]) for c in cases} == {(128, 32), (192, 48)}
+    assert {c["word_transform"] for c in cases} == {"planar", "fq4_staged_order", "fq6_staged_order"}
 
-    for tile_bytes in all_tile_bytes:
-        for n, k in ((64, 32), (128, 64), (256, 48), (512, 32)):
-            k_tiles, n_tiles = k // 16, n // 16
-            total = k_tiles * n_tiles * tile_bytes
-            raw = rng.integers(0, 256, size=total, dtype=np.uint8).tobytes()
-            ref = _cuteafd_1061_ref_restage_expert_n64_major(raw, n, k, tile_bytes)
+    stage_code_by_transform = {
+        "planar": None,
+        "fq4_staged_order": "fitq_t4",
+        "fq6_staged_order": "fitq_q4k6",
+    }
 
-            # 1) Flat bytes path + exact round-trip + zero memory growth.
-            got_bytes = restage_fitq2_expert_n64_major(raw, n=n, k=k, tile_bytes=tile_bytes)
-            assert len(got_bytes) == len(raw) == total
-            assert got_bytes == ref
-            assert unstage_fitq2_expert_n64_major(got_bytes, n=n, k=k, tile_bytes=tile_bytes) == raw
+    for case in cases:
+        n = int(case["n"])
+        k = int(case["k"])
+        tile_bytes = int(case["tile_bytes"])
+        k_tiles = k // 16
+        n_tiles = n // 16
+        n_groups = n // 64
+        total = k_tiles * n_tiles * tile_bytes
+        assert n_groups == int(case["n_groups"])
+        assert k_tiles == int(case["k_tiles"])
+        assert total == int(case["total_bytes"])
 
-            # 2) fitq2_n64_major_tile_offset points at the exact tile bytes for every (kt, nt).
-            for kt in range(k_tiles):
-                for nt in range(n_tiles):
-                    src_off = (kt * n_tiles + nt) * tile_bytes
-                    dst_off = fitq2_n64_major_tile_offset(kt, nt, k_tiles, n_tiles, tile_bytes)
-                    assert got_bytes[dst_off : dst_off + tile_bytes] == raw[src_off : src_off + tile_bytes]
-                    if tile_bytes % 4 == 0:
-                        assert (
-                            fitq2_n64_major_tile_offset_u32(kt, nt, k_tiles, n_tiles, tile_bytes // 4) * 4
-                            == dst_off
-                        )
+        # Exact deterministic input bytes: ((i * 131 + 7) & 0xff).
+        raw = bytes(((i * 131 + 7) & 0xFF) for i in range(total))
+        assert hashlib.sha256(raw).hexdigest() == case["input_sha256"]
 
-            # 3) 1D + 3D + 5D torch.Tensor and numpy.ndarray paths (int32 words, exact byte match).
-            if tile_bytes % 4 == 0:
-                w_u32 = tile_bytes // 4
-                t_1d = torch.frombuffer(bytearray(raw), dtype=torch.int32).clone()
-                got_1d = restage_fitq2_expert_n64_major(t_1d, n=n, k=k, tile_bytes=tile_bytes)
-                assert got_1d.numel() == t_1d.numel()
-                assert got_1d.nbytes == t_1d.nbytes == total
-                assert bytes(got_1d.view(torch.uint8).numpy()) == ref
-                assert torch.equal(
-                    unstage_fitq2_expert_n64_major(got_1d, n=n, k=k, tile_bytes=tile_bytes), t_1d
+        w_u32 = tile_bytes // 4
+        t_1d = torch.frombuffer(bytearray(raw), dtype=torch.int32).clone()
+        t_3d = t_1d.reshape(k_tiles, n_tiles, w_u32)
+
+        stage_code = stage_code_by_transform[case["word_transform"]]
+        if stage_code is not None:
+            # SparkInfer prepare.py stages words then restages N64-major; verify both orders commute
+            # and match CuteAFD's fused streaming restage_expert_k16_row_n64_major_into digest!
+            staged_3d = fitq2_stage_dense_words(t_3d, stage_code).contiguous()
+            staged_bytes = bytes(staged_3d.reshape(-1).view(torch.uint8).numpy())
+            got_3d = restage_fitq2_expert_n64_major(staged_3d)
+            got_commuted = fitq2_stage_dense_words(
+                restage_fitq2_expert_n64_major(t_3d), stage_code
+            ).contiguous()
+            assert torch.equal(got_3d, got_commuted)
+        else:
+            staged_3d = t_3d
+            staged_bytes = raw
+            got_3d = restage_fitq2_expert_n64_major(t_3d)
+
+        # 1) 3D torch.Tensor path matches CuteAFD Rust SHA-256 golden!
+        assert got_3d.shape == (n_groups, k_tiles, 4, w_u32)
+        assert got_3d.nbytes == t_3d.nbytes == total
+        got_3d_bytes = bytes(got_3d.reshape(-1).view(torch.uint8).numpy())
+        assert hashlib.sha256(got_3d_bytes).hexdigest() == case["output_sha256"], (
+            f"SHA-256 mismatch vs CuteAFD Rust golden for {case}"
+        )
+        assert torch.equal(unstage_fitq2_expert_n64_major(got_3d), staged_3d)
+
+        # 2) Flat bytes, 1D torch.Tensor, and 3D numpy.ndarray paths all hit the exact same digest.
+        got_bytes = restage_fitq2_expert_n64_major(staged_bytes, n=n, k=k, tile_bytes=tile_bytes)
+        assert len(got_bytes) == total
+        assert hashlib.sha256(got_bytes).hexdigest() == case["output_sha256"]
+        assert unstage_fitq2_expert_n64_major(got_bytes, n=n, k=k, tile_bytes=tile_bytes) == staged_bytes
+
+        got_1d = restage_fitq2_expert_n64_major(
+            staged_3d.reshape(-1), n=n, k=k, tile_bytes=tile_bytes
+        )
+        assert got_1d.nbytes == total
+        assert hashlib.sha256(bytes(got_1d.view(torch.uint8).numpy())).hexdigest() == case["output_sha256"]
+        assert torch.equal(
+            unstage_fitq2_expert_n64_major(got_1d, n=n, k=k, tile_bytes=tile_bytes),
+            staged_3d.reshape(-1),
+        )
+
+        got_np = restage_fitq2_expert_n64_major(staged_3d.numpy())
+        assert got_np.shape == (n_groups, k_tiles, 4, w_u32)
+        assert hashlib.sha256(got_np.tobytes()).hexdigest() == case["output_sha256"]
+        assert np.array_equal(unstage_fitq2_expert_n64_major(got_np), staged_3d.numpy())
+
+        # 3) fitq2_n64_major_tile_offset points at the exact moved tile for every (kt, nt).
+        for kt in range(k_tiles):
+            for nt in range(n_tiles):
+                src_off = (kt * n_tiles + nt) * tile_bytes
+                dst_off = fitq2_n64_major_tile_offset(kt, nt, k_tiles, n_tiles, tile_bytes)
+                assert got_bytes[dst_off : dst_off + tile_bytes] == staged_bytes[src_off : src_off + tile_bytes]
+                assert (
+                    fitq2_n64_major_tile_offset_u32(kt, nt, k_tiles, n_tiles, w_u32) * 4 == dst_off
                 )
 
-                t_3d = t_1d.reshape(k_tiles, n_tiles, w_u32)
-                got_3d = restage_fitq2_expert_n64_major(t_3d)
-                assert got_3d.shape == (n // 64, k_tiles, 4, w_u32)
-                assert got_3d.nbytes == t_3d.nbytes
-                assert bytes(got_3d.reshape(-1).view(torch.uint8).numpy()) == ref
-                assert torch.equal(unstage_fitq2_expert_n64_major(got_3d), t_3d)
-
-                arr_3d = t_3d.numpy()
-                got_np = restage_fitq2_expert_n64_major(arr_3d)
-                assert got_np.shape == (n // 64, k_tiles, 4, w_u32)
-                assert got_np.tobytes() == ref
-                assert np.array_equal(unstage_fitq2_expert_n64_major(got_np), arr_3d)
-
-    # 4) Projection-major 5D tensor [2, E, K/16, I/16, W] permutes per-projection & per-expert independently.
-    p_n, p_k, p_w, E = 128, 64, 20, 3  # fq2p5 (80B tiles)
-    t_5d = torch.arange(2 * E * (p_k // 16) * (p_n // 16) * p_w, dtype=torch.int32).reshape(
-        2, E, p_k // 16, p_n // 16, p_w
+    # 4) Projection-major 5D tensor [2, E, K/16, I/16, W] permutes per-projection & per-expert independently
+    #    (non-power-of-two N=192, K=48 -> 3 groups x 3 K-tiles, fq2p5=80B tiles).
+    golden_fq2p5_192 = next(
+        c for c in cases if c["code"] == "fq2p5" and c["n"] == 192 and c["k"] == 48 and c["word_transform"] == "planar"
     )
+    p_n, p_k, p_w, E = 192, 48, 20, 3
+    one_exp = torch.frombuffer(
+        bytearray(((i * 131 + 7) & 0xFF) for i in range((p_k // 16) * (p_n // 16) * p_w * 4)),
+        dtype=torch.int32,
+    ).clone().reshape(p_k // 16, p_n // 16, p_w)
+    t_5d = one_exp.unsqueeze(0).unsqueeze(0).expand(2, E, -1, -1, -1).contiguous()
     got_5d = restage_fitq2_expert_n64_major(t_5d)
     assert got_5d.shape == (2, E, p_n // 64, p_k // 16, 4, p_w)
     assert got_5d.nbytes == t_5d.nbytes
     for proj in range(2):
         for e in range(E):
-            raw_e = bytes(t_5d[proj, e].contiguous().reshape(-1).view(torch.uint8).numpy())
-            ref_e = _cuteafd_1061_ref_restage_expert_n64_major(raw_e, p_n, p_k, p_w * 4)
             got_e = bytes(got_5d[proj, e].contiguous().reshape(-1).view(torch.uint8).numpy())
-            assert got_e == ref_e
+            assert hashlib.sha256(got_e).hexdigest() == golden_fq2p5_192["output_sha256"]
     assert torch.equal(unstage_fitq2_expert_n64_major(got_5d), t_5d)
 
-    # 5) fq4 / fq6 staged word order commutes with N64-major tile permutation and matches CuteAFD #1061.
+    # 5) Explicit staged word order spot check inside a moved non-power-of-two tile (kt=2, nt=9 -> ng=2, sub=1).
     for code, w_u32, order in (
         ("fitq_t4", 32, FITQ2_FQ4_STAGED_ORDER),
         ("fitq_q4k6", 48, FITQ2_FQ6_STAGED_ORDER),
     ):
-        n, k = 128, 64
-        k_tiles, n_tiles = k // 16, n // 16
-        planar = torch.arange(k_tiles * n_tiles * w_u32, dtype=torch.int32).reshape(
-            k_tiles, n_tiles, w_u32
-        )
-        # Path A: stage dense words -> restage N64-major (SparkInfer prepare.py order)
-        path_a = restage_fitq2_expert_n64_major(fitq2_stage_dense_words(planar, code).contiguous())
-        # Path B: restage N64-major -> stage dense words
-        path_b = fitq2_stage_dense_words(restage_fitq2_expert_n64_major(planar), code).contiguous()
-        assert torch.equal(path_a, path_b)
-        # Path C: CuteAFD #1061 byte reference on staged words
-        staged_raw = bytes(fitq2_stage_dense_words(planar, code).contiguous().reshape(-1).view(torch.uint8).numpy())
-        ref_c = _cuteafd_1061_ref_restage_expert_n64_major(staged_raw, n, k, w_u32 * 4)
-        assert bytes(path_a.reshape(-1).view(torch.uint8).numpy()) == ref_c
-        # Check exact staged word order inside a single moved tile (kt=2, nt=5 -> ng=1, sub=1)
-        expected_words = planar[2, 5, list(order)]
-        assert torch.equal(path_a[1, 2, 1], expected_words)
+        planar = torch.arange(3 * 12 * w_u32, dtype=torch.int32).reshape(3, 12, w_u32)
+        staged = restage_fitq2_expert_n64_major(fitq2_stage_dense_words(planar, code).contiguous())
+        assert torch.equal(staged[2, 2, 1], planar[2, 9, list(order)])
 
-    # 6) Persistent SM120 chunk tile delta matches exact N64-major tile offsets for tile_n=32 and 64.
-    for tile_n in (32, 64):
-        k_slabs = 7
+    # 6) Persistent SM120 chunk tile delta matches exact N64-major tile offsets for tile_n=32 and 64
+    #    including non-power-of-two group counts (N=1152 -> 18 groups, N=5120 -> 80 groups).
+    for n_tiles, k_slabs in ((16, 7), (72, 9)):
         k_tiles = k_slabs * 8
-        n_tiles = 16  # N=256
         tile_u32 = 32
         tile_bytes = 4 * tile_u32
-        cta_n_blocks = tile_n // 16
-        n_ctas = n_tiles // cta_n_blocks
-        for start_nt in range(n_ctas):
-            base_off = fitq2_n64_major_tile_offset(0, start_nt * cta_n_blocks, k_tiles, n_tiles, tile_bytes)
-            for c_idx in range(n_ctas - start_nt):
-                want_off = fitq2_n64_major_tile_offset(
-                    0, (start_nt + c_idx) * cta_n_blocks, k_tiles, n_tiles, tile_bytes
-                )
-                got_delta = int(
-                    fitq2_n64_major_chunk_tile_delta_bytes(tile_n, start_nt, c_idx, k_slabs, tile_u32)
-                )
-                assert base_off + got_delta == want_off, (tile_n, start_nt, c_idx)
+        for tile_n in (32, 64):
+            cta_n_blocks = tile_n // 16
+            n_ctas = n_tiles // cta_n_blocks
+            for start_nt in sorted({0, 1, min(2, n_ctas - 1), min(5, n_ctas - 1), max(0, n_ctas - 2)}):
+                base_off = fitq2_n64_major_tile_offset(0, start_nt * cta_n_blocks, k_tiles, n_tiles, tile_bytes)
+                for c_idx in range(min(6, n_ctas - start_nt)):
+                    want_off = fitq2_n64_major_tile_offset(
+                        0, (start_nt + c_idx) * cta_n_blocks, k_tiles, n_tiles, tile_bytes
+                    )
+                    got_delta = int(
+                        fitq2_n64_major_chunk_tile_delta_bytes(tile_n, start_nt, c_idx, k_slabs, tile_u32)
+                    )
+                    assert base_off + got_delta == want_off, (n_tiles, tile_n, start_nt, c_idx)
+
+
+def test_fitq2_routed_layout_exposed_on_compile_result():
+    """Verify MixedTrellisCompileResult exposes canonical Option-C ``fitq2_routed_layout``
+    for FITQ 2.0 exports and ``None`` for EXL3, and fails closed on inconsistencies."""
+    from b12x.moe._shared.trellis_codebooks import (
+        FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+        FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+        fitq2_routed_layout_tag,
+    )
+
+    assert fitq2_routed_layout_tag("fitq", "input_major") == "option_c_input_major"
+    assert fitq2_routed_layout_tag("fitq", "n64_major") == "option_c_n64_major"
+    assert fitq2_routed_layout_tag("fitq", None) == FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+    for exl3_cb in ("mcg", "mul1", "sqg_e4m3", "sqg_fp16"):
+        assert fitq2_routed_layout_tag(exl3_cb, "input_major") is None
+
+    base_fields = dict(
+        compiled=None,
+        topk_sum=None,
+        trellis_lut=None,
+        size_m=8,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+        tier0_num_experts=4,
+        tier1_num_experts=4,
+        tier0_bits=4,
+        tier1_bits=1046,
+        fc1_tile_k=64,
+        fc1_tile_n=128,
+        fc2_tile_k=64,
+        fc2_tile_n=128,
+        moe_block_size=8,
+        fc2_moe_block_size=8,
+        fc2_schedule_route_block_factor=1,
+        max_m_blocks=8,
+        blocks_per_sm=1,
+        sms=48,
+        shared_memory_bytes=65536,
+        rotation_input_dtype="bf16",
+        route_ids_dtype=torch.int32,
+        direct_topk_routes=False,
+        broadcast_suh=False,
+        broadcast_svh=False,
+    )
+
+    # FITQ input_major -> "option_c_input_major"; FITQ n64_major -> "option_c_n64_major".
+    res_in = mixed_trellis_mod.MixedTrellisCompileResult(
+        **base_fields, trellis_codebook="fitq", tile_order="input_major"
+    )
+    assert res_in.fitq2_routed_layout == FITQ2_ROUTED_LAYOUT_INPUT_MAJOR
+
+    res_n64 = mixed_trellis_mod.MixedTrellisCompileResult(
+        **base_fields, trellis_codebook="fitq", tile_order="n64_major"
+    )
+    assert res_n64.fitq2_routed_layout == FITQ2_ROUTED_LAYOUT_N64_MAJOR
+
+    # Explicit matching tag also accepted.
+    res_explicit = mixed_trellis_mod.MixedTrellisCompileResult(
+        **base_fields,
+        trellis_codebook="fitq",
+        tile_order="n64_major",
+        fitq2_routed_layout="option_c_n64_major",
+    )
+    assert res_explicit.fitq2_routed_layout == "option_c_n64_major"
+
+    # EXL3 codebooks expose None.
+    for exl3_cb in ("mcg", "mul1", "sqg_e4m3", "sqg_fp16"):
+        res_exl3 = mixed_trellis_mod.MixedTrellisCompileResult(
+            **{**base_fields, "tier0_bits": 2, "tier1_bits": 3},
+            trellis_codebook=exl3_cb,
+        )
+        assert res_exl3.fitq2_routed_layout is None
+
+    # Three-tier EXL3 compile result inherits None.
+    res3 = mixed_trellis_mod.MixedTrellis3CompileResult(
+        **{**base_fields, "tier0_bits": 2, "tier1_bits": 3},
+        trellis_codebook="mul1",
+        tier2_num_experts=2,
+        tier2_bits=4,
+    )
+    assert res3.fitq2_routed_layout is None
+
+    # Mismatched fitq2_routed_layout fails closed.
+    with pytest.raises(ValueError, match="inconsistent fitq2_routed_layout"):
+        mixed_trellis_mod.MixedTrellisCompileResult(
+            **base_fields,
+            trellis_codebook="fitq",
+            tile_order="n64_major",
+            fitq2_routed_layout="option_c_input_major",
+        )
+    with pytest.raises(ValueError, match="inconsistent fitq2_routed_layout"):
+        mixed_trellis_mod.MixedTrellisCompileResult(
+            **{**base_fields, "tier0_bits": 2, "tier1_bits": 3},
+            trellis_codebook="mul1",
+            fitq2_routed_layout="option_c_input_major",
+        )
 
 
 def test_fitq2_n64_major_refuses_non_multiple_of_64_and_invalid_paths(monkeypatch):
@@ -2067,4 +2180,9 @@ def test_fitq2_n64_major_refuses_non_multiple_of_64_and_invalid_paths(monkeypatc
         mixed_trellis_mod.bind_mixed_trellis(
             prep_in, prep_n64, fake_map, fake_desc, fake_rots,
             SimpleNamespace(**{**vars(fake_launch), "tile_order": "input_major"}),
+        )
+    with pytest.raises(ValueError, match="fitq2_routed_layout"):
+        mixed_trellis_mod.bind_mixed_trellis(
+            prep_n64, prep_n64, fake_map, fake_desc, fake_rots,
+            SimpleNamespace(**{**vars(fake_launch), "fitq2_routed_layout": "option_c_input_major"}),
         )

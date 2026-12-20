@@ -48,9 +48,13 @@ from b12x.moe._shared.kernels.w4a16.prepare import (
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ2_N64_TILES_PER_GROUP,
+    FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
+    FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    FITQ2_ROUTED_LAYOUTS,
     FITQ2_TILE_ORDER_INPUT_MAJOR,
     FITQ2_TILE_ORDER_N64_MAJOR,
     FITQ2_TILE_ORDERS,
+    fitq2_routed_layout_tag,
     normalize_fitq2_tile_order,
 )
 from b12x.gemm.trellis_linear._fitq import (
