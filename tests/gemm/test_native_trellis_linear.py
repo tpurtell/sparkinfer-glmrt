@@ -839,8 +839,6 @@ def _cuteafd_partial_rows(codebook: str, bits: int, k: int, rows: int) -> int:
 def _decode_col_unit(
     raw: torch.Tensor, codebook: str, bits: int, k: int, n: int, side: int, nb: int,
 ) -> torch.Tensor:
-    from tests._reference import fitq_trellis as ft
-
     tiles_raw = raw[:-2 * n] if codebook in _CUTEAFD_FITQ_BITS else raw
     if side == 1:
         unit = tiles_raw.reshape(n // 128, -1)[nb]
@@ -848,9 +846,12 @@ def _decode_col_unit(
         unit = tiles_raw.reshape(k // 128, n // 128, -1)[:, nb].contiguous()
     data = unit.cpu().numpy().tobytes()
     if codebook.startswith("fitq"):
-        tiles = ft.tile_matrix(ft.engine_fragments(data, codebook))
+        from tests._reference import fitq2_trellis as f2
+
+        tiles = f2.dense_engine_tiles(f2.dense_payload_codes(data, codebook), codebook)
         row_scales = raw[-2 * n :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
-        return (ft.unit_matrix(tiles, "gate", k).double() * ft.engine_scale(row_scales, codebook).double()).to(raw.device)
+        scale = f2.engine_scale(row_scales, f2.DENSE_CODE[codebook]).double()
+        return (f2.unit_matrix(tiles, "gate", k).double() * scale).to(raw.device)
     return torch.from_numpy(reference(codebook).decode_unit(data, bits, "gate", k)).to(
         device=raw.device, dtype=torch.float64,
     )
@@ -997,7 +998,12 @@ def test_cuteafd_partial_bytes_guard_band(label, k, n, side, bits, codebook):
 
     gen = torch.Generator(device=device).manual_seed(2665 + k * 13 + n * 7 + bits * 3)
     x = torch.randn((max_rows, k), device=device, dtype=torch.bfloat16, generator=gen) * 0.1
-    inputs = torch.tensor([x.data_ptr()], device=device, dtype=torch.int64)
+    if fitq:
+        from tests._reference.fitq2_trellis import a16_perm_index
+
+        # FITQ 2.0 A16 consumers read activations in the producer's order; the oracle uses natural x.
+        xk = x.index_select(-1, a16_perm_index(k).to(device))
+    inputs = torch.tensor([(xk if fitq else x).data_ptr()], device=device, dtype=torch.int64)
     from tests._reference.fitq_trellis import TILE_WORDS
 
     payload_bytes = k * n // 256 * 4 * TILE_WORDS[codebook] + 2 * n if fitq else k * n * bits // 8

@@ -36,15 +36,14 @@ from b12x._lib.intrinsics import (
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq_srow import load_srow_pair
+from ._fitq_srow import load_srow_quad
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
-    fitq_cf_to_bf16x2x4_hoisted_i2f as fitq_cf_to_bf16x2x4_hoisted,
-    fitq_lane_decode_consts,
     fitq_plain8_to_bf16x2x4,
 )
+from ._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
 
 from ._native import (
     _WS_A_STAGE_BYTES,
@@ -321,33 +320,175 @@ def _p64_task_tile(
     return m_block, nb64
 
 
-@cute.jit
-def _fitq_lane_byte(lane: Int32, bits: cutlass.Constexpr):
-    """Per-lane byte offset into a FITQ tile + fine-word delta (for K6)."""
-    if cutlass.const_expr(bits == 4):
-        return (lane & Int32(30)) * Int32(4), Int64(0)
-    if cutlass.const_expr(bits == 6):
-        return (lane >> Int32(1)) * Int32(12), (Int32(1) + (lane & Int32(1))).to(Int64) * Int64(4)
-    return lane * Int32(8), Int64(0)
+# FITQ 2.0 (option C) producer words and consumer epilogue helpers. A lane holds ``_fitq_n_words`` words of each
+# staged tile: plain8 ``(u0, u1)`` at ``8 * lane`` (lane-order re-tile), fq4 / fq6 ``(c0, c1, f0, f1)`` from two
+# 8-byte loads at ``fitq2_lane_word_offsets``. The decode returns the MC primitives' four BF16 B pairs, so the SMEM
+# fragment order and every consumer MMA are unchanged. Epilogue: n-half ``h`` column ``j`` is physical output
+# ``2j + h``, so a lane's accumulators of an n16 tile are outputs ``4c .. 4c+3`` as ``(h0 v0, h1 v0, h0 v1, h1 v1)``.
+def _fitq_n_words(fitq) -> int:
+    return 2 if fitq == FITQ_PLAIN8 else 4
 
 
-@cute.jit
-def _fitq_load_trellis_words(ptr: Int64, offset: cutlass.Constexpr, fine_delta: Int64, bits: cutlass.Constexpr):
-    if cutlass.const_expr(bits == 4 or bits == 8):
+def _fitq_lane_byte(lane: Int32, fitq):
+    """Byte offset of the lane's first 8-byte load in a staged tile and the delta to its second: an Int64 for fq6,
+    the immediate 64 for fq4 (the fine pair is always 64 bytes past the coarse pair), unused for plain8."""
+    first, second = fitq2_lane_word_offsets(lane, fitq)
+    if fitq == FITQ_PLAIN8:
+        return first, 0
+    if fitq == FITQ_T4:
+        return first, 64
+    return first, (second - first).to(Int64)
+
+
+def _fitq_lane_consts(lane: Int32, fitq):
+    return None if fitq == FITQ_PLAIN8 else fitq2_lane_consts(lane, fitq)
+
+
+def _fitq_load_tile(ptr: Int64, offset: int, second_delta, fitq):
+    """The lane's ``_fitq_n_words`` words of one staged tile at byte ``offset`` from ``ptr``."""
+    if fitq == FITQ_PLAIN8:
         return _ld_global_nc_v2_u32_offset(ptr, offset)
-    return _ld_global_nc_u32_offset(ptr, offset), _ld_global_nc_u32_offset(ptr + fine_delta, offset)
+    c0, c1 = _ld_global_nc_v2_u32_offset(ptr, offset)
+    if isinstance(second_delta, int):
+        f0, f1 = _ld_global_nc_v2_u32_offset(ptr, offset + second_delta)
+    else:
+        f0, f1 = _ld_global_nc_v2_u32_offset(ptr + second_delta, offset)
+    return c0, c1, f0, f1
+
+
+def _fitq_put(buf, idx, words):
+    for wi in range(len(words)):
+        buf[(*idx, wi)] = words[wi]
+
+
+def _fitq_get(buf, idx, fitq):
+    return [buf[(*idx, wi)] for wi in range(_fitq_n_words(fitq))]
+
+
+def _fitq_dequant_bf16_tile(words, consts, fitq):
+    if fitq == FITQ_PLAIN8:
+        return fitq_plain8_to_bf16x2x4(words[0], words[1])
+    return fitq2_split_decode(words[0], words[1], words[2], words[3], consts, fitq, "bf16_i2f")
 
 
 @cute.jit
-def _fitq_dequant_bf16_tile(
-    u0: Uint32, u1: Uint32, prev_lane: Int32,
-    k0_0: Uint32, k1_0: Uint32, k0_1: Uint32, k1_1: Uint32,
-    sh0: Int32, sh1: Int32, fsh: Int32,
-    fitq: cutlass.Constexpr,
+def _fitq_scale_quad(srow_ptr: Int64, col: Int32, width: cutlass.Constexpr, unit_bits: cutlass.Constexpr,
+                     plain8: cutlass.Constexpr):
+    """Output factors of physical outputs ``col .. col+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
+    rs = load_srow_quad(srow_ptr, col, width)
+    if cutlass.const_expr(plain8):
+        return rs
+    unit = u32_as_f32(Uint32(unit_bits))
+    return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
+
+
+def _fitq_quad(src, m, j, v, sc, add0: bool):
+    """Physical outputs ``16j + 4c .. +3`` of accumulator rows ``v, v+1`` (row g: v = 0; row g+8: v = 2), times the
+    factors ``sc[j, 0..3]`` (``sc`` None: unscaled), each value ``add_rn(0, x)`` first when ``add0``."""
+    out = []
+    for s, (h, vv) in enumerate(((0, v), (1, v), (0, v + 1), (1, v + 1))):
+        x = src[m, 2 * j + h, vv]
+        if add0:
+            x = add_rn_f32(Float32(0.0), x)
+        out.append(x if sc is None else x * sc[j, s])
+    return out
+
+
+@dsl_user_op
+def _st_global_cs_v4_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                                *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Float32(v0).ir_value(loc=loc, ip=ip),
+         Float32(v1).ir_value(loc=loc, ip=ip), Float32(v2).ir_value(loc=loc, ip=ip),
+         Float32(v3).ir_value(loc=loc, ip=ip)],
+        f"st.global.cs.v4.f32 [$0 + {int(offset)}], {{$1, $2, $3, $4}};",
+        "l,f,f,f,f", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _st_global_v4_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                             *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Float32(v0).ir_value(loc=loc, ip=ip),
+         Float32(v1).ir_value(loc=loc, ip=ip), Float32(v2).ir_value(loc=loc, ip=ip),
+         Float32(v3).ir_value(loc=loc, ip=ip)],
+        f"st.global.v4.f32 [$0 + {int(offset)}], {{$1, $2, $3, $4}};",
+        "l,f,f,f,f", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _st_global_cs_f32_offset(base_ptr: Int64, offset: int, v: Float32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Float32(v).ir_value(loc=loc, ip=ip)],
+        f"st.global.cs.f32 [$0 + {int(offset)}], $1;",
+        "l,f", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+def _fitq96_slot(col0: Int32, n8g0: Int32, c4: Int32, n: int):
+    """n8 slot ``n`` of a 96-wide consumer warp (``n8g0 = 3 * n_warp``): n-half ``h = n8g & 1`` of the tile at
+    ``tile_col = col0 + 16 * (n8g >> 1)``. Its column ``2c`` / ``2c + 1`` is physical output ``4c + h`` / ``4c + h + 2``:
+    returns ``(tile_col, h == 0, 4c + h + tile_col)``."""
+    n8g = n8g0 + Int32(n)
+    tile_col = col0 + (n8g >> Int32(1)) * Int32(16)
+    h = n8g & Int32(1)
+    return tile_col, h == Int32(0), tile_col + c4 + h
+
+
+@cute.jit
+def _fitq96_epilogue(
+    total: cute.Tensor, out_lo: cute.Tensor, srow_ptr: Int64, output_ptr: Int64,
+    row_base: Int32, col0: Int32, cw_out: Int32, lane_out: Int32, rows: Int32,
+    n: cutlass.Constexpr, splits: cutlass.Constexpr, width: cutlass.Constexpr,
+    unit_bits: cutlass.Constexpr, plain8: cutlass.Constexpr,
 ):
-    if cutlass.const_expr(fitq == FITQ_PLAIN8):
-        return fitq_plain8_to_bf16x2x4(u0, u1)
-    return fitq_cf_to_bf16x2x4_hoisted(u0, u1, prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, fitq)
+    """FITQ 2.0 store of a 128x96 tile (``total`` / ``out_lo`` ``[4 m16, 3 n8, 4]``). A warp's three n8 slots do not
+    pair into whole n16 tiles, so each slot stores its two values of a row at stride 2 (option C). Same FP32 ops
+    as the MC store: ``add_rn(0, x)`` (splits = 1) then ``* fp32(srow) * unit``."""
+    n8g0 = (cw_out & Int32(3)) * Int32(3)
+    c4 = (lane_out & Int32(3)) * Int32(4)
+    sc = cute.make_rmem_tensor((3, 2), Float32)
+    for s in cutlass.range_constexpr(3):
+        tile_col, is_h0, _ = _fitq96_slot(col0, n8g0, c4, s)
+        if cutlass.const_expr(n % 96 != 0):
+            if tile_col < Int32(n):
+                q = _fitq_scale_quad(srow_ptr, tile_col + c4, width, unit_bits, plain8)
+                sc[s, 0] = cutlass.select_(is_h0, q[0], q[1])
+                sc[s, 1] = cutlass.select_(is_h0, q[2], q[3])
+            else:
+                sc[s, 0], sc[s, 1] = Float32(1.0), Float32(1.0)
+        else:
+            q = _fitq_scale_quad(srow_ptr, tile_col + c4, width, unit_bits, plain8)
+            sc[s, 0] = cutlass.select_(is_h0, q[0], q[1])
+            sc[s, 1] = cutlass.select_(is_h0, q[2], q[3])
+    for m_local in cutlass.range_constexpr(4):
+        for half in cutlass.range_constexpr(2):
+            row = row_base + Int32(m_local * 16 + half * 8)
+            if row < rows:
+                r_addr = output_ptr + row.to(Int64) * Int64(n * 4)
+                for s in cutlass.range_constexpr(3):
+                    tile_col, _, col = _fitq96_slot(col0, n8g0, c4, s)
+                    if cutlass.const_expr(splits <= 1):
+                        va = add_rn_f32(Float32(0.0), total[m_local, s, 2 * half])
+                        vb = add_rn_f32(Float32(0.0), total[m_local, s, 2 * half + 1])
+                    elif cutlass.const_expr(m_local < _P128X96_SC_M_START):
+                        va, vb = out_lo[m_local, s, 2 * half], out_lo[m_local, s, 2 * half + 1]
+                    else:
+                        va, vb = total[m_local, s, 2 * half], total[m_local, s, 2 * half + 1]
+                    va, vb = va * sc[s, 0], vb * sc[s, 1]
+                    o_addr = r_addr + col.to(Int64) * Int64(4)
+                    if cutlass.const_expr(n % 96 != 0):
+                        if tile_col < Int32(n):
+                            _st_global_cs_f32_offset(o_addr, 0, va)
+                            _st_global_cs_f32_offset(o_addr, 8, vb)
+                    else:
+                        _st_global_cs_f32_offset(o_addr, 0, va)
+                        _st_global_cs_f32_offset(o_addr, 8, vb)
 
 
 class WidePrefillK8K6:
@@ -429,65 +570,63 @@ class WidePrefillK8K6:
             else nb * Int32(self.k // 16 * 8)
         )
         if cutlass.const_expr(self.fitq is not None):
-            lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            if cutlass.const_expr(self.bits != 8):
-                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
-            else:
-                prev_lane = Int32(0)
-                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-                sh0 = sh1 = fsh = Int32(0)
-            shift, lane_r = Int32(0), Int32(0)
+            lane_byte, second_delta = _fitq_lane_byte(lane, self.fitq)
+            consts = _fitq_lane_consts(lane, self.fitq)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
-            fine_delta = Int64(0)
-            k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-            sh0 = sh1 = fsh = Int32(0)
         p0 = payload_ptr + (base_unit_tile + pw * Int32(2)).to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)
-        raw_u0 = cute.make_rmem_tensor(4, Uint32)
-        raw_u1 = cute.make_rmem_tensor(4, Uint32)
-        cur_u0 = cute.make_rmem_tensor(4, Uint32)
-        cur_u1 = cute.make_rmem_tensor(4, Uint32)
+        if cutlass.const_expr(self.fitq is not None):
+            raw_w = cute.make_rmem_tensor((4, _fitq_n_words(self.fitq)), Uint32)
+            cur_w = cute.make_rmem_tensor((4, _fitq_n_words(self.fitq)), Uint32)
+        else:
+            raw_u0 = cute.make_rmem_tensor(4, Uint32)
+            raw_u1 = cute.make_rmem_tensor(4, Uint32)
+            cur_u0 = cute.make_rmem_tensor(4, Uint32)
+            cur_u1 = cute.make_rmem_tensor(4, Uint32)
         for t in cutlass.range_constexpr(4):
             dk, j = t // 2, t % 2
             if cutlass.const_expr(self.fitq is not None):
-                u0, u1 = _fitq_load_trellis_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits)
+                _fitq_put(raw_w, (t,), _fitq_load_tile(p0, (dk * 8 + j) * tile_bytes, second_delta, self.fitq))
             else:
                 u0, u1 = _load_trellis_words(p0, (dk * 8 + j) * tile_bytes, self.bits)
-            raw_u0[t], raw_u1[t] = u0, u1
+                raw_u0[t], raw_u1[t] = u0, u1
         num_kb = Int32(self.k // 128)
         for kb in cutlass.range(self.k // 128, unroll=1):
             prod_parity = (step_k128 & Int32(1)) ^ Int32(1)
             for sub in cutlass.range_constexpr(4):
                 s_off = sub * _P128_STAGE_BYTES
                 for t in cutlass.range_constexpr(4):
-                    cur_u0[t], cur_u1[t] = raw_u0[t], raw_u1[t]
+                    if cutlass.const_expr(self.fitq is not None):
+                        _fitq_put(cur_w, (t,), _fitq_get(raw_w, (t,), self.fitq))
+                    else:
+                        cur_u0[t], cur_u1[t] = raw_u0[t], raw_u1[t]
                 if cutlass.const_expr(sub < 3):
                     for t in cutlass.range_constexpr(4):
                         dk, j = t // 2, t % 2
                         if cutlass.const_expr(self.fitq is not None):
-                            u0, u1 = _fitq_load_trellis_words(p0, ((2 * (sub + 1) + dk) * 8 + j) * tile_bytes, fine_delta, self.bits)
+                            _fitq_put(raw_w, (t,), _fitq_load_tile(
+                                p0, ((2 * (sub + 1) + dk) * 8 + j) * tile_bytes, second_delta, self.fitq))
                         else:
                             u0, u1 = _load_trellis_words(p0, ((2 * (sub + 1) + dk) * 8 + j) * tile_bytes, self.bits)
-                        raw_u0[t], raw_u1[t] = u0, u1
+                            raw_u0[t], raw_u1[t] = u0, u1
                 else:
                     p0 = p0 + kb_byte_stride
                     if kb + Int32(1) < num_kb:
                         for t in cutlass.range_constexpr(4):
                             dk, j = t // 2, t % 2
                             if cutlass.const_expr(self.fitq is not None):
-                                u0, u1 = _fitq_load_trellis_words(p0, (dk * 8 + j) * tile_bytes, fine_delta, self.bits)
+                                _fitq_put(raw_w, (t,), _fitq_load_tile(
+                                    p0, (dk * 8 + j) * tile_bytes, second_delta, self.fitq))
                             else:
                                 u0, u1 = _load_trellis_words(p0, (dk * 8 + j) * tile_bytes, self.bits)
-                            raw_u0[t], raw_u1[t] = u0, u1
+                                raw_u0[t], raw_u1[t] = u0, u1
                 _mbar_wait_ticks(bar_empty + Int32(sub * 8), prod_parity)
                 _cp_async4_x4_commit(smem_a_base, s_off, x0, x1, x2, x3, sub * 64, sz0, sz1, sz2, sz3)
                 for dk in cutlass.range_constexpr(2):
                     for j in cutlass.range_constexpr(2):
                         t = 2 * dk + j
                         if cutlass.const_expr(self.fitq is not None):
-                            b0, b1, b2, b3 = _fitq_dequant_bf16_tile(
-                                cur_u0[t], cur_u1[t], prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, self.fitq
-                            )
+                            b0, b1, b2, b3 = _fitq_dequant_bf16_tile(_fitq_get(cur_w, (t,), self.fitq), consts, self.fitq)
                         else:
                             b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, lane_r, self.bits, self.mul1)
                         _st_shared_v4_u32_offset(prod_b_base, s_off + dk * 4096 + j * 512, b0, b1, b2, b3)
@@ -676,54 +815,37 @@ class WidePrefillK8K6:
         lane_out = tid_out & Int32(31)
         cw_out = tid_out >> Int32(5)
         row_base = m_block * Int32(128) + (cw_out >> Int32(2)) * Int32(64) + (lane_out >> Int32(2))
-        col_base = nb * Int32(128) + (cw_out & Int32(3)) * Int32(32) + (lane_out & Int32(3)) * Int32(2)
-        out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
         if cutlass.const_expr(self.fitq is not None):
+            # Option C: the lane's outputs of n16 tile j are 16j + 4c .. +3 (one 16-byte quad per row).
+            col_q = nb * Int32(128) + (cw_out & Int32(3)) * Int32(32) + (lane_out & Int32(3)) * Int32(4)
+            out_q_base = output_ptr + col_q.to(Int64) * Int64(4)
             srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
-            unit = u32_as_f32(Uint32(self.output_unit_bits))
-            sc = cute.make_rmem_tensor((4, 2), Float32)
-            for n in cutlass.range_constexpr(4):
-                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
-                sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
+            sc = cute.make_rmem_tensor((2, 4), Float32)
+            for j in cutlass.range_constexpr(2):
+                sc[j, 0], sc[j, 1], sc[j, 2], sc[j, 3] = _fitq_scale_quad(
+                    srow_ptr, col_q + Int32(16 * j), self.fitq_srow_bytes, self.output_unit_bits,
+                    self.fitq == FITQ_PLAIN8,
+                )
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
                 row1 = row0 + Int32(8)
                 if cutlass.const_expr(self.splits <= 1):
-                    if row0 < rows:
-                        r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(
-                                r0_addr, n * 32,
-                                add_rn_f32(Float32(0.0), total[m_local, n, 0]) * sc[n, 0],
-                                add_rn_f32(Float32(0.0), total[m_local, n, 1]) * sc[n, 1],
-                            )
-                    if row1 < rows:
-                        r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(
-                                r1_addr, n * 32,
-                                add_rn_f32(Float32(0.0), total[m_local, n, 2]) * sc[n, 0],
-                                add_rn_f32(Float32(0.0), total[m_local, n, 3]) * sc[n, 1],
-                            )
+                    src, add0 = total, True
                 elif cutlass.const_expr(m_local < _P128_SC_M_START):
-                    if row0 < rows:
-                        r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r0_addr, n * 32, out_lo[m_local, n, 0] * sc[n, 0], out_lo[m_local, n, 1] * sc[n, 1])
-                    if row1 < rows:
-                        r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r1_addr, n * 32, out_lo[m_local, n, 2] * sc[n, 0], out_lo[m_local, n, 3] * sc[n, 1])
+                    src, add0 = out_lo, False
                 else:
-                    if row0 < rows:
-                        r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r0_addr, n * 32, total[m_local, n, 0] * sc[n, 0], total[m_local, n, 1] * sc[n, 1])
-                    if row1 < rows:
-                        r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r1_addr, n * 32, total[m_local, n, 2] * sc[n, 0], total[m_local, n, 3] * sc[n, 1])
+                    src, add0 = total, False
+                if row0 < rows:
+                    r0_addr = out_q_base + row0.to(Int64) * Int64(self.n * 4)
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_cs_v4_f32_offset(r0_addr, j * 64, *_fitq_quad(src, m_local, j, 0, sc, add0))
+                if row1 < rows:
+                    r1_addr = out_q_base + row1.to(Int64) * Int64(self.n * 4)
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_cs_v4_f32_offset(r1_addr, j * 64, *_fitq_quad(src, m_local, j, 2, sc, add0))
         else:
+            col_base = nb * Int32(128) + (cw_out & Int32(3)) * Int32(32) + (lane_out & Int32(3)) * Int32(2)
+            out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
                 row1 = row0 + Int32(8)
@@ -859,19 +981,10 @@ class WidePrefillK8K6:
         kb_byte_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
         if cutlass.const_expr(self.fitq is not None):
-            lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            if cutlass.const_expr(self.bits != 8):
-                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
-            else:
-                prev_lane = Int32(0)
-                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-                sh0 = sh1 = fsh = Int32(0)
-            shift, lane_r = Int32(0), Int32(0)
+            lane_byte, second_delta = _fitq_lane_byte(lane, self.fitq)
+            consts = _fitq_lane_consts(lane, self.fitq)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
-            fine_delta = Int64(0)
-            k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-            sh0 = sh1 = fsh = Int32(0)
         max_col16 = Int32(self.n // 16 - 1)
         col16_0 = min((col0 >> Int32(4)) + c_base, max_col16)
         col16_1 = min((col0 >> Int32(4)) + c_base + Int32(1), max_col16)
@@ -880,15 +993,17 @@ class WidePrefillK8K6:
         p0 = payload_ptr + ((col16_0 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_0 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
         p1 = payload_ptr + ((col16_1 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_1 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
         p2 = payload_ptr + ((col16_2 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_2 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
-        raw_u0 = cute.make_rmem_tensor(3, Uint32)
-        raw_u1 = cute.make_rmem_tensor(3, Uint32)
-        cur_u0 = cute.make_rmem_tensor(3, Uint32)
-        cur_u1 = cute.make_rmem_tensor(3, Uint32)
         if cutlass.const_expr(self.fitq is not None):
-            raw_u0[0], raw_u1[0] = _fitq_load_trellis_words(p0, 0, fine_delta, self.bits)
-            raw_u0[1], raw_u1[1] = _fitq_load_trellis_words(p1, 0, fine_delta, self.bits)
-            raw_u0[2], raw_u1[2] = _fitq_load_trellis_words(p2, 0, fine_delta, self.bits)
+            raw_w = cute.make_rmem_tensor((3, _fitq_n_words(self.fitq)), Uint32)
+            cur_w = cute.make_rmem_tensor((3, _fitq_n_words(self.fitq)), Uint32)
+            _fitq_put(raw_w, (0,), _fitq_load_tile(p0, 0, second_delta, self.fitq))
+            _fitq_put(raw_w, (1,), _fitq_load_tile(p1, 0, second_delta, self.fitq))
+            _fitq_put(raw_w, (2,), _fitq_load_tile(p2, 0, second_delta, self.fitq))
         else:
+            raw_u0 = cute.make_rmem_tensor(3, Uint32)
+            raw_u1 = cute.make_rmem_tensor(3, Uint32)
+            cur_u0 = cute.make_rmem_tensor(3, Uint32)
+            cur_u1 = cute.make_rmem_tensor(3, Uint32)
             raw_u0[0], raw_u1[0] = _load_trellis_words(p0, 0, self.bits)
             raw_u0[1], raw_u1[1] = _load_trellis_words(p1, 0, self.bits)
             raw_u0[2], raw_u1[2] = _load_trellis_words(p2, 0, self.bits)
@@ -898,13 +1013,16 @@ class WidePrefillK8K6:
             for sub in cutlass.range_constexpr(4):
                 s_off = sub * _P128X96_STAGE_BYTES
                 for t in cutlass.range_constexpr(3):
-                    cur_u0[t], cur_u1[t] = raw_u0[t], raw_u1[t]
+                    if cutlass.const_expr(self.fitq is not None):
+                        _fitq_put(cur_w, (t,), _fitq_get(raw_w, (t,), self.fitq))
+                    else:
+                        cur_u0[t], cur_u1[t] = raw_u0[t], raw_u1[t]
                 if cutlass.const_expr(sub < 3):
                     next_off = (2 * (sub + 1) * 8) * tile_bytes
                     if cutlass.const_expr(self.fitq is not None):
-                        raw_u0[0], raw_u1[0] = _fitq_load_trellis_words(p0, next_off, fine_delta, self.bits)
-                        raw_u0[1], raw_u1[1] = _fitq_load_trellis_words(p1, next_off, fine_delta, self.bits)
-                        raw_u0[2], raw_u1[2] = _fitq_load_trellis_words(p2, next_off, fine_delta, self.bits)
+                        _fitq_put(raw_w, (0,), _fitq_load_tile(p0, next_off, second_delta, self.fitq))
+                        _fitq_put(raw_w, (1,), _fitq_load_tile(p1, next_off, second_delta, self.fitq))
+                        _fitq_put(raw_w, (2,), _fitq_load_tile(p2, next_off, second_delta, self.fitq))
                     else:
                         raw_u0[0], raw_u1[0] = _load_trellis_words(p0, next_off, self.bits)
                         raw_u0[1], raw_u1[1] = _load_trellis_words(p1, next_off, self.bits)
@@ -915,9 +1033,9 @@ class WidePrefillK8K6:
                     p2 = p2 + kb_byte_stride
                     if kb + Int32(1) < num_kb:
                         if cutlass.const_expr(self.fitq is not None):
-                            raw_u0[0], raw_u1[0] = _fitq_load_trellis_words(p0, 0, fine_delta, self.bits)
-                            raw_u0[1], raw_u1[1] = _fitq_load_trellis_words(p1, 0, fine_delta, self.bits)
-                            raw_u0[2], raw_u1[2] = _fitq_load_trellis_words(p2, 0, fine_delta, self.bits)
+                            _fitq_put(raw_w, (0,), _fitq_load_tile(p0, 0, second_delta, self.fitq))
+                            _fitq_put(raw_w, (1,), _fitq_load_tile(p1, 0, second_delta, self.fitq))
+                            _fitq_put(raw_w, (2,), _fitq_load_tile(p2, 0, second_delta, self.fitq))
                         else:
                             raw_u0[0], raw_u1[0] = _load_trellis_words(p0, 0, self.bits)
                             raw_u0[1], raw_u1[1] = _load_trellis_words(p1, 0, self.bits)
@@ -926,9 +1044,7 @@ class WidePrefillK8K6:
                 _cp_async4_x4_commit(smem_a_base, s_off, x0, x1, x2, x3, sub * 64, sz0, sz1, sz2, sz3)
                 for t in cutlass.range_constexpr(3):
                     if cutlass.const_expr(self.fitq is not None):
-                        b0, b1, b2, b3 = _fitq_dequant_bf16_tile(
-                            cur_u0[t], cur_u1[t], prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, self.fitq
-                        )
+                        b0, b1, b2, b3 = _fitq_dequant_bf16_tile(_fitq_get(cur_w, (t,), self.fitq), consts, self.fitq)
                     else:
                         b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, lane_r, self.bits, self.mul1)
                     _st_shared_v4_u32_offset(prod_b_base, s_off + t * 512, b0, b1, b2, b3)
@@ -1134,57 +1250,15 @@ class WidePrefillK8K6:
         lane_out = tid_out & Int32(31)
         cw_out = tid_out >> Int32(5)
         row_base = m0 + (cw_out >> Int32(2)) * Int32(64) + (lane_out >> Int32(2))
-        col_base = col0 + (cw_out & Int32(3)) * Int32(24) + (lane_out & Int32(3)) * Int32(2)
-        out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
         if cutlass.const_expr(self.fitq is not None):
-            srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
-            unit = u32_as_f32(Uint32(self.output_unit_bits))
-            sc = cute.make_rmem_tensor((3, 2), Float32)
-            for n in cutlass.range_constexpr(3):
-                c_n = col_base + Int32(n * 8)
-                if cutlass.const_expr(self.n % 96 != 0):
-                    if c_n < Int32(self.n):
-                        rs0, rs1 = load_srow_pair(srow_ptr, c_n, self.fitq_srow_bytes)
-                        sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
-                    else:
-                        sc[n, 0], sc[n, 1] = Float32(1.0), Float32(1.0)
-                else:
-                    rs0, rs1 = load_srow_pair(srow_ptr, c_n, self.fitq_srow_bytes)
-                    sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
-            for m_local in cutlass.range_constexpr(4):
-                row0 = row_base + Int32(m_local * 16)
-                row1 = row0 + Int32(8)
-                if row0 < rows:
-                    r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                    for n in cutlass.range_constexpr(3):
-                        if cutlass.const_expr(self.splits <= 1):
-                            v0, v1 = add_rn_f32(Float32(0.0), total[m_local, n, 0]), add_rn_f32(Float32(0.0), total[m_local, n, 1])
-                        elif cutlass.const_expr(m_local < _P128X96_SC_M_START):
-                            v0, v1 = out_lo[m_local, n, 0], out_lo[m_local, n, 1]
-                        else:
-                            v0, v1 = total[m_local, n, 0], total[m_local, n, 1]
-                        v0, v1 = v0 * sc[n, 0], v1 * sc[n, 1]
-                        if cutlass.const_expr(self.n % 96 != 0):
-                            if col_base + Int32(n * 8) < Int32(self.n):
-                                _st_global_cs_v2_f32_offset(r0_addr, n * 32, v0, v1)
-                        else:
-                            _st_global_cs_v2_f32_offset(r0_addr, n * 32, v0, v1)
-                if row1 < rows:
-                    r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                    for n in cutlass.range_constexpr(3):
-                        if cutlass.const_expr(self.splits <= 1):
-                            v2, v3 = add_rn_f32(Float32(0.0), total[m_local, n, 2]), add_rn_f32(Float32(0.0), total[m_local, n, 3])
-                        elif cutlass.const_expr(m_local < _P128X96_SC_M_START):
-                            v2, v3 = out_lo[m_local, n, 2], out_lo[m_local, n, 3]
-                        else:
-                            v2, v3 = total[m_local, n, 2], total[m_local, n, 3]
-                        v2, v3 = v2 * sc[n, 0], v3 * sc[n, 1]
-                        if cutlass.const_expr(self.n % 96 != 0):
-                            if col_base + Int32(n * 8) < Int32(self.n):
-                                _st_global_cs_v2_f32_offset(r1_addr, n * 32, v2, v3)
-                        else:
-                            _st_global_cs_v2_f32_offset(r1_addr, n * 32, v2, v3)
+            _fitq96_epilogue(
+                total, out_lo, payload_t.iterator.toint() + Int64(self.row_scale_offset), output_ptr,
+                row_base, col0, cw_out, lane_out, rows, self.n, self.splits, self.fitq_srow_bytes,
+                self.output_unit_bits, self.fitq == FITQ_PLAIN8,
+            )
         else:
+            col_base = col0 + (cw_out & Int32(3)) * Int32(24) + (lane_out & Int32(3)) * Int32(2)
+            out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
                 row1 = row0 + Int32(8)
@@ -1359,37 +1433,32 @@ class WidePrefillK8K6:
         half_n = nb64 & Int32(1)
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
         if cutlass.const_expr(self.fitq is not None):
-            lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            if cutlass.const_expr(self.bits != 8):
-                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
-            else:
-                prev_lane = Int32(0)
-                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-                sh0 = sh1 = fsh = Int32(0)
-            shift, lane_r = Int32(0), Int32(0)
+            lane_byte, second_delta = _fitq_lane_byte(lane, self.fitq)
+            consts = _fitq_lane_consts(lane, self.fitq)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
-            fine_delta = Int64(0)
-            k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
-            sh0 = sh1 = fsh = Int32(0)
         p0 = (
             payload_ptr
             + (nb128.to(Int64) * Int64(unit_stride) + (half_n * Int32(4) + pw).to(Int64)) * Int64(tile_bytes)
             + kb_start.to(Int64) * kb_byte_stride
             + lane_byte.to(Int64)
         )
-        w_u0 = cute.make_rmem_tensor((4, 2), Uint32)
-        w_u1 = cute.make_rmem_tensor((4, 2), Uint32)
-        cur_u0 = cute.make_rmem_tensor(2, Uint32)
-        cur_u1 = cute.make_rmem_tensor(2, Uint32)
+        if cutlass.const_expr(self.fitq is not None):
+            w_w = cute.make_rmem_tensor((4, 2, _fitq_n_words(self.fitq)), Uint32)
+            cur_w = cute.make_rmem_tensor((2, _fitq_n_words(self.fitq)), Uint32)
+        else:
+            w_u0 = cute.make_rmem_tensor((4, 2), Uint32)
+            w_u1 = cute.make_rmem_tensor((4, 2), Uint32)
+            cur_u0 = cute.make_rmem_tensor(2, Uint32)
+            cur_u1 = cute.make_rmem_tensor(2, Uint32)
         # Prefetch a full K128 (4 subs = 8 tiles) ahead to hide cold-L2 DRAM latency.
         for s in cutlass.range_constexpr(4):
             for dk in cutlass.range_constexpr(2):
                 if cutlass.const_expr(self.fitq is not None):
-                    u0, u1 = _fitq_load_trellis_words(p0, ((2 * s + dk) * 8) * tile_bytes, fine_delta, self.bits)
+                    _fitq_put(w_w, (s, dk), _fitq_load_tile(p0, ((2 * s + dk) * 8) * tile_bytes, second_delta, self.fitq))
                 else:
                     u0, u1 = _load_trellis_words(p0, ((2 * s + dk) * 8) * tile_bytes, self.bits)
-                w_u0[s, dk], w_u1[s, dk] = u0, u1
+                    w_u0[s, dk], w_u1[s, dk] = u0, u1
         for kb_rel in cutlass.range(kb_count, unroll=1):
             kb = kb_start + kb_rel
             p0_next = p0 + kb_byte_stride
@@ -1398,21 +1467,23 @@ class WidePrefillK8K6:
             for sub in cutlass.range_constexpr(4):
                 s_off = sub * _P64_STAGE_BYTES
                 for dk in cutlass.range_constexpr(2):
-                    cur_u0[dk], cur_u1[dk] = w_u0[sub, dk], w_u1[sub, dk]
+                    if cutlass.const_expr(self.fitq is not None):
+                        _fitq_put(cur_w, (dk,), _fitq_get(w_w, (sub, dk), self.fitq))
+                    else:
+                        cur_u0[dk], cur_u1[dk] = w_u0[sub, dk], w_u1[sub, dk]
                 if has_next:
                     for dk in cutlass.range_constexpr(2):
                         if cutlass.const_expr(self.fitq is not None):
-                            u0, u1 = _fitq_load_trellis_words(p0_next, ((2 * sub + dk) * 8) * tile_bytes, fine_delta, self.bits)
+                            _fitq_put(w_w, (sub, dk), _fitq_load_tile(
+                                p0_next, ((2 * sub + dk) * 8) * tile_bytes, second_delta, self.fitq))
                         else:
                             u0, u1 = _load_trellis_words(p0_next, ((2 * sub + dk) * 8) * tile_bytes, self.bits)
-                        w_u0[sub, dk], w_u1[sub, dk] = u0, u1
+                            w_u0[sub, dk], w_u1[sub, dk] = u0, u1
                 _mbar_wait_ticks(bar_empty + Int32(sub * 8), prod_parity)
                 _cp_async4_x2_commit(smem_a_base, s_off, x0, x1, sub * 64, sz0, sz1)
                 for dk in cutlass.range_constexpr(2):
                     if cutlass.const_expr(self.fitq is not None):
-                        b0, b1, b2, b3 = _fitq_dequant_bf16_tile(
-                            cur_u0[dk], cur_u1[dk], prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, self.fitq
-                        )
+                        b0, b1, b2, b3 = _fitq_dequant_bf16_tile(_fitq_get(cur_w, (dk,), self.fitq), consts, self.fitq)
                     else:
                         b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[dk], cur_u1[dk], prev_lane, shift, lane_r, self.bits, self.mul1)
                     _st_shared_v4_u32_offset(prod_b_base, s_off + dk * 2048, b0, b1, b2, b3)
@@ -1525,7 +1596,24 @@ class WidePrefillK8K6:
         cw_out = tid >> Int32(5)
         row_base = m_block * Int32(64) + (cw_out >> Int32(1)) * Int32(32) + (lane_out >> Int32(2))
         col_base = nb64 * Int32(64) + (cw_out & Int32(1)) * Int32(32) + (lane_out & Int32(3)) * Int32(2)
-        if cutlass.const_expr(to_partial):
+        if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 (option C): the lane's outputs of n16 tile j are 16j + 4c .. +3, one 16-byte quad per row.
+            col_q = nb64 * Int32(64) + (cw_out & Int32(1)) * Int32(32) + (lane_out & Int32(3)) * Int32(4)
+        if cutlass.const_expr(to_partial and self.fitq is not None):
+            row_stride_elems = Int64(self.splits * self.n)
+            split_off_q = Int64((split_begin.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4))
+            for m_local in cutlass.range_constexpr(2):
+                row0 = row_base + Int32(m_local * 16)
+                row1 = row0 + Int32(8)
+                if row0 < rows:
+                    r0_addr = dst_ptr + row0.to(Int64) * row_stride_elems * Int64(4) + split_off_q
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_v4_f32_offset(r0_addr, j * 64, *_fitq_quad(total, m_local, j, 0, None, False))
+                if row1 < rows:
+                    r1_addr = dst_ptr + row1.to(Int64) * row_stride_elems * Int64(4) + split_off_q
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_v4_f32_offset(r1_addr, j * 64, *_fitq_quad(total, m_local, j, 2, None, False))
+        elif cutlass.const_expr(to_partial):
             row_stride_elems = Int64(self.splits * self.n)
             split_off_bytes = Int64((split_begin.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4))
             for m_local in cutlass.range_constexpr(2):
@@ -1540,26 +1628,28 @@ class WidePrefillK8K6:
                     for n in cutlass.range_constexpr(4):
                         _st_global_v2_f32_offset(r1_addr, n * 32, total[m_local, n, 2], total[m_local, n, 3])
         else:
-            out_col_base = dst_ptr + col_base.to(Int64) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
+                out_q_base = dst_ptr + col_q.to(Int64) * Int64(4)
                 srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
-                unit = u32_as_f32(Uint32(self.output_unit_bits))
-                sc = cute.make_rmem_tensor((4, 2), Float32)
-                for n in cutlass.range_constexpr(4):
-                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
-                    sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
+                sc = cute.make_rmem_tensor((2, 4), Float32)
+                for j in cutlass.range_constexpr(2):
+                    sc[j, 0], sc[j, 1], sc[j, 2], sc[j, 3] = _fitq_scale_quad(
+                        srow_ptr, col_q + Int32(16 * j), self.fitq_srow_bytes, self.output_unit_bits,
+                        self.fitq == FITQ_PLAIN8,
+                    )
                 for m_local in cutlass.range_constexpr(2):
                     row0 = row_base + Int32(m_local * 16)
                     row1 = row0 + Int32(8)
                     if row0 < rows:
-                        r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r0_addr, n * 32, grand[m_local, n, 0] * sc[n, 0], grand[m_local, n, 1] * sc[n, 1])
+                        r0_addr = out_q_base + row0.to(Int64) * Int64(self.n * 4)
+                        for j in cutlass.range_constexpr(2):
+                            _st_global_cs_v4_f32_offset(r0_addr, j * 64, *_fitq_quad(grand, m_local, j, 0, sc, False))
                     if row1 < rows:
-                        r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        for n in cutlass.range_constexpr(4):
-                            _st_global_cs_v2_f32_offset(r1_addr, n * 32, grand[m_local, n, 2] * sc[n, 0], grand[m_local, n, 3] * sc[n, 1])
+                        r1_addr = out_q_base + row1.to(Int64) * Int64(self.n * 4)
+                        for j in cutlass.range_constexpr(2):
+                            _st_global_cs_v4_f32_offset(r1_addr, j * 64, *_fitq_quad(grand, m_local, j, 2, sc, False))
             else:
+                out_col_base = dst_ptr + col_base.to(Int64) * Int64(4)
                 for m_local in cutlass.range_constexpr(2):
                     row0 = row_base + Int32(m_local * 16)
                     row1 = row0 + Int32(8)

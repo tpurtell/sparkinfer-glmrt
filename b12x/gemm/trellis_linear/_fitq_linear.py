@@ -1,4 +1,4 @@
-"""Native trellis linear for the MC-FITQ codebooks.
+"""Native trellis linear for the FITQ codebooks.
 
 The decode kernels are those of :class:`NativeTrellisLinear`, with FITQ decode
 selected at compile time. Every route stores the integer-code GEMM; one

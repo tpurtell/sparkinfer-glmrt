@@ -1,4 +1,4 @@
-"""SM120-specialized TMA-B warp-specialized INT8 IMMA (A8) prefill engine for MC-FITQ.
+"""SM120-specialized TMA-B warp-specialized INT8 IMMA (A8) prefill engine for FITQ 2.0 tiles.
 
 100% CuTe DSL (zero Triton compute kernels). Strictly gated on SM120 (``cc == (12, 0)``)
 so SM121 compiled objects and cubins remain 100% SHA256 byte-identical.
@@ -6,7 +6,8 @@ so SM121 compiled objects and cubins remain 100% SHA256 byte-identical.
 Architecture (Round 2 v2):
 1. **``prefill_128x128_tma_a8`` (1 CTA/SM, ``1 M-warp x 8 N-warps`` = ``128 x 16`` per warp)**:
    - Producer thread 0 issues a single 1D TMA bulk copy (``cp_async_bulk_g2s_mbar``) per
-     contiguous ``K64 x N128`` compressed FITQ half-unit (4/6/8 KiB for T4/Q4K6/PLAIN8),
+     contiguous ``K64 x N128`` compressed FITQ half-unit (4/6/8 KiB for T4/Q4K6/PLAIN8, staged
+     2.0 tiles: each lane reads its coarse pair, fine pair and ``C[2g-1]`` from SMEM, option C),
      while 4 producer warps issue truly asynchronous ``cp.async.cg.L2::128B`` for swizzled
      ``128 x 64`` INT8 ``A_q`` + ``128`` FP32 ``asc_kb`` scales completed via
      ``cp.async.mbarrier.arrive.noinc`` (zero ``cp.async.wait_group 0`` stalls, 5 stages deep!).
@@ -22,7 +23,9 @@ Architecture (Round 2 v2):
    - Asynchronous 3-stage K64 TMA-B + 2-stage K128 A ring for underfilled long-K medium-N
      shapes (``K >= 8192, N >= 4096``, 2x split-K), reusing caller ``part_off`` (zero scratch size increase).
 3. **High-occupancy SM120 quantizers**:
-   - 2D ``(row, k_chunk)`` quantizers for the split and plain8 codes.
+   - 2D ``(row, k_chunk)`` quantizers for the split and plain8 codes. ``A_q`` is natural k order
+     (the producer-ordered BF16 input's byte shuffle is the inverse of ``FITQ2_A16_K_PERM``; the
+     fused H128 quantizer stores natural bytes).
 """
 from __future__ import annotations
 
@@ -61,20 +64,19 @@ from b12x.moe._shared.kernels.w4a16.ws_a8 import (
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
-from ._fitq_srow import load_srow_pair
+from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_PLAIN8,
-    FITQ_T4,
-    fitq_lane_decode_consts,
-    fitq_lane_words,
     fitq_plain8_to_s8x4x2,
-    fitq_split_to_s8x4x2_hoisted,
 )
+from ._fitq2 import _fitq2_split_asm, fitq2_lane_consts, fitq2_lane_word_offsets
 from ._fitq_a8 import (
     _A8_SK_MAX_TILES,
     _bf16x2_to_f32x2,
     _fmax_abs_f32,
     _fmax_f32,
+    _st_global_cs_v4_f32_offset,
+    _st_global_v4_f32_offset,
 )
 from ._native import (
     _cp_async_mbar_arrive_noinc,
@@ -83,7 +85,6 @@ from ._native import (
     _mbar_init,
     _mbar_wait_ticks,
     _st_global_cs_v2_f32_offset,
-    _st_global_v2_f32_offset,
     _swizzle_tile,
     ld_global_v2_f32,
     ldmatrix_m8n8x4_b16_offset,
@@ -224,7 +225,7 @@ for _b in (4, 6, 8):
 
 
 class Sm120PrefillA8:
-    """SM120-specialized TMA-B INT8 IMMA prefill engine for FITQ (t4 / q4k6 / plain8)."""
+    """SM120-specialized TMA-B INT8 IMMA prefill engine for FITQ 2.0 tiles (t4 / q4k6 / plain8)."""
 
     def __init__(self, parent):
         self.parent = parent
@@ -311,6 +312,8 @@ class Sm120PrefillA8:
                 inv = Float32(127.0) / amax
             lo = f32x4_to_s8x4(f0, f1, f2, f3, inv)
             hi = f32x4_to_s8x4(f4, f5, f6, f7, inv)
+            # Byte j of each K16 chunk takes element (0,1,8,9, 2,3,10,11, ...)[j], the inverse of the producer order
+            # FITQ2_A16_K_PERM: the stored INT8 is in natural k order.
             send = cutlass.select_(odd != Int32(0), lo, hi)
             recv = cute.arch.shuffle_sync_bfly(send, offset=1)
             p_a = cutlass.select_(odd != Int32(0), recv, lo)
@@ -338,8 +341,6 @@ class Sm120PrefillA8:
         step = Int32(cute.arch.grid_dim()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
-        odd = lane & Int32(1)
-        src_lane = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
         x_ptr = x.iterator.toint()
         suh_ptr = suh.iterator.toint()
         sc_base = scratch.iterator.toint()
@@ -376,13 +377,8 @@ class Sm120PrefillA8:
                 if amax > Float32(0.0):
                     inv = Float32(127.0) / amax
                 natural = f32x4_to_s8x4(h0, h1, h2, h3, inv)
-
-                lo_w = cute.arch.shuffle_sync(natural, src_lane)
-                hi_w = cute.arch.shuffle_sync(natural, src_lane + Int32(2))
-                packed = prmt_b32(lo_w, hi_w, 0x5410)
-                if odd != Int32(0):
-                    packed = prmt_b32(lo_w, hi_w, 0x7632)
-                st_global_u32(aq_row + col.to(Int64), packed)
+                # FITQ 2.0 IMMA consumers read natural k order.
+                st_global_u32(aq_row + col.to(Int64), natural)
 
                 if lane == Int32(0):
                     a_scale = amax * Float32(1.0 / 127.0)
@@ -396,47 +392,50 @@ class Sm120PrefillA8:
     # 2. Shared consumer SMEM load + decode helpers (zero shuffles!)
     # ------------------------------------------------------------------ #
 
+    def _lane_words(self, lane: Int32):
+        """``(ci_b, pi_b, fi_b, consts)``: byte offsets of the lane's words in a staged 2.0 tile (coarse pair
+        ``C[2g..2g+1]``, ``C[2g-1]`` = the previous group's second coarse word, fine pair) and the hoisted split-decode
+        constants; plain8: ``(8 * lane, 0, 0, None)``."""
+        if self.fitq == FITQ_PLAIN8:
+            return lane * Int32(8), Int32(0), Int32(0), None
+        first, second = fitq2_lane_word_offsets(lane, self.fitq)
+        prev_first, _ = fitq2_lane_word_offsets((lane + Int32(28)) & Int32(31), self.fitq)
+        return first, prev_first + Int32(4), second, fitq2_lane_consts(lane, self.fitq)
+
     @cute.jit
     def _load_bc_pair(
         self, row_addr0: Int32, row_addr1: Int32, t_off: Int32,
-        lane_b: Int32, ci_b: Int32, pi_b: Int32, fi_b: Int32,
+        ci_b: Int32, pi_b: Int32, fi_b: Int32,
     ):
+        """The lane's words of two staged tiles: plain8 ``(u0, u1)`` per tile, split codes ``(prev, c0, c1, f0, f1)``
+        per tile (``prev`` read from SMEM: zero shuffles)."""
         t0 = row_addr0 + t_off
         t1 = row_addr1 + t_off
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-            c0, f0 = ld_shared_v2_u32(t0 + lane_b)
-            c1, f1 = ld_shared_v2_u32(t1 + lane_b)
-            return Uint32(0), c0, f0, Uint32(0), c1, f1
+            u00, u01 = ld_shared_v2_u32(t0 + ci_b)
+            u10, u11 = ld_shared_v2_u32(t1 + ci_b)
+            return u00, u01, u10, u11
         p0 = ld_shared_u32(t0 + pi_b)
-        if cutlass.const_expr(self.fitq == FITQ_T4):
-            c0, f0 = ld_shared_v2_u32(t0 + ci_b)
-        else:
-            c0 = ld_shared_u32(t0 + ci_b)
-            f0 = ld_shared_u32(t0 + fi_b)
+        c00, c01 = ld_shared_v2_u32(t0 + ci_b)
+        f00, f01 = ld_shared_v2_u32(t0 + fi_b)
         p1 = ld_shared_u32(t1 + pi_b)
-        if cutlass.const_expr(self.fitq == FITQ_T4):
-            c1, f1 = ld_shared_v2_u32(t1 + ci_b)
-        else:
-            c1 = ld_shared_u32(t1 + ci_b)
-            f1 = ld_shared_u32(t1 + fi_b)
-        return p0, c0, f0, p1, c1, f1
+        c10, c11 = ld_shared_v2_u32(t1 + ci_b)
+        f10, f11 = ld_shared_v2_u32(t1 + fi_b)
+        return p0, c00, c01, f00, f01, p1, c10, c11, f10, f11
 
-    @cute.jit
-    def _decode_s8_pair(
-        self, p0: Uint32, c0: Uint32, f0: Uint32, p1: Uint32, c1: Uint32, f1: Uint32,
-        fk0_0: Uint32, fk1_0: Uint32, fk0_1: Uint32, fk1_1: Uint32,
-        fsh0: Int32, fsh1: Int32, ffsh: Int32,
-    ):
-        if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-            b0_q0, b1_q0 = fitq_plain8_to_s8x4x2(c0, f0)
-            b0_q1, b1_q1 = fitq_plain8_to_s8x4x2(c1, f1)
-            return b0_q0, b1_q0, b0_q1, b1_q1
-        b0_q0, b1_q0 = fitq_split_to_s8x4x2_hoisted(
-            c0, p0, f0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, self.fitq
-        )
-        b0_q1, b1_q1 = fitq_split_to_s8x4x2_hoisted(
-            c1, p1, f1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, self.fitq
-        )
+    def _decode_s8_tile(self, words, consts):
+        """One tile's INT8 B registers ``(half 0, half 1)``."""
+        if self.fitq == FITQ_PLAIN8:
+            return fitq_plain8_to_s8x4x2(words[0], words[1])
+        _, k0, k1, sck, sh, fsh = consts
+        prev, c0, c1, f0, f1 = words
+        return _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, self.fitq, "s8")
+
+    def _decode_s8_pair(self, words, consts):
+        """``(half 0 of tile 0, half 1 of tile 0, half 0 of tile 1, half 1 of tile 1)`` from ``_load_bc_pair``."""
+        n = len(words) // 2
+        b0_q0, b1_q0 = self._decode_s8_tile(words[:n], consts)
+        b0_q1, b1_q1 = self._decode_s8_tile(words[n:], consts)
         return b0_q0, b1_q0, b0_q1, b1_q1
 
     # ------------------------------------------------------------------ #
@@ -550,15 +549,7 @@ class Sm120PrefillA8:
             cons_a_off0 = lrow * Int32(64) + (lchunk ^ ((lrow >> Int32(1)) & Int32(3))) * Int32(16)
             cons_a_off1 = cons_a_off0 ^ Int32(32)
             t_off = cw * Int32(self.tile_bytes)
-            lane_b = lane * Int32(8)
-            if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
-                ci, pi, fi = fitq_lane_words(lane, self.fitq)
-                ci_b, pi_b, fi_b = ci * Int32(4), pi * Int32(4), fi * Int32(4)
-                _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
-            else:
-                ci_b = pi_b = fi_b = Int32(0)
-                fk0_0 = fk1_0 = fk0_1 = fk1_1 = Uint32(0)
-                fsh0 = fsh1 = ffsh = Int32(0)
+            ci_b, pi_b, fi_b, consts = self._lane_words(lane)
 
             total = cute.make_rmem_tensor((8, 2, 4), Float32)
             iacc = cute.make_rmem_tensor((8, 2, 4), Uint32)
@@ -585,17 +576,14 @@ class Sm120PrefillA8:
                         asc_smem = a_base + Int32(_P128_A_DATA_BYTES)
 
                         # Software-pipelined ks=0: preload B words + mb=0 A + ks=1 B words.
-                        p0, c0, f0, p1, c1, f1 = self._load_bc_pair(
-                            bc, bc + Int32(self.k16_stride), t_off, lane_b, ci_b, pi_b, fi_b
-                        )
+                        bw = self._load_bc_pair(bc, bc + Int32(self.k16_stride), t_off, ci_b, pi_b, fi_b)
                         a0, a1, a2, a3 = ldmatrix_m8n8x4_b16_offset(a_ptr0, 0)
-                        b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(
-                            p0, c0, f0, p1, c1, f1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh
-                        )
-                        np0, nc0, nf0, np1, nc1, nf1 = self._load_bc_pair(
+                        b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(bw, consts)
+                        nbw = self._load_bc_pair(
                             bc + Int32(2 * self.k16_stride), bc + Int32(3 * self.k16_stride),
-                            t_off, lane_b, ci_b, pi_b, fi_b,
+                            t_off, ci_b, pi_b, fi_b,
                         )
+                        nbw_n = len(nbw) // 2
 
                         # ks = 0: double-buffered A ldmatrix + overlapped ks=1 B decode on mb=6,7!
                         nb0_q0 = nb1_q0 = nb0_q1 = nb1_q1 = Uint32(0)
@@ -619,19 +607,9 @@ class Sm120PrefillA8:
                             iacc[mb, 0, 0], iacc[mb, 0, 1], iacc[mb, 0, 2], iacc[mb, 0, 3] = d0, d1, d2, d3
                             iacc[mb, 1, 0], iacc[mb, 1, 1], iacc[mb, 1, 2], iacc[mb, 1, 3] = e0, e1, e2, e3
                             if cutlass.const_expr(mb == 5):
-                                if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-                                    nb0_q0, nb1_q0 = fitq_plain8_to_s8x4x2(nc0, nf0)
-                                else:
-                                    nb0_q0, nb1_q0 = fitq_split_to_s8x4x2_hoisted(
-                                        nc0, np0, nf0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, self.fitq
-                                    )
+                                nb0_q0, nb1_q0 = self._decode_s8_tile(nbw[:nbw_n], consts)
                             elif cutlass.const_expr(mb == 6):
-                                if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-                                    nb0_q1, nb1_q1 = fitq_plain8_to_s8x4x2(nc1, nf1)
-                                else:
-                                    nb0_q1, nb1_q1 = fitq_split_to_s8x4x2_hoisted(
-                                        nc1, np1, nf1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, self.fitq
-                                    )
+                                nb0_q1, nb1_q1 = self._decode_s8_tile(nbw[nbw_n:], consts)
                             a0, a1, a2, a3 = na0, na1, na2, na3
 
                         # ks = 1: double-buffered A ldmatrix + preloaded asc_smem + early bar_empty!
@@ -677,28 +655,24 @@ class Sm120PrefillA8:
                         c_step += Int32(1)
                     kb += Int32(1)
 
-                # Epilogue: fused FITQ srow * unit
-                col_base = nb128 * Int32(128) + cw * Int32(16) + (lane & Int32(3)) * Int32(2)
-                srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-                unit = u32_as_f32(Uint32(self.output_unit_bits))
-                rs00, rs01 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
-                rs10, rs11 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
-                sc00, sc01 = (rs00, rs01) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs00 * unit, rs01 * unit)
-                sc10, sc11 = (rs10, rs11) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs10 * unit, rs11 * unit)
+                # Epilogue: fused FITQ srow * unit; option C: the lane's outputs are 4c .. 4c+3 of the warp's n16
+                # column, stored as (h0 v0, h1 v0, h0 v1, h1 v1).
+                col_q = nb128 * Int32(128) + cw * Int32(16) + (lane & Int32(3)) * Int32(4)
+                sc0, sc1, sc2, sc3 = self._scale_quad(payload_ptr, col_q)
 
                 row_base = m_block * Int32(128) + row_lane
-                out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
+                out_col_base = output_ptr + col_q.to(Int64) * Int64(4)
                 for mb in cutlass.range_constexpr(8):
                     row0 = row_base + Int32(mb * 16)
                     row1 = row0 + Int32(8)
                     if row0 < rows:
                         r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                        _st_global_cs_v2_f32_offset(r0_addr, 0, total[mb, 0, 0] * sc00, total[mb, 0, 1] * sc01)
-                        _st_global_cs_v2_f32_offset(r0_addr, 32, total[mb, 1, 0] * sc10, total[mb, 1, 1] * sc11)
+                        _st_global_cs_v4_f32_offset(r0_addr, 0, total[mb, 0, 0] * sc0, total[mb, 1, 0] * sc1,
+                                                    total[mb, 0, 1] * sc2, total[mb, 1, 1] * sc3)
                     if row1 < rows:
                         r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                        _st_global_cs_v2_f32_offset(r1_addr, 0, total[mb, 0, 2] * sc00, total[mb, 0, 3] * sc01)
-                        _st_global_cs_v2_f32_offset(r1_addr, 32, total[mb, 1, 2] * sc10, total[mb, 1, 3] * sc11)
+                        _st_global_cs_v4_f32_offset(r1_addr, 0, total[mb, 0, 2] * sc0, total[mb, 1, 2] * sc1,
+                                                    total[mb, 0, 3] * sc2, total[mb, 1, 3] * sc3)
                 c_task += step
 
     # ------------------------------------------------------------------ #
@@ -798,15 +772,7 @@ class Sm120PrefillA8:
         n16_0 = cw * Int32(2)
         t_off0 = n16_0 * Int32(self.tile_bytes)
         t_off1 = t_off0 + Int32(self.tile_bytes)
-        lane_b = lane * Int32(8)
-        if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
-            ci, pi, fi = fitq_lane_words(lane, self.fitq)
-            ci_b, pi_b, fi_b = ci * Int32(4), pi * Int32(4), fi * Int32(4)
-            _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
-        else:
-            ci_b = pi_b = fi_b = Int32(0)
-            fk0_0 = fk1_0 = fk0_1 = fk1_1 = Uint32(0)
-            fsh0 = fsh1 = ffsh = Int32(0)
+        ci_b, pi_b, fi_b, consts = self._lane_words(lane)
 
         iacc = cute.make_rmem_tensor((4, 4, 4), Uint32)
         s_rows = cute.make_rmem_tensor((4, 2), Float32)
@@ -835,9 +801,7 @@ class Sm120PrefillA8:
                 s_rows[mb, 0] = ld_shared_f32(asc_smem + (Int32(mb * 16) + row_lane) * Int32(4))
                 s_rows[mb, 1] = ld_shared_f32(asc_smem + (Int32(mb * 16 + 8) + row_lane) * Int32(4))
 
-            p0, c0, f0, p1, c1, f1 = self._load_bc_pair(
-                bc0, bc0 + Int32(self.k16_stride), t_off0, lane_b, ci_b, pi_b, fi_b
-            )
+            bw = self._load_bc_pair(bc0, bc0 + Int32(self.k16_stride), t_off0, ci_b, pi_b, fi_b)
             for ks in cutlass.range_constexpr(4):
                 q0 = 2 * ks
                 q1 = 2 * ks + 1
@@ -851,12 +815,8 @@ class Sm120PrefillA8:
                     a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_base + row_s * Int32(128) + pos * Int32(16))
                     a_frag[mb, 0], a_frag[mb, 1], a_frag[mb, 2], a_frag[mb, 3] = a0, a1, a2, a3
 
-                b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(
-                    p0, c0, f0, p1, c1, f1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh
-                )
-                np0, nc0, nf0, np1, nc1, nf1 = self._load_bc_pair(
-                    ra0, ra1, t_off1, lane_b, ci_b, pi_b, fi_b
-                )
+                b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(bw, consts)
+                nbw = self._load_bc_pair(ra0, ra1, t_off1, ci_b, pi_b, fi_b)
 
                 for mb in cutlass.range_constexpr(4):
                     a0, a1, a2, a3 = a_frag[mb, 0], a_frag[mb, 1], a_frag[mb, 2], a_frag[mb, 3]
@@ -881,17 +841,13 @@ class Sm120PrefillA8:
                     _mbar_arrive_release_tma(bar_b_empty + b_slot0 * Int32(8))
                     _mbar_wait_ticks(bar_b_full + b_slot1 * Int32(8), b_par1)
 
-                b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(
-                    np0, nc0, nf0, np1, nc1, nf1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh
-                )
+                b0_q0, b1_q0, b0_q1, b1_q1 = self._decode_s8_pair(nbw, consts)
                 if cutlass.const_expr(ks < 3):
                     nq0 = 2 * (ks + 1)
                     nq1 = nq0 + 1
                     nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * self.k16_stride)
                     nra1 = (bc0 if cutlass.const_expr(nq1 < 4) else bc1) + Int32((nq1 % 4) * self.k16_stride)
-                    p0, c0, f0, p1, c1, f1 = self._load_bc_pair(
-                        nra0, nra1, t_off0, lane_b, ci_b, pi_b, fi_b
-                    )
+                    bw = self._load_bc_pair(nra0, nra1, t_off0, ci_b, pi_b, fi_b)
 
                 for mb in cutlass.range_constexpr(4):
                     a0, a1, a2, a3 = a_frag[mb, 0], a_frag[mb, 1], a_frag[mb, 2], a_frag[mb, 3]
@@ -927,50 +883,58 @@ class Sm120PrefillA8:
             b_step += Int32(2)
             kb += Int32(1)
 
+        # Option C: the warp's n16 tile j is MMAs n = 2j (half 0) and 2j + 1 (half 1); the lane's outputs are
+        # 16j + 4c .. 16j + 4c + 3, stored as (h0 v0, h1 v0, h0 v1, h1 v1).
         if cutlass.const_expr(to_partial):
             slot_off = (tile_id * sk_count + split_idx).to(Int64) * Int64(64 * 128 * 4)
-            col_in = cw * Int32(32) + (lane & Int32(3)) * Int32(2)
+            col_in = cw * Int32(32) + (lane & Int32(3)) * Int32(4)
             p_base = dst_ptr + slot_off + col_in.to(Int64) * Int64(4)
             for mb in cutlass.range_constexpr(4):
                 r0 = Int32(mb * 16) + row_lane
                 r1 = r0 + Int32(8)
                 p0_addr = p_base + r0.to(Int64) * Int64(128 * 4)
                 p1_addr = p_base + r1.to(Int64) * Int64(128 * 4)
-                for n in cutlass.range_constexpr(4):
-                    _st_global_v2_f32_offset(p0_addr, n * 32, total[mb, n, 0], total[mb, n, 1])
-                    _st_global_v2_f32_offset(p1_addr, n * 32, total[mb, n, 2], total[mb, n, 3])
+                for j in cutlass.range_constexpr(2):
+                    _st_global_v4_f32_offset(p0_addr, j * 64, total[mb, 2 * j, 0], total[mb, 2 * j + 1, 0],
+                                             total[mb, 2 * j, 1], total[mb, 2 * j + 1, 1])
+                    _st_global_v4_f32_offset(p1_addr, j * 64, total[mb, 2 * j, 2], total[mb, 2 * j + 1, 2],
+                                             total[mb, 2 * j, 3], total[mb, 2 * j + 1, 3])
         else:
-            col_base = nb128 * Int32(128) + cw * Int32(32) + (lane & Int32(3)) * Int32(2)
-            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-            unit = u32_as_f32(Uint32(self.output_unit_bits))
-            sc = cute.make_rmem_tensor((4, 2), Float32)
-            for n in cutlass.range_constexpr(4):
-                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
-                sc[n, 0], sc[n, 1] = (
-                    (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
-                )
+            col_q = nb128 * Int32(128) + cw * Int32(32) + (lane & Int32(3)) * Int32(4)
+            sc = cute.make_rmem_tensor((2, 4), Float32)
+            for j in cutlass.range_constexpr(2):
+                sc[j, 0], sc[j, 1], sc[j, 2], sc[j, 3] = self._scale_quad(payload_ptr, col_q + Int32(16 * j))
             row_base = m_block * Int32(64) + row_lane
-            out_col_base = dst_ptr + col_base.to(Int64) * Int64(4)
+            out_col_base = dst_ptr + col_q.to(Int64) * Int64(4)
             for mb in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
                 if row0 < rows:
                     r0_addr = out_col_base + row0.to(Int64) * Int64(self.n * 4)
-                    for n in cutlass.range_constexpr(4):
-                        _st_global_cs_v2_f32_offset(
-                            r0_addr, n * 32,
-                            total[mb, n, 0] * sc[n, 0],
-                            total[mb, n, 1] * sc[n, 1],
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_cs_v4_f32_offset(
+                            r0_addr, j * 64,
+                            total[mb, 2 * j, 0] * sc[j, 0], total[mb, 2 * j + 1, 0] * sc[j, 1],
+                            total[mb, 2 * j, 1] * sc[j, 2], total[mb, 2 * j + 1, 1] * sc[j, 3],
                         )
                 if row1 < rows:
                     r1_addr = out_col_base + row1.to(Int64) * Int64(self.n * 4)
-                    for n in cutlass.range_constexpr(4):
-                        _st_global_cs_v2_f32_offset(
-                            r1_addr, n * 32,
-                            total[mb, n, 2] * sc[n, 0],
-                            total[mb, n, 3] * sc[n, 1],
+                    for j in cutlass.range_constexpr(2):
+                        _st_global_cs_v4_f32_offset(
+                            r1_addr, j * 64,
+                            total[mb, 2 * j, 2] * sc[j, 0], total[mb, 2 * j + 1, 2] * sc[j, 1],
+                            total[mb, 2 * j, 3] * sc[j, 2], total[mb, 2 * j + 1, 3] * sc[j, 3],
                         )
         return a_step, b_step
+
+    @cute.jit
+    def _scale_quad(self, payload_ptr: Int64, col_q: Int32):
+        """Output factors of physical outputs ``col_q .. col_q+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
+        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col_q, self.fitq_srow_bytes)
+        if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+            return rs
+        unit = u32_as_f32(Uint32(self.output_unit_bits))
+        return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
 
     @cute.kernel
     def prefill_64x128_tma_a8(
