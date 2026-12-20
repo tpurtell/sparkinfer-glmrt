@@ -89,6 +89,29 @@ class V41OverlayScore:
         group=lane//4
         pair=lane%4
         start_col=Int32(bx)*64+(Int32(tx)//32)*16
+        scores = self._score16(q, qs, weights, keys, ks, pages, lengths, metadata,
+                               positions, proposals, ps, width, slots, stride,
+                               capacity, proposal_capacity, row, start_col, group, pair, output)
+        if cutlass.const_expr(self.native_mxfp4):
+            for part in cutlass.range_constexpr(2):
+                col = start_col + group + part * 8
+                if pair == 0 and col < width:
+                    output[row * Int64(width) + Int64(col)] = scores[part]
+
+    implicit_positions = False
+
+    @cute.jit
+    def _logical(self, positions, row, col, width, causal):
+        if cutlass.const_expr(self.implicit_positions):
+            pos = positions[row] + Int64(col)
+        else:
+            pos = positions[row * Int64(width) + Int64(col)]
+        return pos
+
+    @cute.jit
+    def _score16(self, q, qs, weights, keys, ks, pages, lengths, metadata,
+                 positions, proposals, ps, width, slots, stride, capacity,
+                 proposal_capacity, row, start_col, group, pair, output=None):
         scores = cute.make_rmem_tensor((2,), Float32)
         scores.fill(Float32(-float('inf')))
         valid=cute.make_rmem_tensor((2,),Int32)
@@ -106,7 +129,7 @@ class V41OverlayScore:
             physical[part]=Int64(0)
             proposed[part]=Int32(0)
             if col<width and slot>=0 and slot<Int64(slots):
-                pos = positions[row * Int64(width) + Int64(col)]
+                pos = self._logical(positions, row, col, width, causal)
                 committed=lengths[slot]
                 descriptor=(start==committed and start>=0 and start<=1048576 and
                     count>=0 and count<=1048576-start and (step==1 or step==2) and
@@ -192,11 +215,7 @@ class V41OverlayScore:
                     col = start_col + group + part * 8
                     if pair == 0 and col < width:
                         output[row * Int64(width) + Int64(col)] = Float32(-float('inf'))
-        if cutlass.const_expr(self.native_mxfp4):
-            for part in cutlass.range_constexpr(2):
-                col = start_col + group + part * 8
-                if pair == 0 and col < width:
-                    output[row * Int64(width) + Int64(col)] = scores[part]
+        return scores
 
 
 class V41OverlayScoreMXFP4Pilot(V41OverlayScore):
