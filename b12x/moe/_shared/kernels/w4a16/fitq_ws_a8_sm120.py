@@ -1568,7 +1568,9 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         accum_shift: Int32,
     ):
         if cutlass.const_expr(not (self.ws_fc2_pingpong_ep8 and self.ws_n in (128, 256))):
-            super()._ws_store_fc2_direct_a8(
+            # Two-argument super: the DSL re-executes this body, so zero-argument super() would bind from
+            # type(self) and recurse forever on a subclass instance (#1052's low WS A8 subclass).
+            super(FitqMixedTrellisSM120WSA8Kernel, self)._ws_store_fc2_direct_a8(
                 n_total, acc, tid, base, hdr, nt, valid, scale, row_scales,
                 down_svh, topk_weights, workspace, accum_shift,
             )
