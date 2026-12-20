@@ -3685,6 +3685,65 @@ def compile_mixed_trellis(
                     ling_policy=ling_policy,
                     live_rows=live_rows,
                 )
+        if (
+            trellis_codebook == FITQ
+            and int(fitq_srow_bytes) == 4
+            and (fitq_q or flat_t4)
+            and is_gated
+            and _k4_decode_override is not False
+            and not compact_weights
+            and rotation_input_dtype == "bf16"
+            and full_rotation_output_dtype in ("fp32", "bf16")
+            and fc2_dtype == "fp16"
+            and 1 <= int(size_m) <= 128
+            and int(moe_block_size) == 8
+            and not grouped_m8_fc2
+            and not direct_topk_routes
+            and not broadcast_suh
+            and paired_boundary is None
+            and not token_major_rotation
+            and not fused_input_rotation
+            and activations == "a16"
+            and input_format == "bf16"
+            and not row_addresses
+            and str(activation).strip().lower() in ("silu", "silu_post_clamp", "situ")
+            and int(fc1_tile_k) == 64
+            and int(fc2_tile_k) == 64
+            and int(fc1_tile_n) in (128, 256)
+            and int(fc2_tile_n) in (128, 256)
+            and int(hidden_size) % 128 == 0
+            and int(intermediate_size) % 128 == 0
+            and int(tier0_num_experts) + int(tier1_num_experts) <= 2048
+            and 1 <= int(top_k) <= 32
+            and schedule
+            in (
+                None,
+                MixedTrellisDecodeSchedule(),
+                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+            )
+            and not _w4a16_small_m_splitk_enabled()
+        ):
+            from .fitq_ws_a8 import _resolve_target_cc as _fitq2_dec_target_cc
+
+            if _fitq2_dec_target_cc() == (12, 0):
+                from .fitq2_decode_sm120 import (
+                    W4A16MixedTrellisFitq2SM120Decode,
+                    fitq2_code_spec_from_key,
+                )
+
+                if (
+                    fitq2_code_spec_from_key(bits[0]) is not None
+                    and fitq2_code_spec_from_key(bits[1]) is not None
+                ):
+                    return W4A16MixedTrellisFitq2SM120Decode(
+                        driver=make_kernel(total_experts, tier0_bits, **common),
+                        tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                        tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                        tier0_key=int(bits[0]),
+                        tier1_key=int(bits[1]),
+                        descriptor_bits=descriptor_bits,
+                        live_rows=live_rows,
+                    )
         if (fitq_q or flat_t4) and is_gated and _k4_decode_override is not False:
             from .fitq_ws_a8 import _resolve_target_cc as _q_dec_target_cc
 
@@ -3887,6 +3946,7 @@ def compile_mixed_trellis(
     use_v41_mul1_decode = type(kernel).__name__ in (
         "W4A16MixedTrellisV41Mul1SM120Decode",
         "W4A16MixedTrellisV41Mul1SM121Decode",
+        "W4A16MixedTrellisFitq2SM120Decode",
     )
     if use_fitq_ws_a8:
         from .fitq_ws_a8 import compile_fitq_topk_sum_a8
