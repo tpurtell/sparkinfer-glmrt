@@ -144,7 +144,7 @@ def _general_layer(set_name, pattern, experts=8):
     codes = general_bench.by_bytes(general_bench.SETS[set_name])
     k = len(codes)
     fc1 = tuple(e % k for e in range(experts))
-    fc2 = tuple((e + 1 + e // k) % k for e in range(experts))
+    fc2 = tuple(min(e // 2, k - 1) for e in range(experts))       # different FC1 and FC2 counts per code (MCQ layers)
     layer = general_bench.LayerSpec(codes, fc1, fc2)
     if pattern == "perm":
         layer = layer.permuted(tuple(reversed(range(k))))
@@ -184,21 +184,21 @@ def _general_fixture(layer, shape, seed):
         f1 = [e for e in range(E) if layer.fc1[e] == s]
         f2 = [e for e in range(E) if layer.fc2[e] == s]
         dummy = base.FitqProjection(hidden, inter, marker, seed + 997 * (s + 1), device)
-        n1 = max(len(f1), 1)
-        w13 = torch.stack((torch.stack([gate[e].trellis for e in f1] or [dummy.trellis]),
-                           torch.stack([up[e].trellis for e in f1] or [dummy.trellis]))).contiguous()
-        w2 = torch.stack([down[e].trellis for e in f2] or [
-            base.FitqProjection(inter, hidden, marker, seed + 991 * (s + 1), device).trellis]).contiguous()
-        rows = f1 or [0]
+        dummy2 = base.FitqProjection(inter, hidden, marker, seed + 991 * (s + 1), device)
+        n = max(len(f1), len(f2), 1)      # prepare takes one leading count; tight_payload trims to g and d
+        pad = lambda xs, d: xs + [d] * (n - len(xs))  # noqa: E731
+        w13 = torch.stack((torch.stack(pad([gate[e].trellis for e in f1], dummy.trellis)),
+                           torch.stack(pad([up[e].trellis for e in f1], dummy.trellis)))).contiguous()
+        w2 = torch.stack(pad([down[e].trellis for e in f2], dummy2.trellis)).contiguous()
+        rows = (f1 + [0] * n)[:n]
         prepared = prepare_trellis256_moe_weights(
-            w13, w2, hidden_size=hidden, intermediate_size=inter, num_experts=n1, activation="silu",
+            w13, w2, hidden_size=hidden, intermediate_size=inter, num_experts=n, activation="silu",
             fc1_tile_n=tile[1], fc2_tile_n=tile[3], params_dtype=torch.float16, w13_layout="trellis_t256_proj",
             trellis_bits=marker, codebook="fitq", gate_suh=rotations.gate_suh[rows].contiguous(),
             up_suh=rotations.up_suh[rows].contiguous(), intermediate_rotations=rotations.intermediate[rows].contiguous(),
             down_svh=rotations.down_svh[rows].contiguous(), tile_config=tile)
-        if not f1:
-            prepared = replace(prepared, w13=prepared.w13[: prepared.w13.numel() // 2])
-        tiers.append(replace(prepared, w13_global_scale=fitq_row_scale_table(
+        t13, t2 = general_bench.tight_payload(prepared.w13, prepared.w2, 2, len(f1), len(f2))
+        tiers.append(replace(prepared, w13=t13, w2=t2, num_experts=max(len(f1), 1), w13_global_scale=fitq_row_scale_table(
             [gate[e].srow for e in f1] + [up[e].srow for e in f1], device=device, dtype=torch.float16),
             w2_global_scale=fitq_row_scale_table([down[e].srow for e in f2], device=device, dtype=torch.float16)))
     slot = general_bench.SlotLayer(

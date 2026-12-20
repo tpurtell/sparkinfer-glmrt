@@ -8,7 +8,8 @@ WS INT8 prefill, ``a16p`` WS A16 prefill), on the CuteAFD layouts as shipped.
 Fixed set (DESIGN-1053 section 5.1; never a sweep): T1-T6 (three or four codes), P (#1054's 11 scored pairs) and
 F (every code alone). Layer patterns per set: ``hi25/hi50/hi75`` (pairs: share of the higher code, as #1054),
 ``run2`` (.55/.35/.10; four codes .40/.30/.20/.10), ``equal``, ``subset`` (the set's lowest and highest code,
-50/50), ``one:<code>`` (S = 1, general arm only), and for correctness runs ``aligned`` (FC1 slot = FC2 slot) and
+50/50), ``split`` (FC1 at run2's shares, FC2 reversed; pairs 25/75: FC1 and FC2 hold different counts per code),
+``one:<code>`` (S = 1, general arm only), and for correctness runs ``aligned`` (FC1 slot = FC2 slot) and
 ``perm`` (slot order reversed). FC1 (gate+up) and FC2 (down) codes are drawn separately, so experts mix codes per
 unit as MCQ writes them.
 
@@ -285,7 +286,7 @@ def _assign(E: int, shares: Sequence[float], seed: int) -> tuple[int, ...]:
 def patterns(set_name: str, general: bool = False, correctness: bool = False) -> list[str]:
     """Timed patterns of a set (``one:<c>`` only with a general arm; ``aligned``/``perm`` only for correctness)."""
     codes = SETS[set_name]
-    out = ["hi25", "hi50", "hi75"] if len(codes) == 2 else ["run2", "equal", "subset"]
+    out = (["hi25", "hi50", "hi75"] if len(codes) == 2 else ["run2", "equal", "subset"]) + ["split"]
     if general:
         out += [f"one:{c}" for c in by_bytes(codes)]
     if correctness and len(codes) > 2:
@@ -312,12 +313,13 @@ def make_layer(set_name: str, pattern: str, E: int, seed: int = 1053, gated: boo
         shares = (0.5, 0.5)
     elif pattern == "equal":
         shares = (1 / len(codes),) * len(codes)
-    elif pattern in ("run2", "aligned", "perm"):
-        shares = RUN2_SHARES[len(codes)]
+    elif pattern in ("run2", "aligned", "perm", "split"):
+        shares = RUN2_SHARES[len(codes)] if len(codes) > 2 else (0.75, 0.25)
     else:
         raise ValueError(f"unknown pattern {pattern}")
     fc1 = _assign(E, shares, salt + 1)
-    fc2 = fc1 if pattern == "aligned" else _assign(E, shares, salt + 2)
+    # split: FC2 takes the shares in reverse, so FC1 and FC2 hold different expert counts per code (as MCQ layers do)
+    fc2 = fc1 if pattern == "aligned" else _assign(E, shares[::-1] if pattern == "split" else shares, salt + 2)
     layer = LayerSpec(codes, fc1, fc2, gated)
     if pattern == "perm":
         layer = layer.permuted(tuple(reversed(range(len(codes)))))
@@ -610,6 +612,23 @@ def aligned(shape, dtype, device, fill=None) -> torch.Tensor:
     return t
 
 
+def tight_payload(w13: torch.Tensor, w2: torch.Tensor, planes: int, g: int, d: int):
+    """Projection-tight (W13, W2) of one slot from a payload prepared at ``m = max(g, d, 1)`` experts
+    (``prepare_trellis256_moe_weights`` needs one leading expert count for both): ``planes`` x g W13 planes in
+    [gate | up] order and d W2 experts; an empty FC1 keeps one dummy plane, an empty FC2 one dummy expert (CuteAFD's
+    resident-empty projections). Real MCQ layers hold different FC1 and FC2 counts per code (review #3872)."""
+    m = max(g, d, 1)
+    v13 = w13.reshape(planes, m, -1)
+    if g == 0:
+        t13 = v13[0, :1].reshape(-1)
+    elif g == m:
+        t13 = w13.reshape(-1)
+    else:
+        t13 = torch.cat([v13[p, :g].reshape(-1) for p in range(planes)]).contiguous()
+    t2 = w2.reshape(m, -1)[: max(d, 1)].reshape(-1)
+    return t13, t2
+
+
 class Weights:
     """Synthetic expert weights of one model: random tiles per (code, expert, projection) drawn once per slot,
     random +-1 rotations and FP32 row scales. Timing does not depend on tile values (any U32 stream is a tile)."""
@@ -655,13 +674,14 @@ class Weights:
         marker = MARKERS[code]
         g1, d = len(fc1_experts), len(fc2_experts)
         n1 = max(g1, 1)
+        n = max(g1, d, 1)      # one leading expert count for both payloads; tight_payload trims them
         planes = 2 if m.gated else 1
-        w13 = self._tiles(planes * n1, H // 16, I // 16, w, marker * 3 + 1).view(planes, n1, H // 16, I // 16, 2 * w)
-        w2 = self._tiles(max(d, 1), I // 16, H // 16, w, marker * 3 + 2)
-        idx1 = torch.tensor(list(fc1_experts) or [0], device=dev)
+        w13 = self._tiles(planes * n, H // 16, I // 16, w, marker * 3 + 1).view(planes, n, H // 16, I // 16, 2 * w)
+        w2 = self._tiles(n, I // 16, H // 16, w, marker * 3 + 2)
+        idx1 = torch.tensor((list(fc1_experts) + [0] * n)[:n], device=dev)
         rot = self.rot
         prepared = prepare_trellis256_moe_weights(
-            w13 if m.gated else w13[0], w2, hidden_size=H, intermediate_size=I, num_experts=n1,
+            w13 if m.gated else w13[0], w2, hidden_size=H, intermediate_size=I, num_experts=n,
             activation="silu" if m.gated else "relu2", fc1_tile_n=256, fc2_tile_n=256, params_dtype=torch.float16,
             w13_layout="trellis_t256_proj", trellis_bits=marker, codebook="fitq",
             gate_suh=rot.gate_suh.index_select(0, idx1).contiguous() if m.gated else None,
@@ -674,9 +694,8 @@ class Weights:
             return aligned((n,), torch.float32, dev, lambda t: t.uniform_(0.25, 4.0, generator=gs)) if n else \
                 torch.empty(0, dtype=torch.float32, device=dev)
 
-        if not g1:
-            prepared = replace(prepared, w13=prepared.w13[: prepared.w13.numel() // planes])
-        tier = replace(prepared, num_experts=n1,
+        t13, t2 = tight_payload(prepared.w13, prepared.w2, planes, g1, d)
+        tier = replace(prepared, w13=t13, w2=t2, num_experts=n1,
                        w13_global_scale=srow(planes * g1 * I), w2_global_scale=srow(d * H))
         self._slots[key] = tier
         return tier
@@ -959,6 +978,11 @@ class Runner:
             route.update(self.general.route(launch, capacity) or {})
         h = code_hash(launch)
         if kind != "general":
+            if h is None and (self.a.write_manifest or self.manifest_in is not None):
+                raise SystemExit(f"base program {key}: no machine-code hash (compile cache root or cached objects "
+                                 "missing), so the frozen-base manifest can be neither written nor checked")
+            if self.manifest_in is not None and self.manifest_in.get(key) is None:
+                raise SystemExit(f"base program {key}: the frozen-base manifest has no hash for it")
             self.manifest_out[key] = h
             if self.manifest_in is not None and self.manifest_in.get(key) != h:
                 raise SystemExit(f"base program {key}: machine code {h} differs from the frozen base "
@@ -1182,6 +1206,9 @@ class Runner:
 
     def finish(self):
         if self.a.write_manifest:
+            missing = sorted(k for k, v in self.manifest_out.items() if v is None)
+            if missing:
+                raise SystemExit(f"manifest not written: {len(missing)} base programs without a hash, e.g. {missing[0]}")
             with open(self.a.write_manifest, "w") as f:
                 json.dump(self.manifest_out, f, indent=1, sort_keys=True)
 

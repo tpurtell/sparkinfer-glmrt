@@ -72,15 +72,19 @@ def test_pattern_shares(set_name, pattern, E):
     want = {
         "hi25": (0.75, 0.25), "hi50": (0.5, 0.5), "hi75": (0.25, 0.75), "equal": (1 / len(codes),) * len(codes),
         "subset": (0.5, 0.5),
+        "split": bench.RUN2_SHARES[len(codes)] if len(codes) > 2 else (0.75, 0.25),
     }.get(pattern, bench.RUN2_SHARES[len(codes)] if pattern in ("run2", "aligned", "perm") else (1.0,))
+    want2 = want[::-1] if pattern == "split" else want      # split: FC2 takes the shares reversed
     order = (codes[0], codes[-1]) if pattern == "subset" else (pattern.split(":")[1],) if ":" in pattern else codes
-    for c, s in zip(order, want):
+    for c, s1, s2 in zip(order, want, want2):
         slot = layer.codes.index(c)
-        for slots in (layer.fc1, layer.fc2):      # each matrix group holds the share exactly (largest remainder)
+        for slots, s in ((layer.fc1, s1), (layer.fc2, s2)):    # each matrix group holds its share (largest remainder)
             assert abs(slots.count(slot) / E - s) <= 1 / E, (c, s, slots.count(slot))
-        assert abs(f[c] - s) <= 1 / E
+        assert abs(f[c] - (2 / 3 * s1 + 1 / 3 * s2)) <= 1 / E
+    if pattern == "split":
+        assert any(n1 != n2 for _, n1, n2 in layer.counts()), "split: FC1 and FC2 counts differ per code"
     mixed = sum(a != b for a, b in zip(layer.fc1, layer.fc2))
-    if pattern in ("run2", "equal", "perm", "hi25", "hi50", "hi75", "subset"):
+    if pattern in ("run2", "equal", "perm", "hi25", "hi50", "hi75", "subset", "split"):
         assert mixed > 0, "per-unit mixing: some expert's FC1 and FC2 sit in different slots"
     if pattern == "aligned" or pattern.startswith("one:"):
         assert mixed == 0
@@ -153,6 +157,44 @@ def test_floor_bytes():
     want = sum(bench.proj_bytes("q4", layer.code_of(e)[0])[0] + bench.proj_bytes("q4", layer.code_of(e)[1])[1]
                for e in (0, 1)) / bench.BANDWIDTH["sm121"] * 1e6
     assert bench.floor_us("q4", layer, ids, "sm121") == pytest.approx(want)
+
+
+@pytest.mark.parametrize(("g", "d"), [(5, 3), (3, 5), (4, 4), (0, 2), (2, 0), (0, 0)])
+def test_tight_payload_with_different_fc1_and_fc2_counts(g, d):
+    """Review #3872: prepare needs one leading expert count, the slot holds g FC1 and d FC2 experts."""
+    m, plane = max(g, d, 1), 6
+    w13 = torch.arange(2 * m * plane, dtype=torch.int32)          # [gate x m | up x m] planes
+    w2 = 1000 + torch.arange(m * plane, dtype=torch.int32)
+    t13, t2 = bench.tight_payload(w13, w2, 2, g, d)
+    assert t13.is_contiguous() and t2.is_contiguous()
+    v = w13.view(2, m, plane)
+    want13 = v[0, :1].reshape(-1) if g == 0 else torch.cat((v[0, :g].reshape(-1), v[1, :g].reshape(-1)))
+    assert torch.equal(t13, want13)                                 # [gate x g | up x g], one dummy plane if empty
+    assert torch.equal(t2, w2.view(m, plane)[: max(d, 1)].reshape(-1))
+
+
+def test_split_layer_slots_have_different_projection_counts():
+    layer = bench.make_layer("T1", "split", 256)
+    counts = layer.counts()
+    assert [c[1] for c in counts] != [c[2] for c in counts]
+    assert sum(c[1] for c in counts) == sum(c[2] for c in counts) == 256
+
+
+def test_manifest_refuses_missing_hashes(tmp_path, capsys):
+    """Review #3872: a program without a machine-code hash can neither write nor pass a frozen-base manifest."""
+    common = ["--plan-only", "--arch", "sm120", "--models", "q4", "--paths", "a8d", "--sets", "P:fq1p5+fq2",
+              "--rows", "1", "--dists", "uniform", "--general", "none"]
+    with pytest.raises(SystemExit, match="no machine-code hash"):
+        bench.plan_only(bench.parse(common + ["--write-manifest", str(tmp_path / "m.json")]))
+    nulls = tmp_path / "nulls.json"
+    nulls.write_text(json.dumps({"q4:a8d:1:base:fq1p5+fq1p5": None}))
+    with pytest.raises(SystemExit, match="no machine-code hash"):
+        bench.plan_only(bench.parse(common + ["--base-manifest", str(nulls)]))
+    with pytest.MonkeyPatch.context() as mp:      # a hash exists, but the manifest's entry is null
+        mp.setattr(bench, "code_hash", lambda launch: "abc")
+        with pytest.raises(SystemExit, match="manifest has no hash"):
+            bench.plan_only(bench.parse(common + ["--base-manifest", str(nulls)]))
+    capsys.readouterr()
 
 
 # ------------------------------------------------------------------------------------------------- layouts
@@ -247,12 +289,12 @@ def test_score_cell_columns():
 # ------------------------------------------------------------------------------------------------- planning
 def test_plan_group_arms():
     g = bench.plan_group("q4", "a8d", "T1", 16, "uniform")
-    assert g.capacity == 16 and set(g.cells) == {"run2", "equal", "subset"}
+    assert g.capacity == 16 and set(g.cells) == {"run2", "equal", "subset", "split"}
     assert list(g.arms) == ["flat:fq1p25", "flat:fq1p75", "flat:fq2", "flat:fq1p25 again", "paired:subset"]
     assert g.arms["paired:subset"].program == ("fq1p25", "fq2")
     p = bench.plan_group("glmf", "a16p", "P:fq3+fq4", 2752, "zipf")
     assert p.capacity == 4096 and [a for a in p.arms if a.startswith("paired")] == [
-        "paired:hi25", "paired:hi50", "paired:hi75"]
+        "paired:hi25", "paired:hi50", "paired:hi75", "paired:split"]
     r = bench.plan_group("q4", "a8d", "P:fq4+fq5", 4, "uniform")
     assert not r.arms and r.refused == {"set": "a8d refuses fq5"}
 
