@@ -33,6 +33,7 @@ import struct
 from typing import NamedTuple
 
 import cutlass
+import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -345,6 +346,23 @@ def fitq2_lane_word_offsets(lane: Int32, codebook: str):
         base = g * Int32(24)
         return base, base + Int32(8) + (c >> Int32(1)) * Int32(8)
     raise ValueError(f"{codebook!r} is not a split dense FITQ code")
+
+
+def fitq2_lane_xchg_offset(lane: Int32, codebook: str) -> Int32:
+    """Byte offset of the lane's one 8-byte load when lane pairs ``l`` / ``l ^ 1`` share their words: even lanes load
+    the coarse pair, odd lanes the fine pair (fq6: the pair of ``c >> 1``, shared by both lanes of the pair)."""
+    first, second = fitq2_lane_word_offsets(lane, codebook)
+    return Int32(cutlass.select_((lane & Int32(1)) != Int32(0), second, first))
+
+
+def fitq2_split_decode_xchg(w0: Uint32, w1: Uint32, consts, codebook: str, target: str):
+    """:func:`fitq2_split_decode` from the lane's one pair loaded at :func:`fitq2_lane_xchg_offset`: two butterfly
+    shuffles give each lane its partner's pair (all lanes must call)."""
+    odd = (consts[0] & Int32(1)) != Int32(0)  # prev_lane = lane + 28 (mod 32) has the lane's parity
+    o0 = Uint32(cute.arch.shuffle_sync_bfly(Int32(w0), offset=1))
+    o1 = Uint32(cute.arch.shuffle_sync_bfly(Int32(w1), offset=1))
+    sel = lambda a, b: Uint32(cutlass.select_(odd, a, b))  # noqa: E731
+    return fitq2_split_decode(sel(o0, w0), sel(o1, w1), sel(w0, o0), sel(w1, o1), consts, codebook, target)
 
 
 def fitq2_lane_consts(lane: Int32, codebook: str):

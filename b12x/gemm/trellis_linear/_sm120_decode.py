@@ -64,7 +64,13 @@ from ._fitq import (
     fitq_plain8_to_bf16x2x4,
     is_fitq,
 )
-from ._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
+from ._fitq2 import (
+    fitq2_lane_consts,
+    fitq2_lane_word_offsets,
+    fitq2_lane_xchg_offset,
+    fitq2_split_decode,
+    fitq2_split_decode_xchg,
+)
 from ._fitq_decode import _ld_l2_u32_off_pf
 from ._native import (
     _dequant_k8_words_to_half2x4,
@@ -331,6 +337,9 @@ class Sm120Decode:
         # FITQ 2.0 split codes: a lane's tile words are (c0, c1) from ``_load_tile_words`` plus the fine pair
         # (f0, f1) from ``_load_fine_words`` (FITQ only; MCG/MUL1 keep their (u0, u1) words).
         self.fitq_split = self.fitq in (FITQ_T4, FITQ_Q4K6)
+        # FITQ 2.0 split tiles: lane pairs share their four words (one 8-byte load each, even lanes the coarse pair,
+        # odd lanes the fine pair, swapped by two shuffles at decode), so the word buffers keep MC's size.
+        self.fitq_fine_buf = False
         # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%) and
         # MUL1 K5 in decode_n16_par (20-lane LDG.E.64, except active==0 & warps>=12);
         # False for K5 SMEM-A / unfused kernels (N64/N128/N16-unfused) and N128; never for FITQ (2.0 tiles
@@ -396,10 +405,14 @@ class Sm120Decode:
             b = payload_ptr + lane.to(Int64) * Int64(8)
             return b, b
         if cutlass.const_expr(self.fitq is not None):
-            # FITQ 2.0 staged tile: plain8 lane bytes; fq4 / fq6 coarse pair and fine pair (8-byte loads each).
+            # FITQ 2.0 staged tile: plain8 lane bytes; fq4 / fq6 the lane pair's shared 8-byte load, or the coarse
+            # pair and fine pair (``fitq_fine_buf``).
             first, second = fitq2_lane_word_offsets(lane, self.fitq)
             b = payload_ptr + first.to(Int64)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+                return b, b
+            if cutlass.const_expr(not self.fitq_fine_buf):
+                b = payload_ptr + fitq2_lane_xchg_offset(lane, self.fitq).to(Int64)
                 return b, b
             return b, payload_ptr + second.to(Int64)
         if cutlass.const_expr(self.bits == 4):
@@ -513,6 +526,8 @@ class Sm120Decode:
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 return fitq_plain8_to_bf16x2x4(u0, u1)
             consts = self._fitq2_consts(prev_lane, k0_0, k1_0, k0_1, sh0, fsh)
+            if cutlass.const_expr(not self.fitq_fine_buf):
+                return fitq2_split_decode_xchg(u0, u1, consts, self.fitq, "bf16")
             return fitq2_split_decode(u0, u1, fine[0], fine[1], consts, self.fitq, "bf16")
         if cutlass.const_expr(self.bits == 4):
             if cutlass.const_expr(self.mul1):
@@ -724,7 +739,7 @@ class Sm120Decode:
                     u0_buf = cute.make_rmem_tensor((8,), Uint32)
                     if cutlass.const_expr(self.needs_u1):
                         u1_buf = cute.make_rmem_tensor((8,), Uint32)
-                    if cutlass.const_expr(self.fitq_split):
+                    if cutlass.const_expr(self.fitq_fine_buf):
                         f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                     for k16 in cutlass.range_constexpr(8):
                         u0, u1 = self._load_tile_words(
@@ -733,7 +748,7 @@ class Sm120Decode:
                         u0_buf[k16] = u0
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf[k16] = u1
-                        if cutlass.const_expr(self.fitq_split):
+                        if cutlass.const_expr(self.fitq_fine_buf):
                             f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
                                 w_kb_f, k16 * self.k16_byte_stride, policy
                             )
@@ -742,7 +757,7 @@ class Sm120Decode:
                         a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                         u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                         fw = (
-                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                         )
                         b0, b1, b2, b3 = self._decode_words_bf16(
                             u0_buf[k16], u1_val, prev_lane, shift,
@@ -852,7 +867,7 @@ class Sm120Decode:
                     u0_buf = cute.make_rmem_tensor((8,), Uint32)
                     if cutlass.const_expr(self.needs_u1):
                         u1_buf = cute.make_rmem_tensor((8,), Uint32)
-                    if cutlass.const_expr(self.fitq_split):
+                    if cutlass.const_expr(self.fitq_fine_buf):
                         f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                     for k16 in cutlass.range_constexpr(8):
                         u0, u1 = self._load_tile_words(
@@ -861,7 +876,7 @@ class Sm120Decode:
                         u0_buf[k16] = u0
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf[k16] = u1
-                        if cutlass.const_expr(self.fitq_split):
+                        if cutlass.const_expr(self.fitq_fine_buf):
                             f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
                                 w_kb_f, k16 * self.k16_byte_stride, policy
                             )
@@ -872,7 +887,7 @@ class Sm120Decode:
                         a3 = ld_global_nc_u32_offset(x1_kb, k16 * 32 + 16)
                         u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                         fw = (
-                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                         )
                         b0, b1, b2, b3 = self._decode_words_bf16(
                             u0_buf[k16], u1_val, prev_lane, shift,
@@ -1058,7 +1073,7 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((8,), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((8,), Uint32)
-                        if cutlass.const_expr(self.fitq_split):
+                        if cutlass.const_expr(self.fitq_fine_buf):
                             f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                         for k16 in cutlass.range_constexpr(8):
                             u0, u1 = self._load_tile_words(
@@ -1067,7 +1082,7 @@ class Sm120Decode:
                             u0_buf[k16] = u0
                             if cutlass.const_expr(self.needs_u1):
                                 u1_buf[k16] = u1
-                            if cutlass.const_expr(self.fitq_split):
+                            if cutlass.const_expr(self.fitq_fine_buf):
                                 f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
                                     w_kb_f, k16 * self.k16_byte_stride, policy
                                 )
@@ -1076,7 +1091,7 @@ class Sm120Decode:
                             a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                             u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                             fw = (
-                                (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                             )
                             b0, b1, b2, b3 = self._decode_words_bf16(
                                 u0_buf[k16], u1_val, prev_lane, shift,
@@ -1202,7 +1217,7 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
-                        if cutlass.const_expr(self.fitq_split):
+                        if cutlass.const_expr(self.fitq_fine_buf):
                             f_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16, 2), Uint32)
                         for ni in cutlass.range_constexpr(n16_pw):
                             n16_g = n16_base + Int32(ni)
@@ -1222,7 +1237,7 @@ class Sm120Decode:
                                 u0_buf[ni, ki] = u0
                                 if cutlass.const_expr(self.needs_u1):
                                     u1_buf[ni, ki] = u1
-                                if cutlass.const_expr(self.fitq_split):
+                                if cutlass.const_expr(self.fitq_fine_buf):
                                     f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
                                         w_kb_f, ki * self.k16_byte_stride, policy
                                     )
@@ -1261,7 +1276,7 @@ class Sm120Decode:
                                         u0_buf[ni, ki] = u0
                                         if cutlass.const_expr(self.needs_u1):
                                             u1_buf[ni, ki] = u1
-                                        if cutlass.const_expr(self.fitq_split):
+                                        if cutlass.const_expr(self.fitq_fine_buf):
                                             f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
                                                 w_kb_f, (k_base + ki) * self.k16_byte_stride, policy
                                             )
@@ -1272,7 +1287,7 @@ class Sm120Decode:
                                 for ni in cutlass.range_constexpr(n16_pw):
                                     u1_val = u1_buf[ni, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                                     fw = (
-                                        (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                        (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                                     )
                                     b0, b1, b2, b3 = self._decode_words_bf16(
                                         u0_buf[ni, ki], u1_val, prev_lane, shift,
@@ -1477,7 +1492,7 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
-                        if cutlass.const_expr(self.fitq_split):
+                        if cutlass.const_expr(self.fitq_fine_buf):
                             f_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16, 2), Uint32)
                         w_kb_0 = Int64(0)
                         w_kb_f0 = Int64(0)
@@ -1502,7 +1517,7 @@ class Sm120Decode:
                                 u0_buf[ni, ki] = u0
                                 if cutlass.const_expr(self.needs_u1):
                                     u1_buf[ni, ki] = u1
-                                if cutlass.const_expr(self.fitq_split):
+                                if cutlass.const_expr(self.fitq_fine_buf):
                                     f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
                                         w_kb_f, ki * self.k16_byte_stride, policy
                                     )
@@ -1536,7 +1551,7 @@ class Sm120Decode:
                                         u0_buf[0, ki] = u0
                                         if cutlass.const_expr(self.needs_u1):
                                             u1_buf[0, ki] = u1
-                                        if cutlass.const_expr(self.fitq_split):
+                                        if cutlass.const_expr(self.fitq_fine_buf):
                                             f_buf[0, ki, 0], f_buf[0, ki, 1] = self._load_fine_words(
                                                 w_kb_f0, (k_base + ki) * self.k16_byte_stride, policy
                                             )
@@ -1559,7 +1574,7 @@ class Sm120Decode:
                                             u0_buf[ni, ki] = u0
                                             if cutlass.const_expr(self.needs_u1):
                                                 u1_buf[ni, ki] = u1
-                                            if cutlass.const_expr(self.fitq_split):
+                                            if cutlass.const_expr(self.fitq_fine_buf):
                                                 f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
                                                     w_kb_f, (k_base + ki) * self.k16_byte_stride, policy
                                                 )
@@ -1568,7 +1583,7 @@ class Sm120Decode:
                                 if cutlass.const_expr(n16_pw == 1):
                                     u1_val = u1_buf[0, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                                     fw = (
-                                        (f_buf[0, ki, 0], f_buf[0, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                        (f_buf[0, ki, 0], f_buf[0, ki, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                                     )
                                     b0, b1, b2, b3 = self._decode_words_bf16(
                                         u0_buf[0, ki], u1_val, prev_lane, shift,
@@ -1600,7 +1615,7 @@ class Sm120Decode:
                                     for ni in cutlass.range_constexpr(n16_pw):
                                         u1_val = u1_buf[ni, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
                                         fw = (
-                                            (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                            (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_fine_buf) else None
                                         )
                                         b0, b1, b2, b3 = self._decode_words_bf16(
                                             u0_buf[ni, ki], u1_val, prev_lane, shift,
