@@ -165,7 +165,7 @@ class FitqPrefill128x64:
         k16_stride = 8 * tile_bytes
         tile_init = nb128 * Int32(64 if self.input_units else (self.k // 16 * 8)) + n16_in_128
         kb_w_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
-        # FITQ 2.0 staged tiles: _fitq_n_words words per lane (plain8 2, fq4 / fq6 4: two 8-byte loads).
+        # FITQ 2.0 staged tiles: _fitq_n_words words per lane (plain8 its bytes, fq4 its lane pair's shared load, fq6 four).
         lane_byte, second_delta = _fitq_lane_byte(lane, self.fitq)
         consts = _fitq_lane_consts(lane, self.fitq)
         p0 = payload_ptr + tile_init.to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)

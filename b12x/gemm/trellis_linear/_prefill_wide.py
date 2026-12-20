@@ -40,10 +40,17 @@ from ._fitq_srow import load_srow_quad
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
+    FITQ_Q4K6,
     FITQ_T4,
     fitq_plain8_to_bf16x2x4,
 )
-from ._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
+from ._fitq2 import (
+    fitq2_lane_consts,
+    fitq2_lane_word_offsets,
+    fitq2_lane_xchg_offset,
+    fitq2_split_decode,
+    fitq2_split_decode_xchg,
+)
 
 from ._native import (
     _WS_A_STAGE_BYTES,
@@ -321,22 +328,25 @@ def _p64_task_tile(
 
 
 # FITQ 2.0 (option C) producer words and consumer epilogue helpers. A lane holds ``_fitq_n_words`` words of each
-# staged tile: plain8 ``(u0, u1)`` at ``8 * lane`` (lane-order re-tile), fq4 / fq6 ``(c0, c1, f0, f1)`` from two
-# 8-byte loads at ``fitq2_lane_word_offsets``. The decode returns the MC primitives' four BF16 B pairs, so the SMEM
-# fragment order and every consumer MMA are unchanged. Epilogue: n-half ``h`` column ``j`` is physical output
-# ``2j + h``, so a lane's accumulators of an n16 tile are outputs ``4c .. 4c+3`` as ``(h0 v0, h1 v0, h0 v1, h1 v1)``.
+# staged tile: plain8 ``(u0, u1)`` at ``8 * lane`` (lane-order re-tile); fq4 its lane pair's shared 8-byte load (even
+# lanes the coarse pair, odd lanes the fine pair, ``fitq2_lane_xchg_offset``), swapped by two shuffles at decode, which
+# keeps the producer's word buffers at MC's size; fq6 ``(c0, c1, f0, f1)`` from two 8-byte loads at
+# ``fitq2_lane_word_offsets`` (the swap's extra temporaries spill its heavier decode under the producer cap). The
+# decode returns the MC primitives' four BF16 B pairs, so the SMEM fragment order and every consumer MMA are
+# unchanged. Epilogue: n-half ``h`` column ``j`` is physical output ``2j + h``, so a lane's accumulators of an n16
+# tile are outputs ``4c .. 4c+3`` as ``(h0 v0, h1 v0, h0 v1, h1 v1)``.
 def _fitq_n_words(fitq) -> int:
-    return 2 if fitq == FITQ_PLAIN8 else 4
+    return 4 if fitq == FITQ_Q4K6 else 2
 
 
 def _fitq_lane_byte(lane: Int32, fitq):
-    """Byte offset of the lane's first 8-byte load in a staged tile and the delta to its second: an Int64 for fq6,
-    the immediate 64 for fq4 (the fine pair is always 64 bytes past the coarse pair), unused for plain8."""
+    """Byte offset of the lane's first 8-byte load in a staged tile and the delta to its second (fq6 only, an
+    Int64; unused for one load)."""
     first, second = fitq2_lane_word_offsets(lane, fitq)
     if fitq == FITQ_PLAIN8:
         return first, 0
     if fitq == FITQ_T4:
-        return first, 64
+        return fitq2_lane_xchg_offset(lane, fitq), 0
     return first, (second - first).to(Int64)
 
 
@@ -346,13 +356,10 @@ def _fitq_lane_consts(lane: Int32, fitq):
 
 def _fitq_load_tile(ptr: Int64, offset: int, second_delta, fitq):
     """The lane's ``_fitq_n_words`` words of one staged tile at byte ``offset`` from ``ptr``."""
-    if fitq == FITQ_PLAIN8:
+    if fitq != FITQ_Q4K6:
         return _ld_global_nc_v2_u32_offset(ptr, offset)
     c0, c1 = _ld_global_nc_v2_u32_offset(ptr, offset)
-    if isinstance(second_delta, int):
-        f0, f1 = _ld_global_nc_v2_u32_offset(ptr, offset + second_delta)
-    else:
-        f0, f1 = _ld_global_nc_v2_u32_offset(ptr + second_delta, offset)
+    f0, f1 = _ld_global_nc_v2_u32_offset(ptr + second_delta, offset)
     return c0, c1, f0, f1
 
 
@@ -368,6 +375,8 @@ def _fitq_get(buf, idx, fitq):
 def _fitq_dequant_bf16_tile(words, consts, fitq):
     if fitq == FITQ_PLAIN8:
         return fitq_plain8_to_bf16x2x4(words[0], words[1])
+    if fitq == FITQ_T4:
+        return fitq2_split_decode_xchg(words[0], words[1], consts, fitq, "bf16_i2f")
     return fitq2_split_decode(words[0], words[1], words[2], words[3], consts, fitq, "bf16_i2f")
 
 
