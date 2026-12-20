@@ -571,10 +571,10 @@ class GlmfK8Decode:
                     if cutlass.const_expr(self.input_units):
                         tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + n16_sub
 
-                    # Split-K MUL1 M48 needs three resident CTAs. Keep only four
+                    # M48 at N1536 needs three resident CTAs. Keep only four
                     # K16 fragments live at once, carrying the same MMA accumulator
                     # across both halves of K128 before applying the block scale.
-                    stages = 2 if self.codec is True and not fuse_splits and active == 3 else 1
+                    stages = 2 if self.codec is True and not fuse_splits and active == 3 and self.n == 1536 else 1
                     for stage in cutlass.range(stages, unroll=1):
                         kb_bytes = kb.to(Int64) * Int64(256)
                         w_kb = w_base + tile_kb.to(Int64) * Int64(256)
@@ -671,6 +671,12 @@ class GlmfK8Decode:
                     group_base = smem_lane + split_local * Int32((8 - blocks_per_sub) * slot_bytes)
                     for b_rem in cutlass.range_constexpr(8 - blocks_per_sub):
                         kb_rem = split * Int32(8) + Int32(blocks_per_sub + b_rem)
+                        # N512 M48 keeps the full unroll at three CTAs. Recover
+                        # the split from the low task bits here so its scale
+                        # index need not stay live across the MMA loop.
+                        if cutlass.const_expr(self.codec is True and not fuse_splits and active == 3
+                                              and self.n == 512 and self.splits == 4 and not self.input_units):
+                            kb_rem = (task & Int32(3)) * Int32(8) + Int32(blocks_per_sub + b_rem)
                         if cutlass.const_expr(self.k % 1024 == 0):
                             scale_rem = _side_value(scales.iterator.toint(), kb_rem)
                             for mb in cutlass.range_constexpr(active):
@@ -1005,9 +1011,10 @@ class GlmfK8Decode:
                 )
                 smem_bytes = smem_slots * active * 1024
                 min_bmp = 3 if (warps <= 4 and active >= 3 and smem_bytes <= 28 * 1024) else (2 if warps <= 4 else 1)
-                # Split-K MUL1 M64 spills at the three-CTA register
-                # limit (168). Allow two resident CTAs for this bucket.
-                if cutlass.const_expr(self.codec is True and not fuse and active == 4):
+                # Allow two resident CTAs for M64 and the fully unrolled
+                # N1024 M48 bucket to avoid spilling at 168 registers.
+                if cutlass.const_expr(self.codec is True and not fuse
+                                      and (active == 4 or (active == 3 and self.n == 1024))):
                     min_bmp = 2
                 self.multiply_wide(
                     inputs, payload, scales, partial, output, rows, rotation_id, active, fuse, b_sub
