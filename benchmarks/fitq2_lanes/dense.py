@@ -20,6 +20,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     ld_global_nc_v2_u32,
@@ -41,6 +43,18 @@ from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 from . import frag
 
 DENSE_BITS = {"fq4": 4, "fq6": 6, "plain8": 8}
+
+
+@dsl_user_op
+def _ld_l2_v4_off(base_ptr: Int64, offset: int, policy, *, loc=None, ip=None):
+    """16-byte ``ld.global.nc`` with the weight-stream L2 policy (the ``c_il`` fq4 lane load)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Int64(policy).ir_value(loc=loc, ip=ip)],
+        f"ld.global.nc.L2::cache_hint.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(offset)}], $5;",
+        "=r,=r,=r,=r,l,l", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 class LaneDecode(FitqDecode):
@@ -76,7 +90,9 @@ class LaneDecode(FitqDecode):
 
         words = []
         for base, n in zip(bases, frag.lane_word_widths(self.variant, self.kind)):
-            if cutlass.const_expr(n == 2):
+            if cutlass.const_expr(n == 4):
+                words += list(_ld_l2_v4_off(base, byte_off, policy))
+            elif cutlass.const_expr(n == 2):
                 w0, w1 = _ld_l2_v2_off_pf(base, byte_off, policy)
                 words += [w0, w1]
             else:

@@ -39,7 +39,7 @@ MODELS = {
     "q4": {"experts": 256, "topk": 8, "fc1": (1024, 2048), "fc2": (2048, 512)},
     "glmf": {"experts": 288, "topk": 8, "fc1": (4096, 4096), "fc2": (4096, 2048)},
 }
-VARIANTS = {"dense": ("mc", "c", "a"), "routed": ("mc", "c_i", "c_ii", "a"), "prefill": ("mc", "c_i", "c_ii", "a"),
+VARIANTS = {"dense": ("mc", "c", "c_il", "a"), "routed": ("mc", "c_i", "c_ii", "a"), "prefill": ("mc", "c_i", "c_ii", "a"),
             "a8": ("mc", "c", "a")}
 KINDS = {"dense": ("fq4", "fq6", "plain8"), "routed": ("fq3", "fq4"), "prefill": ("fq3", "fq4", "fq6"),
          "a8": ("fq3", "fq4", "fq6")}
@@ -115,6 +115,8 @@ def dense_cells(args, flusher, records):
             for rows in args.dense_rows:
                 builders = {}
                 for variant in args.variants or VARIANTS["dense"]:
+                    if variant == "c_il" and kind == "plain8":
+                        continue  # plain8 lane-order tiles already are one 8-byte load per lane
                     pads = (1, 4) if (variant == "c" and rows > 8) else (1,)
                     for pad in pads:
                         builders[_arm_label(variant, pad)] = (

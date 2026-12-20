@@ -41,7 +41,7 @@ def build_dense(kind: str, variant: str, n: int, k: int, rows: int, *, seed: int
     compiled, secs = compile_timed(kern.run, *args, active, route)
     want = None
     if check:
-        key = (kind, variant == "mc", n, k, seed)
+        key = (kind, variant != "mc" if kind != "plain8" else variant == "mc", n, k, seed)
         if key not in _DENSE_B:
             for old in [o for o in _DENSE_B if o[0::2] != key[0::2] or o[3] != k]:
                 del _DENSE_B[old]

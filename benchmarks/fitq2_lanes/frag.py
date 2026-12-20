@@ -139,7 +139,7 @@ def lane_consts(variant: str, kind: str, lane: Int32):
         if kind == "fq3":
             return tuple(mc.fitq_q_lane_consts(lane, mc.FITQ_FQ3))
         return tuple(mc.fitq_lane_decode_consts(lane))
-    if variant == "c":
+    if variant in ("c", "c_il"):
         c = lane & Int32(3)
         prev_lane = (lane + Int32(28)) & Int32(31)
         if kind == "plain8":
@@ -188,6 +188,15 @@ def lane_word_offsets(variant: str, kind: str, lane: Int32):
             f = Int32(cw) + (g * Int32(4) + (c >> Int32(1))) * Int32(4)
             return [coarse, (f, 1), (f + Int32(8), 1)]
         return [coarse, (Int32(cw) + g * Int32(4), 1)]
+    if variant == "c_il":
+        g, c = lane >> Int32(2), lane & Int32(3)
+        if kind == "plain8":
+            return [(lane * Int32(8), 2)]
+        if kind == "fq4":
+            return [(g * Int32(16), 4)]
+        if kind == "fq6":
+            return [(g * Int32(24), 2), (g * Int32(24) + Int32(8) + (c >> Int32(1)) * Int32(8), 2)]
+        raise ValueError(f"c_il has no {kind} layout")
     if kind == "plain8":
         return [(lane * Int32(8), 2)]
     if kind == "fq4":
@@ -199,7 +208,15 @@ def lane_word_offsets(variant: str, kind: str, lane: Int32):
 
 _WIDTHS = {("mc", "plain8"): (2,), ("mc", "fq4"): (2,), ("mc", "fq6"): (1, 1), ("mc", "fq3"): (1, 1, 1),
            ("c", "plain8"): (2,), ("c", "fq4"): (2, 2), ("c", "fq6"): (2, 1, 1), ("c", "fq3"): (2, 1),
-           ("a", "plain8"): (2,), ("a", "fq4"): (1, 1), ("a", "fq6"): (1, 1), ("a", "fq3"): (1, 1, 1)}
+           ("a", "plain8"): (2,), ("a", "fq4"): (1, 1), ("a", "fq6"): (1, 1), ("a", "fq3"): (1, 1, 1),
+           ("c_il", "plain8"): (2,), ("c_il", "fq4"): (4,), ("c_il", "fq6"): (2, 2)}
+# ``c_il``: option C on tiles whose words the loader interleaves per lane group at staging (design section 3,
+# "whole-word interleave at staging"): fq4 group g = [C2g, C2g+1, F2g, F2g+1] (one 16-byte load per lane), fq6 group
+# g = [C2g, C2g+1, F4g, F4g+2, F4g+1, F4g+3] (two 8-byte loads). Decode is option C's.
+C_IL_ORDER = {
+    "fq4": tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 2 * g, 16 + 2 * g + 1)),
+    "fq6": tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g, 17 + 4 * g, 19 + 4 * g)),
+}
 
 
 def lane_word_widths(variant: str, kind: str) -> tuple[int, ...]:
@@ -388,6 +405,6 @@ def lane_fragments(variant: str, kind: str, words, consts, target: str):
     natural (s8)."""
     if variant == "mc":
         return _mc_decode(kind, words, consts, target)
-    if variant == "c":
+    if variant in ("c", "c_il"):
         return _c_decode(kind, words, consts, target)
     return _a_decode(kind, words, consts, target)

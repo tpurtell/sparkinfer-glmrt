@@ -13,7 +13,7 @@ import torch
 from tests._reference import fitq2_trellis as ref2
 from tests._reference import fitq_trellis as ref1
 
-from .frag import MC_KIND, TILE_WORDS
+from .frag import C_IL_ORDER, MC_KIND, TILE_WORDS
 
 
 def random_tiles(kind: str, n: int, k: int, gen: torch.Generator) -> torch.Tensor:
@@ -25,10 +25,13 @@ def random_tiles(kind: str, n: int, k: int, gen: torch.Generator) -> torch.Tenso
 def tiles_for_variant(kind: str, variant: str, n: int, k: int, gen: torch.Generator):
     """``(tiles [K/16, N/16, W] int32, u8 matrix or None)``: plain8 ``c`` tiles are the loader's lane-order re-tile
     of a random ``u [N, K]``, plain8 ``a`` tiles its 2.0 row-major tiles; everything else is random words."""
+    if variant == "c_il" and kind != "plain8":
+        t = random_tiles(kind, n, k, gen)
+        return t[..., list(C_IL_ORDER[kind])].contiguous(), None
     if kind != "plain8" or variant == "mc":
         return random_tiles(kind, n, k, gen), None
     u = torch.randint(0, 256, (n, k), generator=gen, dtype=torch.int64)
-    t = ref2.plain8_lane_tiles(u, (n, k)) if variant == "c" else ref2.plain8_tiles(u, (n, k))
+    t = ref2.plain8_lane_tiles(u, (n, k)) if variant in ("c", "c_il") else ref2.plain8_tiles(u, (n, k))
     t = t.to(torch.uint8).contiguous().view(torch.int32).reshape(k // 16, n // 16, 64)
     return t, u
 
@@ -46,6 +49,11 @@ def fragment_matrix(kind: str, variant: str, tiles: torch.Tensor, u) -> torch.Te
         return m.reshape(tk, tn, 16, 16).permute(1, 3, 0, 2).reshape(n, k)
     if kind == "plain8":
         return u - 128
+    if variant == "c_il":
+        inverse = [0] * len(C_IL_ORDER[kind])
+        for pos, w in enumerate(C_IL_ORDER[kind]):
+            inverse[w] = pos
+        tiles = tiles[..., inverse]
     words = tiles.to(torch.int64) & 0xFFFFFFFF
     q = ref2.decode_codes(words, kind)                          # [K/16, N/16, 256] 2.0 order
     return ref2.bf16_fragment(ref2.untile(q), kind)
