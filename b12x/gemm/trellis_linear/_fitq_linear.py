@@ -452,7 +452,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     )
                 else:
                     if cutlass.const_expr(self.bits == 8):
-                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                        self._fitq_k8_wide(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     else:
                         self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     self.scale_rows(payload, output, rows, live_rows_ptr).launch(
@@ -471,12 +471,27 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     )
                 else:
                     if cutlass.const_expr(self.bits == 8):
-                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                        self._fitq_k8_wide(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     else:
                         self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     self.scale_rows(payload, output, rows, live_rows_ptr).launch(
                         grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                         block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def _fitq_k8_wide(self, inputs: cute.Tensor, payload: cute.Tensor,
+                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                      live_rows_ptr: cute.Pointer | None = None):
+        """plain8 rows > 64: the route ``_decode_k8`` takes there (``multiply_wide(4, 4)`` + ``reduce_gemini``), and
+        only that one, so the other ``_decode_k8`` kernels (MC epilogues) are never compiled for FITQ."""
+        r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
+        tiles = Int32(self.n // 128 * self.splits)
+        self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
+            grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
+            block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
+        self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
+            grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _fitq_decode(self, inputs: cute.Tensor, payload: cute.Tensor,

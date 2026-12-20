@@ -720,6 +720,19 @@ def _st_global_cs_v2_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: F
 
 
 @dsl_user_op
+def _st_global_cs_v4_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                                *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Float32(v0).ir_value(loc=loc, ip=ip),
+         Float32(v1).ir_value(loc=loc, ip=ip), Float32(v2).ir_value(loc=loc, ip=ip),
+         Float32(v3).ir_value(loc=loc, ip=ip)],
+        f"st.global.cs.v4.f32 [$0 + {int(offset)}], {{$1, $2, $3, $4}};",
+        "l,f,f,f,f", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _st_global_v2_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: Float32,
                              *, loc=None, ip=None):
     llvm.inline_asm(
@@ -3013,7 +3026,7 @@ class NativeTrellisLinear:
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
         if cutlass.const_expr(self.fitq is not None):
             # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
-            # outputs of n16 tile n_local are 4c .. 4c+3: (h0 v0, h1 v0) at 4c and (h0 v1, h1 v1) at 4c + 2.
+            # outputs of n16 tile n_local are 4c .. 4c+3 = (h0 v0, h1 v0, h0 v1, h1 v1), one 16-byte store.
             col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
             for m_sub in cutlass.range_constexpr(2):
                 row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
@@ -3022,14 +3035,14 @@ class NativeTrellisLinear:
                     addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                     for n_local in cutlass.range_constexpr(2):
                         i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
-                        _st_global_cs_v2_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0])
-                        _st_global_cs_v2_f32_offset(addr0, n_local * 64 + 8, grand_total[i0, 1], grand_total[i1, 1])
+                        _st_global_cs_v4_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0],
+                                                    grand_total[i0, 1], grand_total[i1, 1])
                 if row1 < rows:
                     addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                     for n_local in cutlass.range_constexpr(2):
                         i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
-                        _st_global_cs_v2_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2])
-                        _st_global_cs_v2_f32_offset(addr1, n_local * 64 + 8, grand_total[i0, 3], grand_total[i1, 3])
+                        _st_global_cs_v4_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2],
+                                                    grand_total[i0, 3], grand_total[i1, 3])
         else:
             col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
             for m_sub in cutlass.range_constexpr(2):
@@ -5001,7 +5014,7 @@ class NativeTrellisLinear:
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
         if cutlass.const_expr(self.fitq is not None):
             # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
-            # outputs of n16 tile n_local are 4c .. 4c+3: (h0 v0, h1 v0) at 4c and (h0 v1, h1 v1) at 4c + 2.
+            # outputs of n16 tile n_local are 4c .. 4c+3 = (h0 v0, h1 v0, h0 v1, h1 v1), one 16-byte store.
             col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
             for m_sub in cutlass.range_constexpr(2):
                 row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
@@ -5010,14 +5023,14 @@ class NativeTrellisLinear:
                     addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                     for n_local in cutlass.range_constexpr(2):
                         i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
-                        _st_global_cs_v2_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0])
-                        _st_global_cs_v2_f32_offset(addr0, n_local * 64 + 8, grand_total[i0, 1], grand_total[i1, 1])
+                        _st_global_cs_v4_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0],
+                                                    grand_total[i0, 1], grand_total[i1, 1])
                 if row1 < rows:
                     addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
                     for n_local in cutlass.range_constexpr(2):
                         i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
-                        _st_global_cs_v2_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2])
-                        _st_global_cs_v2_f32_offset(addr1, n_local * 64 + 8, grand_total[i0, 3], grand_total[i1, 3])
+                        _st_global_cs_v4_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2],
+                                                    grand_total[i0, 3], grand_total[i1, 3])
         else:
             col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
             for m_sub in cutlass.range_constexpr(2):

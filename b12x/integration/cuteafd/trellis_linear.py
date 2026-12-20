@@ -669,7 +669,7 @@ def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=
                                        max_rows=4096, input_dtype="bf16", fitq_srow_bytes=2):
     """Explicit opt-in fused H128 + INT8 IMMA (A8) prefill program for FITQ dense projections.
 
-    Fuses ``H128(F32(x) * F32(suh))`` directly into IMMA-ordered INT8 quantization +
+    Fuses ``H128(F32(x) * F32(suh))`` directly into natural-order INT8 quantization (FITQ 2.0) +
     per-``(row, K128)`` scales (+ optional row bias), eliminating the rotated BF16
     DRAM round-trip completely. Separate opt-in ABI; never replaces exact A16.
     """
