@@ -463,6 +463,22 @@ class Fitq2A8Decode:
         return u_buf
 
     @cute.jit
+    def _prefetch_act(self, split: Int32, sub: Int32, bps: cutlass.Constexpr, b_local: Int32, g: Int32, last: Int32,
+                      lane: Int32, aq_ptr: Int64, asc_ptr: Int64, tb_n: cutlass.Constexpr):
+        """The INT8 activations (B registers) and block factors of the warp's block ``b_local`` (kb clamped in range).
+        Behind ``griddepcontrol.wait``."""
+        kb = min(split * Int32(8) + sub * Int32(bps) + b_local, Int32(self.nkb - 1))
+        xs = cute.make_rmem_tensor((tb_n, 8), Uint32)
+        sc = cute.make_rmem_tensor((tb_n, 2), Float32)
+        for tb in cutlass.range_constexpr(tb_n):
+            tok = min(Int32(tb * 8) + g, last)
+            a_ptr = aq_ptr + tok.to(Int64) * Int64(self.k) + kb.to(Int64) * Int64(128)
+            xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = _ld_dep_v4(a_ptr)
+            xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = _ld_dep_v4(a_ptr + Int64(16))
+            sc[tb, 0], sc[tb, 1] = self._block_scales(asc_ptr, kb, tb, lane)
+        return xs, sc
+
+    @cute.jit
     def _block_scales(self, asc_ptr: Int64, kb: Int32, tb: int, lane: Int32):
         """Block factors of the lane's tokens ``8tb + 2c`` and ``8tb + 2c + 1``."""
         tok = Int32(tb * 8) + (lane & Int32(3)) * Int32(2)
@@ -480,24 +496,14 @@ class Fitq2A8Decode:
         total[tb, 3] = a8_rescale(total[tb, 3], raw3, s1)
 
     @cute.jit
-    def _block(self, total: cute.Tensor, u_cur: cute.Tensor, b_local: Int32, split: Int32, sub: Int32, nb: Int32,
-               n16_sub: Int32, lane: Int32, g: Int32, last: Int32, consts, payload_ptr: Int64, aq_ptr: Int64,
-               asc_ptr: Int64, smem_lane: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr):
+    def _block(self, total: cute.Tensor, u_cur: cute.Tensor, xs: cute.Tensor, sc: cute.Tensor, b_local: Int32,
+               split: Int32, sub: Int32, nb: Int32, n16_sub: Int32, lane: Int32, consts, payload_ptr: Int64,
+               smem_lane: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr):
         """One K128 block of the warp: IMMA over its tokens, then the block factor (sub 0) or a shared slot."""
         bps = 8 // b_sub
         magic = Uint32(A8_MAGIC_BITS)
         kb = split * Int32(8) + sub * Int32(bps) + b_local
         if kb < Int32(self.nkb):
-            # The quantizer's scratch is visible from here (programmatic dependent launch).
-            cute.arch.griddepcontrol_wait()
-            xs = cute.make_rmem_tensor((tb_n, 8), Uint32)
-            sc = cute.make_rmem_tensor((tb_n, 2), Float32)
-            for tb in cutlass.range_constexpr(tb_n):
-                tok = min(Int32(tb * 8) + g, last)
-                a_ptr = aq_ptr + tok.to(Int64) * Int64(self.k) + kb.to(Int64) * Int64(128)
-                xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = _ld_dep_v4(a_ptr)
-                xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = _ld_dep_v4(a_ptr + Int64(16))
-                sc[tb, 0], sc[tb, 1] = self._block_scales(asc_ptr, kb, tb, lane)
             dec = cute.make_rmem_tensor((8, 2), Uint32)
             self._decode_weights(dec, u_cur, payload_ptr + self._tile_off(kb, nb, n16_sub), lane, consts)
             acc = cute.make_rmem_tensor((tb_n, 4), Uint32)
@@ -567,21 +573,28 @@ class Fitq2A8Decode:
                 fa, fb = load_srow_pair(payload_ptr + Int64(self.row_scale_offset), task * Int32(16) + g * Int32(2),
                                         self.srow_bytes)
                 if cutlass.const_expr(pipeline):
-                    # Unrolled, the next block's weight words loaded before this block's math.
+                    # Unrolled; the next block's weights, activations and factors load before this block's math.
                     u_cur = self._prefetch(split, sub, bps, Int32(0), nb, n16_sub, w_base, w_base_f, policy)
+                    # The quantizer's scratch is visible from here (programmatic dependent launch).
+                    cute.arch.griddepcontrol_wait()
+                    xs, sc = self._prefetch_act(split, sub, bps, Int32(0), g, last, lane, aq_ptr, asc_ptr, tb_n)
                     for b_local in cutlass.range_constexpr(bps):
-                        u_next = u_cur
+                        u_next, xs_next, sc_next = u_cur, xs, sc
                         if cutlass.const_expr(b_local + 1 < bps):
                             u_next = self._prefetch(split, sub, bps, Int32(b_local + 1), nb, n16_sub, w_base,
                                                     w_base_f, policy)
-                        self._block(total, u_cur, Int32(b_local), split, sub, nb, n16_sub, lane, g, last, consts,
-                                    payload_ptr, aq_ptr, asc_ptr, smem_lane, tb_n, b_sub)
-                        u_cur = u_next
+                            xs_next, sc_next = self._prefetch_act(split, sub, bps, Int32(b_local + 1), g, last, lane,
+                                                                  aq_ptr, asc_ptr, tb_n)
+                        self._block(total, u_cur, xs, sc, Int32(b_local), split, sub, nb, n16_sub, lane, consts,
+                                    payload_ptr, smem_lane, tb_n, b_sub)
+                        u_cur, xs, sc = u_next, xs_next, sc_next
                 else:
                     for b_local in cutlass.range(bps, unroll=1):
                         u_cur = self._prefetch(split, sub, bps, b_local, nb, n16_sub, w_base, w_base_f, policy)
-                        self._block(total, u_cur, b_local, split, sub, nb, n16_sub, lane, g, last, consts,
-                                    payload_ptr, aq_ptr, asc_ptr, smem_lane, tb_n, b_sub)
+                        cute.arch.griddepcontrol_wait()
+                        xs, sc = self._prefetch_act(split, sub, bps, b_local, g, last, lane, aq_ptr, asc_ptr, tb_n)
+                        self._block(total, u_cur, xs, sc, b_local, split, sub, nb, n16_sub, lane, consts,
+                                    payload_ptr, smem_lane, tb_n, b_sub)
 
                 # Loads behind the CTA barriers, issued before them: the split's remaining block factors (sub 0)
                 # and the epilogue's S (warp 0, after its griddepcontrol.wait above).

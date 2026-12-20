@@ -198,18 +198,14 @@ def test_a8_decode_live_rows(codebook: str):
         assert torch.isnan(out[count:]).all(), (bucket, count)
 
 
-@pytest.mark.parametrize("code", OTHER)
-def test_a8_decode_other_codes_bitwise(code: str):
-    """fq2 .. fq3p5 have no dense payload yet; the kernel takes them planar and must match the reference too."""
+def _core_program(core, payload_bytes: int, name: str):
+    """An AOT program around a :class:`Fitq2A8Decode` core built outside the integration API (2 input slots)."""
     import cutlass
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda
 
-    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_scratch_bytes
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
-
-    k, n = 2048, 1024
-    core = Fitq2A8Decode(k, n, code, fitq_srow_bytes=4)
 
     class Pointers:
         @cute.jit
@@ -221,22 +217,51 @@ def test_a8_decode_other_codes_bitwise(code: str):
                  cute.make_tensor(scratch, layout), cute.make_tensor(output, layout), rows, rotation_id, cta_limit,
                  stream, 2)
 
-    rng = np.random.default_rng(2)
-    case = _Case(rng, code, k, n, 1, 4)
-    sbytes = a8d_scratch_bytes(64, k)
-    prog = compile_program(
-        Pointers(), name=f"test_fitq_a8_decode_{code}",
-        operands=(Operand("inputs", torch.int64, "[2]"), Operand("payload", torch.uint8, f"[{case.payload.numel()}]"),
-                  Operand("scales", torch.float16, f"[{k // 128}]"),
-                  Operand("scratch", torch.uint8, f"[{sbytes}]", "scratch"),
-                  Operand("output", torch.float32, f"[rows,{n}]", "out")),
-        scalars=tuple(Scalar(s) for s in ("rows", "rotation_id", "cta_limit")), key=(code, k, n))
-    inputs = case.inputs
-    scratch = torch.empty(sbytes, dtype=torch.uint8, device="cuda")
+    return compile_program(
+        Pointers(), name=name,
+        operands=(Operand("inputs", torch.int64, "[2]"), Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+                  Operand("scales", torch.float16, f"[{core.k // 128}]"),
+                  Operand("scratch", torch.uint8, f"[{a8d_scratch_bytes(core.max_rows, core.k)}]", "scratch"),
+                  Operand("output", torch.float32, f"[rows,{core.n}]", "out")),
+        scalars=tuple(Scalar(s) for s in ("rows", "rotation_id", "cta_limit")),
+        key=(core.kind, core.k, core.n, core.routes))
+
+
+def _run_rows(prog, case, k: int, n: int, rows_list):
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+
+    scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
-    for i, rows in enumerate((1, 5, 8, 9, 16, 31, 33, 48, 64)):
+    for i, rows in enumerate(rows_list):
         out.fill_(float("nan"))
-        prog.launch(inputs, case.payload, case.block_scales.cuda(), scratch, out, scalars=(rows, i & 1, limit))
+        prog.launch(case.inputs, case.payload, case.block_scales.cuda(), scratch, out, scalars=(rows, i & 1, limit))
         torch.cuda.synchronize()
         case.check(out, rows, i & 1)
+        assert torch.isnan(out[rows:]).all(), rows
+
+
+@pytest.mark.parametrize("code", OTHER)
+def test_a8_decode_other_codes_bitwise(code: str):
+    """fq2 .. fq3p5 have no dense payload yet; the kernel takes them planar and must match the reference too."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
+
+    k, n = 2048, 1024
+    case = _Case(np.random.default_rng(2), code, k, n, 1, 4)
+    core = Fitq2A8Decode(k, n, code, fitq_srow_bytes=4)
+    _run_rows(_core_program(core, case.payload.numel(), f"test_fitq_a8_decode_{code}"), case, k, n,
+              (1, 5, 8, 9, 16, 31, 33, 48, 64))
+
+
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_q3k5"))
+@pytest.mark.parametrize("targets", ((4,) * 5, (8,) * 5, (32,) * 5))
+def test_a8_decode_routes_same_bits(codebook: str, targets):
+    """The warps-per-CTA split (and so the cross-warp handoff) never changes the bits: every route matches the
+    reference."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
+
+    k, n = 3072, 1024
+    case = _Case(np.random.default_rng(5), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=a8d_routes(k, targets))
+    _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_routes"), case, k, n,
+              (1, 8, 9, 17, 33, 49, 64))
