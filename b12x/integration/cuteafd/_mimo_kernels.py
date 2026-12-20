@@ -856,6 +856,7 @@ class MimoGqaAttention:
     allow_scalar_page_tile = True
     dec_k_row_strided = False
     _bms_sink_supported = False
+    staged_open_page = False
 
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, sink: bool,
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
@@ -2785,6 +2786,8 @@ class MimoGqaAttention:
                        cs_k: cute.Tensor, cs_p: cute.Tensor, cs_v: cute.Tensor, acc_o: cute.Tensor,
                        softmax: Softmax, is_first: cutlass.Constexpr):
         """Overlapped K/V SMEM-staged tile for non-pipe2 K1 integer routes."""
+        if const_expr(self.staged_open_page and self.k_is_bms):
+            self._replace_open(s_k, step_first, kv_head, thread, hi, has_next, True)
         if thread < Int32(self.qk_warps * 32):
             acc_s = cute.make_rmem_tensor(
                 tiled_mma_qk.get_slice(thread).partition_shape_C((self.tile_m, self.tile_n)), Float32)
@@ -2900,6 +2903,8 @@ class MimoGqaAttention:
                 )
                 cute.arch.cp_async_commit_group()
             self._widen_int_plane(kv_head, s_v_stage, s_v, s_v_meta, thread, False, unaliased=self.int_v_unaliased)
+            if const_expr(self.staged_open_page):
+                self._replace_open(s_v, step_first, kv_head, thread, hi, has_next, False)
             if const_expr(self.int_v_unaliased):
                 if has_next:
                     self._stage_int_plane_async(
@@ -3228,6 +3233,10 @@ class MimoGqaAttention:
             ring_base = Int64(0)
             if const_expr(self.paged):
                 table_base = row0 * Int64(table_stride)
+                if const_expr(self.staged_open_page):
+                    # Paged attention has no ring. Carry the current page address
+                    # through the otherwise unused step_first argument.
+                    step_first = self._open_page(kv_step, seq_first, ring_slots, row0, hi)
             else:
                 first_t = cute.make_tensor(seq_first, cute.make_layout((Int64(rows),)))
                 ring_t = cute.make_tensor(ring_slots, cute.make_layout((Int64(rows),)))

@@ -47,6 +47,26 @@ def _record(name, rows, size, fmt, mode="in"):
     return Operand(name, torch.uint8, f"[{rows},{size}]", mode)
 
 
+@cute.jit
+def _rms_inv(src: cute.Tensor, base: Int64, lane: Int32) -> Float32:
+    # ATen vectorized_layer_norm_kernel: each lane sums four adjacent
+    # elements with FMA, then lane 0 receives SHFL.DOWN 16,8,4,2,1.
+    # Only the first of its four warps is nonempty at width 128.
+    squares = Float32(0.0)
+    for j in cutlass.range_constexpr(4):
+        value = Float32(src[base + Int64(lane * Int32(4) + Int32(j))])
+        squares = _fma(value, value, squares)
+    for step in cutlass.range_constexpr(5):
+        squares = _add(squares, cute.arch.shuffle_sync_down(squares, offset=16 >> step))
+    total = shfl_idx_f32(squares, Int32(0))
+    return rsqrt_approx_ftz_f32(_add(_mul(total, Float32(1.0 / 128)), Float32(1e-12)))
+
+
+@cute.jit
+def _rms_element(src: cute.Tensor, base: Int64, weight: cute.Tensor, dim: Int32, inv: Float32) -> Float32:
+    return _bf16(_mul(Float32(weight[dim]), _mul(Float32(src[base + Int64(dim)]), inv)))
+
+
 class ErgoQkvPost(MimoQkvRope):
     def __init__(self, heads, kind, kv_cache):
         super().__init__(v_scale=1.0, **_kv_params(heads, kind, kv_cache))
@@ -72,22 +92,11 @@ class ErgoQkvPost(MimoQkvRope):
         if head >= Int32(self.heads):
             weight = _view(k_weight)
 
-        # ATen vectorized_layer_norm_kernel: each lane sums four adjacent
-        # elements with FMA, then lane 0 receives SHFL.DOWN 16,8,4,2,1.
-        # Only the first of its four warps is nonempty at width 128.
-        squares = Float32(0.0)
-        for j in cutlass.range_constexpr(4):
-            value = Float32(src[base + Int64(lane * Int32(4) + Int32(j))])
-            squares = _fma(value, value, squares)
-        for step in cutlass.range_constexpr(5):
-            squares = _add(squares, cute.arch.shuffle_sync_down(squares, offset=16 >> step))
-        total = shfl_idx_f32(squares, Int32(0))
-        inv = rsqrt_approx_ftz_f32(_add(_mul(total, Float32(1.0 / 128)), Float32(1e-12)))
-
+        inv = _rms_inv(src, base, lane)
         values = cute.make_rmem_tensor((4,), Float32)
         for slab in cutlass.range_constexpr(4):
             dim = lane + Int32(32 * slab)
-            value = _bf16(_mul(Float32(weight[dim]), _mul(Float32(src[base + Int64(dim)]), inv)))
+            value = _rms_element(src, base, weight, dim, inv)
             if cutlass.const_expr(self.rotary):
                 # A negative query position denotes an inactive row, with no table entry.
                 pos = Int64(_view(positions)[row])
