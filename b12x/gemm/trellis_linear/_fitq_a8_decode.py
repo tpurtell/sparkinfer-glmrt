@@ -27,9 +27,9 @@ Kernels. ``quantize`` (one CTA per token, one warp per K128 block) writes the sc
 factors ``s`` and ``S``. ``gemm`` puts the weights on the IMMA A side (``m16`` = one output tile, 16 outputs) and
 the tokens on the B side (``n8``): rows <= 8 issue one ``m16n8k32`` per K32 (half the A16 MMA count) and every 8
 more rows one more. A lane's FITQ 2.0 step words are its A registers with no shuffle: ``a0`` / ``a1`` = tile ``2j``
-half 0 / half 1 (outputs ``2g`` / ``2g + 1``), ``a2`` / ``a3`` = tile ``2j + 1``. Its B registers are the token's
-natural input bytes ``4c .. 4c+3`` and ``16 + 4c ..`` of the K32 step; the quantizer stores each 128-byte block in
-lane order (word ``8c + i`` = natural bytes ``16i + 4c .. +3``), so a lane reads a token's block with two 16-byte
+half 0 / half 1 (outputs ``2g`` / ``2g + 1``; plain8 ``g`` / ``g + 8``), ``a2`` / ``a3`` = tile ``2j + 1``.
+Its B registers are the token's natural input bytes ``4c .. 4c+3`` and ``16 + 4c ..`` of the K32 step; the
+quantizer stores each 128-byte block in lane order (word ``8c + i`` = natural bytes ``16i + 4c .. +3``), so a lane reads a token's block with two 16-byte
 loads. One CTA owns one N16 tile with ``splits * b_sub`` warps; sub-warps hand their raw INT32 block sums to the
 split's first warp through shared memory, which keeps the ascending chain.
 """
@@ -71,7 +71,7 @@ from ._fitq2 import (
     fitq2_lane_word_offsets,
 )
 from ._fitq_a8 import _bf16x2_to_f32x2, _dp4a_s8_ones, _fmax_abs_f32, _fmax_f32
-from ._fitq_srow import load_srow_pair
+from ._fitq_srow import load_srow_one, load_srow_pair
 from ._native import _kernel_rows, _ld_l2_v2_off_pf, _ld_ring_v4_u32_offset, add_rn_f32, fma_rn_f32
 
 A8D_CODES = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", FITQ2_PLAIN8)
@@ -248,7 +248,7 @@ def _a8d_split_lines(kind: str, op: dict[str, str]) -> list[str]:
         fw = op["f0"] if s == 0 else op["f1"]
         lines += [f"shf.r.wrap.b32 x, {coarse}, {prev}, {op['sh']};",
                   f"mul.lo.u32 A, x, {op['k0']};", f"mul.lo.u32 B, x, {op['k1']};",
-                  f"shr.u32 f, {fw}, {op['fsh']};", "shl.b32 f, f, 2;"]
+                  f"shf.l.wrap.b32 f, {fw}, {fw}, {op['fsh']};"]
         if kind == "fq4":
             # q = nib(x*K0) + low(x*K1) + 4f.
             lines += ["shr.u32 t, A, 4;", "and.b32 t, t, 0x0f0f0f0f;", "mad.lo.u32 c, t, 0xfffffff1, A;",
@@ -445,6 +445,24 @@ class Fitq2A8Decode:
 
     # ------------------------------------------------------------------ 2. INT8 GEMM
     @cute.jit
+    def _srow_pair(self, srow_ptr: Int64, col0: Int32, g: Int32):
+        """Row factors of the lane's MMA rows ``g`` / ``g + 8``: outputs ``2g``, ``2g + 1`` (fq codes), ``g``,
+        ``g + 8`` (plain8: the loader re-tile keeps MC's n order)."""
+        if cutlass.const_expr(self.plain8):
+            return (load_srow_one(srow_ptr, col0 + g, self.srow_bytes),
+                    load_srow_one(srow_ptr, col0 + g + Int32(8), self.srow_bytes))
+        return load_srow_pair(srow_ptr, col0 + g * Int32(2), self.srow_bytes)
+
+    @cute.jit
+    def _st_out(self, addr: Int64, v0: Float32, v1: Float32):
+        """One token's two outputs of the lane (:meth:`_srow_pair` columns)."""
+        if cutlass.const_expr(self.plain8):
+            st_global_f32(addr, v0)
+            st_global_f32(addr + Int64(32), v1)
+        else:
+            st_global_v2_f32(addr, v0, v1)
+
+    @cute.jit
     def _lane_bases(self, payload_ptr: Int64, lane: Int32):
         if cutlass.const_expr(self.split_code):
             first, second = fitq2_lane_word_offsets(lane, self.dense_id)
@@ -613,8 +631,7 @@ class Fitq2A8Decode:
                 total = cute.make_rmem_tensor((tb_n, 4), Float32)
                 total.fill(Float32(0.0))
                 # The epilogue's row factors are static payload: load them first.
-                fa, fb = load_srow_pair(payload_ptr + Int64(self.row_scale_offset), task * Int32(16) + g * Int32(2),
-                                        self.srow_bytes)
+                fa, fb = self._srow_pair(payload_ptr + Int64(self.row_scale_offset), task * Int32(16), g)
                 if cutlass.const_expr(pipeline):
                     # Unrolled; the next block's weights, activations and factors load before this block's math.
                     u_cur = self._prefetch(split, sub, bps, Int32(0), nb, n16_sub, w_base, w_base_f, policy)
@@ -691,7 +708,7 @@ class Fitq2A8Decode:
                     cute.arch.sync_threads()
 
                 if warp == Int32(0):
-                    out0 = task * Int32(16) + g * Int32(2)
+                    out0 = task * Int32(16) + (g if cutlass.const_expr(self.plain8) else g * Int32(2))
                     if cutlass.const_expr(self.unit_bits is not None):
                         unit = u32_as_f32(Uint32(self.unit_bits))
                         fa = _mul_rn_f32(fa, unit)
@@ -715,11 +732,11 @@ class Fitq2A8Decode:
                             sums[2] = fma_rn_f32(negc, sv[tb, 0], sums[2])
                             sums[3] = fma_rn_f32(negc, sv[tb, 1], sums[3])
                         if t0 < rows:
-                            st_global_v2_f32(o_col + t0.to(Int64) * Int64(self.n * 4),
-                                             _mul_rn_f32(sums[0], fa), _mul_rn_f32(sums[2], fb))
+                            self._st_out(o_col + t0.to(Int64) * Int64(self.n * 4),
+                                         _mul_rn_f32(sums[0], fa), _mul_rn_f32(sums[2], fb))
                         if t0 + Int32(1) < rows:
-                            st_global_v2_f32(o_col + (t0 + Int32(1)).to(Int64) * Int64(self.n * 4),
-                                             _mul_rn_f32(sums[1], fa), _mul_rn_f32(sums[3], fb))
+                            self._st_out(o_col + (t0 + Int32(1)).to(Int64) * Int64(self.n * 4),
+                                         _mul_rn_f32(sums[1], fa), _mul_rn_f32(sums[3], fb))
 
                 if task + step < Int32(n_tiles):
                     cute.arch.sync_threads()

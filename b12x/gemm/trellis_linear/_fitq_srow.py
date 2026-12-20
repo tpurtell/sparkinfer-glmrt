@@ -23,6 +23,14 @@ def load_srow_pair(base: Int64, col: Int32, width: cutlass.Constexpr):
 
 
 @cute.jit
+def load_srow_one(base: Int64, col: Int32, width: cutlass.Constexpr):
+    if cutlass.const_expr(width == 4):
+        return u32_as_f32(ld_global_nc_u32(base + col.to(Int64) * Int64(4)))
+    lo, hi = f16x2_to_f32x2(ld_global_nc_u32(base + (col & Int32(-2)).to(Int64) * Int64(2)))
+    return cutlass.select_((col & Int32(1)) == Int32(0), lo, hi)
+
+
+@cute.jit
 def load_srow_quad(base: Int64, col: Int32, width: cutlass.Constexpr):
     if cutlass.const_expr(width == 4):
         a, b, c, d = ld_global_nc_v4_u32(base + col.to(Int64) * Int64(4))

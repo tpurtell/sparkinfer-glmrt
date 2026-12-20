@@ -74,7 +74,8 @@ class _Case:
 @pytest.mark.parametrize("codebook", DENSE)
 def test_a8_decode_words_exact(codebook: str):
     """The GEMM's tile loads + INT8 decode: each lane's two words of a staged 2.0 tile are raw ``q`` (``q ^ 0x80``
-    for the wide codes), byte ``v`` = input ``4c + v`` of outputs ``2g`` (half 0) and ``2g + 1`` (half 1)."""
+    for the wide codes), byte ``v`` = input ``4c + v`` of outputs ``2g`` (half 0) and ``2g + 1`` (half 1); plain8 ``g``
+    and ``g + 8``."""
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda
     from cutlass import Int32, Int64, Uint32
@@ -118,7 +119,7 @@ def test_a8_decode_words_exact(codebook: str):
     cute.compile(probe, pv, ov, stream)(pv, ov, stream)
 
     got = out.cpu().to(torch.int64).reshape(tiles, 32, 2) & 0xFFFFFFFF
-    steps = a8d.s8_weights(q, code).reshape(tiles, 64, 4)[:, ref.LANE_STEPS, :]
+    steps = a8d.s8_weights(q, code).reshape(tiles, 64, 4)[:, ref.code_lane_steps(code), :]
     want = sum((steps[..., v] & 255) << (8 * v) for v in range(4))
     assert torch.equal(got, want)
     if code in ("fq4", "fq6", "plain8"):
