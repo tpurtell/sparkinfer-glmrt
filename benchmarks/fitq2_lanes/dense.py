@@ -71,6 +71,7 @@ class LaneDecode(FitqDecode):
         })
         self.kind = kind
         self.variant = variant
+        self.is_c = variant in ("c", "c_il")  # option C activations and epilogue
         self.smem_pad = smem_pad
         self.n_words = frag.lane_word_count(variant, kind)
 
@@ -125,7 +126,7 @@ class LaneDecode(FitqDecode):
         c, r_grp = tid & Int32(15), tid >> Int32(4)
 
         M = 16 * active
-        M_PAD = M + (self.smem_pad if self.variant == "c" else 1)
+        M_PAD = M + (self.smem_pad if self.is_c else 1)
         load_iters = 2 * active
         guarantee_iters = 2 * (active - 1) if live_rows_ptr is None else 0
         prefetch_k16 = 8 if active <= 2 else 4
@@ -203,7 +204,7 @@ class LaneDecode(FitqDecode):
                                 ws = [u_buf[ki, wi] for wi in range(self.n_words)]
                                 b0, b1, b2, b3 = frag.lane_fragments(self.variant, self.kind, ws, consts, "bf16")
                                 for mb in cutlass.range_constexpr(active):
-                                    if cutlass.const_expr(self.variant == "c"):
+                                    if cutlass.const_expr(self.is_c):
                                         a0, a2 = ld_shared_v2_u32(
                                             sx_read_c + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
                                         a1, a3 = ld_shared_v2_u32(
@@ -232,7 +233,7 @@ class LaneDecode(FitqDecode):
                         cute.arch.sync_threads()
 
                 p_base = partial.iterator.toint()
-                if cutlass.const_expr(self.variant == "c"):
+                if cutlass.const_expr(self.is_c):
                     col_c = n16_global * Int32(16) + lc * Int32(4)
                     for mb in cutlass.range_constexpr(active):
                         row0 = lane_r + Int32(mb * 16)
@@ -319,7 +320,7 @@ class LaneDecode(FitqDecode):
 
         if rows > Int32(0):
             r0c = min(row0, rows - Int32(1))
-            a_col = lc * Int32(4) if cutlass.const_expr(self.variant == "c") else lc * Int32(2)
+            a_col = lc * Int32(4) if cutlass.const_expr(self.is_c) else lc * Int32(2)
             x0_row = x + (r0c.to(Int64) * Int64(self.k) + a_col.to(Int64)) * Int64(2)
 
             while task < tiles:
@@ -348,7 +349,7 @@ class LaneDecode(FitqDecode):
                             for wi in cutlass.range_constexpr(self.n_words):
                                 u_buf[k16, wi] = ws[wi]
                         for k16 in cutlass.range_constexpr(8):
-                            if cutlass.const_expr(self.variant == "c"):
+                            if cutlass.const_expr(self.is_c):
                                 a0, a2 = ld_global_nc_v2_u32(x0_kb + Int64(k16 * 32))
                             else:
                                 a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
@@ -415,7 +416,7 @@ class LaneDecode(FitqDecode):
                             s0 = s0 + p0
                             s1 = s1 + p1
                         sums[n, 0], sums[n, 1] = s0, s1
-                    if cutlass.const_expr(self.variant == "c"):
+                    if cutlass.const_expr(self.is_c):
                         col = n16_global * Int32(16) + lc * Int32(4)
                         o_addr = output.iterator.toint() + (row0.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
                         rs = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
