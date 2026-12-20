@@ -262,6 +262,6 @@ def test_a8_decode_routes_same_bits(codebook: str, targets):
 
     k, n = 3072, 1024
     case = _Case(np.random.default_rng(5), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=a8d_routes(k, targets))
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=a8d_routes(k, n, targets=targets))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_routes"), case, k, n,
               (1, 8, 9, 17, 33, 49, 64))
