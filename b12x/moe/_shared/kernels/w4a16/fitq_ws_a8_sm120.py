@@ -785,6 +785,17 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         self.shared_words = self._ws_max_shared_words
 
     # ------------------------------------------------------------------
+    # Native (non-k8) tile decode hooks: lane constants hoisted out of the K loop
+    # (none here) and one INT8 tile. Native-width subclasses (#1052) override them.
+    # ------------------------------------------------------------------
+
+    def _ws_native_lane_consts(self, lane: Int32, kind: str):
+        return None
+
+    def _ws_native_s8(self, tile_base: Int32, lane: Int32, kind: str, consts):
+        return fitq2_native_s8_shared(tile_base, lane, kind)
+
+    # ------------------------------------------------------------------
     # Consumer: 4-way interleaved Q decode + mb-pipelined rescale
     # ------------------------------------------------------------------
 
@@ -819,6 +830,7 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
             c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
             mixed = self.ws_bits[0] != self.ws_bits[1]
             qc = fitq2_k8_lane_consts(lane, kind, lean=mixed and active >= 4)
+        nat = self._ws_native_lane_consts(lane, kind)
         n_kblocks = k_size // 128
 
         for _kb_idx in cutlass.range(n_kblocks, unroll=1):
@@ -862,8 +874,8 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
                         b0_q1, b1_q1 = fitq2_k8_to_s8x4x2(c10, c11, f10, f11, qc, kind)
                     else:
                         off = t_off_base + Int32(jj * tile_bytes)
-                        b0_q0, b1_q0 = fitq2_native_s8_shared(ra0 + off, lane, kind)
-                        b0_q1, b1_q1 = fitq2_native_s8_shared(ra1 + off, lane, kind)
+                        b0_q0, b1_q0 = self._ws_native_s8(ra0 + off, lane, kind, nat)
+                        b0_q1, b1_q1 = self._ws_native_s8(ra1 + off, lane, kind, nat)
                     if cutlass.const_expr(jj == 0 and fast_k8):
                         t_off_1 = t_off_base + Int32(tile_bytes)
                         c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
