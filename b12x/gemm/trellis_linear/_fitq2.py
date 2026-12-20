@@ -316,7 +316,8 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
 # an n16 tile are outputs ``4c + 2v + h`` (:func:`fitq2_epilogue_quad` order: ``h0v0, h1v0, h0v1, h1v1``). plain8's
 # re-tile keeps MC's n order (column ``j`` of half ``h`` is output ``8h + j``) and its kernels MC's epilogues.
 #
-# Staged words. fq4 is read planar (two 8-byte loads: ``C[2g..2g+1]`` and ``F[2g..2g+1]``). fq6 is staged by the
+# Staged words. fq4 is staged by the loader per lane group ``g`` as ``C[2g], C[2g+1], F[2g], F[2g+1]`` (a whole-word
+# reorder, no format change), so a lane's four words are one aligned 16 bytes. fq6 is staged by the
 # loader with the whole-word interleave :data:`FITQ2_FQ6_STAGED_ORDER` (#1036 ``c_il``; no format change): per lane
 # group ``g`` the words ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``, so a lane reads ``C[2g..2g+1]`` and
 # ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads (shared by both dense C5 and routed C6 under
@@ -325,14 +326,18 @@ FITQ2_DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5"
                     "fitq_q3k5p5": "fq5p5"}
 FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g,
                                                               17 + 4 * g, 19 + 4 * g))
+FITQ2_FQ4_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 2 * g, 17 + 2 * g))
 _FITQ2_T4, _FITQ2_Q4K6, _FITQ2_PLAIN8 = "fitq_t4", "fitq_q4k6", "fitq_plain8"
 _FITQ2_FQ6_SCK = tuple(3 * (a + b) & 0xFFFFFFFF for a, b in zip(FITQ_K0, FITQ_K1))
 
 
 def fitq2_stage_dense_words(words, codebook: str):
-    """Kernel word order of planar 2.0 tile words ``[..., W]`` (numpy or torch): the fq6 interleave, else as is."""
+    """Kernel word order of planar 2.0 tile words ``[..., W]`` (numpy or torch): the fq4 / fq6 interleaves, else as
+    is."""
     if codebook == _FITQ2_Q4K6:
         return words[..., list(FITQ2_FQ6_STAGED_ORDER)]
+    if codebook == _FITQ2_T4:
+        return words[..., list(FITQ2_FQ4_STAGED_ORDER)]
     return words
 
 
@@ -343,7 +348,8 @@ def fitq2_lane_word_offsets(lane: Int32, codebook: str):
     if codebook == _FITQ2_PLAIN8:
         return lane * Int32(8), None
     if codebook == _FITQ2_T4:
-        return g * Int32(8), Int32(64) + g * Int32(8)
+        base = g * Int32(16)
+        return base, base + Int32(8)
     if codebook == _FITQ2_Q4K6:
         base = g * Int32(24)
         return base, base + Int32(8) + (c >> Int32(1)) * Int32(8)

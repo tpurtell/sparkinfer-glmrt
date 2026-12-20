@@ -936,6 +936,17 @@ def _ld_l2_v2_off_pf(base_ptr: Int64, offset: int, policy: Int64, *, loc=None, i
             Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)))
 
 
+@dsl_user_op
+def _ld_l2_v4_off_pf(base_ptr: Int64, offset: int, policy: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Int64(policy).ir_value(loc=loc, ip=ip)],
+        f"ld.global.nc.L2::cache_hint.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(offset)}], $5;",
+        "=r,=r,=r,=r,l,l", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 def _load_word_v2(address, policy):
     if policy is None:
         return _ld_global_nc_v2_u32(address)

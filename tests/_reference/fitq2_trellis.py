@@ -269,8 +269,11 @@ DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_plain8": PLAIN8,
 DENSE_BITS = {"fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
               "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 # Loader staging of fq6 tiles (#1036 ``c_il``, a whole-word interleave): per lane group g the words
-# C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]. fq4 and the planar codes are staged as stored.
+# C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]; of fq4 tiles (#1056): C[2g], C[2g+1], F[2g], F[2g+1]. The planar
+# codes are staged as stored.
 FQ6_STAGED_ORDER = [w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g, 17 + 4 * g, 19 + 4 * g)]
+FQ4_STAGED_ORDER = [w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 2 * g, 17 + 2 * g)]
+STAGED_ORDER = {"fq6": FQ6_STAGED_ORDER, "fq4": FQ4_STAGED_ORDER}
 
 
 def dense_tile_words(codebook: str) -> int:
@@ -280,7 +283,8 @@ def dense_tile_words(codebook: str) -> int:
 
 def dense_stage(words: np.ndarray, codebook: str) -> np.ndarray:
     """Planar 2.0 tile words ``[tiles, W]`` in the kernel's staged order."""
-    return words[:, FQ6_STAGED_ORDER] if DENSE_CODE[codebook] == "fq6" else words
+    order = STAGED_ORDER.get(DENSE_CODE[codebook])
+    return words if order is None else words[:, order]
 
 
 def dense_tiles(rng, count: int, codebook: str, words: np.ndarray | None = None):
@@ -308,9 +312,9 @@ def dense_payload_codes(data: bytes, codebook: str) -> torch.Tensor:
         q[:, PLAIN8_LANE_STEPS.flatten().numpy(), :] = staged
         return torch.from_numpy(q.reshape(-1, 256).astype(np.int64))
     words = np.frombuffer(data, dtype="<u4").reshape(-1, CODES[code].words)
-    if code == "fq6":
+    if code in STAGED_ORDER:
         natural = np.empty_like(words)
-        natural[:, FQ6_STAGED_ORDER] = words
+        natural[:, STAGED_ORDER[code]] = words
         words = natural
     return decode_codes(words.astype(np.int64), code)
 

@@ -3,8 +3,8 @@
 Provides cliff-free decode across ``rows = 1..64`` (exact and ``live_rows``; BF16 and FP16
 inputs) with:
 - Hoisted per-lane split-trellis decode constants and direct-to-BF16x2 / FP16x2 primitives.
-- Option-C lanes (``_fitq2``): two 64-bit loads (coarse pair, fine pair) + 1 shuffle per tile for fq4 / fq6
-  (fq6 staged with the loader's word interleave), one 64-bit load for plain8, with 8-tile K128 weight prefetch;
+- Option-C lanes (``_fitq2``): one 128-bit load (fq4) or two 64-bit loads (fq6: coarse pair, fine pair) + 1 shuffle
+  per tile (both staged with the loader's word interleaves), one 64-bit load for plain8, 8-tile K128 prefetch;
   activations in the producer's k order, each lane's outputs ``4c .. 4c+3`` stored as one 16-byte quad (plain8,
   whose re-tile keeps MC's n order: MC's 8-byte pairs).
 - In-CTA split-K fusion on narrow/low-M shapes and SMEM-staged N64 on medium/wide shapes.
@@ -44,6 +44,7 @@ from ._fitq_srow import load_srow_pair, load_srow_quad
 from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
+    FITQ_T4,
     fitq_plain8_to_bf16x2x4,
     fitq_plain8_to_half2x4,
 )
@@ -172,11 +173,13 @@ class FitqDecode:
     def _load_tile_words(
         self, w_kb: Int64, w_kb_f: Int64, byte_off: cutlass.Constexpr, policy: Uint64
     ):
-        """``n_words`` words of the lane: plain8 ``(u0, u1)``, fq4/fq6 ``(c0, c1, f0, f1)``."""
-        from ._native import _ld_l2_v2_off_pf
+        """``n_words`` words of the lane: plain8 ``(u0, u1)``, fq4/fq6 ``(c0, c1, f0, f1)`` (fq4: one 16-byte load)."""
+        from ._native import _ld_l2_v2_off_pf, _ld_l2_v4_off_pf
 
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
             return _ld_l2_v2_off_pf(w_kb, byte_off, policy)
+        if cutlass.const_expr(self.fitq == FITQ_T4):
+            return _ld_l2_v4_off_pf(w_kb, byte_off, policy)
         c0, c1 = _ld_l2_v2_off_pf(w_kb, byte_off, policy)
         f0, f1 = _ld_l2_v2_off_pf(w_kb_f, byte_off, policy)
         return c0, c1, f0, f1
