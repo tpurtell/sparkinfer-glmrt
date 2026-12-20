@@ -1188,3 +1188,46 @@ def test_qwen4moe_mul1_sm120_ws_a16_policy(inter: int, bits: tuple[int, int]) ->
     assert resolve_k4_mul1_ws_policy(**(base | dict(capability=(12, 1))), capacity=2048, block=64) == K4Mul1WSPolicy()
     with k4_mul1_policy_mode("legacy"):
         assert resolve_k4_mul1_ws_policy(**base, capacity=2048, block=64) == K4Mul1WSPolicy()
+
+
+@pytest.mark.parametrize("arch,size_m", (("sm120", 1), ("sm121", 80)))
+def test_ling_fixed64_routed_overrides(monkeypatch, arch, size_m):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
+    from b12x._lib.aot_target import TARGETS
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
+    from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+    from b12x.moe._shared.kernels.w4a16.v41_mul1_decode import sm121_mul1_routed_decode_override
+    from b12x.moe._shared.kernels.w4a16.v41_mul1_n128_k64 import sm120_mul1_routed_decode_override
+
+    target = TARGETS[arch]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: target.compute_capability)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: target)
+    slots = route_pack_capacity(size_m * 8, 8, 512, topk=8)[1]
+    args = dict(size_m=size_m, hidden_size=4096, intermediate_size=1280,
+                tier0_num_experts=512, tier1_num_experts=512, route_num_experts=512,
+                top_k=8, max_m_blocks=(slots + 7) // 8, sms=target.multi_processor_count,
+                max_shared_mem=target.shared_memory_per_block_optin,
+                force_tile_config=(64, 128, 64, 128), tier0_bits=4, tier1_bits=5,
+                trellis_codebook="mul1", full_rotation_output_dtype="bf16", ling_fixed64=True)
+
+    # Stop after real kernel selection, before CUDA compilation.
+    class Selected(Exception):
+        pass
+
+    def check_kernel(kernel, requested, max_shared_mem):
+        assert kernel.decode_policy_profile == f"ling3_fixed64_{arch}"
+        raise Selected
+
+    monkeypatch.setattr(mixed_trellis, "_apply_mixed_residency", check_kernel)
+    with pytest.raises(Selected):
+        mixed_trellis.compile_mixed_trellis(**args)
+    for override, key in ((sm120_mul1_routed_decode_override, "_mul1_routed_decode_override"),
+                          (sm121_mul1_routed_decode_override, "_sm121_mul1_routed_decode_override")):
+        with override(True):
+            with pytest.raises(ValueError, match="Ling fixed64 requires the canonical"):
+                mixed_trellis.compile_mixed_trellis(**args)
+            with pytest.raises(Selected):
+                mixed_trellis.compile_mixed_trellis(**args, **{key: False})
