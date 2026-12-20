@@ -45,8 +45,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     ld_global_nc_u32,
-    ld_global_nc_v2_u32,
-    ld_global_nc_v4_u32,
     ld_shared_f32,
     ld_shared_i32,
     shared_ptr_to_u32,
@@ -187,6 +185,27 @@ def _quant4_s8(v0: Float32, v1: Float32, v2: Float32, v3: Float32, inv: Float32,
         "prmt.b32 p, a, b, 0x0040;\nprmt.b32 q, c, d, 0x0040;\nprmt.b32 $0, p, q, 0x5410; }",
         "=r,f,f,f,f,f", has_side_effects=False, is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+def _ld_dep(addr: Int64, n: int, loc, ip):
+    regs = ", ".join(f"${i}" for i in range(n))
+    res = llvm.inline_asm(llvm.StructType.get_literal([T.i32()] * n), [Int64(addr).ir_value(loc=loc, ip=ip)],
+                          f"ld.global.v{n}.u32 {{{regs}}}, [${n}];", ",".join(["=r"] * n + ["l"]),
+                          has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+                          loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(n))
+
+
+@dsl_user_op
+def _ld_dep_v4(addr: Int64, *, loc=None, ip=None):
+    """Coherent 16-byte load of the quantizer's scratch (written by the PDL primary grid while this grid runs, so
+    never through the non-coherent ``.nc`` path), ordered after ``griddepcontrol.wait``."""
+    return _ld_dep(addr, 4, loc, ip)
+
+
+@dsl_user_op
+def _ld_dep_v2(addr: Int64, *, loc=None, ip=None):
+    return _ld_dep(addr, 2, loc, ip)
 
 
 def _a8d_split_lines(kind: str, op: dict[str, str]) -> list[str]:
@@ -427,7 +446,7 @@ class Fitq2A8Decode:
     def _block_scales(self, asc_ptr: Int64, kb: Int32, tb: int, lane: Int32):
         """Block factors of the lane's tokens ``8tb + 2c`` and ``8tb + 2c + 1``."""
         tok = Int32(tb * 8) + (lane & Int32(3)) * Int32(2)
-        s0, s1 = ld_global_nc_v2_u32(asc_ptr + (kb * Int32(self.rows_pad) + tok).to(Int64) * Int64(4))
+        s0, s1 = _ld_dep_v2(asc_ptr + (kb * Int32(self.rows_pad) + tok).to(Int64) * Int64(4))
         return u32_as_f32(s0), u32_as_f32(s1)
 
     @cute.jit
@@ -496,8 +515,8 @@ class Fitq2A8Decode:
                         for tb in cutlass.range_constexpr(tb_n):
                             tok = min(Int32(tb * 8) + g, last)
                             a_ptr = aq_ptr + tok.to(Int64) * Int64(self.k) + kb.to(Int64) * Int64(128)
-                            xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = ld_global_nc_v4_u32(a_ptr)
-                            xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = ld_global_nc_v4_u32(a_ptr + Int64(16))
+                            xs[tb, 0], xs[tb, 1], xs[tb, 2], xs[tb, 3] = _ld_dep_v4(a_ptr)
+                            xs[tb, 4], xs[tb, 5], xs[tb, 6], xs[tb, 7] = _ld_dep_v4(a_ptr + Int64(16))
                             sc[tb, 0], sc[tb, 1] = self._block_scales(asc_ptr, kb, tb, lane)
                         dec = cute.make_rmem_tensor((8, 2), Uint32)
                         self._decode_weights(dec, u_buf, payload_ptr + kb_off, lane, consts)
@@ -572,7 +591,7 @@ class Fitq2A8Decode:
                             sums[3] = add_rn_f32(sums[3], u32_as_f32(p3))
                         t0 = Int32(tb * 8) + c * Int32(2)
                         if cutlass.const_expr(self.centre != 0.0):
-                            sv0, sv1 = ld_global_nc_v2_u32(s_ptr + t0.to(Int64) * Int64(4))
+                            sv0, sv1 = _ld_dep_v2(s_ptr + t0.to(Int64) * Int64(4))
                             negc = Float32(-self.centre)
                             sums[0] = fma_rn_f32(negc, u32_as_f32(sv0), sums[0])
                             sums[1] = fma_rn_f32(negc, u32_as_f32(sv1), sums[1])
