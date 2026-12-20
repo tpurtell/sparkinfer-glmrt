@@ -14,9 +14,9 @@ Validates on BOTH SM120 (RTX PRO 6000 / RTX 5090) and SM121 (GB10 Spark):
    - Fused FITQ WS A8 prefill (mixed ``(10325, 10235)``, flat ``(10325, 10325)`` /
      ``(10235, 10235)``, ``(2020, 2030)``, ``(4, 4)``, ``(4, 1046)``) with both
      ``broadcast_suh=False`` and ``broadcast_suh=True`` on BOTH SM120 and SM121.
-3. Real NemoChonk geometries with wide input rotation:
-   - Flash ``(H=1536, I=7168, E=512, top_k=10)`` with wide rotation ``512``.
-   - Nano ``(H=768, I=4096, E=512, top_k=10)`` with wide rotation ``256``.
+3. Real NemoChonk geometries (128-wide input rotations):
+   - Flash ``(H=1536, I=7168, E=512, top_k=10)``.
+   - Nano ``(H=768, I=4096, E=512, top_k=10)``.
 4. Boundary/invariance/serving invariants:
    - Empty tier (header-only tier with ``up_experts=0``), 0-token experts, partial routes,
      strict ``m=1, 16, 64`` bitwise row invariance on decode and A16,
@@ -39,7 +39,6 @@ import torch
 
 from b12x._lib.activation import clamped_relu2_value
 from b12x._lib.runtime_control import kernel_resolution_guard
-from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_mix_aot
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -53,7 +52,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
 )
 from b12x.moe._shared.trellis_codebooks import FITQ, MUL1, trellis_tile_u32
 from tests._reference import fitq_trellis as ref
-from tests._reference import wide_rotation as wide
+from tests._reference import hadamard_rotation as hadamard_ref
 from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
@@ -182,16 +181,11 @@ def _dense_f64_ungated_layer(
     *,
     activation: str,
     swiglu_limit: float | None,
-    input_rotation: int = 128,
     broadcast_suh: bool = False,
 ) -> torch.Tensor:
     """Independent pure-PyTorch F64 oracle (dense Hadamard matrices & plain matmuls)."""
     out = torch.zeros_like(x, dtype=torch.float64)
     num_experts = len(up)
-    if input_rotation > 128:
-        rotated_all = wide.rotate(x, suh_table, input_rotation)
-    else:
-        rotated_all = None
 
     def _w64(proj: base.FitqProjection) -> torch.Tensor:
         return proj.fragments.to(x.device).double() * proj.scale.double()[None, :]
@@ -200,15 +194,12 @@ def _dense_f64_ungated_layer(
         token, slot = (ids == e).nonzero(as_tuple=True)
         if not len(token):
             continue
-        if rotated_all is not None:
-            x_rot = rotated_all[token]
-        else:
-            suh_e = suh_table[0] if broadcast_suh else suh_table[e]
-            x_rot = wide.rotate(x[token], suh_e, 128)
-        u_pre = wide.rotate(x_rot @ _w64(up[e]), None, 128) * up[e].svh.double()[None, :]
+        suh_e = suh_table[0] if broadcast_suh else suh_table[e]
+        x_rot = hadamard_ref.rotate(x[token], suh_e)
+        u_pre = hadamard_ref.rotate(x_rot @ _w64(up[e]), None) * up[e].svh.double()[None, :]
         u_act = _ungated_activation_torch(u_pre.float(), activation=activation, swiglu_limit=swiglu_limit).double()
-        h_rot = wide.rotate(u_act, down[e].suh, 128)
-        y = wide.rotate(h_rot @ _w64(down[e]), None, 128) * down[e].svh.double()[None, :]
+        h_rot = hadamard_ref.rotate(u_act, down[e].suh)
+        y = hadamard_ref.rotate(h_rot @ _w64(down[e]), None) * down[e].svh.double()[None, :]
         out.index_add_(0, token, y * weights[token, slot].double()[:, None])
     return out
 
@@ -224,7 +215,6 @@ def _make_ungated_fitq_fixture(
     up_tiers: tuple[int, ...] | None = None,
     down_tiers: tuple[int, ...] | None = None,
     broadcast_suh: bool = False,
-    ones_suh: bool = False,
     down_srow_scale: float = 1.0,
     srow_dtype: torch.dtype = torch.float16,
     empty_w2_header_only: bool = False,
@@ -251,9 +241,6 @@ def _make_ungated_fitq_fixture(
         # Ensure FP32 row scales genuinely exercise precision beyond FP16!
         assert not torch.equal(up[0].srow, up[0].srow.half().float())
         assert not torch.equal(down[0].srow, down[0].srow.half().float())
-    if ones_suh:
-        for p in up:
-            p.suh = torch.ones_like(p.suh)
 
     up_counts = (sum(1 for t in up_tiers if t == 0), sum(1 for t in up_tiers if t == 1))
     tier_slots = (max(up_counts[0], 1), max(up_counts[1], 1))
@@ -686,19 +673,19 @@ def test_ungated_fitq_ws_a8_prefill_oracle(
 
 
 # ---------------------------------------------------------------------------
-# 4. Real NemoChonk Flash (1536, 7168, E=512, k=10, rot=512) &
-#    Nano (768, 4096, E=512, k=10, rot=256) with wide rotation, FP16 & FP32 srow,
+# 4. Real NemoChonk Flash (1536, 7168, E=512, k=10) &
+#    Nano (768, 4096, E=512, k=10), FP16 & FP32 srow,
 #    m=1/16/64 decode invariance, and CUDA graph zero-allocation replay
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("name", "hidden", "inter", "wide_rot"),
+    ("name", "hidden", "inter"),
     [
-        ("flash", 1536, 7168, 512),
-        ("nano", 768, 4096, 256),
+        ("flash", 1536, 7168),
+        ("nano", 768, 4096),
     ],
-    ids=["flash_1536x7168_rot512", "nano_768x4096_rot256"],
+    ids=["flash_1536x7168", "nano_768x4096"],
 )
 @pytest.mark.parametrize(
     ("mode", "cap", "block_m", "bits"),
@@ -710,11 +697,10 @@ def test_ungated_fitq_ws_a8_prefill_oracle(
     ],
 )
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32], ids=["fp16_srow", "fp32_srow"])
-def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
+def test_nemochonk_real_geometry_and_cuda_graph(
     name: str,
     hidden: int,
     inter: int,
-    wide_rot: int,
     mode: str,
     cap: int,
     block_m: int,
@@ -744,7 +730,6 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
         seed=seed,
         num_experts=active_experts,
         broadcast_suh=is_a8,
-        ones_suh=True,
         down_srow_scale=0.015,
         srow_dtype=srow_dtype,
     )
@@ -753,9 +738,6 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
         g2c[e * 31] = e
 
     rng = torch.Generator(device="cpu").manual_seed(seed + 1)
-    layer_suh = torch.where(
-        torch.rand((hidden,), generator=rng) > 0.5, 1.0, -1.0
-    ).to(device=device, dtype=torch.float16)
 
     slots = max_packed_route_slots(cap * top_k, block_m, route_experts)
     options: dict = {}
@@ -791,7 +773,6 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
         gate_experts=(0, 0), up_experts=up_counts,
     )
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=sms)
-    premix = compile_trellis_input_mix_aot(features=hidden, rotation=wide_rot, max_rows=4096)
 
     x = (torch.randn((cap, hidden), generator=rng) * 0.25).to(device=device, dtype=torch.bfloat16)
     mapped_globals = torch.tensor([e * 31 for e in range(active_experts)], dtype=torch.int32)
@@ -801,11 +782,9 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
     global_ids = mapped_globals[local_ids.long()].to(device=device, dtype=torch.int32)
     local_ids_dev = local_ids.to(device=device)
     weights = torch.softmax(torch.randn((cap, top_k), generator=rng), dim=-1).to(device)
-    mixed = torch.empty_like(x)
 
     def run(rows: int) -> torch.Tensor:
-        premix.launch(x, layer_suh, mixed, scalars=(rows, sms * 4))
-        return run_bound_mixed_trellis(mixed[:rows], weights[:rows], global_ids[:rows], binding, buffers)
+        return run_bound_mixed_trellis(x[:rows], weights[:rows], global_ids[:rows], binding, buffers)
 
     # Multi-live-count frozen callable reuse + oracle verification + strict m=1,16,64 invariance.
     first_row = None
@@ -816,8 +795,8 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
             got = run(rows).clone()
             if rows <= 16:
                 dense = _dense_f64_ungated_layer(
-                    x[:rows], local_ids_dev[:rows], weights[:rows], up, down, layer_suh,
-                    activation=CLAMPED_RELU2, swiglu_limit=16.0, input_rotation=wide_rot,
+                    x[:rows], local_ids_dev[:rows], weights[:rows], up, down, rotations.up_suh,
+                    activation=CLAMPED_RELU2, swiglu_limit=16.0, broadcast_suh=is_a8,
                 )
                 if is_a8:
                     _assert_a8_oracle(got, dense, label=f"{name}-{mode}-{srow_dtype} rows={rows}")
@@ -832,7 +811,7 @@ def test_nemochonk_real_geometry_wide_rotation_and_cuda_graph(
                         f"{name}-{mode}-{srow_dtype} rows={rows}: cos={cos}, rel={rel_l2}"
                     )
                     exact = reference_ungated_fitq_routed_moe(
-                        mixed[:rows], local_ids_dev[:rows], weights[:rows], up, down, rotations,
+                        x[:rows], local_ids_dev[:rows], weights[:rows], up, down, rotations,
                         activation=CLAMPED_RELU2, swiglu_limit=16.0, output_dtype=torch.bfloat16,
                         tile_k=tile[0],
                     )

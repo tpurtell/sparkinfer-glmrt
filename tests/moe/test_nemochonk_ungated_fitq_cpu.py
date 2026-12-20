@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from b12x._lib import aot_target
-from b12x.gemm.trellis_linear._wide_input import check_rotation
 from b12x.moe._shared.kernels.activations import (
     CLAMPED_RELU2,
     CLAMPED_RELU2_DEFAULT_LIMIT,
@@ -128,11 +127,6 @@ def test_clamped_relu2_activation_contract() -> None:
     assert torch.equal(got[:-1], want[:-1])
     assert math.isnan(float(got[-1].item()))
     assert float(got[7].item()) == 256.0  # saturates at 16^2 = 256
-
-
-def test_wide_rotation_nemochonk_flash_and_nano() -> None:
-    assert check_rotation(1536, 512) == 512
-    assert check_rotation(768, 256) == 256
 
 
 def test_ungated_clamped_relu2_and_fitq_constructor_and_cache_keys(monkeypatch) -> None:
