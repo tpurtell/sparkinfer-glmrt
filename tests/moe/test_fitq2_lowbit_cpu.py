@@ -301,6 +301,24 @@ def test_low_low_pairs_plan_every_path(monkeypatch, lo, hi):
             assert (kernel.tier0.fc1.fitq_code, kernel.tier1.fc1.fitq_code) == (f"fitq_{lo}", f"fitq_{hi}")
 
 
+@pytest.mark.parametrize("bits", [(20150, 1046), (1046, 20075), (20150, 6), (6, 20075)],
+                         ids=["fq1p5+fq6-marker", "fq6+fq0p75-marker", "fq1p5+fq6-width", "fq6+fq0p75-width"])
+def test_ws_a8_eligibility_takes_fq6_marker_or_width(bits):
+    """Review #3805: WS A8 eligibility normalizes its tier keys to stored widths, so fq6 is eligible as the low code's
+    partner whether it arrives as the planner marker 1046 or as width 6; without a low code it stays refused."""
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import fitq_ws_a8_fused_eligibility
+    from b12x.moe._shared.trellis_codebooks import fitq_stored_width
+
+    common = dict(trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=2048,
+                  intermediate_size=512, native_pair=True)
+    ok, reason = fitq_ws_a8_fused_eligibility(tier0_bits=bits[0], tier1_bits=bits[1], **common)
+    assert ok, reason
+    assert [fitq_stored_width(b) for b in (1046, 6, 2020, 2030, 4, 10325, 20150)] == [6, 6, 2, 3, 4, 10325, 20150]
+    ok, reason = fitq_ws_a8_fused_eligibility(tier0_bits=10325, tier1_bits=bits[1] if bits[0] == 20150 else bits[0],
+                                              **common)
+    assert not ok and "native pair" in reason, reason
+
+
 def test_fq6_pairs_only_with_a_low_code_and_fq5_refusals(monkeypatch):
     """fq6 still pairs only with a code below 2 bits (or t4); fq5 with a low code plans everywhere except the
     INT8 decode, which refuses it by design."""

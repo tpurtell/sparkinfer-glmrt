@@ -118,6 +118,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_LOW_LAYOUTS,
     FITQ_Q_STREAM_BITS,
     FITQ_Q_WIDTHS,
+    fitq_stored_width,
     normalize_mixed_codebook,
 )
 from b12x.moe._shared.kernels.activations import (
@@ -1214,7 +1215,8 @@ def fitq_ws_a8_fused_eligibility(
         return False, "sqg_xor_cheb_t12_smem is unsupported by FITQ WS A8 fused"
     if bool(weight_layout_trellis256_pair) or not bool(weight_layout_trellis256_proj):
         return False, "requires projection-major non-pair trellis256 weights"
-    t0_b, t1_b = int(tier0_bits), int(tier1_bits)
+    # Stored-width form, whether the caller passes planner markers or widths (fq6: 1046 -> 6; fq2/fq3: 2020/2030 -> 2/3).
+    t0_b, t1_b = fitq_stored_width(tier0_bits), fitq_stored_width(tier1_bits)
     q_tiers = {t0_b, t1_b} <= set(FITQ_WS_A8_Q_BITS)
     # A code below 2 bits (#1052) also pairs with fq6 (stored width 6, static unit).
     low = bool({t0_b, t1_b} & set(FITQ_LOW_LAYOUTS))
