@@ -50,8 +50,9 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     make_mixed_trellis_buffers,
     run_bound_mixed_trellis,
 )
+from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_stage_routed_words
 from b12x.moe._shared.trellis_codebooks import FITQ, MUL1, trellis_tile_u32
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref2
 from tests._reference import hadamard_rotation as hadamard_ref
 from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
@@ -236,7 +237,7 @@ def _make_ungated_fitq_fixture(
     if down_srow_scale != 1.0:
         for e, p in enumerate(down):
             p.srow = (p.srow.float() * down_srow_scale).to(srow_dtype)
-            p.scale = ref.engine_scale(p.srow.cpu(), base.CODES[bits[down_tiers[e]]]).to(device)
+            p.scale = ref2.engine_scale(p.srow.cpu(), base.FITQ2_NAMES[bits[down_tiers[e]]]).to(device)
     if srow_dtype == torch.float32:
         # Ensure FP32 row scales genuinely exercise precision beyond FP16!
         assert not torch.equal(up[0].srow, up[0].srow.half().float())
@@ -258,7 +259,8 @@ def _make_ungated_fitq_fixture(
         up_list = [up[e] for e in range(num_experts) if up_tiers[e] == tid]
         dn_list = [down[e] for e in range(num_experts) if down_tiers[e] == tid]
         if up_list:
-            w13 = torch.stack([p.trellis for p in up_list]).contiguous().view(torch.int32).reshape(-1)
+            w13_tiles = torch.stack([p.trellis for p in up_list]).contiguous().view(torch.int32)
+            w13 = fitq2_stage_routed_words(w13_tiles, base.CODES[b]).contiguous().reshape(-1)
             w13_srow = fitq_row_scale_table([p.srow for p in up_list], device=device, dtype=srow_dtype)
         else:
             w13 = torch.zeros(
@@ -268,7 +270,8 @@ def _make_ungated_fitq_fixture(
             )
             w13_srow = fitq_row_scale_table([], device=device, dtype=srow_dtype)
         if dn_list:
-            w2 = torch.stack([p.trellis for p in dn_list]).contiguous().view(torch.int32).reshape(-1)
+            w2_tiles = torch.stack([p.trellis for p in dn_list]).contiguous().view(torch.int32)
+            w2 = fitq2_stage_routed_words(w2_tiles, base.CODES[b]).contiguous().reshape(-1)
             w2_srow = fitq_row_scale_table([p.srow for p in dn_list], device=device, dtype=srow_dtype)
         elif empty_w2_header_only:
             w2 = torch.zeros(4, dtype=torch.int32, device=device)
@@ -900,8 +903,8 @@ def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: 
             )
             fitq_units = (
                 (
-                    float(ref._f32(ref.UNIT_BITS["fitq_q3k2p5"])),
-                    float(ref._f32(ref.UNIT_BITS["fitq_q2k3p5"])),
+                    base.fitq2_unit(10325),
+                    base.fitq2_unit(10235),
                 )
                 if ws and act_mode == "a16"
                 else None
@@ -1055,7 +1058,8 @@ def _make_gated_fitq_uneven_fixture(
         d_list = [down[e] for e in range(num_experts) if down_tiers[e] == tid]
         planes = [p.trellis for p in g_list] + [p.trellis for p in u_list]
         if planes:
-            w13 = torch.stack(planes).contiguous().view(torch.int32).reshape(-1)
+            w13_tiles = torch.stack(planes).contiguous().view(torch.int32)
+            w13 = fitq2_stage_routed_words(w13_tiles, base.CODES[bits[tid]]).contiguous().reshape(-1)
             w13_srow = fitq_row_scale_table(
                 [p.srow for p in g_list] + [p.srow for p in u_list], device=device, dtype=srow_dtype
             )
@@ -1063,7 +1067,8 @@ def _make_gated_fitq_uneven_fixture(
             w13 = torch.zeros((hidden // 16) * (intermediate // 16) * tile_u32, dtype=torch.int32, device=device)
             w13_srow = fitq_row_scale_table([], device=device, dtype=srow_dtype)
         if d_list:
-            w2 = torch.stack([p.trellis for p in d_list]).contiguous().view(torch.int32).reshape(-1)
+            w2_tiles = torch.stack([p.trellis for p in d_list]).contiguous().view(torch.int32)
+            w2 = fitq2_stage_routed_words(w2_tiles, base.CODES[bits[tid]]).contiguous().reshape(-1)
             w2_srow = fitq_row_scale_table([p.srow for p in d_list], device=device, dtype=srow_dtype)
         elif empty_w2_header_only:
             w2 = torch.zeros(4, dtype=torch.int32, device=device)
@@ -1121,7 +1126,13 @@ def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
     act = "silu" if gated else CLAMPED_RELU2
 
     rng = torch.Generator(device="cpu").manual_seed(993_980 + int(gated) * 17 + srow_dtype.itemsize)
-    x = (torch.randn((cap, hidden), generator=rng) * 0.25).to(device=device, dtype=torch.bfloat16)
+    # Unclamped gated SiLU(g)*u scales as amp^2: with H=I=512 and srow in [0.25, 4.0],
+    # amp=0.25 places FC2 right on the FP16 ceiling 65504 (max|fc2|=62887 under MC tile
+    # order vs 77772 > 65504 under FITQ 2.0 row-major order, overflowing the A16 FP16 store).
+    # amp=0.15 keeps large gated activations (~28k max|fc2|) safely inside finite FP16 while
+    # ungated CLAMPED_RELU2 (clamped at 7^2=49) stays at amp=0.25.
+    amp = 0.15 if gated else 0.25
+    x = (torch.randn((cap, hidden), generator=rng) * amp).to(device=device, dtype=torch.bfloat16)
     ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]).to(
         device=device, dtype=torch.int32
     )

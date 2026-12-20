@@ -131,14 +131,18 @@ from b12x.moe._shared.trellis_codebooks import (
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_Q4K6,
-    fitq_cf_to_half2x4,
-    fitq_q_codes_to_half2x4,
-    fitq_q_lane_consts,
-    fitq_q_lane_words,
-    FITQ_A16_CODES,
-    fitq_a16_codes,
-    fitq_q_to_codes,
     is_fitq_q,
+)
+from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+    fitq2_a16_permute_oct_f16x2,
+    fitq2_a16_permute_quad_f16x2,
+    fitq2_codes_to_half2x4,
+    fitq2_is_k8,
+    fitq2_k8_lane_consts,
+    fitq2_k8_lane_offsets,
+    fitq2_k8_load_shared,
+    fitq2_k8_to_codes,
+    fitq2_load_lane_codes_shared,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
     sqg_fp16_d3l_descriptors,
@@ -1722,6 +1726,8 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             () if self.output_dtype is None else (("output_dtype", self.output_dtype),)
         ) + (
             (("fitq_srow_bytes", 4),) if self.fitq and self.fitq_srow_bytes == 4 else ()
+        ) + (
+            (("fitq2_layout", 1),) if self.fitq else ()
         ) + (
             (("fitq_q", self.fitq_code),) if getattr(self, "fitq_q", False) else ()
         ) + (
@@ -4676,31 +4682,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         return ia, ib, s2
 
     @cute.jit
-    def _fitq_lane_words(self, b_region: Int32, tile_base_u32: Int32, lane: Int32):
-        """One FITQ tile's staged ``(coarse, fine)`` words for ``lane``.
-
-        ``fitq_t4`` loads adjacent ``(C[j], F[j])`` in one conflict-free 64-bit
-        ``LDS.64``; ``fitq_q4k6`` loads ``C[j]`` and ``F[2j + (l & 1)]`` directly.
-        """
-        if cutlass.const_expr(self.trellis_bits == 4):
-            return ld_shared_v2_u32(
-                b_region + (tile_base_u32 + (lane & Int32(30))) * Int32(4)
-            )
-        coarse_idx = tile_base_u32 + (lane >> Int32(1)) * Int32(3)
-        fine_idx = coarse_idx + Int32(1) + (lane & Int32(1))
-        return (
-            ld_shared_u32(b_region + coarse_idx * Int32(4)),
-            ld_shared_u32(b_region + fine_idx * Int32(4)),
-        )
-
-    @cute.jit
-    def _fitq_fragments(self, win_a: Uint32, win_b: Uint32):
-        """Exact FP16 fragments (``2q - 2*centre``; fitq_q4k6: ``q - centre``) of the lane's FITQ words
-        (warp-collective: 1 shuffle + optimized split-trellis decode)."""
-        lane = cute.arch.lane_idx()
-        return fitq_cf_to_half2x4(win_a, win_b, lane, self.fitq_code)
-
-    @cute.jit
     def _fitq_row_scales(self, global_scale: cute.Tensor, expert_idx: Int32,
                          output_n_tile: Int32) -> Int64:
         """Address of the ``fitq_srow`` of this tile's first output column.
@@ -4735,11 +4716,9 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         trellis_lut_addr: Int64,
         bits: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.fitq_q):
-            # win_a / win_b are the lane's two decoded code words (see _load_b_registers_trellis256).
-            o0, o1, o2, o3 = fitq_q_codes_to_half2x4(win_a, win_b, self.fitq_code)
-        elif cutlass.const_expr(self.fitq):
-            o0, o1, o2, o3 = self._fitq_fragments(win_a, win_b)
+        if cutlass.const_expr(self.fitq):
+            # FITQ 2.0 Option C: win_a / win_b are the lane's two decoded raw u8x4 code words.
+            o0, o1, o2, o3 = fitq2_codes_to_half2x4(win_a, win_b, self.fitq_code)
         elif cutlass.const_expr(self.trellis_codebook == "mcg"):
             if cutlass.const_expr(int(bits) == 6):
                 if cutlass.const_expr(self.is_fp16):
@@ -5090,28 +5069,19 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
-        if cutlass.const_expr(self.fitq_code in FITQ_A16_CODES):
-            for jj in cutlass.range_constexpr(4):
-                addr = b_region + (base_u32 + Int32(jj * tile_u32)) * Int32(4)
-                wa[jj], wb[jj] = fitq_a16_codes(addr, lane, self.fitq_code)
-        elif cutlass.const_expr(self.fitq_q):
-            # Q codes: the lane's two packed code words, from its two or three tile words.
-            kind = self.fitq_code
-            wp, wc, wf = fitq_q_lane_words(lane, kind)
-            consts = fitq_q_lane_consts(lane, kind)
-            for jj in cutlass.range_constexpr(4):
-                tbase = base_u32 + Int32(jj * tile_u32)
-                prev = ld_shared_u32(b_region + (tbase + wp) * Int32(4))
-                coarse = ld_shared_u32(b_region + (tbase + wc) * Int32(4))
-                fine = None
-                if cutlass.const_expr(wf is not None):
-                    fine = ld_shared_u32(b_region + (tbase + wf) * Int32(4))
-                wa[jj], wb[jj] = fitq_q_to_codes(prev, coarse, fine, consts, kind)
-        elif cutlass.const_expr(self.fitq):
-            # Raw tile words; the decode gathers each lane's FITQ group.
-            for jj in cutlass.range_constexpr(4):
-                tbase = base_u32 + Int32(jj * tile_u32)
-                wa[jj], wb[jj] = self._fitq_lane_words(b_region, tbase, lane)
+        if cutlass.const_expr(self.fitq):
+            # FITQ 2.0 Option C: planar [C][F] tiles, lane (g, c) decodes steps 8g+c, 8g+4+c.
+            if cutlass.const_expr(fitq2_is_k8(self.fitq_code)):
+                c_off, f_off = fitq2_k8_lane_offsets(lane, self.fitq_code)
+                consts = fitq2_k8_lane_consts(lane, self.fitq_code)
+                for jj in cutlass.range_constexpr(4):
+                    addr = b_region + (base_u32 + Int32(jj * tile_u32)) * Int32(4)
+                    c0, c1, f0, f1 = fitq2_k8_load_shared(addr, c_off, f_off, self.fitq_code)
+                    wa[jj], wb[jj] = fitq2_k8_to_codes(c0, c1, f0, f1, consts, self.fitq_code)
+            else:
+                for jj in cutlass.range_constexpr(4):
+                    addr = b_region + (base_u32 + Int32(jj * tile_u32)) * Int32(4)
+                    wa[jj], wb[jj] = fitq2_load_lane_codes_shared(addr, lane, self.fitq_code)
         elif cutlass.const_expr(
             self.trellis_codebook == MUL1 and self.trellis_bits == MUL1_K2P5_BITS
         ):
@@ -6002,13 +5972,13 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                             p = cute.arch.shuffle_sync_bfly(v[e], offset=st)
                             v[e] = p + sign * v[e]
                     rs = cutlass.Float32(0.088388347648)
-                    st_shared_v4_u32(
-                        addrs[j],
-                        pack_f32x2_to_f16x2(v[0] * rs, v[1] * rs),
-                        pack_f32x2_to_f16x2(v[2] * rs, v[3] * rs),
-                        pack_f32x2_to_f16x2(v[4] * rs, v[5] * rs),
-                        pack_f32x2_to_f16x2(v[6] * rs, v[7] * rs),
-                    )
+                    p0 = pack_f32x2_to_f16x2(v[0] * rs, v[1] * rs)
+                    p1 = pack_f32x2_to_f16x2(v[2] * rs, v[3] * rs)
+                    p2 = pack_f32x2_to_f16x2(v[4] * rs, v[5] * rs)
+                    p3 = pack_f32x2_to_f16x2(v[6] * rs, v[7] * rs)
+                    if cutlass.const_expr(self.fitq):
+                        p0, p1, p2, p3 = fitq2_a16_permute_oct_f16x2(p0, p1, p2, p3, l16)
+                    st_shared_v4_u32(addrs[j], p0, p1, p2, p3)
 
     @cute.jit
     def _prefetch_initial_tiles(
@@ -6490,19 +6460,18 @@ class W4A16GemmKernel(FitqRowScaleMixin):
 
     @cute.jit
     def _fitq_scale_m8(self, acc, row_scales: Int64, tid: Int32):
-        """Scale M8 accumulators by their output column's FITQ row factor.
+        """Scale M8 accumulators by their output column's FITQ 2.0 Option-C row factor.
 
-        Fragment ``4*jj + i`` holds column ``64*warp + 16*jj + lane/4``
-        (``+8`` for ``i >= 2``); warps past the N warps hold no output."""
+        Fragment ``4*jj + 2*half + row`` holds physical output ``64*warp + 16*jj + 2*(lane/4) + half``."""
         lane = tid & Int32(31)
         warp = tid // Int32(32)
         if warp < Int32(self.tb_n_warps):
-            column = warp * Int32(64) + lane // Int32(4)
+            column = warp * Int32(64) + (lane // Int32(4)) * Int32(2)
             for jj in cutlass.range_constexpr(4):
+                scale_lo, scale_hi = self._fitq_row_scale_pair(
+                    row_scales, column + Int32(16 * jj))
                 for half in cutlass.range_constexpr(2):
-                    scale_lo, scale_hi = self._fitq_row_scale_pair(
-                        row_scales, (column + Int32(16 * jj + 8 * half)) & Int32(-2))
-                    scale = cutlass.select_((lane & Int32(4)) != Int32(0), scale_hi, scale_lo)
+                    scale = scale_lo if cutlass.const_expr(half == 0) else scale_hi
                     for row in cutlass.range_constexpr(2):
                         i = jj * 4 + 2 * half + row
                         frag = acc[i // _SCALAR_ACC_FRAGMENT_WIDTH]
@@ -6511,19 +6480,26 @@ class W4A16GemmKernel(FitqRowScaleMixin):
 
     @cute.jit
     def _fitq_scale_large_m(self, acc, row_scales: Int64, tid: Int32):
-        """Scale one M16 block's accumulators by their column's FITQ row scale.
+        """Scale one M16 block's accumulators by their FITQ 2.0 Option-C row scales.
 
-        Fragment ``8*jj + 4*h + 2*r + c`` holds column
-        ``64*warp + 16*jj + 8*h + 2*(lane % 4) + c`` (``r`` selects row +8)."""
+        Half 0 holds physical columns ``4q, 4q+2``; half 1 holds ``4q+1, 4q+3`` (``q = lane % 4``)."""
         lane = tid & Int32(31)
         warp = tid // Int32(32)
         if warp < Int32(self.tb_n_warps):
-            column = warp * Int32(64) + (lane % Int32(4)) * Int32(2)
+            column = warp * Int32(64) + (lane & Int32(3)) * Int32(4)
             for jj in cutlass.range_constexpr(4):
+                s0, s1 = self._fitq_row_scale_pair(row_scales, column + Int32(16 * jj))
+                s2, s3 = self._fitq_row_scale_pair(row_scales, column + Int32(16 * jj + 2))
                 for h in cutlass.range_constexpr(2):
-                    scales = self._fitq_row_scale_pair(row_scales, column + Int32(16 * jj + 8 * h))
                     for c in cutlass.range_constexpr(2):
-                        scale = scales[c]
+                        if cutlass.const_expr(h == 0 and c == 0):
+                            scale = s0
+                        elif cutlass.const_expr(h == 0 and c == 1):
+                            scale = s2
+                        elif cutlass.const_expr(h == 1 and c == 0):
+                            scale = s1
+                        else:
+                            scale = s3
                         for r in cutlass.range_constexpr(2):
                             i = jj * 8 + 4 * h + 2 * r + c
                             frag = acc[i // _SCALAR_ACC_FRAGMENT_WIDTH]
@@ -6565,11 +6541,20 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         if cutlass.const_expr(row_scales is not None):
             # FITQ: each fragment row is one output column (swap-AB M8 MMA).
             self._fitq_scale_m8(acc, row_scales, tid)
-        c_sh_wr = (
-            Int32(8) * c_sh_stride * (((tid & Int32(31)) % Int32(4)) * Int32(2))
-            + (tid & Int32(31)) // Int32(4)
-            + Int32(64) * (tid // Int32(32))
-        )
+        if cutlass.const_expr(self.fitq):
+            c_sh_wr = (
+                Int32(8) * c_sh_stride * (((tid & Int32(31)) % Int32(4)) * Int32(2))
+                + ((tid & Int32(31)) // Int32(4)) * Int32(2)
+                + Int32(64) * (tid // Int32(32))
+            )
+            half1_col_off = Int32(1)
+        else:
+            c_sh_wr = (
+                Int32(8) * c_sh_stride * (((tid & Int32(31)) % Int32(4)) * Int32(2))
+                + (tid & Int32(31)) // Int32(4)
+                + Int32(64) * (tid // Int32(32))
+            )
+            half1_col_off = Int32(8)
         if tid // Int32(32) < Int32(self.tb_n_warps):
             write_scale = cutlass.Float32(1.0)
             if cutlass.const_expr(not self.mul_topk_weights):
@@ -6615,7 +6600,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                 self._st_shared_elem_from_f32(
                     smem_base
                     + Int32(self.sh_red_off * 16)
-                    + ((wr + Int32(8)) * Int32(2)),
+                    + ((wr + half1_col_off) * Int32(2)),
                     acc[(jj * 4 + 2) // _SCALAR_ACC_FRAGMENT_WIDTH][
                         (jj * 4 + 2) % _SCALAR_ACC_FRAGMENT_WIDTH
                     ]
@@ -6624,7 +6609,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                 self._st_shared_elem_from_f32(
                     smem_base
                     + Int32(self.sh_red_off * 16)
-                    + ((wr + Int32(8) + Int32(8) * c_sh_stride) * Int32(2)),
+                    + ((wr + half1_col_off + Int32(8) * c_sh_stride) * Int32(2)),
                     acc[(jj * 4 + 3) // _SCALAR_ACC_FRAGMENT_WIDTH][
                         (jj * 4 + 3) % _SCALAR_ACC_FRAGMENT_WIDTH
                     ]
@@ -6918,11 +6903,18 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             for mb in cutlass.range_constexpr(self.cta_m_blocks):
                 self._fitq_scale_large_m(
                     (acc0, acc1, acc2, acc3)[mb], row_scales, tid)
-        c_sh_wr = (
-            Int32(4) * c_sh_stride * ((tid & Int32(31)) // Int32(4))
-            + (tid & Int32(31)) % Int32(4)
-            + Int32(32) * (tid // Int32(32))
-        )
+        if cutlass.const_expr(self.fitq):
+            c_sh_wr = (
+                Int32(4) * c_sh_stride * ((tid & Int32(31)) // Int32(4))
+                + ((tid & Int32(31)) % Int32(4)) * Int32(2)
+                + Int32(32) * (tid // Int32(32))
+            )
+        else:
+            c_sh_wr = (
+                Int32(4) * c_sh_stride * ((tid & Int32(31)) // Int32(4))
+                + (tid & Int32(31)) % Int32(4)
+                + Int32(32) * (tid // Int32(32))
+            )
 
         if tid // Int32(32) < Int32(self.tb_n_warps):
             write_scale = cutlass.Float32(1.0)
@@ -7025,50 +7017,97 @@ class W4A16GemmKernel(FitqRowScaleMixin):
                     )
                 compute_n16 = Int32(4) * warp_n + Int32(jj)
                 wr += Int32(8) * (semantic_n16 - compute_n16)
-            self._write_bf16x2_shared(
-                smem_base,
-                wr,
-                acc[(jj * 8) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                acc[(jj * 8 + 1) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 1) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                write_scale,
-            )
-            self._write_bf16x2_shared(
-                smem_base,
-                wr + (Int32(4) * c_sh_stride) * Int32(8) + Int32(0),
-                acc[(jj * 8 + 2) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 2) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                acc[(jj * 8 + 3) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 3) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                write_scale,
-            )
-            self._write_bf16x2_shared(
-                smem_base,
-                wr + Int32(4),
-                acc[(jj * 8 + 4) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 4) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                acc[(jj * 8 + 5) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 5) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                write_scale,
-            )
-            self._write_bf16x2_shared(
-                smem_base,
-                wr + (Int32(4) * c_sh_stride) * Int32(8) + Int32(4),
-                acc[(jj * 8 + 6) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 6) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                acc[(jj * 8 + 7) // _SCALAR_ACC_FRAGMENT_WIDTH][
-                    (jj * 8 + 7) % _SCALAR_ACC_FRAGMENT_WIDTH
-                ],
-                write_scale,
-            )
+            if cutlass.const_expr(self.fitq):
+                # FITQ 2.0 Option C: half 0 has (4q, 4q+2), half 1 has (4q+1, 4q+3).
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr,
+                    acc[(jj * 8) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 4) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 4) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + Int32(1),
+                    acc[(jj * 8 + 1) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 1) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 5) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 5) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + (Int32(4) * c_sh_stride) * Int32(8),
+                    acc[(jj * 8 + 2) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 2) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 6) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 6) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + (Int32(4) * c_sh_stride) * Int32(8) + Int32(1),
+                    acc[(jj * 8 + 3) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 3) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 7) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 7) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+            else:
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr,
+                    acc[(jj * 8) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 1) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 1) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + (Int32(4) * c_sh_stride) * Int32(8) + Int32(0),
+                    acc[(jj * 8 + 2) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 2) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 3) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 3) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + Int32(4),
+                    acc[(jj * 8 + 4) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 4) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 5) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 5) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
+                self._write_bf16x2_shared(
+                    smem_base,
+                    wr + (Int32(4) * c_sh_stride) * Int32(8) + Int32(4),
+                    acc[(jj * 8 + 6) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 6) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    acc[(jj * 8 + 7) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 8 + 7) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ],
+                    write_scale,
+                )
 
 
 class W4A16FusedMoeKernel:
@@ -8483,14 +8522,29 @@ class W4A16FusedMoeKernel:
                     u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
                     gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
                     uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
-                    a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
-                    a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
-                    a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
-                    a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
-                    a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
-                    a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
-                    a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
-                    a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
+                    if cutlass.const_expr(self.trellis_codebook == FITQ):
+                        out_off = Int64(route) * Int64(self.hidden_size) + Int64(col0)
+                        gp0, gp1 = fitq2_a16_permute_quad_f16x2(
+                            pack_f32x2_to_f16x2(gh0, gh1),
+                            pack_f32x2_to_f16x2(gh2, gh3),
+                            lane,
+                        )
+                        up0, up1 = fitq2_a16_permute_quad_f16x2(
+                            pack_f32x2_to_f16x2(uh0, uh1),
+                            pack_f32x2_to_f16x2(uh2, uh3),
+                            lane,
+                        )
+                        st_global_v2_u32(get_ptr_as_int64(a_gate_flat, out_off), gp0, gp1)
+                        st_global_v2_u32(get_ptr_as_int64(a_up_flat, out_off), up0, up1)
+                    else:
+                        a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
+                        a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
+                        a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
+                        a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
+                        a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
+                        a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
+                        a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
+                        a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
                 else:
                     col0_i64 = Int64(col0)
                     x_off = Int64(token) * Int64(self.hidden_size) + col0_i64
@@ -8510,10 +8564,14 @@ class W4A16FusedMoeKernel:
                     u0, u1 = f16x2_to_f32x2(half2_mul(xh0, sw0))
                     u2, u3 = f16x2_to_f32x2(half2_mul(xh1, sw1))
                     uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                    up0 = pack_f32x2_to_f16x2(uh0, uh1)
+                    up1 = pack_f32x2_to_f16x2(uh2, uh3)
+                    if cutlass.const_expr(self.trellis_codebook == FITQ):
+                        up0, up1 = fitq2_a16_permute_quad_f16x2(up0, up1, lane)
                     st_global_v2_u32(
                         get_ptr_as_int64(a_up_flat, out_off),
-                        pack_f32x2_to_f16x2(uh0, uh1),
-                        pack_f32x2_to_f16x2(uh2, uh3),
+                        up0,
+                        up1,
                     )
             unit += gw_stride
 
@@ -8990,11 +9048,11 @@ class W4A16FusedMoeKernel:
                     )
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_byte_off = (Int64(row) * isz_i64 + col0_i64) * Int64(2)
-                st_global_v2_u32(
-                    act_base + out_byte_off,
-                    pack_f32x2_to_f16x2(o0, o1),
-                    pack_f32x2_to_f16x2(o2, o3),
-                )
+                op0 = pack_f32x2_to_f16x2(o0, o1)
+                op1 = pack_f32x2_to_f16x2(o2, o3)
+                if cutlass.const_expr(self.trellis_codebook == FITQ):
+                    op0, op1 = fitq2_a16_permute_quad_f16x2(op0, op1, lane)
+                st_global_v2_u32(act_base + out_byte_off, op0, op1)
             unit += gw_stride
 
     @cute.jit
@@ -9096,11 +9154,11 @@ class W4A16FusedMoeKernel:
                             a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                         )
                         out_ptr = act_base_ptr + (Int64(row_cur) * isz_i64 + col0_i64) * Int64(2)
-                        st_global_v2_u32(
-                            out_ptr,
-                            pack_f32x2_to_f16x2(o0, o1),
-                            pack_f32x2_to_f16x2(o2, o3),
-                        )
+                        op0 = pack_f32x2_to_f16x2(o0, o1)
+                        op1 = pack_f32x2_to_f16x2(o2, o3)
+                        if cutlass.const_expr(self.trellis_codebook == FITQ):
+                            op0, op1 = fitq2_a16_permute_quad_f16x2(op0, op1, lane)
+                        st_global_v2_u32(out_ptr, op0, op1)
                     if cutlass.const_expr(r_idx + 1 < rows_per_unit):
                         row_cur = row_nxt
                         ok_cur = ok_nxt
@@ -9302,14 +9360,16 @@ class W4A16FusedMoeKernel:
                     if amax > cutlass.Float32(0.0):
                         inv = cutlass.Float32(127.0) / amax
                     natural = f32x4_to_s8x4(o0, o1, o2, o3, inv)
-                    source = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
-                    lo = cute.arch.shuffle_sync(natural, source)
-                    hi = cute.arch.shuffle_sync(natural, source + Int32(2))
-                    packed = prmt_b32(lo, hi, 0x5410)
-                    if (lane & Int32(1)) != Int32(0):
-                        packed = prmt_b32(lo, hi, 0x7632)
-                    # Same K permutation as m16n8k32 INT8 B fragments:
-                    # [0,1,8,9,2,3,10,11,...] within each physical K16.
+                    if cutlass.const_expr(self.trellis_codebook == FITQ):
+                        # FITQ 2.0 Option C: A8 keeps natural k-order.
+                        packed = natural
+                    else:
+                        source = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
+                        lo = cute.arch.shuffle_sync(natural, source)
+                        hi = cute.arch.shuffle_sync(natural, source + Int32(2))
+                        packed = prmt_b32(lo, hi, 0x5410)
+                        if (lane & Int32(1)) != Int32(0):
+                            packed = prmt_b32(lo, hi, 0x7632)
                     base = get_ptr_as_int64(activated_bf16_flat, Int64(0))
                     row_base = base + Int64(row) * Int64(2 * self.intermediate_size)
                     st_global_u32(row_base + Int64(blk) * Int64(128) + Int64(elem), packed)
@@ -9333,6 +9393,14 @@ class W4A16FusedMoeKernel:
                             st_global_f32(row_base + Int64(self.intermediate_size)
                                           + Int64(blk) * Int64(4),
                                           amax * cutlass.Float32(1.0 / 127.0))
+                elif cutlass.const_expr(self.trellis_codebook == FITQ):
+                    out_off = Int64(row) * Int64(self.intermediate_size) + Int64(col0)
+                    op0, op1 = fitq2_a16_permute_quad_f16x2(
+                        pack_f32x2_to_f16x2(o0, o1),
+                        pack_f32x2_to_f16x2(o2, o3),
+                        lane,
+                    )
+                    st_global_v2_u32(get_ptr_as_int64(activated_bf16_flat, out_off), op0, op1)
                 else:
                     out_base = row * isz + col0
                     activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
@@ -9540,11 +9608,11 @@ class W4A16FusedMoeKernel:
                                 a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                             )
                             out_ptr = act_base_ptr + (Int64(row_cur) * isz_i64 + col0_i64) * Int64(2)
-                            st_global_v2_u32(
-                                out_ptr,
-                                pack_f32x2_to_f16x2(o0, o1),
-                                pack_f32x2_to_f16x2(o2, o3),
-                            )
+                            op0 = pack_f32x2_to_f16x2(o0, o1)
+                            op1 = pack_f32x2_to_f16x2(o2, o3)
+                            if cutlass.const_expr(self.trellis_codebook == FITQ):
+                                op0, op1 = fitq2_a16_permute_quad_f16x2(op0, op1, lane)
+                            st_global_v2_u32(out_ptr, op0, op1)
                         if cutlass.const_expr(r_idx + 1 < rows_per_unit):
                             row_cur = row_nxt
                             ok_cur = ok_nxt
@@ -9945,11 +10013,20 @@ class W4A16FusedMoeKernel:
                 a3 = self._gated_silu(ig2_3) * iu2_3 * sd3
                 # blockwise-128 Hadamard on the activation (post-silu, input side)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
-                out_base = row * isz + col0
-                activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
-                activated_bf16_flat[out_base + Int32(1)] = self._cast_elem(o1)
-                activated_bf16_flat[out_base + Int32(2)] = self._cast_elem(o2)
-                activated_bf16_flat[out_base + Int32(3)] = self._cast_elem(o3)
+                if cutlass.const_expr(self.trellis_codebook == FITQ):
+                    out_off = Int64(row) * Int64(self.intermediate_size) + Int64(col0)
+                    op0, op1 = fitq2_a16_permute_quad_f16x2(
+                        pack_f32x2_to_f16x2(o0, o1),
+                        pack_f32x2_to_f16x2(o2, o3),
+                        lane,
+                    )
+                    st_global_v2_u32(get_ptr_as_int64(activated_bf16_flat, out_off), op0, op1)
+                else:
+                    out_base = row * isz + col0
+                    activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
+                    activated_bf16_flat[out_base + Int32(1)] = self._cast_elem(o1)
+                    activated_bf16_flat[out_base + Int32(2)] = self._cast_elem(o2)
+                    activated_bf16_flat[out_base + Int32(3)] = self._cast_elem(o3)
                 unit += gw_stride
             return
         idx = cta * Int32(self.cta_threads) + tid

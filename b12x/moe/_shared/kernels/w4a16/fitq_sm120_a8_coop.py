@@ -33,14 +33,16 @@ from b12x._lib.intrinsics import (
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
     st_shared_i32,
+    st_shared_v4_u32,
     u32_as_f32,
 )
-from b12x.gemm.trellis_linear._fitq import (
-    fitq_q_lane_consts,
-    fitq_q_lane_words,
-    fitq_q_to_s8x4x2,
-)
 
+from .fitq2_routed import (
+    fitq2_is_k8,
+    fitq2_k8_lane_consts,
+    fitq2_k8_lane_offsets,
+    fitq2_k8_to_s8x4x2,
+)
 from .fitq_ws_a8 import (
     _RS_H128,
     _cp_async8_zfill,
@@ -62,7 +64,6 @@ from .mixed_trellis_ws import (
 from .ws_a8 import (
     A8_MAGIC_BITS,
     imma_m16n8k32_s8,
-    st_shared_v2_u32_a8,
 )
 
 
@@ -266,6 +267,10 @@ class CoopSM120A8Mixin:
         b_k16_stride_c = (n_total // 16) * (8 * bits) * 4
 
         kind = self.ws_q_kinds[self.ws_bits.index(bits)]
+        if cutlass.const_expr(not isinstance(kind, str) or not fitq2_is_k8(kind)):
+            raise ValueError(
+                f"SM120 cooperative A8 FC2 requires a k8 FITQ 2.0 tier, got {kind!r} (bits={bits})"
+            )
         tile_bytes = 32 * bits
         b_row_bytes = n16 * tile_bytes
         n_kblocks = k_size // 128
@@ -283,13 +288,8 @@ class CoopSM120A8Mixin:
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        # Q codes: exact INT8 fragments, no zero point. w0_b / w1_b / w2_b hold the lane's
-        # previous-coarse / coarse / fine word offsets.
-        wp, wc, wf = fitq_q_lane_words(lane, kind)
-        w0_b = wp * Int32(4)
-        w1_b = wc * Int32(4)
-        w2_b = None if wf is None else wf * Int32(4)
-        qc = fitq_q_lane_consts(lane, kind, lean=mb_per_warp >= 4)
+        c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
+        qc = fitq2_k8_lane_consts(lane, kind, lean=mb_per_warp >= 4)
         t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
 
 
@@ -327,21 +327,21 @@ class CoopSM120A8Mixin:
                 a_base = base + rd_st * Int32(stage_bytes)
                 b_base = a_base + Int32(a_slot_b)
 
-                a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                    b_base + t_off0, b_base + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                    kind, b_base, b_base + Int32(b_row_bytes), t_off0, c_off, f_off
                 )
                 has_hi = ld_shared_i32_relaxed(base + Int32(meta_off + 40))
                 for ks in cutlass.range_constexpr(4):
                     ra0 = b_base + Int32((2 * ks) * b_row_bytes)
                     ra1 = ra0 + Int32(b_row_bytes)
-                    b0_0, b1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    b0_1, b1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                    b0_0, b1_0 = fitq2_k8_to_s8x4x2(c00, c01, f00, f01, qc, kind)
+                    b0_1, b1_1 = fitq2_k8_to_s8x4x2(c10, c11, f10, f11, qc, kind)
                     t_off1 = t_off0 + Int32(tile_bytes)
-                    a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                        ra0 + t_off1, ra1 + t_off1, w0_b, w1_b, w2_b
+                    c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                        kind, ra0, ra1, t_off1, c_off, f_off
                     )
-                    c0_0, c1_0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    c0_1, c1_1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
+                    c0_0, c1_0 = fitq2_k8_to_s8x4x2(c00, c01, f00, f01, qc, kind)
+                    c0_1, c1_1 = fitq2_k8_to_s8x4x2(c10, c11, f10, f11, qc, kind)
                     if cutlass.const_expr(ks == 3):
                         meta_base = a_base + Int32(eff_m * 128)
                         prev_s0 = Float32(0.0)
@@ -451,8 +451,8 @@ class CoopSM120A8Mixin:
                                             d0, d1, d2, d3
                                         )
                         nra0 = b_base + Int32((2 * (ks + 1)) * b_row_bytes)
-                        a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                            nra0 + t_off0, nra0 + t_off0 + Int32(b_row_bytes), w0_b, w1_b, w2_b
+                        c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                            kind, nra0, nra0 + Int32(b_row_bytes), t_off0, c_off, f_off
                         )
 
             rem_next = Int32(n_kblocks - 2) - kb
@@ -722,7 +722,7 @@ class CoopSM120A8Mixin:
                 nt_e = ld_shared_i32_relaxed(base + Int32(meta_off + 4))
                 dt_e = ld_shared_i32_relaxed(base + Int32(meta_off + 12))
                 dl_e = ld_shared_i32_relaxed(base + Int32(meta_off + 16))
-                ep_st_base = base + w_n * Int32(128) + q * Int32(8)
+                ep_st_base = base + w_n * Int32(128) + q * Int32(16)
                 if cutlass.const_expr(self.ws_q):
                     # Runtime unit / 2: the four bytes before the tier table's first row.
                     dscale = ld_global_nc_f32(
@@ -743,11 +743,12 @@ class CoopSM120A8Mixin:
                     get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                     get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
                 )
-                sc_col = w_n * Int32(32) + Int32(2) * q
-                down_pairs = [
-                    self._fitq_load_pair(drs_base, (sc_col + Int32(8 * wi)).to(Int64))
-                    for wi in range(4)
-                ]
+                sc_col = w_n * Int32(32) + Int32(4) * q
+                down_pairs = []
+                for jj in cutlass.range_constexpr(2):
+                    rs0, rs1 = self._fitq_load_pair(drs_base, (sc_col + Int32(16 * jj)).to(Int64))
+                    rs2, rs3 = self._fitq_load_pair(drs_base, (sc_col + Int32(16 * jj + 2)).to(Int64))
+                    down_pairs.append((rs0, rs1, rs2, rs3))
 
                 n_ep_passes = eff_m // ep_rows
                 rows_per_w = ep_rows // warps
@@ -764,15 +765,16 @@ class CoopSM120A8Mixin:
                                     row_loc = Int32(16 * mb_loc + 8 * rh) + row_in_8
                                     row_off = row_loc * Int32(ep_row_bytes)
                                     for jj in cutlass.range_constexpr(2):
-                                        for h in cutlass.range_constexpr(2):
-                                            w_idx = 2 * jj + h
-                                            o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                                            rs0_i, rs1_i = down_pairs[w_idx]
-                                            st_shared_v2_u32_a8(
-                                                ep_st_base + row_off + Int32(32 * w_idx),
-                                                _f32_as_u32(acc[o][0] * (rs0_i * dscale)),
-                                                _f32_as_u32(acc[o + 1][0] * (rs1_i * dscale)),
-                                            )
+                                        o0 = ((mb * 2 + jj) * 2 + 0) * 4 + 2 * rh
+                                        o1 = ((mb * 2 + jj) * 2 + 1) * 4 + 2 * rh
+                                        rs0_i, rs1_i, rs2_i, rs3_i = down_pairs[jj]
+                                        st_shared_v4_u32(
+                                            ep_st_base + row_off + Int32(64 * jj),
+                                            _f32_as_u32(acc[o0][0] * (rs0_i * dscale)),
+                                            _f32_as_u32(acc[o1][0] * (rs1_i * dscale)),
+                                            _f32_as_u32(acc[o0 + 1][0] * (rs2_i * dscale)),
+                                            _f32_as_u32(acc[o1 + 1][0] * (rs3_i * dscale)),
+                                        )
                         cute.arch.sync_threads()
 
                         ws_base_e = self._ws_base(workspace)

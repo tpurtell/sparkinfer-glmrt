@@ -1,12 +1,12 @@
-"""MC-FITQ routed experts in the cooperative mixed Trellis kernel, bitwise.
+"""FITQ 2.0 routed experts in the cooperative and warp-specialized mixed Trellis kernels, bitwise.
 
 The oracle decodes every expert projection on the CPU with the independent
-FITQ reference (``tests._reference.fitq_trellis``: the exact integer
-fragments ``2q - 2*centre`` and the FP32 row factor ``fp32(fitq_srow) *
-unit / 2``). Its GEMMs accumulate those fragments in the kernel's MMA order,
-multiply each FP32 column by its row factor and round to FP16, then run the
-same intermediate and output rotations as the MCG/MUL1 oracle.
-
+FITQ 2.0 reference (``tests._reference.fitq2_trellis``: planar U32 ``[C][F]``,
+row-major tiles, exact integer fragments ``2q - 2*centre`` / ``q - 120`` and
+FP32 row factor ``fp32(s_row) * unit / 2`` / ``fp32(s_row) * unit``). Its GEMMs
+accumulate those fragments in Option-C MMA order, multiply each FP32 column by
+its row factor and round to FP16, then run the same intermediate and output
+rotations as the MCG/MUL1 oracle.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     run_bound_mixed_trellis,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref2
 from tests.moe.test_mul1_routed_experts import (
     _pack_half2_u32,
     _run_exact_fc2_rot_f32,
@@ -49,31 +49,39 @@ from tests.moe.test_mul1_routed_experts import (
 CODES = {2020: "fitq_fq2", 2030: "fitq_fq3",
          10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
          4: "fitq_t4", 1046: "fitq_q4k6"}
+FITQ2_NAMES = {
+    2020: "fq2", 10325: "fq2p5", 2030: "fq3", 10235: "fq3p5",
+    4: "fq4", 10345: "fq4p5", 1035: "fq5", 1046: "fq6",
+}
 K6_KEYS = (1046,)
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
+def fitq2_unit(bits: int) -> float:
+    return float(ref2.f32(ref2.CODES[FITQ2_NAMES[bits]].unit_bits))
+
+
 class FitqProjection:
-    """One MC-FITQ projection as GPTQModel stores it, plus its CPU decode."""
+    """One FITQ 2.0 projection (planar U32 [C][F], row-major tiles) plus its CPU decode."""
 
     def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device, magnitude: bool = False,
                  srow_dtype=torch.float16):
         rng = np.random.default_rng(seed)
-        code = CODES[bits]
-        # Every bit pattern is a legal native tile.
-        raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * ref.TILE_WORDS[code]), dtype=np.int16)
+        code2 = FITQ2_NAMES[bits]
+        spec = ref2.CODES[code2]
+        # Every bit pattern is a legal native planar tile.
+        raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * spec.words), dtype=np.int16)
         self.trellis = torch.from_numpy(raw).to(device)
         signs = rng.choice([-1.0, 1.0], k)
-        # FITQp stores input-channel scales in suh: signs times unit-RMS magnitudes (GPTQModel layout section 1).
+        # FITQp stores input-channel scales in suh: signs times unit-RMS magnitudes.
         suh = signs * rng.uniform(0.05, 3.0, k) if magnitude else signs
         self.suh = torch.from_numpy(suh.astype(np.float16)).to(device)
         self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
         self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n)).to(device=device, dtype=srow_dtype)
-        tiles = ref.tile_matrix(ref.engine_fragments(raw.tobytes(), code))
-        self.fragments = (
-            tiles.reshape(k // 16, n // 16, 16, 16).permute(0, 2, 1, 3).reshape(k, n).to(torch.float16)
-        )
-        self.scale = ref.engine_scale(self.srow.cpu(), code).to(device)
+        q = ref2.decode_codes(raw.tobytes(), code2).reshape(k // 16, n // 16, 256)
+        # untile(q) is [N, K]; transpose to [K, N] in natural k-order.
+        self.fragments = ref2.bf16_fragment(ref2.untile(q), code2).T.contiguous().to(torch.float16)
+        self.scale = ref2.engine_scale(self.srow.cpu(), code2).to(device)
 
 
 _GEMM_CACHE: dict[tuple[int, int, int, int], object] = {}
@@ -147,9 +155,18 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
     return c_work[:m]
 
 
+def _a16_permute(x: torch.Tensor) -> torch.Tensor:
+    k = x.shape[-1]
+    perm = (torch.arange(k // 16, device=x.device)[:, None] * 16
+            + torch.tensor(ref2.A16_K_PERM, device=x.device)).flatten()
+    return x[..., perm]
+
+
 def _fitq_gemm(a_f16: torch.Tensor, proj: FitqProjection, tile_k: int) -> torch.Tensor:
-    """FP16(acc * row factor): the kernel's FITQ store before the output Hadamard."""
-    acc = _exact_gemm_f32(a_f16, proj.fragments.to(a_f16.device), tile_k=tile_k)
+    """FP16(acc * row factor): the kernel's FITQ 2.0 Option-C A16 store before output Hadamard."""
+    a_perm = _a16_permute(a_f16)
+    b_perm = ref2.a16_permute(proj.fragments.T).T.contiguous().to(a_f16.device)
+    acc = _exact_gemm_f32(a_perm, b_perm, tile_k=tile_k)
     return (acc * proj.scale[None, :]).to(torch.float16)
 
 
@@ -333,7 +350,7 @@ def _header_only_tier(binding, empty):
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
                                   assign=None, magnitude=False, units=None, header_only=False,
-                                  srow_dtype=torch.float16):
+                                  srow_dtype=torch.float16, swiglu_limit=None):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
@@ -351,7 +368,8 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=direct, warp_specialized=ws is not None,
         ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode,
-        fitq_srow_bytes=tiers[0].w13_global_scale.element_size())
+        fitq_srow_bytes=tiers[0].w13_global_scale.element_size(),
+        swiglu_limit=swiglu_limit)
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
@@ -362,7 +380,8 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
         binding = _header_only_tier(binding, 1 - assign[0][0])
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     rng = torch.Generator(device="cpu").manual_seed(463 + capacity)
-    x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    amp = 0.25 if swiglu_limit is not None else 0.05
+    x = (torch.randn((capacity, hidden), generator=rng) * amp).to(device=device, dtype=torch.bfloat16)
     ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)])
     weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
     ids = ids.to(device=device, dtype=torch.int32)
@@ -372,7 +391,7 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
         torch.cuda.synchronize(device)
         expected = reference_fitq_routed_moe(
             x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
-            activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=tile_config[0])
+            activation="silu", swiglu_limit=swiglu_limit, output_dtype=torch.bfloat16, tile_k=tile_config[0])
         assert_bitwise_equal(actual, expected, f"fitq {bits} m{capacity} b{block_m} rows{rows}")
 
 
@@ -1582,36 +1601,45 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
 def test_flat_a16_native_routes(marker, capacity, block, ws, srow_dtype):
-    units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
+    units = None if marker == 4 else (fitq2_unit(marker),) * 2
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)),
         (marker, marker), assign=UNIFORM_TIERS, units=units, srow_dtype=srow_dtype,
     )
 
 
-@pytest.mark.parametrize("marker,name", [
-    (10325, "q325"), (10235, "tiles"), (10345, "q3k4p5"), (1035, "q3k5"),
-])
-def test_flat_a16_native_golden_fragments(marker, name):
-    """Exact packed FP16 fragments against GPTQModel goldens from CuteAFD #922."""
-    import os
-    from pathlib import Path
+@pytest.mark.parametrize("bits", [(4, 1046), (2030, 4)])
+@pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
+def test_fitq2_glm_flash_swiglu_limit_10(bits, capacity, block, ws):
+    """GLM Flash swiglu_limit=10.0 on decode and WS A16 with FP32 s_row."""
+    units = None if 1046 in bits else tuple(None if key == 4 else fitq2_unit(key) for key in bits)
+    _check_bitwise_against_oracle(
+        capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits,
+        units=units, srow_dtype=torch.float32, swiglu_limit=10.0,
+    )
 
+
+@pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035])
+def test_flat_a16_native_golden_fragments(marker):
+    """Exact packed FP16 Option-C fragments for fractional/k5 codes against fitq2_trellis."""
     from b12x._lib.intrinsics import shared_ptr_to_u32
-    from b12x.gemm.trellis_linear._fitq import fitq_a16_codes, fitq_q_codes_to_half2x4
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        fitq2_codes_to_half2x4,
+        fitq2_load_lane_codes_shared,
+    )
 
-    if "FITQ_A16_GOLDENS" not in os.environ:
-        pytest.skip("set FITQ_A16_GOLDENS to loader-placement/tests/fitq_3p5/goldens")
-    root = Path(os.environ["FITQ_A16_GOLDENS"])
     code = CODES[marker]
-    width = ref.TILE_WORDS[code]
-    raw = (root / (name + (".trellis.i16" if name == "tiles" else ".trellis"))).read_bytes()
-    q = np.fromfile(root / (name + (".q.u8" if name == "tiles" else ".q")), dtype=np.uint8)
-    assert q.size == 4096 and len(raw) == 16 * width * 4
-    expected = 2 * torch.from_numpy(q).long() - int(2 * ref.CENTRE[code])
-    assert torch.equal(ref.engine_fragments(raw, code).flatten(), expected)
-    words = torch.from_numpy(np.frombuffer(raw, dtype="<i4").copy()).cuda()
-    out = torch.empty(q.size // 2, dtype=torch.int32, device="cuda")
+    code2 = FITQ2_NAMES[marker]
+    width = ref2.CODES[code2].words
+    rng = np.random.default_rng(922 + marker)
+    tiles = [rng.integers(0, 2**32, size=width, dtype=np.uint64).astype("<u4") for _ in range(14)]
+    tiles += [np.zeros(width, "<u4"), np.full(width, 0xFFFFFFFF, "<u4")]
+    words_np = np.stack(tiles)
+    q = ref2.decode_codes(words_np.tobytes(), code2)
+    steps = q.reshape(16, 64, 4)[:, ref2.LANE_STEPS, :]
+    expected = ref2.bf16_fragment(steps, code2).to(torch.float16).reshape(16, 32, 8)
+    words = torch.from_numpy(words_np.astype(np.int64).astype(np.int32).reshape(-1)).cuda()
+    out = torch.empty(16 * 128, dtype=torch.int32, device="cuda")
 
     @cute.kernel
     def decode(weights: cute.Tensor, output: cute.Tensor):
@@ -1622,8 +1650,8 @@ def test_flat_a16_native_golden_fragments(marker, name):
         for i in range(lane, width, 32):
             buf[i] = weights[tile * Int32(width) + i]
         cute.arch.sync_threads()
-        r0, r1 = fitq_a16_codes(shared_ptr_to_u32(buf.iterator), lane, code)
-        pairs = fitq_q_codes_to_half2x4(r0, r1, code)
+        r0, r1 = fitq2_load_lane_codes_shared(shared_ptr_to_u32(buf.iterator), lane, code)
+        pairs = fitq2_codes_to_half2x4(r0, r1, code)
         for j in cutlass.range_constexpr(4):
             output[tile * Int32(128) + lane * Int32(4) + Int32(j)] = Int32(pairs[j])
 
@@ -1632,7 +1660,7 @@ def test_flat_a16_native_golden_fragments(marker, name):
         decode(weights, output).launch(grid=(16, 1, 1), block=(32, 1, 1), stream=stream)
 
     launch(from_dlpack(words), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-    assert torch.equal(out.view(torch.float16).cpu(), expected.half())
+    assert torch.equal(out.view(torch.float16).cpu().reshape(16, 32, 8), expected)
 
 
 # Ordered by physical width, independent of the production pair registry.
@@ -1648,7 +1676,7 @@ _A16_PAIRS = [pair for gap in (1, 2) for pair in zip(_A16_WIDTHS, _A16_WIDTHS[ga
 ])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_paired_a16_native_routes(bits, assign, srow_dtype, capacity, block, ws):
-    units = tuple(None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
+    units = tuple(None if key == 4 else fitq2_unit(key) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits, assign=assign, units=units,
         header_only=assign in (UNIFORM_TIERS, ((1,) * 4,) * 3), srow_dtype=srow_dtype,
@@ -1668,7 +1696,7 @@ def test_fitq2_fq23_ws_a16_scales(srow_dtype):
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_fitq2_fp32_paired_routes(bits, capacity, block, ws):
     units = None if 1046 in bits else tuple(
-        None if key == 4 else float(ref._f32(ref.UNIT_BITS[CODES[key]])) for key in bits)
+        None if key == 4 else fitq2_unit(key) for key in bits)
     _check_bitwise_against_oracle(
         capacity, block, False, ws, (512, 256, (64, 256, 64, 256)), bits,
         units=units, srow_dtype=torch.float32,
@@ -1709,7 +1737,7 @@ def test_paired_a16_m1_order():
         )
         binding = bind_mixed_trellis(
             *tiers, mapping, descriptor, rotations, launch,
-            fitq_units=(float(ref._f32(ref.UNIT_BITS[CODES[2030]])), None),
+            fitq_units=(fitq2_unit(2030), None),
         )
         buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
         if cap == 1:
@@ -1725,7 +1753,7 @@ def test_paired_a16_m1_order():
                 assert_bitwise_equal(actual, singles[:live], f"paired A16 m{cap} live={live}")
 
 
-@pytest.mark.parametrize("marker", [2020, 10325, 2030, 10235, 4, 10345, 1035])
+@pytest.mark.parametrize("marker", [2020, 10325, 2030, 10235, 4, 10345, 1035, 1046])
 def test_flat_a8_native_imma(marker):
     """The actual SM120 consumer, one K128 block with unit activation scales.
 
@@ -1735,31 +1763,32 @@ def test_flat_a8_native_imma(marker):
     """
     from cutlass import Uint32
     from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_stage_routed_words
     from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import FitqMixedTrellisSM120WSA8Kernel
     from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import _mbar_init, _mbar_arrive, _fence_mbar_init
 
     code = CODES[marker]
-    words = ref.TILE_WORDS[code]
+    words = ref2.CODES[FITQ2_NAMES[marker]].words
     proj = FitqProjection(128, 32, marker, 923, torch.device("cpu"))
     x = torch.randint(-127, 128, (64, 128), generator=torch.Generator().manual_seed(923), dtype=torch.int8)
     expected = x.long() @ proj.fragments.long()
-    # K16 tiles are stored in IMMA lane order. Swizzle each row's
-    # 16-byte chunks by row number, as in the A8 producer.
-    packed = x.reshape(64, 8, 2, 4, 2).transpose(2, 3).contiguous().reshape(64, 8, 16)
+    # FITQ 2.0 Option C uses natural k-order: swizzle each row's 16-byte chunks by row number.
+    packed = x.reshape(64, 8, 16)
     rows = torch.arange(64)[:, None]
     payload = packed[rows, (rows ^ torch.arange(8)) % 8].view(torch.int32).flatten()
     meta = torch.stack([torch.ones(64).view(torch.int32), x.sum(1).int()], dim=1)
-    staged = torch.cat([payload, meta.flatten(), proj.trellis.view(torch.int32).flatten()]).cuda()
+    w_staged = fitq2_stage_routed_words(proj.trellis.view(torch.int32), code).contiguous().flatten()
+    staged = torch.cat([payload, meta.flatten(), w_staged]).cuda()
     out = torch.empty(64 * 32, dtype=torch.float32, device="cuda")
     n = staged.numel()
 
     class Probe(FitqMixedTrellisSM120WSA8Kernel):
         def __init__(self):
             self.ws_codes = (code, code)
-            self.ws_q = marker != 4
+            self.ws_q = marker not in (4, 1046)
             self.ws_flat_t4 = marker == 4
             self.ws_bits = (marker, marker)
-            self.ws_native = marker not in (2020, 2030, 4)
+            self.ws_native = marker not in (2020, 2030, 4, 1046)
             self.ws_wide = marker == 1035
             self.ws_tile_words = (words, words)
             self.ws_n16 = 2
@@ -1793,7 +1822,7 @@ def test_flat_a8_native_imma(marker):
             self._ws_kloop_q_a8(0, 4, 128, acc, iacc, base, lane, Int32(0), Int32(0))
             for i in cutlass.range_constexpr(64):
                 row = Int32(i // 16 * 16 + (i // 2 % 2) * 8) + (lane >> Int32(2))
-                col = Int32(i // 4 % 4 * 8 + i % 2) + (lane & Int32(3)) * Int32(2)
+                col = Int32(i // 8 % 2 * 16 + (i % 2) * 2 + (i // 4 % 2)) + (lane & Int32(3)) * Int32(4)
                 dst[row * Int32(32) + col] = acc[i][0]
 
         @cute.jit
@@ -1924,7 +1953,7 @@ def test_flat_a8_mixed_projection_bitwise(monkeypatch, gate_bits, down_bits):
 
     def bind(tiers, marker, fc1):
         launch = _flat_a8_stage(monkeypatch, marker, fc1=fc1, **options)
-        units = None if marker == 4 else (float(ref._f32(ref.UNIT_BITS[CODES[marker]])),) * 2
+        units = None if marker == 4 else (fitq2_unit(marker),) * 2
         return bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch, fitq_units=units)
 
     producer = bind(first, gate_bits, True)

@@ -38,6 +38,7 @@ from b12x._lib.intrinsics import (
 )
 
 from .exlr8 import _popc_u32
+from .fitq2_routed import fitq2_ws_transpose_4_f16x2
 from .fitq_ws_a8 import _st_global_v4_f32_l2hint
 from .kernel import (
     _lane_bit_sign_f32,
@@ -596,22 +597,6 @@ class FitqWSFc2ArriveMixin:
         return j, nclaimed, t_full, rb, nt, combined, tier, local
 
     @cute.jit
-    def _ws_transpose_4_f16x2(self, w, b0: Int32, b1: Int32):
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
-        w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
-        w[3] = cutlass.select_(b1 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b1 != Int32(0), t0, w[0])
-        w[1] = cutlass.select_(b1 != Int32(0), t1, w[1])
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[0], w[1]), offset=1)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[2], w[3]), offset=1)
-        w[1] = cutlass.select_(b0 != Int32(0), w[1], t0)
-        w[3] = cutlass.select_(b0 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b0 != Int32(0), t0, w[0])
-        w[2] = cutlass.select_(b0 != Int32(0), t1, w[2])
-        return w
-
-    @cute.jit
     def _ws_store_fc2_rows(
         self,
         active: cutlass.Constexpr,
@@ -634,25 +619,30 @@ class FitqWSFc2ArriveMixin:
         b1 = q >> Int32(1)
         mb_count = self.ws_mb
         col = nt * Int32(self.ws_n) + cw * Int32(32) + Int32(8) * q
-        sc_base = cw * Int32(32) + Int32(2) * q
+        sc_base = cw * Int32(32) + Int32(4) * q
         fitq_sc = []
-        for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(8 * w_idx)).to(Int64))
-            fitq_sc.append((rs0 * scale, rs1 * scale))
+        for jj in cutlass.range_constexpr(2):
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(16 * jj)).to(Int64))
+            rs2, rs3 = self._fitq_load_pair(row_scales, (sc_base + Int32(16 * jj + 2)).to(Int64))
+            fitq_sc.append((rs0 * scale, rs1 * scale, rs2 * scale, rs3 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
                     row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
                     w = []
                     for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o0 = (((0 * mb_count + mb) * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            o1 = (((1 * mb_count + mb) * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            v0 = acc[o0][0] + acc[o1][0]
-                            v1 = acc[o0 + 1][0] + acc[o1 + 1][0]
-                            sc0, sc1 = fitq_sc[2 * jj + h]
-                            w.append(Int32(pack_f32x2_to_f16x2(v0 * sc0, v1 * sc1)))
-                    w = self._ws_transpose_4_f16x2(w, b0, b1)
+                        o00 = (((0 * mb_count + mb) * 2 + jj) * 2 + 0) * 4 + 2 * rh
+                        o10 = (((1 * mb_count + mb) * 2 + jj) * 2 + 0) * 4 + 2 * rh
+                        o01 = (((0 * mb_count + mb) * 2 + jj) * 2 + 1) * 4 + 2 * rh
+                        o11 = (((1 * mb_count + mb) * 2 + jj) * 2 + 1) * 4 + 2 * rh
+                        v00 = acc[o00][0] + acc[o10][0]
+                        v02 = acc[o00 + 1][0] + acc[o10 + 1][0]
+                        v01 = acc[o01][0] + acc[o11][0]
+                        v03 = acc[o01 + 1][0] + acc[o11 + 1][0]
+                        sc0, sc1, sc2, sc3 = fitq_sc[jj]
+                        w.append(pack_f32x2_to_f16x2(v00 * sc0, v01 * sc1))
+                        w.append(pack_f32x2_to_f16x2(v02 * sc2, v03 * sc3))
+                    o0, o1, o2, o3 = fitq2_ws_transpose_4_f16x2(w[0], w[1], w[2], w[3], b0, b1)
                     if row < valid:
                         route = ld_shared_i32_relaxed(
                             hdr + Int32(4 * _TILE_HEADER_WORDS) + row * Int32(4)
@@ -660,9 +650,7 @@ class FitqWSFc2ArriveMixin:
                         out_ptr = get_ptr_as_int64(
                             fc2_buf, Int64(route) * Int64(self.hidden_size) + Int64(col)
                         )
-                        st_global_v4_u32(
-                            out_ptr, Uint32(w[0]), Uint32(w[1]), Uint32(w[2]), Uint32(w[3])
-                        )
+                        st_global_v4_u32(out_ptr, o0, o1, o2, o3)
 
     @cute.jit
     def _ws_consumer_fc2_af(
