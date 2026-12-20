@@ -1,12 +1,15 @@
-"""Tests for explicit opt-in INT8 IMMA (A8) prefill for MC-FITQ dense projections."""
+"""Explicit opt-in INT8 IMMA (A8) prefill on FITQ 2.0 tiles against the independent Torch CPU oracle (#1037).
+
+The rotated-input programs read activations in the A16 producer order (``ref.A16_K_PERM`` per 16-wide chunk, what
+``trellis_input`` writes for FITQ 2.0); the fused H128 programs read raw natural ``x``."""
 
 import numpy as np
 import pytest
 import torch
 
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8", *ref.DENSE_PLANAR)
+CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5")
 
 
 def _sm12x_available() -> bool:
@@ -19,24 +22,23 @@ def _sm12x_available() -> bool:
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 
 
-def _fragments(raw: np.ndarray, codebook: str, k: int, n: int, side: int) -> torch.Tensor:
-    def unit(chunk, projection, hidden):
-        tiles = ref.tile_matrix(ref.engine_fragments(chunk.tobytes(), codebook))
-        return ref.unit_matrix(tiles, projection, hidden)
-
-    if side == 1:
-        return torch.cat([unit(chunk, "gate", k) for chunk in raw.reshape(n // 128, -1)], dim=1)
-    return torch.cat([unit(chunk, "down", n) for chunk in raw.reshape(k // 128, -1)], dim=0)
+def produce(x: torch.Tensor) -> torch.Tensor:
+    """Natural-order activations as the producer writes them for FITQ 2.0 (chunk position ``j`` holds input
+    ``A16_K_PERM[j]``)."""
+    return torch.index_select(x, -1, ref.a16_perm_index(x.shape[-1]).to(x.device))
 
 
 class _FitqWeight:
+    """One random FITQ 2.0 operand: staged tiles, row scales, and the oracle's fragment matrix ``[k, n]``."""
+
     def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str, srow_dtype=torch.float16):
-        self.raw = rng.integers(0, 256, k * n // 256 * ref.TILE_WORDS[codebook] * 4, dtype=np.uint8)
+        raw, q = ref.dense_tiles(rng, k * n // 256, codebook)
+        self.raw = np.frombuffer(raw, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
-        self.fragments = _fragments(self.raw, codebook, k, n, side)
-        self.scale = ref.engine_scale(self.srow, codebook)
+        self.fragments = ref.dense_matrix(q, codebook, k, n, side)
+        self.scale = ref.engine_scale(self.srow, ref.DENSE_CODE[codebook])
 
     def exact(self) -> torch.Tensor:
         return self.fragments.double() * self.scale.double()[None, :]
@@ -44,57 +46,55 @@ class _FitqWeight:
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 def test_a8_s8_decoders_exact_reference(codebook: str):
-    """Exact zero-weight-error s8 decoders match the FITQ reference bit-for-bit."""
-    import cutlass
+    """The A8 producers' tile loads + s8 decode give every lane's two IMMA B registers of 2.0 tiles bit-for-bit."""
     import cutlass.cute as cute
     from cutlass import Int32, Int64
     from cutlass.cute.runtime import from_dlpack
     from cuda.bindings import driver as cuda
 
-    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, fitq_lane_decode_consts
     from b12x.gemm.trellis_linear._fitq_a8 import (
         _a8_fitq_decode_s8,
         _a8_fitq_lane_byte,
+        _a8_fitq_lane_consts,
         _a8_fitq_load_words,
     )
 
-    bits = FITQ_BITS[codebook]
-    tile_bytes = ref.TILE_WORDS[codebook] * 4
+    tiles = 4096
+    tile_bytes = 4 * ref.dense_tile_words(codebook)
 
     @cute.kernel
     def probe_k(payload: cute.Tensor, output: cute.Tensor):
         lane = Int32(cute.arch.thread_idx()[0])
         tile = Int32(cute.arch.block_idx()[0])
-        lane_byte, fine_delta = _a8_fitq_lane_byte(lane, bits)
-        prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+        lane_byte, fine_delta = _a8_fitq_lane_byte(lane, codebook)
+        consts = _a8_fitq_lane_consts(lane, codebook)
         p0 = payload.iterator.toint() + tile.to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)
-        u0, u1 = _a8_fitq_load_words(p0, 0, fine_delta, bits, codebook, lane)
-        w0, w1 = _a8_fitq_decode_s8(u0, u1, prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, codebook)
+        words = _a8_fitq_load_words(p0, 0, fine_delta, codebook, lane)
+        w0, w1 = _a8_fitq_decode_s8(words, consts, codebook)
         output[tile * Int32(64) + lane * Int32(2)] = w0
         output[tile * Int32(64) + lane * Int32(2) + Int32(1)] = w1
 
     @cute.jit
     def probe(payload: cute.Tensor, output: cute.Tensor, stream):
-        probe_k(payload, output).launch(grid=(2048, 1, 1), block=(32, 1, 1), stream=stream)
+        probe_k(payload, output).launch(grid=(tiles, 1, 1), block=(32, 1, 1), stream=stream)
 
-    raw = np.random.default_rng(447).integers(0, 256, 2048 * tile_bytes, dtype=np.uint8)
-    p = torch.tensor(raw, device="cuda")
-    out = torch.empty(2048 * 64, dtype=torch.uint32, device="cuda")
+    rng = np.random.default_rng(447)
+    words = None
+    if codebook == "fitq_q4k6":
+        # Code 240 is too rare for random tiles: tile 0 holds it.
+        words = rng.integers(0, 1 << 32, (tiles, ref.dense_tile_words(codebook)), dtype=np.uint32)
+        words[0] = ref.fq6_max_tile()
+    raw, q = ref.dense_tiles(rng, tiles, codebook, words)
+    p = torch.tensor(np.frombuffer(raw, dtype=np.uint8), device="cuda")
+    out = torch.empty(tiles * 64, dtype=torch.uint32, device="cuda")
     pv, ov = from_dlpack(p), from_dlpack(out)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cute.compile(probe, pv, ov, stream)(pv, ov, stream)
 
-    got = out.view(torch.int8).cpu().reshape(2048, 256)
-    codes = ref.decode_codes(raw.tobytes(), codebook).to(torch.int32)
-    if codebook == "fitq_plain8":
-        expected = (codes - 128).to(torch.int8)
-    elif codebook in ("fitq_t4", "fitq_q3k4p5"):
-        expected = (2 * codes - 57).to(torch.int8)
-    elif codebook == "fitq_q4k6":
-        expected = (codes - 120).to(torch.int8)
-    else:
-        expected = (codes - int(ref.CENTRE[codebook])).to(torch.int8)
-    assert torch.equal(got, expected)
+    got = out.view(torch.int32).cpu().to(torch.int64).reshape(tiles, 32, 2) & 0xFFFFFFFF
+    assert torch.equal(got, ref.lane_fragments(q, ref.DENSE_CODE[codebook])["s8"])
+    if codebook in ("fitq_t4", "fitq_q4k6", "fitq_plain8"):
+        assert (int(q.min()), int(q.max())) == (0, {"fitq_t4": 57, "fitq_q4k6": 240, "fitq_plain8": 255}[codebook])
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
@@ -107,11 +107,15 @@ def test_a8_s8_decoders_exact_reference(codebook: str):
         (1024, 1024, 1, 259, 4 * 4),
         # Exercises sharded_side=2 (down-projection unit layout; sms=4 forces 128x128 path)
         (1024, 512, 2, 256, 4 * 4),
+        # Long K, medium N on 188 SMs: SM120 64x128 TMA-B with 2-way split-K + reduce
+        (8192, 4096, 1, 192, 188 * 4),
     ],
 )
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
 def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: int, rows: int, cta_limit: int, srow_dtype):
-    """When BF16 inputs already lie on the per-(row, K128) int8 grid, A8 IMMA matches FP64 oracle to FP32 precision."""
+    """When BF16 inputs already lie on the per-(row, K128) int8 grid, A8 IMMA matches FP64 oracle to FP32 precision.
+
+    The program reads the producer order; the reference multiplies the natural-order activations."""
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_aot
 
     rng = np.random.default_rng(4470 + k + n + side)
@@ -121,12 +125,13 @@ def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: 
     x_int = rng.integers(-64, 65, (rows, k // 128, 128), dtype=np.int32)
     x_int[:, :, 0] = 127
     x_bf16 = torch.tensor(x_int.reshape(rows, k), dtype=torch.bfloat16, device="cuda")
+    x_prod = produce(x_bf16)
     other_x = torch.zeros_like(x_bf16)
-    inputs = torch.tensor([other_x.data_ptr(), x_bf16.data_ptr()], dtype=torch.int64, device="cuda")
+    inputs = torch.tensor([other_x.data_ptr(), x_prod.data_ptr()], dtype=torch.int64, device="cuda")
     scales = torch.tensor(rng.uniform(0.5, 2.0, k // 128), dtype=torch.float16, device="cuda")
 
     prog = compile_trellis_linear_a8_aot(
-        input_features=k, output_features=n, bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]), codebook=codebook,
+        input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
         fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, rotation_count=2, max_rows=512, input_dtype="bf16",
     )
@@ -152,11 +157,12 @@ def test_fitq_a8_gaussian_accuracy_and_graph_replay(codebook: str):
     rng = np.random.default_rng(4479)
     w = _FitqWeight(rng, k, n, side, codebook)
     x_bf16 = torch.tensor(rng.normal(0.0, 0.25, (max_rows, k)), dtype=torch.bfloat16, device="cuda")
-    inputs = torch.tensor([x_bf16.data_ptr()], dtype=torch.int64, device="cuda")
+    x_prod = produce(x_bf16)
+    inputs = torch.tensor([x_prod.data_ptr()], dtype=torch.int64, device="cuda")
     scales = torch.tensor(rng.uniform(0.5, 2.0, k // 128), dtype=torch.float16, device="cuda")
 
     prog = compile_trellis_linear_a8_aot(
-        input_features=k, output_features=n, bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]), codebook=codebook,
+        input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
         sharded_side=side, rotation_count=1, max_rows=max_rows, input_dtype="bf16",
     )
     scratch = torch.empty(prog.scratch["scratch"](max_rows), dtype=torch.uint8, device="cuda")
@@ -210,7 +216,8 @@ def _had128_cpu_double(x: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("k,n,side", [(1024, 1536, 1), (1024, 512, 2)])
 @pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
 def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k: int, n: int, side: int, srow_dtype):
-    """Fused H128+A8 and split ingress+prequant match bit-identically, meet accuracy bounds, and graph-replay."""
+    """Fused H128+A8 and split ingress+prequant (raw natural ``x``) match bit-identically, meet accuracy bounds, and
+    graph-replay."""
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_input_a8_aot,
         compile_trellis_linear_a8_prequant_aot,
@@ -224,7 +231,7 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
     suh = torch.tensor(rng.choice([-1.0, 1.0], k).astype(np.float16), dtype=torch.float16, device="cuda")
 
     fused = compile_trellis_linear_h128_a8_aot(
-        input_features=k, output_features=n, bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]), codebook=codebook,
+        input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
         fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
@@ -232,7 +239,7 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
         features=k, codebook=codebook, max_rows=max_rows,
     )
     preq = compile_trellis_linear_a8_prequant_aot(
-        input_features=k, output_features=n, bits=ref.DENSE_PLANAR.get(codebook, ref.BITS[codebook]), codebook=codebook,
+        input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
         fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
