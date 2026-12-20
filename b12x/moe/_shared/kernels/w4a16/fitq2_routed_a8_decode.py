@@ -177,12 +177,14 @@ def a8r_fragment_bound(kind: str) -> int:
 
 
 def a8r_tier_kinds(tier_keys) -> tuple[str, str]:
-    """Kinds of two FITQ width keys (checkpoint markers, e.g. 20050, 2020, 4, 1046) for the planner's refusals."""
-    from b12x.moe._shared.trellis_codebooks import FITQ_CODES
+    """Kinds of FITQ width keys (planner markers e.g. 20050, 2020, 4, 1046 or stored widths 2, 3, 4, 6) for the
+    planner's refusals."""
+    from b12x.moe._shared.trellis_codebooks import FITQ_CODES, fitq_stored_width
 
+    by_width = {fitq_stored_width(k): code for k, code in FITQ_CODES.items()}
     out = []
     for key in tier_keys:
-        code = FITQ_CODES.get(int(key))
+        code = by_width.get(fitq_stored_width(int(key)))
         if code is None:
             raise ValueError(f"routed INT8 decode: width key {key!r} is not a FITQ 2.0 code")
         out.append(a8r_kind(code))

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_SMEM_LIMIT
+from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_AMAX_FLOOR, A8D_SMEM_LIMIT
 from b12x.moe._shared.kernels.w4a16 import fitq2_routed_a8_decode as a8r
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
 from tests._reference import fitq2_a8_decode as a8d
@@ -89,8 +89,65 @@ def test_kinds_and_refusals():
     with pytest.raises(ValueError):
         a8r.a8r_kind("plain8")
     assert a8r.a8r_tier_kinds((20050, 2020)) == ("fq0p5", "fq2")
+    # Stored-width form (fitq_stored_width) and planner markers resolve identically.
+    assert a8r.a8r_tier_kinds((20050, 2)) == ("fq0p5", "fq2")
+    assert a8r.a8r_tier_kinds((20150, 1046)) == ("fq1p5", "fq6")
+    assert a8r.a8r_tier_kinds((20150, 6)) == ("fq1p5", "fq6")
+    assert a8r.a8r_tier_kinds((2, 3)) == ("fq2", "fq3")
+    assert a8r.a8r_tier_kinds((3, 4)) == ("fq3", "fq4")
     with pytest.raises(ValueError, match="half-unit"):
         a8r.a8r_tier_kinds((1035, 4))
+    with pytest.raises(ValueError, match="not a FITQ 2.0 code"):
+        a8r.a8r_tier_kinds((5, 4))
+
+
+def test_div_by_127_ptx_emulation_exact():
+    """Review #3839: CPU emulation of ``_a8r_div_by_127``'s exact PTX FMA sequence matches FP32 ``div.rn`` bit for
+    bit over all 31,744 finite non-negative FP16 values, ``A8D_AMAX_FLOOR``, ``0.0``, ``+inf``, ``NaN``, and 5 full
+    FP32 binades (41.9M normal floats)."""
+    src = inspect.getsource(a8r._a8r_div_by_127)
+    assert "0f3C010204" in src and "0fC2FE0000" in src, "emulation constants drifted from _a8r_div_by_127 PTX"
+    c = np.uint32(0x3C010204).view(np.float32)
+    neg127 = np.uint32(0xC2FE0000).view(np.float32)
+
+    def emulate(x: np.ndarray) -> np.ndarray:
+        q = (x * c).astype(np.float32)
+        r = a8d.fma32(q, neg127, x)
+        res = a8d.fma32(r, c, q)
+        exp = (x.view(np.uint32) >> np.uint32(23)) & np.uint32(0xFF)
+        return np.where(exp == np.uint32(255), x, res)
+
+    # 1. All 31,744 finite non-negative FP16 values (0.0 + 1,023 subnormals + 30,720 normals up to 65504.0).
+    fp16 = np.arange(0x7C00, dtype=np.uint16).view(np.float16).astype(np.float32)
+    assert fp16.size == 31744
+    got_fp16 = emulate(fp16)
+    want_fp16 = (fp16 / np.float32(127.0)).astype(np.float32)
+    assert np.array_equal(got_fp16.view(np.uint32), want_fp16.view(np.uint32))
+
+    # 2. Special values: A8D_AMAX_FLOOR (1e-8), 0.0, +inf, and NaN payloads.
+    with np.errstate(invalid="ignore"):
+        specials = np.array([0.0, A8D_AMAX_FLOOR, np.inf], dtype=np.float32)
+        got_sp = emulate(specials)
+        want_sp = (specials / np.float32(127.0)).astype(np.float32)
+        assert np.array_equal(got_sp.view(np.uint32), want_sp.view(np.uint32))
+
+        fp16_nan = np.uint16(0x7E00).view(np.float16).astype(np.float32).view(np.uint32)
+        nans = np.array([0x7FC00000, 0x7FC12345, 0x7FA00001, int(fp16_nan)], dtype=np.uint32).view(np.float32)
+        got_nan = emulate(nans)
+        want_nan = (nans / np.float32(127.0)).astype(np.float32)
+    assert np.isnan(got_nan).all() and np.isnan(want_nan).all()
+    assert np.array_equal(got_nan.view(np.uint32), nans.view(np.uint32))
+
+    # 3. 5 full FP32 binades (all 2^23 = 8,388,608 mantissas each): 2^-101, 1e-8 floor binade, [1,2), [128,256), FLT_MAX.
+    step = 1 << 19
+    for exp in (26, 100, 127, 134, 254):
+        base = np.uint32(exp) << np.uint32(23)
+        for start in range(0, 1 << 23, step):
+            x = (base | np.arange(start, start + step, dtype=np.uint32)).view(np.float32)
+            got = emulate(x)
+            want = (x / np.float32(127.0)).astype(np.float32)
+            bad = got.view(np.uint32) != want.view(np.uint32)
+            assert not bad.any(), f"exp={exp} start={start}: {int(bad.sum())} mismatches"
 
 
 @pytest.mark.parametrize("is_gated", [True, False])
