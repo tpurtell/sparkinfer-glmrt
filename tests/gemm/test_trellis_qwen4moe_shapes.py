@@ -101,21 +101,23 @@ def test_mcg_mul1_accuracy_rows_and_ctas(name, k, n, codebook, bits):
 @pytest.mark.parametrize("name,k,n", SHAPES)
 def test_fitq_accuracy_rows_and_ctas(name, k, n, codebook):
     require_b12x()
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
 
-    bits = ref.BITS[codebook]
+    bits = ref.DENSE_BITS[codebook]
     rows = _rows(n)
     rng = np.random.default_rng(611 + k + n)
-    chunk, raw = _payload(rng, k, n, bits)
+    chunk, q = ref.dense_tiles(rng, k * 128 // 256, codebook)
+    raw = np.tile(np.frombuffer(chunk, dtype=np.uint8), n // 128)
     srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
     tail = np.frombuffer(srow.numpy().tobytes(), dtype=np.uint8)
     payload = torch.tensor(np.concatenate([raw, tail]), dtype=torch.uint8, device="cuda")
-    tiles = ref.tile_matrix(ref.engine_fragments(chunk.tobytes(), codebook))
-    fragments = ref.unit_matrix(tiles, "gate", k).double()
+    fragments = ref.dense_matrix(q, codebook, k, 128, 1).double()
     scale = ref.engine_scale(srow, codebook).double()
     x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=torch.bfloat16)
-    inputs = torch.tensor([x.data_ptr()], dtype=torch.int64, device="cuda")
+    # FITQ 2.0 A16 consumers read activations in the producer's order.
+    xk = x.index_select(-1, ref.a16_perm_index(k).cuda())
+    inputs = torch.tensor([xk.data_ptr()], dtype=torch.int64, device="cuda")
     blocks = torch.tensor(rng.uniform(.5, 2, k // 128), dtype=torch.float16, device="cuda")
     partial = torch.empty((rows, (k + 1023) // 1024, n), dtype=torch.float32, device="cuda")
     output = torch.empty((rows, n), dtype=torch.float32, device="cuda")

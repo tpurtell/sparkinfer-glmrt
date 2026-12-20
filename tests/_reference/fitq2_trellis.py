@@ -291,6 +291,23 @@ def dense_tiles(rng, count: int, codebook: str, words: np.ndarray | None = None)
     return np.ascontiguousarray(dense_stage(words, codebook)).astype("<u4").tobytes(), q
 
 
+def dense_payload_codes(data: bytes, codebook: str) -> torch.Tensor:
+    """Unsigned codes ``[tiles, 256]`` (2.0 value order) of staged dense payload bytes, any bytes allowed: the
+    inverse of :func:`dense_tiles`' staging."""
+    code = DENSE_CODE[codebook]
+    if code == PLAIN8:
+        staged = np.frombuffer(data, dtype=np.uint8).reshape(-1, 64, 4)
+        q = np.empty_like(staged)
+        q[:, LANE_STEPS.flatten().numpy(), :] = staged
+        return torch.from_numpy(q.reshape(-1, 256).astype(np.int64))
+    words = np.frombuffer(data, dtype="<u4").reshape(-1, CODES[code].words)
+    if code == "fq6":
+        natural = np.empty_like(words)
+        natural[:, FQ6_STAGED_ORDER] = words
+        words = natural
+    return decode_codes(words.astype(np.int64), code)
+
+
 def dense_engine_tiles(q: torch.Tensor, codebook: str) -> torch.Tensor:
     """Exact bf16/f16 fragment integers of tiles ``q [count, 256]`` as ``[count, 16 inputs, 16 outputs]``."""
     return bf16_fragment(q, DENSE_CODE[codebook]).reshape(-1, 16, 16).transpose(1, 2)
