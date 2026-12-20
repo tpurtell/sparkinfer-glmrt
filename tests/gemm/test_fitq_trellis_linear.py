@@ -431,6 +431,27 @@ def test_k6_decode_buckets_of_three_and_four_splits(k, n, side):
             assert torch.isnan(case.output[count:]).all(), (rows, count)
 
 
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("k,n,side", [(2048, 1536, 1), (4096, 4096, 1), (6144, 2048, 2), (2048, 12288, 1)])
+def test_decode_routes_wide_outputs_bitwise(codebook, k, n, side):
+    """Decode buckets (rows <= 64) of output widths that take the SM120 decode kernels: one-hot rows read the oracle's
+    weight rows back bit for bit, static and live."""
+    rng = np.random.default_rng(31)
+    for live in (False, True):
+        c = Case(codebook, k=k, n=n, side=side, rows=64, live_rows=live, block_scales=False,
+                 srow_dtype=torch.float32)
+        picks = torch.from_numpy(rng.permutation(k)[:64])
+        c.x.zero_()
+        c.x[torch.arange(64), picks.cuda()] = 1.0
+        expected = c.w.fragments[picks].to(torch.float32) * c.w.scale[None, :]
+        for rows in (1, 5, 8, 9, 16, 17, 32, 33, 48, 49, 64):
+            c.output.fill_(float("nan"))
+            c.launch(rows, live=max(1, rows - 1) if live else None)
+            count = max(1, rows - 1) if live else rows
+            assert torch.equal(c.output[:count].cpu().view(torch.int32), expected[:count].view(torch.int32)), rows
+            assert torch.isnan(c.output[count:]).all(), rows
+
+
 def _route_rows(geometry, max_rows):
     """Both sides of every arithmetic edge of a program, plus the prefill edge."""
     from b12x.gemm.trellis_linear._native import decode_route_thresholds
