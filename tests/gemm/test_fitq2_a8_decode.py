@@ -39,28 +39,33 @@ def _tiles(rng, count: int, code: str):
 
 
 class _Case:
-    def __init__(self, rng, code: str, k: int, n: int, side: int, srow_bytes: int, rows: int = 64):
+    """One random weight payload and ``inputs`` independent activation sets (each with its reference)."""
+
+    def __init__(self, rng, code: str, k: int, n: int, side: int, srow_bytes: int, rows: int = 64, inputs: int = 2):
         raw, q = _tiles(rng, k * n // 256, code)
-        self.q = q
         srow = rng.uniform(0.25, 4.0, n).astype(np.float32)
         if srow_bytes == 2:
             srow = srow.astype(np.float16)
-        self.srow = srow.astype(np.float32)
+        srow32 = srow.astype(np.float32)
         tail = np.frombuffer(srow.tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([np.frombuffer(raw, dtype=np.uint8), tail]), device="cuda")
-        # Heavy tails and a zero block exercise amax, the floor and the rounding.
-        x = torch.randn(rows, k) * torch.exp(torch.randn(rows, 1))
-        x[:, :128] *= 40.0
-        x[min(3, rows - 1), 128:256] = 0.0
-        self.x = x.to(torch.bfloat16)
         self.block_scales = torch.tensor(rng.choice(np.float32([0.5, 1.0, 1.25, 2.0]), k // 128), dtype=torch.float16)
         w8 = a8d.dense_q_matrix(a8d.s8_weights(q, code), k, n, side)
-        self.want = a8d.forward(self.x.float().numpy(), w8, self.srow, code, self.block_scales.float().numpy())
-        self.produced = a8d.produce(self.x).cuda()
+        self.want, produced = [], []
+        for i in range(inputs):
+            # Heavy tails and a zero block exercise amax, the floor and the rounding.
+            x = torch.randn(rows, k) * torch.exp(torch.randn(rows, 1))
+            x[:, :128] *= 40.0
+            x[min(3 + i, rows - 1), 128:256] = 0.0
+            x = x.to(torch.bfloat16)
+            self.want.append(a8d.forward(x.float().numpy(), w8, srow32, code, self.block_scales.float().numpy()))
+            produced.append(a8d.produce(x).cuda())
+        self.produced = produced
+        self.inputs = torch.tensor([p.data_ptr() for p in produced], dtype=torch.int64, device="cuda")
 
-    def check(self, out: torch.Tensor, rows: int):
+    def check(self, out: torch.Tensor, rows: int, which: int = 0):
         got = out[:rows].cpu().numpy()
-        want = self.want[:rows]
+        want = self.want[which][:rows]
         bad = got.view(np.uint32) != want.view(np.uint32)
         assert not bad.any(), (f"{int(bad.sum())} mismatches, first at {np.argwhere(bad)[0].tolist()}: "
                                f"{got[bad][:4]} vs {want[bad][:4]}")
@@ -140,20 +145,27 @@ def test_a8_decode_bitwise(codebook: str, k: int, n: int, side: int, srow_bytes:
     prog = compile_trellis_linear_a8_decode_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, sharded_side=side,
         rotation_count=2, max_rows=64, fitq_srow_bytes=srow_bytes)
-    junk = torch.zeros_like(case.produced)
-    inputs = torch.tensor([junk.data_ptr(), case.produced.data_ptr()], dtype=torch.int64, device="cuda")
     scales = case.block_scales.cuda()
     scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     sms = torch.cuda.get_device_properties(0).multi_processor_count
-    for rows in DECODE_ROWS:
-        for cta_limit in ((sms * 4, 3) if rows in (1, 17, 64) else (sms * 4,)):
+    # The two inputs alternate, so a GEMM reading its quantizer's scratch early sees the other input's codes.
+    for i, rows in enumerate(DECODE_ROWS):
+        for j, cta_limit in enumerate((sms * 4, 3) if rows in (1, 17, 64) else (sms * 4,)):
+            which = (i + j) & 1
             out.fill_(float("nan"))
-            scratch.fill_(0xA5)
-            prog.launch(inputs, case.payload, scales, scratch, out, scalars=(rows, 1, cta_limit))
+            prog.launch(case.inputs, case.payload, scales, scratch, out, scalars=(rows, which, cta_limit))
             torch.cuda.synchronize()
-            case.check(out, rows)
+            case.check(out, rows, which)
             assert torch.isnan(out[rows:]).all(), rows
+    # Back to back without host syncs (the CUDA graph / PDL situation), one output per launch.
+    outs = [torch.full((64, n), float("nan"), device="cuda") for _ in range(12)]
+    for i, o in enumerate(outs):
+        prog.launch(case.inputs, case.payload, scales, scratch, o, scalars=(DECODE_ROWS[i * 2 % len(DECODE_ROWS)],
+                                                                            i & 1, sms * 4))
+    torch.cuda.synchronize()
+    for i, o in enumerate(outs):
+        case.check(o, DECODE_ROWS[i * 2 % len(DECODE_ROWS)], i & 1)
 
 
 @pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k5"))
@@ -168,20 +180,21 @@ def test_a8_decode_live_rows(codebook: str):
     case = _Case(rng, ref.DENSE_CODE[codebook], k, n, 1, 4)
     prog = compile_trellis_linear_a8_decode_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, sharded_side=1,
-        rotation_count=1, max_rows=64, live_rows=True, fitq_srow_bytes=4)
-    inputs = torch.tensor([case.produced.data_ptr()], dtype=torch.int64, device="cuda")
+        rotation_count=2, max_rows=64, live_rows=True, fitq_srow_bytes=4)
+    inputs = case.inputs
     scales = case.block_scales.cuda()
     scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     live = torch.zeros(1, dtype=torch.int32, device="cuda")
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
-    for bucket, count in ((8, 1), (8, 8), (16, 9), (32, 17), (32, 32), (48, 40), (64, 49), (64, 64), (64, 0)):
+    cases = ((8, 1), (8, 8), (16, 9), (32, 17), (32, 32), (48, 40), (64, 49), (64, 64), (64, 0))
+    for i, (bucket, count) in enumerate(cases):
         live.fill_(count)
         out.fill_(float("nan"))
-        prog.launch(inputs, case.payload, scales, scratch, out, live, scalars=(bucket, 0, limit))
+        prog.launch(inputs, case.payload, scales, scratch, out, live, scalars=(bucket, i & 1, limit))
         torch.cuda.synchronize()
         if count:
-            case.check(out, count)
+            case.check(out, count, i & 1)
         assert torch.isnan(out[count:]).all(), (bucket, count)
 
 
@@ -206,24 +219,24 @@ def test_a8_decode_other_codes_bitwise(code: str):
             layout = cute.make_layout(1, stride=1)
             core(cute.make_tensor(inputs, layout), cute.make_tensor(payload, layout), cute.make_tensor(scales, layout),
                  cute.make_tensor(scratch, layout), cute.make_tensor(output, layout), rows, rotation_id, cta_limit,
-                 stream)
+                 stream, 2)
 
     rng = np.random.default_rng(2)
     case = _Case(rng, code, k, n, 1, 4)
     sbytes = a8d_scratch_bytes(64, k)
     prog = compile_program(
         Pointers(), name=f"test_fitq_a8_decode_{code}",
-        operands=(Operand("inputs", torch.int64, "[1]"), Operand("payload", torch.uint8, f"[{case.payload.numel()}]"),
+        operands=(Operand("inputs", torch.int64, "[2]"), Operand("payload", torch.uint8, f"[{case.payload.numel()}]"),
                   Operand("scales", torch.float16, f"[{k // 128}]"),
                   Operand("scratch", torch.uint8, f"[{sbytes}]", "scratch"),
                   Operand("output", torch.float32, f"[rows,{n}]", "out")),
         scalars=tuple(Scalar(s) for s in ("rows", "rotation_id", "cta_limit")), key=(code, k, n))
-    inputs = torch.tensor([case.produced.data_ptr()], dtype=torch.int64, device="cuda")
+    inputs = case.inputs
     scratch = torch.empty(sbytes, dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
-    for rows in (1, 5, 8, 9, 16, 31, 33, 48, 64):
+    for i, rows in enumerate((1, 5, 8, 9, 16, 31, 33, 48, 64)):
         out.fill_(float("nan"))
-        prog.launch(inputs, case.payload, case.block_scales.cuda(), scratch, out, scalars=(rows, 0, limit))
+        prog.launch(inputs, case.payload, case.block_scales.cuda(), scratch, out, scalars=(rows, i & 1, limit))
         torch.cuda.synchronize()
-        case.check(out, rows)
+        case.check(out, rows, i & 1)
