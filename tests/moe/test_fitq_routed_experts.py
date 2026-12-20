@@ -36,6 +36,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     run_bound_mixed_trellis,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
+from tests._reference import fitq2_lowbit as lowref
 from tests._reference import fitq2_trellis as ref2
 from tests.moe.test_mul1_routed_experts import (
     _pack_half2_u32,
@@ -53,12 +54,22 @@ FITQ2_NAMES = {
     2020: "fq2", 10325: "fq2p5", 2030: "fq3", 10235: "fq3p5",
     4: "fq4", 10345: "fq4p5", 1035: "fq5", 1046: "fq6",
 }
+# Codes below 2 bits (#1052): markers 20000 + 100K (FORMAT_2_DEV.md section 2), decoded by tests/_reference/fitq2_lowbit.py.
+LOW_MARKERS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75"}
+CODES.update({key: f"fitq_{name}" for key, name in LOW_MARKERS.items()})
+FITQ2_NAMES.update(LOW_MARKERS)
 K6_KEYS = (1046,)
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
+def _ref(code2: str):
+    """The CPU oracle of a FITQ 2.0 code: fitq2_lowbit below 2 bits, fitq2_trellis otherwise."""
+    return lowref if code2 in lowref.CODES else ref2
+
+
 def fitq2_unit(bits: int) -> float:
-    return float(ref2.f32(ref2.CODES[FITQ2_NAMES[bits]].unit_bits))
+    code2 = FITQ2_NAMES[bits]
+    return float(_ref(code2).f32(_ref(code2).CODES[code2].unit_bits))
 
 
 class FitqProjection:
@@ -68,7 +79,8 @@ class FitqProjection:
                  srow_dtype=torch.float16):
         rng = np.random.default_rng(seed)
         code2 = FITQ2_NAMES[bits]
-        spec = ref2.CODES[code2]
+        ref = _ref(code2)
+        spec = ref.CODES[code2]
         # Every bit pattern is a legal native planar tile.
         raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * spec.words), dtype=np.int16)
         self.trellis = torch.from_numpy(raw).to(device)
@@ -78,10 +90,10 @@ class FitqProjection:
         self.suh = torch.from_numpy(suh.astype(np.float16)).to(device)
         self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
         self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n)).to(device=device, dtype=srow_dtype)
-        q = ref2.decode_codes(raw.tobytes(), code2).reshape(k // 16, n // 16, 256)
+        q = ref.decode_codes(raw.tobytes(), code2).reshape(k // 16, n // 16, 256)
         # untile(q) is [N, K]; transpose to [K, N] in natural k-order.
-        self.fragments = ref2.bf16_fragment(ref2.untile(q), code2).T.contiguous().to(torch.float16)
-        self.scale = ref2.engine_scale(self.srow.cpu(), code2).to(device)
+        self.fragments = ref.bf16_fragment(ref.untile(q), code2).T.contiguous().to(torch.float16)
+        self.scale = ref.engine_scale(self.srow.cpu(), code2).to(device)
 
 
 _GEMM_CACHE: dict[tuple[int, int, int, int], object] = {}

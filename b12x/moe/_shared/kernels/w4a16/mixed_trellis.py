@@ -54,6 +54,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_CODES,
     FITQ_Q_WIDTHS,
     FITQ_A16_LAYOUTS,
+    FITQ_LOW_LAYOUTS,
     FITQ_Q_STREAM_BITS,
     FITQ_STREAM_BITS,
     MCG,
@@ -95,6 +96,13 @@ ML4_COMPACT_SM121 = True
 # expert in the low bits. Preserve nine bits for existing E<=512 geometries;
 # E896 uses ten. This is an in-process int32 artifact, not a checkpoint ABI.
 _MAX_TIER_EXPERTS = 1024
+
+
+def _fitq_sm120_low_pair(bits) -> bool:
+    """Planner markers of a code below 2 bits paired with fq2/fq2p5/fq3/fq4 (#1052 SM120 dedicated kernels)."""
+    from .fitq2_lowbit_sm120 import fitq_sm120_low_pair
+
+    return fitq_sm120_low_pair(bits)
 
 
 def _descriptor_bits(route_num_experts: int) -> int:
@@ -200,6 +208,8 @@ class MixedTrellisCompileResult:
     v41_mul1_fc1_split_k: int = field(default=1, kw_only=True)
     v41_mul1_fc2_scratch_bytes: int = field(default=0, kw_only=True)
     v41_mul1_inline_route_pack: bool = field(default=False, kw_only=True)
+    # Opt-in routed INT8 decode (fitq2_routed_a8_decode, #1052 / #1057 part B): activations == "a8" on a decode plan.
+    fitq_a8_decode: bool = field(default=False, kw_only=True)
 
     def side_claim_binding(self, workspace: torch.Tensor) -> tuple[str, int]:
         """Pointer slot and byte offset from workspace for the second flat launch.
@@ -2892,9 +2902,34 @@ def compile_mixed_trellis(
     _sm121_mul1_routed_decode_override: bool | None = None,
     ling_fixed64: bool = False,
     live_rows: bool = False,
+    a8_decode: bool = False,
 ) -> MixedTrellisCompileResult:
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
+    a8_decode = bool(a8_decode)
+    if a8_decode:
+        # Opt-in routed INT8 decode: refuse everything it does not run, then plan the A16 decode, whose two
+        # GEMMs W4A16MixedTrellisFitqA8Decode replaces with INT8 IMMA (build_kernel below).
+        from .fitq2_routed_a8_decode import a8r_validate_plan
+
+        a8r_validate_plan(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size,
+            moe_block_size=moe_block_size, activation=activation, activations=activations,
+            warp_specialized=warp_specialized, trellis_codebook=trellis_codebook, tier_bits=(tier0_bits, tier1_bits),
+            options=dict(
+                direct_topk_routes=direct_topk_routes, broadcast_suh=broadcast_suh, broadcast_svh=broadcast_svh,
+                paired_boundary=paired_boundary, compact_weights=compact_weights,
+                token_major_rotation=token_major_rotation, fused_input_rotation=fused_input_rotation,
+                input_format=input_format, rotation_input_dtype=rotation_input_dtype, fc2_dtype=fc2_dtype,
+                decode_schedule=decode_schedule, a8_schedule=a8_schedule, ws_accum_bits=ws_accum_bits,
+                ws_shared_fc1_rotation=ws_shared_fc1_rotation, ws_dynamic_tiles=ws_dynamic_tiles,
+                ws_input_stages=ws_input_stages, ws_prerotate=ws_prerotate, row_addresses=row_addresses,
+                live_rows=live_rows, ling_fixed64=ling_fixed64, force_blocks_per_sm=force_blocks_per_sm,
+                _kimi_tp6_override=_kimi_tp6_override, _k4_decode_override=_k4_decode_override,
+                _mul1_routed_decode_override=_mul1_routed_decode_override,
+                _sm121_mul1_routed_decode_override=_sm121_mul1_routed_decode_override,
+            ))
+        activations = "a16"
     fc2_dtype = str(fc2_dtype).strip().lower()
     if fc2_dtype not in ("fp16", "bf16"):
         raise ValueError(f"unsupported mixed Trellis fc2_dtype {fc2_dtype!r}")
@@ -3103,8 +3138,10 @@ def compile_mixed_trellis(
         if 4 in bits or any(value in FITQ_A16_LAYOUTS for value in bits):
             # Each half-bit increment adds four u32 words to a 256-weight tile.
             # Validate the markers before comparing their physical sizes.
+            # A code below 2 bits pairs with any FITQ 2.0 routed code (#1052 paired layers).
+            low_pair = any(value in FITQ_LOW_LAYOUTS for value in bits)
             if (not set(bits) <= {4, *FITQ_Q_WIDTHS}
-                    or abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8):
+                    or (not low_pair and abs(trellis_tile_u32(bits[1]) - trellis_tile_u32(bits[0])) > 8)):
                 raise ValueError("expected a FITQ pair at most one bit apart")
         elif not all(value in FITQ_Q_WIDTHS for value in bits):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
@@ -3322,6 +3359,15 @@ def compile_mixed_trellis(
 
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
+        if a8_decode:
+            from .fitq2_routed_a8_decode import W4A16MixedTrellisFitqA8Decode
+
+            return W4A16MixedTrellisFitqA8Decode(
+                driver=make_kernel(total_experts, tier0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                descriptor_bits=descriptor_bits,
+            )
         if _sm120_mul1_ovr is True or _sm121_mul1_ovr is True:
             from .fitq_ws_a8 import _resolve_target_cc as _mul1_routed_target_cc
 
@@ -3448,6 +3494,16 @@ def compile_mixed_trellis(
                         )
                     else:
                         _FitqWSA8Cls = FitqMixedTrellisWSA8Kernel
+                elif (
+                    fitq_q
+                    and not ws_shared_fc1_rotation
+                    and _resolve_target_cc() == (12, 0)
+                    and _fitq_sm120_low_pair(bits)
+                ):
+                    # A code below 2 bits with fq2/fq2p5/fq3/fq4 (#1052): C6's SM120 kernel at native widths.
+                    from .fitq2_lowbit_sm120 import (
+                        FitqMixedTrellisSM120LowWSA8Kernel as _FitqWSA8Cls,
+                    )
                 elif row_addresses:
                     from .fitq_ws_a8 import FitqMixedTrellisWSA8SegmentsKernel as _FitqWSA8Cls
                 else:
@@ -3738,10 +3794,13 @@ def compile_mixed_trellis(
             from .fitq_ws_a8 import _resolve_target_cc as _q_dec_target_cc
 
             _q_dec_cc = _q_dec_target_cc()
+            # A code below 2 bits with fq2/fq2p5/fq3/fq4 (#1052) runs C6's SM120 decode at native widths.
+            _q_dec_low = _q_dec_cc == (12, 0) and fitq_q and _fitq_sm120_low_pair(bits)
             _q_dec_common = (
                 (
                     (int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3))
                     or (_q_dec_cc == (12, 0) and bits in ((2030, 4), (4, 2030), (4, 4)))
+                    or _q_dec_low
                 )
                 and not compact_weights
                 and rotation_input_dtype == "bf16"
@@ -3781,7 +3840,10 @@ def compile_mixed_trellis(
                     W4A16MixedTrellisSM120FitqDecode,
                 )
 
-                return W4A16MixedTrellisSM120FitqDecode(
+                _q_dec_cls = W4A16MixedTrellisSM120FitqDecode
+                if _q_dec_low:
+                    from .fitq2_lowbit_sm120 import W4A16MixedTrellisSM120FitqLowDecode as _q_dec_cls
+                return _q_dec_cls(
                     driver=make_kernel(total_experts, tier0_bits, **common),
                     tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
@@ -4185,7 +4247,7 @@ def compile_mixed_trellis(
         input_format=str(input_format),
         row_addresses=bool(row_addresses),
         ws_input_stages=ws_input_stages,
-        activations=activations,
+        activations="a8" if a8_decode else activations,
         decode_schedule=decode_schedule,
         workspace_sms=workspace_sms,
         ws_side_claim=ws_side_claim,
@@ -4213,6 +4275,7 @@ def compile_mixed_trellis(
             int(kernel.fc2_scratch_min_bytes) if use_v41_mul1_decode else 0
         ),
         v41_mul1_inline_route_pack=bool(use_v41_mul1_decode),
+        fitq_a8_decode=a8_decode,
     )
     _CACHE[cache_key] = result
     return result
@@ -5192,6 +5255,9 @@ def fitq_q_default_unit(code: str) -> float:
         "fitq_fq2": 0x3E004030, "fitq_fq3": 0x3E18A01C,
         "fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
         "fitq_q3k4p5": 0x3DFCE181, "fitq_q3k5": 0x3D073D59,
+        # Codes below 2 bits (#1052), FORMAT_2_DEV section 2.
+        "fitq_fq0p5": 0x3F40BFF2, "fitq_fq0p75": 0x3FA43882, "fitq_fq1": 0x3E56958A,
+        "fitq_fq1p25": 0x3E18AD25, "fitq_fq1p5": 0x3E19EED5, "fitq_fq1p75": 0x3E24ED9B,
     }
     if code not in bits:
         raise ValueError(f"unsupported FITQ 2.0 Q code {code!r}")
