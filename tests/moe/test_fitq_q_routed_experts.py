@@ -26,7 +26,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     make_mixed_trellis_buffers,
     run_bound_mixed_trellis,
 )
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref2
 from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
@@ -66,7 +66,7 @@ def _check(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_s
         direct_topk_routes=direct, warp_specialized=ws is not None,
         ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode)
     assert launch.fitq_q_codes == tuple(base.CODES[b] for b in bits)
-    assert (launch.tier0_bits, launch.tier1_bits) == tuple(int(ref.BITS[base.CODES[b]]) for b in bits)
+    assert (launch.tier0_bits, launch.tier1_bits) == tuple(ref2.CODES[base.FITQ2_NAMES[b]].words // 8 for b in bits)
     if units is not None:
         tier_of = assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)
         for projections, tier_ids in zip((gate, up, down), tier_of):
@@ -185,7 +185,7 @@ def test_fitq_q_bound_row_scales_layout():
     assert torch.equal(table, srow)
     header = table.as_strided((8,), (1,), table.storage_offset() - 8)
     assert float(header.view(torch.float32)[3]) == float(np.float32(unit) * np.float32(0.5))
-    assert np.float32(unit).view(np.uint32) == ref.UNIT_BITS["fitq_fq3"]
+    assert np.float32(unit).view(np.uint32) == ref2.CODES["fq3"].unit_bits
     with pytest.raises(ValueError, match="FP16"):
         fitq_q_bound_row_scales(srow.bfloat16(), unit)
 
@@ -208,64 +208,86 @@ def test_fitq_q_refuses_unsupported_variants(bits, option, match):
 
 
 # ---------------------------------------------------------------------------
-# Lane decode: every decode variant against the reference and the golden codes
+# Lane decode: all 9 FITQ 2.0 trellis codes against tests._reference.fitq2_trellis
 # ---------------------------------------------------------------------------
 
-_LANE_VARIANTS = ["half", "half_seq", "codes", "codes_lean", "s8", "s8_lean"]
+_LANE_VARIANTS = ["half", "half_lean", "codes", "codes_lean", "s8", "s8_lean"]
 
 
 @pytest.mark.parametrize("variant", _LANE_VARIANTS)
-@pytest.mark.parametrize("code_id", [2020, 2030])
-def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
-    """One lane's two steps of every tile, for each decode the kernels use: the FP16 fragments
-    (interleaved and sequential), the two-stage code words (hoisted and lean constants) and the INT8
-    fragments. All are the exact integers ``2q - 2*centre``: the INT8 weight zero point is exactly zero
-    and INT8 loses nothing on the weight side."""
-    from b12x.gemm.trellis_linear._fitq import (
-        fitq_q_codes_to_half2x4,
-        fitq_q_lane_consts,
-        fitq_q_lane_words,
-        fitq_q_to_codes,
-        fitq_q_to_half2x4,
-        fitq_q_to_s8x4x2,
+@pytest.mark.parametrize("code2", sorted(ref2.CODES))
+def test_fitq_q_lane_decode_exact_fragments(code2, variant):
+    """One lane's Option-C two steps of every tile across all 9 FITQ 2.0 trellis codes
+    (fq2..fq6): FP16 fragments, raw u8x4 codes, and INT8 fragments (both hoisted and lean)."""
+    from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
+        fitq2_codes_to_half2x4,
+        fitq2_is_k8,
+        fitq2_k8_lane_consts,
+        fitq2_k8_lane_offsets,
+        fitq2_k8_load_shared,
+        fitq2_k8_to_codes,
+        fitq2_k8_to_half2x4,
+        fitq2_k8_to_s8x4x2,
+        fitq2_load_lane_codes_shared,
+        fitq2_native_s8_shared,
     )
 
-    code = base.CODES[code_id]
-    width = int(ref.TILE_WORDS[code])
-    rng = np.random.default_rng(752)
+    spec = ref2.CODES[code2]
+    width = spec.words
+    rng = np.random.default_rng(752 + width + spec.centre2)
     tiles = [rng.integers(0, 2**32, size=width, dtype=np.uint64).astype("<u4") for _ in range(62)]
     tiles += [np.zeros(width, "<u4"), np.full(width, 0xFFFFFFFF, "<u4")]
     words_np = np.stack(tiles)
     count = int(words_np.shape[0])
-    centre2 = int(2 * ref.CENTRE[code])
-    expected = ref.engine_fragments(words_np.tobytes(), code).reshape(count, 256)
-    assert int(expected.abs().max()) <= centre2 <= 53
+    q = ref2.decode_codes(words_np.tobytes(), code2)
+    frags_ref = ref2.lane_fragments(q, code2)
+    steps = q.reshape(count, 64, 4)[:, ref2.LANE_STEPS, :]
+    expected_f16 = ref2.bf16_fragment(steps, code2).to(torch.float16).reshape(count, 32, 8)
+    expected_s8 = frags_ref["s8"].to(torch.int64).reshape(count, 32, 2)
+    expected_codes = frags_ref["codes"].to(torch.int64).reshape(count, 32, 2)
 
     device = torch.device("cuda", torch.cuda.current_device())
     words = torch.from_numpy(words_np.astype(np.int64).astype(np.int32).reshape(-1)).to(device)
-    int8 = variant.startswith("s8")
-    out = torch.zeros(count * (64 if int8 else 128), dtype=torch.int32, device=device)
+    is_k8 = fitq2_is_k8(code2)
     lean = variant.endswith("lean")
+    if not is_k8 and lean:
+        # Generic non-k8 codes only have one shared-memory path; skip duplicate lean arm.
+        return
+    int8 = variant.startswith("s8")
+    raw_codes = variant.startswith("codes")
+    out_words = 2 if (int8 or raw_codes) else 4
+    out = torch.zeros(count * 32 * out_words, dtype=torch.int32, device=device)
 
     @cute.kernel
     def _decode(w_t: cute.Tensor, o_t: cute.Tensor):
         lane, _, _ = cute.arch.thread_idx()
         tile, _, _ = cute.arch.block_idx()
-        wp, wc, wf = fitq_q_lane_words(lane, code)
+        smem = cutlass.utils.SmemAllocator()
+        buf = smem.allocate_tensor(Int32, cute.make_layout(width), byte_alignment=16)
         first = tile * Int32(width)
-        prev = cutlass.Uint32(w_t[first + wp])
-        coarse = cutlass.Uint32(w_t[first + wc])
-        fine = coarse
-        if cutlass.const_expr(wf is not None):
-            fine = cutlass.Uint32(w_t[first + wf])
-        consts = fitq_q_lane_consts(lane, code, lean=lean)
-        if cutlass.const_expr(int8):
-            frags = fitq_q_to_s8x4x2(prev, coarse, fine, consts, code)
-        elif cutlass.const_expr(variant.startswith("codes")):
-            r0, r1 = fitq_q_to_codes(prev, coarse, fine, consts, code, not lean)
-            frags = fitq_q_codes_to_half2x4(r0, r1, code)
+        for i in range(lane, width, 32):
+            buf[i] = w_t[first + i]
+        cute.arch.sync_threads()
+        base_ptr = shared_ptr_to_u32(buf.iterator)
+        if cutlass.const_expr(is_k8):
+            c_off, f_off = fitq2_k8_lane_offsets(lane, code2)
+            c0, c1, f0, f1 = fitq2_k8_load_shared(base_ptr, c_off, f_off, code2)
+            consts = fitq2_k8_lane_consts(lane, code2, lean=lean)
+            if cutlass.const_expr(int8):
+                frags = fitq2_k8_to_s8x4x2(c0, c1, f0, f1, consts, code2)
+            elif cutlass.const_expr(raw_codes):
+                frags = fitq2_k8_to_codes(c0, c1, f0, f1, consts, code2)
+            else:
+                frags = fitq2_k8_to_half2x4(c0, c1, f0, f1, consts, code2)
         else:
-            frags = fitq_q_to_half2x4(prev, coarse, fine, consts, code, variant == "half")
+            if cutlass.const_expr(int8):
+                frags = fitq2_native_s8_shared(base_ptr, lane, code2)
+            elif cutlass.const_expr(raw_codes):
+                frags = fitq2_load_lane_codes_shared(base_ptr, lane, code2)
+            else:
+                r0, r1 = fitq2_load_lane_codes_shared(base_ptr, lane, code2)
+                frags = fitq2_codes_to_half2x4(r0, r1, code2)
         for i in cutlass.range_constexpr(len(frags)):
             o_t[(tile * Int32(32) + lane) * Int32(len(frags)) + Int32(i)] = Int32(frags[i])
 
@@ -275,8 +297,15 @@ def test_fitq_q_lane_decode_exact_fragments(code_id, variant):
 
     _launch(from_dlpack(words), from_dlpack(out), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     torch.cuda.synchronize(device)
-    got = out.view(torch.int8 if int8 else torch.float16).cpu().to(torch.int64).reshape(count, 256)
-    assert torch.equal(got, expected), f"{code} {variant}"
+    if int8:
+        got = (out.cpu().to(torch.int64) & 0xFFFFFFFF).reshape(count, 32, 2)
+        assert torch.equal(got, expected_s8), f"{code2} {variant}"
+    elif raw_codes:
+        got = (out.cpu().to(torch.int64) & 0xFFFFFFFF).reshape(count, 32, 2)
+        assert torch.equal(got, expected_codes), f"{code2} {variant}"
+    else:
+        got = out.view(torch.float16).cpu().reshape(count, 32, 8)
+        assert torch.equal(got, expected_f16), f"{code2} {variant}"
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +412,7 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
 @pytest.mark.parametrize("bits", [(10325, 10235), (10235, 4), (4, 1035), (10345, 1035),
                                   (2020, 10325), (10325, 2030), (2030, 10235), (2020, 2030), (2030, 4)])
 def test_fitq2_mixed_a8_replay(bits):
-    units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
+    units = tuple(None if b == 4 else base.fitq2_unit(b) for b in bits)
     _check_a8_replay(256, 64, True, None if _is_sm120() else "shared",
                      (512, 256, (64, 256, 64, 256)), bits, units, torch.float32)
 
@@ -391,7 +420,7 @@ def test_fitq2_mixed_a8_replay(bits):
 @pytest.mark.parametrize("bits", [(4, 1035), (10345, 1035)])
 def test_fitq2_shared_a8_row_sum(bits):
     """An offset at each H128 origin produces a large nonzero sum after rotation."""
-    units = tuple(None if b == 4 else float(ref._f32(ref.UNIT_BITS[base.CODES[b]])) for b in bits)
+    units = tuple(None if b == 4 else base.fitq2_unit(b) for b in bits)
     _, bound, buffers, (x, weights, ids), _ = _a8_pair(
         256, 64, True, (512, 256, (64, 256, 64, 256)), bits, prerotate="shared",
         units=units, srow_dtype=torch.float32, compare_in_tile=True)
@@ -672,7 +701,7 @@ def test_fitq_q_big_offset_int64_addressing(bits):
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = base._fixture(
         hidden, inter, tile, "silu", device, seed=752_700, bits=bits)
-    big = 1 if ref.BITS[base.CODES[bits[1]]] == 3 else 0
+    big = 1 if ref2.CODES[base.FITQ2_NAMES[bits[1]]].words == 24 else 0
     prefix = 1020
     slots = [2, 2]
     slots[big] = prefix + 2

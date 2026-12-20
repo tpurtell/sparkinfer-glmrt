@@ -1645,9 +1645,7 @@ def test_ernie_ws_consumer_traces_k4_pipe(monkeypatch, arch):
 
 
 def test_compact_m128_rejects_unknown_split_code():
-    import inspect
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_kind
 
-    from b12x.moe._shared.kernels.w4a16.fitq_sm120_a8_m128 import _fitq_split_to_s8x4x2_compact
-
-    with pytest.raises(ValueError, match="unexpected FITQ split code"):
-        inspect.unwrap(_fitq_split_to_s8x4x2_compact)(None, None, None, None, "fitq_fq2")
+    with pytest.raises(KeyError):
+        fitq2_kind("fitq_unknown")

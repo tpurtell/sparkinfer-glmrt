@@ -110,13 +110,6 @@ from b12x.gemm.trellis_linear._fitq import (
     FITQ_T4,
     FITQ_Q4K6,
     FITQ_Q4K6_CENTRE,
-    fitq_lane_decode_consts,
-    fitq_lane_words,
-    fitq_native_s8,
-    fitq_q_lane_consts,
-    fitq_q_lane_words,
-    fitq_q_to_s8x4x2,
-    fitq_split_to_s8x4x2_hoisted,
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
@@ -133,6 +126,16 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
 )
 
+from .fitq2_routed import (
+    fitq2_is_k8,
+    fitq2_k8_lane_consts,
+    fitq2_k8_lane_offsets,
+    fitq2_k8_load_shared,
+    fitq2_k8_to_s8x4x2,
+    fitq2_native_s8_shared,
+    fitq2_s10_transpose_hi,
+    fitq2_ws_transpose_4_f16x2,
+)
 from .fitq_sm120_a8_m128 import (
     CoopSM120M128A8Mixin,
     _SM120_M128_A8_OVERRIDE,
@@ -172,7 +175,6 @@ from .ws_a8 import (
     dp4a_s8_ones,
     f32x4_to_s8x4,
     imma_m16n8k32_s8,
-    prmt_b32,
     st_shared_v2_u32_a8,
 )
 
@@ -762,10 +764,10 @@ def _cp_async8_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, lo
 
 @dsl_user_op
 def _f32x4_to_s10x4(v0, v1, v2, v3, inv, *, loc=None, ip=None):
-    """Quantize 4 FP32 values (cols 2q,2q+1, 8+2q,8+2q+1) to signed 10-bit ``[-511..511]``.
+    """Quantize 4 contiguous FP32 values (FITQ 2.0 Option-C cols ``4q..4q+3``) to signed 10-bit ``[-511..511]``.
 
     Returns ``(hi_s8x4, lo_2b_bits)`` where ``lo_2b_bits`` places the 2 LSBs at
-    bit offsets ``0, 2, 16, 18`` so shifting by ``4*q`` and OR-reducing across
+    bit offsets ``0, 2, 4, 6`` so shifting by ``8*q`` and OR-reducing across
     ``q=0..3`` packs all 16 columns' 2-bit LSBs in exact column order into 1 ``uint32``.
     """
     res = _asm(
@@ -779,7 +781,7 @@ def _f32x4_to_s10x4(v0, v1, v2, v3, inv, *, loc=None, ip=None):
         "fma.rn.f32 fd, $5, $6, m;\n"
         "mov.b32 a, fa; mov.b32 b, fb; mov.b32 c, fc; mov.b32 d, fd;\n"
         "and.b32 l0, a, 3; and.b32 l1, b, 3; and.b32 l2, c, 3; and.b32 l3, d, 3;\n"
-        "shl.b32 l1, l1, 2; shl.b32 l2, l2, 16; shl.b32 l3, l3, 18;\n"
+        "shl.b32 l1, l1, 2; shl.b32 l2, l2, 4; shl.b32 l3, l3, 6;\n"
         "or.b32 l0, l0, l1; or.b32 l2, l2, l3; or.b32 $1, l0, l2;\n"
         "shr.u32 a, a, 2; shr.u32 b, b, 2; shr.u32 c, c, 2; shr.u32 d, d, 2;\n"
         "prmt.b32 p, a, b, 0x0040;\n"
@@ -998,7 +1000,7 @@ def _a8_rot32_h2(xs, sw, unscale: Float32, lane: Int32,
     q = []
     for ch in cutlass.range_constexpr(2):
         for t in cutlass.range_constexpr(4):
-            q.append(_h2_pair_scale_to_s8x4(w[8 * ch + t], w[8 * ch + t + 4], inv2))
+            q.append(_h2_pair_scale_to_s8x4(w[8 * ch + 2 * t], w[8 * ch + 2 * t + 1], inv2))
     bias = Float32(0.0)
     if cutlass.const_expr(emit_row_sum):
         s_sum = Int32(0)
@@ -1052,7 +1054,7 @@ def _a8_rot16_h2(xs, sw, lane: Int32,
     a_sc = _rcp_approx_div_f32(unscale, inv_r)
     q = []
     for t in cutlass.range_constexpr(4):
-        q.append(_h2_pair_scale_to_s8x4(w[t], w[t + 4], inv2))
+        q.append(_h2_pair_scale_to_s8x4(w[2 * t], w[2 * t + 1], inv2))
     bias = Float32(0.0)
     if cutlass.const_expr(emit_row_sum):
         s_sum = Int32(0)
@@ -2806,17 +2808,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << st))
         inv = _rcp_approx_127(amax)
         nat = f32x4_to_s8x4(h0, h1, h2, h3, inv)
-        lo_w = cute.arch.shuffle_sync(nat, src_lane)
-        hi_w = cute.arch.shuffle_sync(nat, src_lane + Int32(2))
-        q_out = cutlass.select_(
-            odd != Int32(0),
-            prmt_b32(lo_w, hi_w, 0x7632),
-            prmt_b32(lo_w, hi_w, 0x5410),
-        )
+        # FITQ 2.0 Option C: A8 keeps natural k-order.
         if cutlass.const_expr(stream_store):
-            st_global_u32_l2hint(q_dst, q_out, create_l2_evict_first_policy())
+            st_global_u32_l2hint(q_dst, nat, create_l2_evict_first_policy())
         else:
-            st_global_u32(q_dst, q_out)
+            st_global_u32(q_dst, nat)
         a_sc = amax * Float32(_RS_H128_DIV_127)
         row_sum_bits = Float32(0.0)
         if cutlass.const_expr(self.ws_store_fc2_row_sum):
@@ -2870,8 +2866,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         # With row sums, let each quad rotate one projection to retire X
         # before quantization and keep the transform in registers.
         is_gated = self.driver.activation_is_gated
+        split_proj = self.ws_flat_rotation or self.ws_needs_row_sum
         total = active_m * nblk
-        if cutlass.const_expr(is_gated and self.ws_flat_rotation):
+        if cutlass.const_expr(is_gated and split_proj):
             total = total * Int32(2)
         h_i64 = Int64(self.hidden_size)
         meta_row_b = Int64(self.hidden_size // (8 if is_gated else 16))
@@ -2885,7 +2882,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
-            if cutlass.const_expr(is_gated and self.ws_flat_rotation):
+            if cutlass.const_expr(is_gated and split_proj):
                 which = tok & Int32(1)
                 tok = tok >> Int32(1)
             blk_col = Int64(kb) * Int64(128) + part_col
@@ -2909,10 +2906,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             )
             row_meta = meta_base + Int64(tok) * meta_row_b + Int64(kb) * Int64(8)
             if cutlass.const_expr(is_gated):
-                for proj in cutlass.range_constexpr(1 if self.ws_flat_rotation else 2):
+                for proj in cutlass.range_constexpr(1 if split_proj else 2):
                     suh = suh_bases[proj]
                     plane = Int64(proj)
-                    if cutlass.const_expr(self.ws_flat_rotation):
+                    if cutlass.const_expr(split_proj):
                         suh = cutlass.select_(which == Int32(0), suh_bases[0], suh_bases[1])
                         plane = Int64(which)
                     sw = []
@@ -4580,55 +4577,17 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     @cute.jit
     def _ws_load_fitq_pair(
         self,
-        bits: cutlass.Constexpr,
+        kind: cutlass.Constexpr[str],
         row_addr0: Int32,
         row_addr1: Int32,
         t_off: Int32,
-        ci_b: Int32,
-        pi_b: Int32,
-        fi_b: Int32,
+        c_off: Int32,
+        f_off,
     ):
-        t0 = row_addr0 + t_off
-        p0 = ld_shared_u32(t0 + pi_b)
-        if cutlass.const_expr(bits == 4):
-            c0, f0 = ld_shared_v2_u32(t0 + ci_b)
-        else:
-            c0 = ld_shared_u32(t0 + ci_b)
-            f0 = ld_shared_u32(t0 + fi_b)
-        t1 = row_addr1 + t_off
-        p1 = ld_shared_u32(t1 + pi_b)
-        if cutlass.const_expr(bits == 4):
-            c1, f1 = ld_shared_v2_u32(t1 + ci_b)
-        else:
-            c1 = ld_shared_u32(t1 + ci_b)
-            f1 = ld_shared_u32(t1 + fi_b)
-        return p0, c0, f0, p1, c1, f1
-
-    @cute.jit
-    def _ws_load_q_pair(
-        self,
-        cross,
-        row_addr0: Int32,
-        row_addr1: Int32,
-        t_off: Int32,
-        w0_b: Int32,
-        w1_b: Int32,
-        w2_b: Int32,
-    ):
-        """The lane's Q stream words of the same N16 record in two K16 rows."""
-        t0 = row_addr0 + t_off
-        a0 = ld_shared_u32(t0 + w0_b)
-        b0 = ld_shared_u32(t0 + w1_b)
-        c0 = b0
-        if cutlass.const_expr(cross is not None):
-            c0 = ld_shared_u32(t0 + w2_b)
-        t1 = row_addr1 + t_off
-        a1 = ld_shared_u32(t1 + w0_b)
-        b1 = ld_shared_u32(t1 + w1_b)
-        c1 = b1
-        if cutlass.const_expr(cross is not None):
-            c1 = ld_shared_u32(t1 + w2_b)
-        return a0, b0, c0, a1, b1, c1
+        """Load planar FITQ 2.0 Option-C words of one N16 record in two K16 rows."""
+        c00, c01, f00, f01 = fitq2_k8_load_shared(row_addr0 + t_off, c_off, f_off, kind)
+        c10, c11, f10, f11 = fitq2_k8_load_shared(row_addr1 + t_off, c_off, f_off, kind)
+        return c00, c01, f00, f01, c10, c11, f10, f11
 
     @cute.jit
     def _ws_kloop_q_a8(
@@ -4643,7 +4602,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         step: Int32,
         blk: Int32,
     ):
-        """FITQ Q A8 K loop.
+        """FITQ 2.0 Option-C Q/extended A8 K loop.
         Narrow native tiers use exact INT8 fragments ``2q - 2*centre`` without a row sum.
         Wide tiers such as fitq_q3k5 (1035) recover the odd centre per K128
         block via ``2 * dot - row_sum`` before applying the activation scale."""
@@ -4651,6 +4610,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         kind = self.ws_codes[tier_idx]
         native = bits in FITQ_A16_LAYOUTS
         wide = native and FITQ_A16_LAYOUTS[bits].centre2 > 127
+        fast_k8 = fitq2_is_k8(kind)
         tile_bytes = 4 * self.ws_tile_words[tier_idx]
         row_bytes = self.ws_n16 * tile_bytes
         lane = tid & Int32(31)
@@ -4661,15 +4621,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
 
-        if cutlass.const_expr(not native):
-            # The lane's previous-coarse, coarse and (K = 3) fine words.
-            w0, w1, cross = fitq_q_lane_words(lane, kind)
-            w2 = w1 if cutlass.const_expr(cross is None) else cross
+        if cutlass.const_expr(fast_k8):
+            c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
             mixed = self.ws_codes[0] != self.ws_codes[1]
-            qc = fitq_q_lane_consts(lane, kind, lean=mixed and active >= 4)
-            w0_b = w0 * Int32(4)
-            w1_b = w1 * Int32(4)
-            w2_b = w2 * Int32(4)
+            qc = fitq2_k8_lane_consts(lane, kind, lean=mixed and active >= 4)
         t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
         t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
 
@@ -4691,9 +4646,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
-            if cutlass.const_expr(not native):
-                a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                    cross, bc0, bc0 + Int32(row_bytes), t_off0, w0_b, w1_b, w2_b
+            if cutlass.const_expr(fast_k8):
+                c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                    kind, bc0, bc0 + Int32(row_bytes), t_off0, c_off, f_off
                 )
             for ks in cutlass.range_constexpr(4):
                 q0 = 2 * ks
@@ -4708,16 +4663,15 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                     a_regs.append(
                         ldmatrix_m8n8x4_b16(a_base + row * Int32(128) + pos * Int32(16))
                     )
-                if cutlass.const_expr(native):
-                    b0_q0, b1_q0 = fitq_native_s8(ra0 + t_off0, lane, kind)
-                    b0_q1, b1_q1 = fitq_native_s8(ra1 + t_off0, lane, kind)
-                else:
-                    b0_q0, b1_q0 = fitq_q_to_s8x4x2(a0, b0, c0, qc, kind)
-                    b0_q1, b1_q1 = fitq_q_to_s8x4x2(a1, b1, c1, qc, kind)
-                if cutlass.const_expr(not native):
-                    na0, nb0, nc0, na1, nb1, nc1 = self._ws_load_q_pair(
-                        cross, ra0, ra1, t_off1, w0_b, w1_b, w2_b
+                if cutlass.const_expr(fast_k8):
+                    b0_q0, b1_q0 = fitq2_k8_to_s8x4x2(c00, c01, f00, f01, qc, kind)
+                    b0_q1, b1_q1 = fitq2_k8_to_s8x4x2(c10, c11, f10, f11, qc, kind)
+                    nc00, nc01, nf00, nf01, nc10, nc11, nf10, nf11 = self._ws_load_fitq_pair(
+                        kind, ra0, ra1, t_off1, c_off, f_off
                     )
+                else:
+                    b0_q0, b1_q0 = fitq2_native_s8_shared(ra0 + t_off0, lane, kind)
+                    b0_q1, b1_q1 = fitq2_native_s8_shared(ra1 + t_off0, lane, kind)
                 for mb in cutlass.range_constexpr(active):
                     for h in cutlass.range_constexpr(2):
                         o = ((mb * 2 + 0) * 2 + h) * 4
@@ -4735,14 +4689,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                             bw0, bw1,
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
-                if cutlass.const_expr(native):
-                    b0_q0, b1_q0 = fitq_native_s8(ra0 + t_off1, lane, kind)
-                    b0_q1, b1_q1 = fitq_native_s8(ra1 + t_off1, lane, kind)
+                if cutlass.const_expr(fast_k8):
+                    b0_q0, b1_q0 = fitq2_k8_to_s8x4x2(nc00, nc01, nf00, nf01, qc, kind)
+                    b0_q1, b1_q1 = fitq2_k8_to_s8x4x2(nc10, nc11, nf10, nf11, qc, kind)
                 else:
-                    b0_q0, b1_q0 = fitq_q_to_s8x4x2(na0, nb0, nc0, qc, kind)
-                    b0_q1, b1_q1 = fitq_q_to_s8x4x2(na1, nb1, nc1, qc, kind)
-                # The second native fragment still reads slot 0 at ks=1.
-                # Release only once both N16 records are in registers.
+                    b0_q0, b1_q0 = fitq2_native_s8_shared(ra0 + t_off1, lane, kind)
+                    b0_q1, b1_q1 = fitq2_native_s8_shared(ra1 + t_off1, lane, kind)
+                # Release slot 0 only once both N16 records are in registers.
                 if cutlass.const_expr(ks == 1):
                     _fence_proxy_async_shared_cta()
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
@@ -4750,13 +4703,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
                         ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
                     )
-                if cutlass.const_expr(ks < 3 and not native):
+                if cutlass.const_expr(ks < 3 and fast_k8):
                     nq0 = 2 * (ks + 1)
                     nq1 = nq0 + 1
                     nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * row_bytes)
                     nra1 = (bc0 if cutlass.const_expr(nq1 < 4) else bc1) + Int32((nq1 % 4) * row_bytes)
-                    a0, b0, c0, a1, b1, c1 = self._ws_load_q_pair(
-                        cross, nra0, nra1, t_off0, w0_b, w1_b, w2_b
+                    c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                        kind, nra0, nra1, t_off0, c_off, f_off
                     )
                 for mb in cutlass.range_constexpr(active):
                     for h in cutlass.range_constexpr(2):
@@ -4842,14 +4795,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
 
-        ci, pi, fi = fitq_lane_words(lane, kind)
-        ci_b = ci * Int32(4)
-        pi_b = pi * Int32(4)
-        fi_b = fi * Int32(4)
-        _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
+        c_off, f_off = fitq2_k8_lane_offsets(lane, kind)
+        consts = fitq2_k8_lane_consts(lane, kind)
         t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
         t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
-
 
         s_rows = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
         for _b in cutlass.range(k_size // 128, unroll=1):
@@ -4869,8 +4818,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
-            p0, c0, f0, p1, c1, f1 = self._ws_load_fitq_pair(
-                bits, bc0, bc0 + Int32(row_bytes), t_off0, ci_b, pi_b, fi_b
+            c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                kind, bc0, bc0 + Int32(row_bytes), t_off0, c_off, f_off
             )
             for ks in cutlass.range_constexpr(4):
                 q0 = 2 * ks
@@ -4885,14 +4834,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                     a_regs.append(
                         ldmatrix_m8n8x4_b16(a_base + row * Int32(128) + pos * Int32(16))
                     )
-                b0_q0, b1_q0 = fitq_split_to_s8x4x2_hoisted(
-                    c0, p0, f0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
-                )
-                b0_q1, b1_q1 = fitq_split_to_s8x4x2_hoisted(
-                    c1, p1, f1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
-                )
-                np0, nc0, nf0, np1, nc1, nf1 = self._ws_load_fitq_pair(
-                    bits, ra0, ra1, t_off1, ci_b, pi_b, fi_b
+                b0_q0, b1_q0 = fitq2_k8_to_s8x4x2(c00, c01, f00, f01, consts, kind)
+                b0_q1, b1_q1 = fitq2_k8_to_s8x4x2(c10, c11, f10, f11, consts, kind)
+                nc00, nc01, nf00, nf01, nc10, nc11, nf10, nf11 = self._ws_load_fitq_pair(
+                    kind, ra0, ra1, t_off1, c_off, f_off
                 )
                 for mb in cutlass.range_constexpr(active):
                     for h in cutlass.range_constexpr(2):
@@ -4918,19 +4863,15 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
                         ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
                     )
-                b0_q0, b1_q0 = fitq_split_to_s8x4x2_hoisted(
-                    nc0, np0, nf0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
-                )
-                b0_q1, b1_q1 = fitq_split_to_s8x4x2_hoisted(
-                    nc1, np1, nf1, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
-                )
+                b0_q0, b1_q0 = fitq2_k8_to_s8x4x2(nc00, nc01, nf00, nf01, consts, kind)
+                b0_q1, b1_q1 = fitq2_k8_to_s8x4x2(nc10, nc11, nf10, nf11, consts, kind)
                 if cutlass.const_expr(ks < 3):
                     nq0 = 2 * (ks + 1)
                     nq1 = nq0 + 1
                     nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * row_bytes)
                     nra1 = (bc0 if cutlass.const_expr(nq1 < 4) else bc1) + Int32((nq1 % 4) * row_bytes)
-                    p0, c0, f0, p1, c1, f1 = self._ws_load_fitq_pair(
-                        bits, nra0, nra1, t_off0, ci_b, pi_b, fi_b
+                    c00, c01, f00, f01, c10, c11, f10, f11 = self._ws_load_fitq_pair(
+                        kind, nra0, nra1, t_off0, c_off, f_off
                     )
                 for mb in cutlass.range_constexpr(active):
                     for h in cutlass.range_constexpr(2):
@@ -4983,23 +4924,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
     def _ws_quad_pack_f16_a8(self, acc, fitq_sc, mb: cutlass.Constexpr, rh: cutlass.Constexpr, b0: Int32, b1: Int32):
         w = []
         for jj in cutlass.range_constexpr(2):
-            for h in cutlass.range_constexpr(2):
-                o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                sc0, sc1 = fitq_sc[2 * jj + h]
-                w.append(Int32(pack_f32x2_to_f16x2(acc[o][0] * sc0, acc[o + 1][0] * sc1)))
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
-        w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
-        w[3] = cutlass.select_(b1 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b1 != Int32(0), t0, w[0])
-        w[1] = cutlass.select_(b1 != Int32(0), t1, w[1])
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[0], w[1]), offset=1)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[2], w[3]), offset=1)
-        w[1] = cutlass.select_(b0 != Int32(0), w[1], t0)
-        w[3] = cutlass.select_(b0 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b0 != Int32(0), t0, w[0])
-        w[2] = cutlass.select_(b0 != Int32(0), t1, w[2])
-        return Uint32(w[0]), Uint32(w[1]), Uint32(w[2]), Uint32(w[3])
+            o0 = ((mb * 2 + jj) * 2 + 0) * 4 + 2 * rh
+            o1 = ((mb * 2 + jj) * 2 + 1) * 4 + 2 * rh
+            sc0, sc1, sc2, sc3 = fitq_sc[jj]
+            w.append(pack_f32x2_to_f16x2(acc[o0][0] * sc0, acc[o1][0] * sc1))
+            w.append(pack_f32x2_to_f16x2(acc[o0 + 1][0] * sc2, acc[o1 + 1][0] * sc3))
+        return fitq2_ws_transpose_4_f16x2(w[0], w[1], w[2], w[3], b0, b1)
 
     @cute.jit
     def _ws_store_gate_s10_a8(
@@ -5024,10 +4954,13 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                     row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
                     x = []
                     for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            x.append(acc[o][0])
-                            x.append(acc[o + 1][0])
+                        o0 = ((mb * 2 + jj) * 2 + 0) * 4 + 2 * rh
+                        o1 = ((mb * 2 + jj) * 2 + 1) * 4 + 2 * rh
+                        # FITQ 2.0 Option C: contiguous physical cols 4q, 4q+1, 4q+2, 4q+3.
+                        x.append(acc[o0][0])
+                        x.append(acc[o1][0])
+                        x.append(acc[o0 + 1][0])
+                        x.append(acc[o1 + 1][0])
                     amax = Float32(0.0)
                     for e in cutlass.range_constexpr(8):
                         amax = _fmax_abs_f32(amax, x[e])
@@ -5037,21 +4970,9 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                     inv = _rcp_approx_div_f32(Float32(0.999996), sc_f32)
                     p0, lo0 = _f32x4_to_s10x4(x[0], x[1], x[2], x[3], inv)
                     p1, lo1 = _f32x4_to_s10x4(x[4], x[5], x[6], x[7], inv)
-                    # 2-stage byte-pair transpose for high int8 bytes
-                    send1 = cutlass.select_(b1 != Int32(0), p0, p1)
-                    recv1 = cute.arch.shuffle_sync_bfly(send1, offset=2)
-                    u0 = cutlass.select_(b1 != Int32(0), recv1, p0)
-                    u1 = cutlass.select_(b1 != Int32(0), p1, recv1)
-                    even_half = prmt_b32(u0, u1, 0x5410)
-                    odd_half = prmt_b32(u0, u1, 0x7632)
-                    send2 = cutlass.select_(b0 != Int32(0), even_half, odd_half)
-                    recv2 = cute.arch.shuffle_sync_bfly(send2, offset=1)
-                    pa = cutlass.select_(b0 != Int32(0), recv2, even_half)
-                    pb = cutlass.select_(b0 != Int32(0), odd_half, recv2)
-                    hi0 = prmt_b32(pa, pb, 0x5410)
-                    hi1 = prmt_b32(pa, pb, 0x7632)
+                    hi0, hi1 = fitq2_s10_transpose_hi(p0, p1, b0, b1)
                     # 2-shuffle quad OR-reduce for 2-bit LSBs of cols 0..15 (lo0_w) and 16..31 (lo1_w)
-                    qsh = Uint32(q * Int32(4))
+                    qsh = Uint32(q * Int32(8))
                     lo0_w = lo0 << qsh
                     lo0_w = lo0_w | cute.arch.shuffle_sync_bfly(lo0_w, offset=1)
                     lo0_w = lo0_w | cute.arch.shuffle_sync_bfly(lo0_w, offset=2)
@@ -5151,10 +5072,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         gs3 = gs3 * gscale
 
         fitq_sc = []
-        sc_col = cw * Int32(32) + Int32(2) * q
-        for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
-            fitq_sc.append((rs0 * scale, rs1 * scale))
+        sc_col = cw * Int32(32) + Int32(4) * q
+        for jj in cutlass.range_constexpr(2):
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj)).to(Int64))
+            rs2, rs3 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj + 2)).to(Int64))
+            fitq_sc.append((rs0 * scale, rs1 * scale, rs2 * scale, rs3 * scale))
 
         for mb in cutlass.range_constexpr(self.ws_mb):
             for rh in cutlass.range_constexpr(2):
@@ -5350,10 +5272,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         up_ld_addr = up_tmp + w_in_half * Int32(up_row_bytes) + half_idx * Int32(256) + lane * Int32(8)
 
         fitq_sc = []
-        sc_col = cw * Int32(32) + Int32(2) * q
-        for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
-            fitq_sc.append((rs0 * scale, rs1 * scale))
+        sc_col = cw * Int32(32) + Int32(4) * q
+        for jj in cutlass.range_constexpr(2):
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj)).to(Int64))
+            rs2, rs3 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj + 2)).to(Int64))
+            fitq_sc.append((rs0 * scale, rs1 * scale, rs2 * scale, rs3 * scale))
 
         for mb in cutlass.range_constexpr(self.ws_mb):
             for rh in cutlass.range_constexpr(2):
@@ -5451,7 +5374,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         ep_rows = self.ws_fc2_ep_rows
         ep_row_bytes = self.ws_fc2_ep_row_bytes
         ep_tmp = base + Int32(self.ws_fc2_meta_off)
-        ep_st_base = ep_tmp + cw * Int32(128) + q * Int32(8)
+        ep_st_base = ep_tmp + cw * Int32(128) + q * Int32(16)
         ep_ld_addr = (
             ep_tmp + w_in_half * Int32(ep_row_bytes) + half_idx * Int32(512) + lane * Int32(16)
         )
@@ -5505,10 +5428,11 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             w_lanes, e_lanes = self._ws_route_gather(hdr, tid, wt_base, tok_exp_base)
 
         fitq_sc = []
-        sc_col = cw * Int32(32) + Int32(2) * q
-        for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(8 * w_idx)).to(Int64))
-            fitq_sc.append((rs0 * scale, rs1 * scale))
+        sc_col = cw * Int32(32) + Int32(4) * q
+        for jj in cutlass.range_constexpr(2):
+            rs0, rs1 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj)).to(Int64))
+            rs2, rs3 = self._fitq_load_pair(row_scales, (sc_col + Int32(16 * jj + 2)).to(Int64))
+            fitq_sc.append((rs0 * scale, rs1 * scale, rs2 * scale, rs3 * scale))
 
         n_subs = 8 // ep_rows
         for mb in cutlass.range_constexpr(self.ws_mb):
@@ -5523,15 +5447,16 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                             if row_in_8 >= sub_lo and row_in_8 < sub_lo + Int32(ep_rows):
                                 r_off = (row_in_8 - sub_lo) * Int32(ep_row_bytes)
                                 for jj in cutlass.range_constexpr(2):
-                                    for h in cutlass.range_constexpr(2):
-                                        w_idx = 2 * jj + h
-                                        o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                                        sc0, sc1 = fitq_sc[w_idx]
-                                        st_shared_v2_u32_a8(
-                                            ep_st_base + r_off + Int32(32 * w_idx),
-                                            _f32_as_u32(acc[o][0] * sc0),
-                                            _f32_as_u32(acc[o + 1][0] * sc1),
-                                        )
+                                    o0 = ((mb * 2 + jj) * 2 + 0) * 4 + 2 * rh
+                                    o1 = ((mb * 2 + jj) * 2 + 1) * 4 + 2 * rh
+                                    sc0, sc1, sc2, sc3 = fitq_sc[jj]
+                                    st_shared_v4_u32(
+                                        ep_st_base + r_off + Int32(64 * jj),
+                                        _f32_as_u32(acc[o0][0] * sc0),
+                                        _f32_as_u32(acc[o1][0] * sc1),
+                                        _f32_as_u32(acc[o0 + 1][0] * sc2),
+                                        _f32_as_u32(acc[o1 + 1][0] * sc3),
+                                    )
                             if cutlass.const_expr(self.ws_n == 256):
                                 _consumer_bar_sync()
                             else:

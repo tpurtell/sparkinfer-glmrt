@@ -65,6 +65,7 @@ from b12x.moe._shared.trellis_codebooks import (
     validate_codebook_bits,
 )
 
+from .fitq2_routed import fitq2_a16_permute_quad_f16x2
 from .host import (
     max_packed_route_slots,
     packed_gemm_scratch_elements,
@@ -1306,11 +1307,11 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
             pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
         )
         h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
-        st_global_v2_u32(
-            get_ptr_as_int64(a_up, out_off),
-            pack_f32x2_to_f16x2(h0, h1),
-            pack_f32x2_to_f16x2(h2, h3),
-        )
+        p0 = pack_f32x2_to_f16x2(h0, h1)
+        p1 = pack_f32x2_to_f16x2(h2, h3)
+        if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+            p0, p1 = fitq2_a16_permute_quad_f16x2(p0, p1, lane)
+        st_global_v2_u32(get_ptr_as_int64(a_up, out_off), p0, p1)
 
     @cute.jit
     def _run_input_rotation_token_major(
@@ -1385,11 +1386,11 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
                                     pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
                                 )
                                 h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
-                                st_global_v2_u32(
-                                    get_ptr_as_int64(out, out_off),
-                                    pack_f32x2_to_f16x2(h0, h1),
-                                    pack_f32x2_to_f16x2(h2, h3),
-                                )
+                                p0 = pack_f32x2_to_f16x2(h0, h1)
+                                p1 = pack_f32x2_to_f16x2(h2, h3)
+                                if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+                                    p0, p1 = fitq2_a16_permute_quad_f16x2(p0, p1, lane)
+                                st_global_v2_u32(get_ptr_as_int64(out, out_off), p0, p1)
                         else:
                             self._rotate_ungated_up_quad(
                                 x0, x1, x2, x3, up_suh, a_up, expert_j, token, Int32(j), col, lane
@@ -1515,16 +1516,15 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
                                 out_byte_off = (
                                     (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
                                 ) * Int64(2)
-                                st_global_v2_u32(
-                                    ag_base + out_byte_off,
-                                    pack_f32x2_to_f16x2(gh0, gh1),
-                                    pack_f32x2_to_f16x2(gh2, gh3),
-                                )
-                                st_global_v2_u32(
-                                    au_base + out_byte_off,
-                                    pack_f32x2_to_f16x2(uh0, uh1),
-                                    pack_f32x2_to_f16x2(uh2, uh3),
-                                )
+                                gp0 = pack_f32x2_to_f16x2(gh0, gh1)
+                                gp1 = pack_f32x2_to_f16x2(gh2, gh3)
+                                up0 = pack_f32x2_to_f16x2(uh0, uh1)
+                                up1 = pack_f32x2_to_f16x2(uh2, uh3)
+                                if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+                                    gp0, gp1 = fitq2_a16_permute_quad_f16x2(gp0, gp1, lane)
+                                    up0, up1 = fitq2_a16_permute_quad_f16x2(up0, up1, lane)
+                                st_global_v2_u32(ag_base + out_byte_off, gp0, gp1)
+                                st_global_v2_u32(au_base + out_byte_off, up0, up1)
                             ok_cur = ok_nxt
                             cur_gw0 = nxt_gw0
                             cur_gw1 = nxt_gw1
@@ -1558,11 +1558,11 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
                                 out_byte_off = (
                                     (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
                                 ) * Int64(2)
-                                st_global_v2_u32(
-                                    au_base + out_byte_off,
-                                    pack_f32x2_to_f16x2(uh0, uh1),
-                                    pack_f32x2_to_f16x2(uh2, uh3),
-                                )
+                                up0 = pack_f32x2_to_f16x2(uh0, uh1)
+                                up1 = pack_f32x2_to_f16x2(uh2, uh3)
+                                if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+                                    up0, up1 = fitq2_a16_permute_quad_f16x2(up0, up1, lane)
+                                st_global_v2_u32(au_base + out_byte_off, up0, up1)
                             ok_cur = ok_nxt
                             cur_uw0 = nxt_uw0
                             cur_uw1 = nxt_uw1
@@ -1608,11 +1608,11 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
                                         pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
                                     )
                                     h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
-                                    st_global_v2_u32(
-                                        get_ptr_as_int64(out, out_off),
-                                        pack_f32x2_to_f16x2(h0, h1),
-                                        pack_f32x2_to_f16x2(h2, h3),
-                                    )
+                                    p0 = pack_f32x2_to_f16x2(h0, h1)
+                                    p1 = pack_f32x2_to_f16x2(h2, h3)
+                                    if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+                                        p0, p1 = fitq2_a16_permute_quad_f16x2(p0, p1, lane)
+                                    st_global_v2_u32(get_ptr_as_int64(out, out_off), p0, p1)
                             else:
                                 self._rotate_ungated_up_quad(
                                     x0, x1, x2, x3, up_suh, a_up, expert_j, token, Int32(j), col, lane

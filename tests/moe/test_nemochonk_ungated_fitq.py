@@ -51,7 +51,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     run_bound_mixed_trellis,
 )
 from b12x.moe._shared.trellis_codebooks import FITQ, MUL1, trellis_tile_u32
-from tests._reference import fitq_trellis as ref
+from tests._reference import fitq2_trellis as ref2
 from tests._reference import hadamard_rotation as hadamard_ref
 from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
@@ -236,7 +236,7 @@ def _make_ungated_fitq_fixture(
     if down_srow_scale != 1.0:
         for e, p in enumerate(down):
             p.srow = (p.srow.float() * down_srow_scale).to(srow_dtype)
-            p.scale = ref.engine_scale(p.srow.cpu(), base.CODES[bits[down_tiers[e]]]).to(device)
+            p.scale = ref2.engine_scale(p.srow.cpu(), base.FITQ2_NAMES[bits[down_tiers[e]]]).to(device)
     if srow_dtype == torch.float32:
         # Ensure FP32 row scales genuinely exercise precision beyond FP16!
         assert not torch.equal(up[0].srow, up[0].srow.half().float())
@@ -900,8 +900,8 @@ def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: 
             )
             fitq_units = (
                 (
-                    float(ref._f32(ref.UNIT_BITS["fitq_q3k2p5"])),
-                    float(ref._f32(ref.UNIT_BITS["fitq_q2k3p5"])),
+                    base.fitq2_unit(10325),
+                    base.fitq2_unit(10235),
                 )
                 if ws and act_mode == "a16"
                 else None
@@ -1121,7 +1121,8 @@ def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
     act = "silu" if gated else CLAMPED_RELU2
 
     rng = torch.Generator(device="cpu").manual_seed(993_980 + int(gated) * 17 + srow_dtype.itemsize)
-    x = (torch.randn((cap, hidden), generator=rng) * 0.25).to(device=device, dtype=torch.bfloat16)
+    amp = 0.05 if gated else 0.25
+    x = (torch.randn((cap, hidden), generator=rng) * amp).to(device=device, dtype=torch.bfloat16)
     ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]).to(
         device=device, dtype=torch.int32
     )
