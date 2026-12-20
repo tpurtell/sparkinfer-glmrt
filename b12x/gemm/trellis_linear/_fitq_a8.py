@@ -65,9 +65,18 @@ from ._fitq import (
     FITQ_BITS, FITQ_PLANAR, fitq_tile_bytes,
     dense_unit_bits,
     FITQ_PLAIN8,
+    FITQ_Q4K6,
+    FITQ_T4,
     fitq_plain8_to_s8x4x2,
 )
-from ._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_native_s8, fitq2_split_decode
+from ._fitq2 import (
+    fitq2_lane_consts,
+    fitq2_lane_word_offsets,
+    fitq2_lane_xchg_offset,
+    fitq2_native_s8,
+    fitq2_split_decode,
+    fitq2_split_decode_xchg,
+)
 from ._native import (
     _WS_CONSUMER_THREADS,
     _WS_PRODUCER_THREADS,
@@ -208,9 +217,10 @@ def _ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
 
 
 def _a8_fitq_n_words(fitq: str) -> int:
-    """Words a lane keeps per staged tile: split codes ``(c0, c1, f0, f1)``, plain8 ``(u0, u1)``, planar codes the
-    two decoded INT8 registers."""
-    return 2 if fitq == FITQ_PLAIN8 or fitq in FITQ_PLANAR else 4
+    """Words a lane keeps per staged tile: fq6 ``(c0, c1, f0, f1)``; fq4 its lane pair's shared load (even lanes the
+    coarse pair, odd lanes the fine pair, swapped at decode: the producer's 72-register cap holds MC's word count);
+    plain8 ``(u0, u1)``; planar codes the two decoded INT8 registers."""
+    return 4 if fitq == FITQ_Q4K6 else 2
 
 
 def _a8_fitq_lane_byte(lane: Int32, fitq: str):
@@ -220,6 +230,8 @@ def _a8_fitq_lane_byte(lane: Int32, fitq: str):
         return Int32(0), Int64(0)
     if fitq == FITQ_PLAIN8:
         return lane * Int32(8), Int64(0)
+    if fitq == FITQ_T4:
+        return fitq2_lane_xchg_offset(lane, fitq), Int64(0)
     first, second = fitq2_lane_word_offsets(lane, fitq)
     return first, (second - first).to(Int64)
 
@@ -236,7 +248,7 @@ def _a8_fitq_load_words(ptr: Int64, offset: int, fine_delta: Int64, fitq: str, l
     if fitq in FITQ_PLANAR:
         # Decode while prefetching. Each lane then holds exactly two packed IMMA words.
         return fitq2_native_s8(ptr + Int64(offset), lane, fitq, global_tile=True)
-    if fitq == FITQ_PLAIN8:
+    if fitq != FITQ_Q4K6:
         return _ld_global_nc_v2_u32_offset(ptr, offset)
     c0, c1 = _ld_global_nc_v2_u32_offset(ptr, offset)
     f0, f1 = _ld_global_nc_v2_u32_offset(ptr + fine_delta, offset)
@@ -263,6 +275,8 @@ def _a8_fitq_decode_s8(words, consts, fitq: str):
         return words[0], words[1]
     if fitq == FITQ_PLAIN8:
         return fitq_plain8_to_s8x4x2(words[0], words[1])
+    if fitq == FITQ_T4:
+        return fitq2_split_decode_xchg(words[0], words[1], consts, fitq, "s8")
     return fitq2_split_decode(words[0], words[1], words[2], words[3], consts, fitq, "s8")
 
 
