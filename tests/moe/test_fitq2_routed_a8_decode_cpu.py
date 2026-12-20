@@ -23,7 +23,7 @@ MARKERS = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p
 # The GPU test's fixed set: the 8 low duel pairs, one fq2 + fq3 pair, uniform fq4.
 CASES = [("fq0p5", "fq2"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"), ("fq1p5", "fq2"),
          ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq1p5", "fq4"), ("fq2", "fq3"), ("fq4", "fq4")]
-SHAPES = [(256, 256), (2048, 512), (4096, 1536), (7168, 2048)]
+SHAPES = [(128, 128), (256, 256), (2048, 512), (4096, 1536), (4096, 2048), (7168, 2048)]
 
 
 def _frag(rng, kind: str, k: int, n: int) -> np.ndarray:
@@ -123,6 +123,28 @@ def test_route_table(sm121, capacity, hidden, intermediate, words):
             assert b_sub in (1, 2, 4, 8) and b_sub <= min(8, k // 128)
             assert nt * splits * b_sub <= 32
             assert a8r.a8r_gemm_smem_bytes(k, nt, b_sub, words) <= A8D_SMEM_LIMIT
+    # The kernel's own validation accepts every heuristic route.
+    a8r.a8r_check_routes(hidden, intermediate, routes, words)
+
+
+def test_routes_tile_each_gemm_by_its_own_n16_when_hidden_equals_intermediate():
+    """Review #3786: with H == I, FC2 tiles its own H/16 count (never half of it, as FC1's per-projection count)."""
+    routes = a8r.a8r_routes(128, 128, max_rows=48, sm121=True, tile_words=14)
+    assert routes[-1][2][0] == 8  # FC2 nt = 8 over its 8 N16 tiles
+    a8r.a8r_check_routes(128, 128, routes, 14)
+    a8r.a8r_check_routes(128, 128, ((64, (8, 1), (8, 1)),), 32)
+    with pytest.raises(ValueError, match="FC2 route"):
+        a8r.a8r_check_routes(128, 128, ((64, (1, 1), (16, 1)),), 32)
+    with pytest.raises(ValueError, match="FC1 route"):
+        a8r.a8r_check_routes(128, 128, ((64, (16, 1), (1, 1)),), 32)
+
+
+def test_timed_shape_routes_are_unchanged():
+    """The per-projection FC1 count is only a validation change: the timed shapes keep their routes."""
+    assert a8r.a8r_routes(2048, 512, max_rows=64, sm121=False, tile_words=32) == (
+        (8, (1, 4), (1, 4)), (32, (2, 2), (2, 4)), (64, (4, 1), (4, 2)))
+    assert a8r.a8r_routes(2048, 512, max_rows=64, sm121=True, tile_words=32) == (
+        (8, (2, 2), (2, 4)), (32, (4, 1), (4, 2)), (64, (4, 1), (8, 1)))
 
 
 def test_route_table_refuses_capacity_above_the_decode_cap():
