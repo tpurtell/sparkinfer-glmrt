@@ -147,7 +147,7 @@ def test_a8_decode_bitwise(codebook: str, k: int, n: int, side: int, srow_bytes:
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, sharded_side=side,
         rotation_count=2, max_rows=64, fitq_srow_bytes=srow_bytes)
     scales = case.block_scales.cuda()
-    scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
+    scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     # The two inputs alternate, so a GEMM reading its quantizer's scratch early sees the other input's codes.
@@ -184,7 +184,7 @@ def test_a8_decode_live_rows(codebook: str):
         rotation_count=2, max_rows=64, live_rows=True, fitq_srow_bytes=4)
     inputs = case.inputs
     scales = case.block_scales.cuda()
-    scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
+    scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     live = torch.zeros(1, dtype=torch.int32, device="cuda")
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
@@ -222,7 +222,7 @@ def _core_program(core, payload_bytes: int, name: str):
         Pointers(), name=name,
         operands=(Operand("inputs", torch.int64, "[2]"), Operand("payload", torch.uint8, f"[{payload_bytes}]"),
                   Operand("scales", torch.float16, f"[{core.k // 128}]"),
-                  Operand("scratch", torch.uint8, f"[{a8d_scratch_bytes(core.max_rows, core.k)}]", "scratch"),
+                  Operand("scratch", torch.uint8, f"[{a8d_scratch_bytes(core.max_rows, core.k, core.n)}]", "scratch"),
                   Operand("output", torch.float32, f"[rows,{core.n}]", "out")),
         scalars=tuple(Scalar(s) for s in ("rows", "rotation_id", "cta_limit")),
         key=(core.kind, core.k, core.n, core.routes))
@@ -231,7 +231,7 @@ def _core_program(core, payload_bytes: int, name: str):
 def _run_rows(prog, case, k: int, n: int, rows_list):
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
 
-    scratch = torch.empty(a8d_scratch_bytes(64, k), dtype=torch.uint8, device="cuda")
+    scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
     for i, rows in enumerate(rows_list):
@@ -256,14 +256,17 @@ def test_a8_decode_other_codes_bitwise(code: str):
 
 @pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_q3k5"))
 @pytest.mark.parametrize("targets", ((4,) * 5, (8,) * 5, (32,) * 5))
-def test_a8_decode_routes_same_bits(codebook: str, targets):
-    """The warps-per-CTA split (and so the cross-warp handoff) never changes the bits: every route matches the
-    reference."""
+@pytest.mark.parametrize("modes", ((None, None, None), (0, 99, None), (8, 99, None), (0, 1, True), (0, 1, False)))
+def test_a8_decode_routes_same_bits(codebook: str, targets, modes):
+    """The warps-per-CTA split (and so the cross-warp handoff) and the route mode (fused quantizer, quantizer kernel +
+    N16 GEMM, shared-memory N64 split GEMM) never change the bits: every route matches the reference."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
 
     k, n = 3072, 1024
     case = _Case(np.random.default_rng(5), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=a8d_routes(k, n, targets=targets))
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4,
+                         routes=a8d_routes(k, n, targets=targets, fused_tb=modes[0], smem_tb=modes[1],
+                                           smem_serial=modes[2]))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_routes"), case, k, n,
               (1, 8, 9, 17, 33, 49, 64))
 
@@ -280,3 +283,157 @@ def test_a8_decode_large_k_bitwise(codebook: str, k: int):
     core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4)
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_large_k"), case, k, n,
               (1, 9, 17, 33, 49, 64))
+
+
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_plain8"))
+@pytest.mark.parametrize("k", (8192, 22528))
+@pytest.mark.parametrize("modes", ((2, None, None), (0, 99, None), (0, 1, False), (0, 1, True)))
+def test_a8_decode_large_k_routes(codebook: str, k: int, modes):
+    """K 8192 (GLM Flash KDA o_proj) and 22528 (NemoChonk FFN down) on every route mode: fused up to 16 rows,
+    quantizer kernel + N16 GEMM, cross-CTA and serial shared-memory N64 splits."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
+
+    n = 256
+    case = _Case(np.random.default_rng(k + 7), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4,
+                         routes=a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2]))
+    _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_large_k_routes"), case, k, n,
+              (1, 8, 9, 16, 17, 33, 64))
+
+
+def _stage_program(core, name: str, ingress: bool):
+    """The core's activation stage alone: the quantizer on rotated producer-order rows, or the INT8 ingress on
+    normalized rows (rotation signs ``suh``)."""
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+
+    k = core.k
+
+    class Stage:
+        @cute.jit
+        def __call__(self, x: cute.Pointer, suh: cute.Pointer, inputs: cute.Pointer, scales: cute.Pointer,
+                     scratch: cute.Pointer, rows: cutlass.Int32, stream: cuda.CUstream):
+            one = cute.make_layout(1, stride=1)
+            if cutlass.const_expr(ingress):
+                core.launch_ingress(cute.make_tensor(x, cute.make_layout(core.max_rows * k)),
+                                    cute.make_tensor(suh, cute.make_layout(k)),
+                                    cute.make_tensor(scales, cute.make_layout(k // 128)),
+                                    cute.make_tensor(scratch, one), rows, rows, stream)
+            else:
+                core.quantize(cute.make_tensor(inputs, one), cute.make_tensor(scales, one),
+                              cute.make_tensor(scratch, one), rows, cutlass.Int32(0), None).launch(
+                    grid=(rows, 1, 1), block=(32 * core.q_warps, 1, 1), stream=stream)
+
+    return compile_program(Stage(), name=name, operands=(
+        Operand("x", torch.bfloat16, f"[rows,{k}]"), Operand("suh", torch.float16, f"[{k}]"),
+        Operand("inputs", torch.int64, "[1]"), Operand("scales", torch.float16, f"[{k // 128}]", "out"),
+        Operand("scratch", torch.uint8, f"[{a8d_scratch_bytes(core.max_rows, k, core.n)}]", "scratch")),
+        scalars=(Scalar("rows"),), key=(core.k, core.n, core.routes, ingress))
+
+
+@pytest.mark.parametrize("k", (2048, 8192, 22528))
+def test_a8_decode_ingress_matches_transform_quantizer(k: int):
+    """The INT8 ingress (``trellis_input``'s rotation + the quantizer in one pass) writes exactly the scratch the
+    quantizer writes from ``trellis_input``'s BF16 producer-order rows: INT8 words, block factors and ``S``, at
+    every engine row count. The GEMM reads only the scratch, so the bitwise contract carries over."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import (
+        Fitq2A8Decode,
+        a8d_routes,
+        a8d_rows_pad,
+        a8d_scratch_layout,
+    )
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
+
+    n = 256
+    core = Fitq2A8Decode(k, n, "fitq_t4", fitq_srow_bytes=4, routes=a8d_routes(k, n, fused_tb=0, smem_tb=99))
+    tin = compile_trellis_input_aot(features=k, max_rows=64, output_dtype="bf16", fitq2_order=True)
+    quant = _stage_program(core, "test_fitq_a8_decode_stage_q", False)
+    ingr = _stage_program(core, "test_fitq_a8_decode_stage_i", True)
+    gen = torch.Generator(device="cuda").manual_seed(k)
+    x = (torch.randn((64, k), device="cuda", generator=gen) * 0.3).to(torch.bfloat16)
+    x[3, 128:256] = 0  # a zero block: amax floor
+    sign = torch.randint(0, 2, (k,), device="cuda", generator=gen) * 2 - 1
+    suh = (sign * (0.5 + torch.rand(k, device="cuda", generator=gen) * 1.5)).to(torch.float16)
+    rotated = torch.empty((64, k), dtype=torch.bfloat16, device="cuda")
+    inputs = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
+    bs_a = torch.empty(k // 128, dtype=torch.float16, device="cuda")
+    bs_b = torch.empty_like(bs_a)
+    aq, asc, s_off, _, _, total = a8d_scratch_layout(64, k, n)
+    sc_a = torch.empty(total, dtype=torch.uint8, device="cuda")
+    sc_b = torch.empty_like(sc_a)
+    nkb, rows_pad = k // 128, a8d_rows_pad(64)
+    asc_bytes = nkb * rows_pad * 4
+    for rows in range(1, 65):
+        sc_a.fill_(0xA5)
+        sc_b.fill_(0x5A)
+        tin.launch(x, suh, rotated, bs_a, scalars=(rows, 4096))
+        quant.launch(x, suh, inputs, bs_a, sc_a, scalars=(rows,))
+        ingr.launch(x, suh, inputs, bs_b, sc_b, scalars=(rows,))
+        torch.cuda.synchronize()
+        assert torch.equal(bs_b, bs_a)
+        assert torch.equal(sc_b[aq:aq + rows * k], sc_a[aq:aq + rows * k]), rows
+        fa = sc_a[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
+        fb = sc_b[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
+        assert torch.equal(fb, fa), rows
+        assert torch.equal(sc_b[s_off:s_off + 4 * rows], sc_a[s_off:s_off + 4 * rows]), rows
+
+
+def test_a8_decode_division_tables_exhaustive():
+    """The fused routes' table division equals div.rn for every amax the quantizer can see: max(|bf16|, floor) over
+    all non-negative bf16 values (zero and subnormals give the floor) up to +inf."""
+    import cutlass.cute as cute
+    import cutlass.utils as cutlass_utils
+    from cuda.bindings import driver as cuda
+    from cutlass import Float32, Int32, Uint32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.intrinsics import shared_ptr_to_u32
+    from b12x.gemm.trellis_linear._fitq_a8 import _fmax_f32
+    from b12x.gemm.trellis_linear._fitq_a8_decode import (
+        A8D_AMAX_FLOOR,
+        _div127_tables,
+        _div_rn_f32,
+        a8d_fill_div_tables,
+    )
+
+    count = 0x7F81
+
+    class Storage:
+        pass
+
+    Storage.__annotations__ = {"smem": cute.struct.Align[cute.struct.MemRange[Uint32, 256], 16]}
+    storage_t = cute.struct(Storage)
+
+    @cute.kernel
+    def probe_k(amax_in: cute.Tensor, out: cute.Tensor):
+        tid = Int32(cute.arch.thread_idx()[0])
+        blk = Int32(cute.arch.block_idx()[0])
+        storage = cutlass_utils.SmemAllocator().allocate(storage_t)
+        tab = shared_ptr_to_u32(storage.smem.data_ptr())
+        a8d_fill_div_tables(tab, tid, 128)
+        cute.arch.sync_threads()
+        i = blk * Int32(128) + tid
+        if i < Int32(count):
+            amax = _fmax_f32(amax_in[i], Float32(A8D_AMAX_FLOOR))
+            inv, s = _div127_tables(amax, tab)
+            out[i * Int32(4)] = inv
+            out[i * Int32(4) + Int32(1)] = s
+            out[i * Int32(4) + Int32(2)] = _div_rn_f32(Float32(127.0), amax)
+            out[i * Int32(4) + Int32(3)] = _div_rn_f32(amax, Float32(127.0))
+
+    @cute.jit
+    def probe(amax_in: cute.Tensor, out: cute.Tensor, stream):
+        probe_k(amax_in, out).launch(grid=((count + 127) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+
+    amax = (torch.arange(count, dtype=torch.int32) << 16).view(torch.float32).cuda()
+    out = torch.zeros(count * 4, dtype=torch.float32, device="cuda")
+    av, ov = from_dlpack(amax), from_dlpack(out)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    cute.compile(probe, av, ov, stream)(av, ov, stream)
+    got = out.cpu().view(torch.int32).reshape(count, 4)
+    assert torch.equal(got[:, 0], got[:, 2]), int((got[:, 0] != got[:, 2]).sum())
+    assert torch.equal(got[:, 1], got[:, 3]), int((got[:, 1] != got[:, 3]).sum())

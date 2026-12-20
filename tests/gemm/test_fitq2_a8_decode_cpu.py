@@ -95,15 +95,14 @@ def test_a8_decode_shared_memory_bounds():
         for sm121 in (False, True):
             core = Fitq2A8Decode(k, n, "fitq_t4", routes=a8d_routes(k, n, sm121=sm121))
             assert len(core.routes) == 5
-            assert all(a8d_route_smem_bytes(core.splits, tb, b) <= A8D_SMEM_LIMIT for _, tb, b in core.routes)
+            assert all(a8d_route_smem_bytes(core.splits, tb, b, core.nkb, mode=mode) <= A8D_SMEM_LIMIT
+                       for _, tb, b, _, mode in core.routes)
+            assert all(core.route_warps(r) <= 8 or r[2] > 1 for r in core.routes)
+    # N16 routes keep every split total in shared memory: K32768 at 64 rows does not fit; the shared-memory route
+    # (the default from 17 rows) does.
     with pytest.raises(ValueError, match="shared memory"):
-        Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=64, routes=a8d_routes(32768, 1024))
-    Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=48, routes=a8d_routes(32768, 1024))
+        Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=64, routes=a8d_routes(32768, 1024, smem_tb=99))
+    Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=48, routes=a8d_routes(32768, 1024, smem_tb=99))
+    Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=64, routes=a8d_routes(32768, 1024))
     with pytest.raises(ValueError, match="K <= 32768"):
         Fitq2A8Decode(33792, 1024, "fitq_t4", routes=a8d_routes(33792, 1024))
-
-    from b12x.integration.cuteafd import trellis_linear as tl
-
-    with pytest.raises(ValueError, match="shared memory"):
-        tl.compile_trellis_linear_a8_decode_aot(input_features=32768, output_features=1024, bits=4,
-                                                codebook="fitq_t4", sharded_side=1, max_rows=64)

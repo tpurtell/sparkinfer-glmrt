@@ -831,7 +831,7 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
     )
     k, n = g["input_features"], g["output_features"]
     payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
-    scratch_bytes_cap = a8d_scratch_bytes(max_rows, k)
+    scratch_bytes_cap = a8d_scratch_bytes(max_rows, k, n)
     operands = with_live_rows((
         Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
         Operand("payload", torch.uint8, f"[{payload_bytes}]"),
@@ -843,9 +843,9 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
     return compile_program(
         pointers, name="trellis_linear_fitq_a8_decode",
         operands=operands, scalars=tuple(Scalar(name) for name in SCALARS),
-        key=tuple(g.values()) + ("fitq_a8_decode",) + (("live_rows",) if live_rows else ()), version=1,
+        key=tuple(g.values()) + ("fitq_a8_decode",) + (("live_rows",) if live_rows else ()), version=2,
         geometry={**g, "activation_precision": "int8_k128", "exact_row_cap": max_rows,
                   "decode_route_thresholds": [], **({"live_rows": True} if live_rows else {})},
-        scratch={"scratch": lambda rows: a8d_scratch_bytes(max_rows, k)},
+        scratch={"scratch": lambda rows: a8d_scratch_bytes(max_rows, k, n)},
         doc=compile_trellis_linear_a8_decode_aot.__doc__,
     )
