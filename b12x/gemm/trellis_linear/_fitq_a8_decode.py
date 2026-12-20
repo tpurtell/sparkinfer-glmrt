@@ -173,16 +173,16 @@ def a8d_scratch_bytes(max_rows: int, k: int, n: int) -> int:
     return a8d_scratch_layout(max_rows, k, n)[5]
 
 
-def a8d_route_smem_bytes(splits: int, tb_n: int, b_sub: int, nkb: int = 0, *, mode: str = "q") -> int:
+def a8d_route_smem_bytes(splits: int, tb_n: int, b_sub: int, nkb: int = 0, *, mode: str = "q", spw: int = 1) -> int:
     """Shared memory of a GEMM CTA. N16 routes: raw INT32 block-sum slots of sub-warps 1.. (``b_sub > 1``) plus the
     FP32 split totals of splits 1.., ``tb_n * 512`` bytes each (16-byte minimum); fused routes add the block factor
-    and activation-sum tables ``[nkb, 8 * tb_n]`` (F32 and INT32) for ``S``. Shared-memory route: two activation
-    stages and the arrival flag."""
+    and activation-sum tables ``[nkb, 8 * tb_n]`` (F32 and INT32) for ``S``; ``spw > 1`` (several splits per warp)
+    adds split 0's slot. Shared-memory route: two activation stages and the arrival flag."""
     if mode == "s":
         return 2 * 8 * tb_n * A8D_STAGE_STRIDE + 16
     raw = splits * (8 - 8 // b_sub) if b_sub > 1 else 0
-    # Several splits per warp (b_sub 1 above A8D_MAX_WARPS splits): split 0's total takes a slot too (no registers).
-    slots = splits if b_sub == 1 and splits > A8D_MAX_WARPS else splits - 1
+    # Several splits per warp: split 0's total takes a slot too (no registers).
+    slots = splits if spw > 1 else splits - 1
     return max(64, (raw + slots) * tb_n * 512) + (nkb * tb_n * 64 + A8D_DIV_TABLE_BYTES if mode == "f" else 0)
 
 
@@ -499,12 +499,14 @@ class Fitq2A8Decode:
         routes = tuple(routes)
         # Buckets up to the first that holds max_rows.
         if not (self.split_code or self.plain8):
-            routes = tuple(r[:4] + (A8D_QUANT,) if r[4] == A8D_SMEM else r for r in routes)
+            # Planar codes have no shared-memory route: its N16 bucket (one warp per split group, the usual spw).
+            n16_spw = (self.splits + A8D_MAX_WARPS - 1) // A8D_MAX_WARPS
+            routes = tuple((r[0], r[1], 1, n16_spw, A8D_QUANT) if r[4] == A8D_SMEM else r for r in routes)
         self.routes = tuple(r for i, r in enumerate(routes) if i == 0 or routes[i - 1][0] < self.max_rows)
         self.has_smem = any(r[4] == A8D_SMEM for r in self.routes)
         for route in self.routes:
             rows, tb_n, b_sub, spw, mode = route
-            smem = a8d_route_smem_bytes(self.splits, tb_n, b_sub, self.nkb, mode=mode)
+            smem = a8d_route_smem_bytes(self.splits, tb_n, b_sub, self.nkb, mode=mode, spw=spw)
             if smem > A8D_SMEM_LIMIT:
                 raise ValueError(
                     f"INT8 decode K={self.k} max_rows={self.max_rows}: the {rows}-row route (b_sub={b_sub}) needs "
@@ -1004,10 +1006,11 @@ class Fitq2A8Decode:
         kb0 = split0 * Int32(8) + sub * Int32(bps)
         raw_slots = self.splits * (8 - bps) if b_sub > 1 else 0
         slot_bytes = tb_n * 512
-        route_bytes = a8d_route_smem_bytes(self.splits, tb_n, b_sub)
+        route_bytes = a8d_route_smem_bytes(self.splits, tb_n, b_sub, spw=spw)
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._smem_storage(
-            a8d_route_smem_bytes(self.splits, tb_n, b_sub, self.nkb, mode=A8D_FUSED if fused else A8D_QUANT) // 4))
+            a8d_route_smem_bytes(self.splits, tb_n, b_sub, self.nkb, mode=A8D_FUSED if fused else A8D_QUANT,
+                                 spw=spw) // 4))
         smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
         smem_lane = smem_base + lane * Int32(16)
         t_base = smem_lane + Int32(raw_slots * slot_bytes)

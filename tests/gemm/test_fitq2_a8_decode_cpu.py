@@ -106,3 +106,30 @@ def test_a8_decode_shared_memory_bounds():
     Fitq2A8Decode(32768, 1024, "fitq_t4", max_rows=64, routes=a8d_routes(32768, 1024))
     with pytest.raises(ValueError, match="K <= 32768"):
         Fitq2A8Decode(33792, 1024, "fitq_t4", routes=a8d_routes(33792, 1024))
+
+
+@pytest.mark.parametrize("codebook", ("fitq_q3k5", "fitq_q3k4p5", "fitq_t4", "fitq_plain8"))
+def test_a8_decode_route_shared_memory_covers_split_slots(codebook):
+    """Every accepted route's CTA shared memory holds its split slots: splits - 1 totals, plus split 0's when one
+    warp walks several splits. Planar codes' demoted shared-memory buckets take the usual N16 spw (a serial
+    override must not leave spw = splits behind)."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import (
+        A8D_MAX_WARPS,
+        Fitq2A8Decode,
+        a8d_route_smem_bytes,
+        a8d_routes,
+    )
+
+    for k in (3072, 8192, 22528):
+        n = 1024
+        for modes in ((None, None, None), (0, 1, True), (0, 1, False), (0, 99, None)):
+            routes = a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2])
+            core = Fitq2A8Decode(k, n, codebook, max_rows=64, fitq_srow_bytes=4, routes=routes)
+            for _, tb_n, b_sub, spw, mode in core.routes:
+                if mode == "s":
+                    continue
+                raw = core.splits * (8 - 8 // b_sub) if b_sub > 1 else 0
+                slots = core.splits if spw > 1 else core.splits - 1
+                assert a8d_route_smem_bytes(core.splits, tb_n, b_sub, mode=mode, spw=spw) >= (raw + slots) * tb_n * 512
+                if not (core.split_code or core.plain8):
+                    assert spw == (1 if b_sub > 1 else -(-core.splits // A8D_MAX_WARPS))

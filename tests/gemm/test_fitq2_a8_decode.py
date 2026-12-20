@@ -301,6 +301,21 @@ def test_a8_decode_large_k_routes(codebook: str, k: int, modes):
               (1, 8, 9, 16, 17, 33, 64))
 
 
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_plain8", "fitq_q3k5"))
+def test_a8_decode_n16_several_splits_per_warp(codebook: str):
+    """N16 routes where one warp walks several K1024 splits at a small split count (K3072: spw = splits = 3, one warp
+    per CTA; split 0's total in its shared-memory slot), as the serial override leaves planar codes after their
+    shared-memory buckets are demoted: same bits as the reference at every bucket."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_BUCKETS, A8D_QUANT, Fitq2A8Decode
+
+    k, n = 3072, 1024
+    case = _Case(np.random.default_rng(31), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    routes = tuple((rows, (rows + 7) // 8, 1, 3, A8D_QUANT) for rows in A8D_BUCKETS)
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=routes)
+    _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_spw"), case, k, n,
+              (1, 8, 9, 16, 17, 33, 49, 64))
+
+
 def _stage_program(core, name: str, ingress: bool):
     """The core's activation stage alone: the quantizer on rotated producer-order rows, or the INT8 ingress on
     normalized rows (rotation signs ``suh``)."""
