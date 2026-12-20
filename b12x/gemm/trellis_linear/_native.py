@@ -30,11 +30,11 @@ from b12x._lib.intrinsics import (
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from ._fitq import (
-    FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_PLANAR, FITQ_T4,
-    fitq_a16_codes, fitq_q_codes_to_half2x4, fitq_tile_bytes, fitq_cf_to_half2x4, fitq_lane_words,
-    fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
-    fitq_k6_pair_words_to_half2x4, fitq_t4_own_word_to_half2x4, is_fitq,
+    FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_PLANAR,
+    fitq_q_codes_to_half2x4, fitq_tile_bytes,
+    fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, is_fitq,
 )
+from ._fitq2 import fitq2_a16_codes, fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
 from b12x.moe._shared.kernels.w4a16.exlr8 import _e4m3_round_half2, _side_value
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
@@ -1080,17 +1080,15 @@ def decode_tile_k8(address: Int64, tile: Int32, lane: Int32,
 
 @cute.jit
 def _decode_fitq_from_base(base: Int64, lane: Int32, kind: cutlass.Constexpr, policy):
-    """One lane of a FITQ tile as exact integer FP16 fragments (see ``_fitq``)."""
+    """One lane of a staged FITQ 2.0 tile as exact integer FP16 fragments (option-C lanes, ``_fitq2``):
+    plain8 one 8-byte load of the lane-order bytes; fq4 / fq6 two 8-byte loads ``(c0, c1)``, ``(f0, f1)``."""
     if cutlass.const_expr(kind == FITQ_PLAIN8):
         u0, u1 = _load_word_v2(base + lane.to(Int64) * Int64(8), policy)
         return fitq_plain8_to_half2x4(u0, u1)
-    if cutlass.const_expr(kind == FITQ_T4):
-        coarse, fine = _load_word_v2(base + (lane & Int32(30)).to(Int64) * Int64(4), policy)
-        return fitq_cf_to_half2x4(coarse, fine, lane, kind)
-    g = (lane >> Int32(1)) * Int32(3)
-    coarse = _load_word(base + g.to(Int64) * Int64(4), policy)
-    fine = _load_word(base + (g + Int32(1) + (lane & Int32(1))).to(Int64) * Int64(4), policy)
-    return fitq_cf_to_half2x4(coarse, fine, lane, kind)
+    first, second = fitq2_lane_word_offsets(lane, kind)
+    c0, c1 = _load_word_v2(base + first.to(Int64), policy)
+    f0, f1 = _load_word_v2(base + second.to(Int64), policy)
+    return fitq2_split_decode(c0, c1, f0, f1, fitq2_lane_consts(lane, kind), kind, "f16")
 
 
 @cute.jit
@@ -1099,7 +1097,7 @@ def decode_tile_raw(address: Int64, tile: Int32, lane: Int32,
     """Decode exact FP16 weights, retaining the caller's L2 payload policy."""
     if cutlass.const_expr(mul1 in FITQ_PLANAR):
         base = address + tile.to(Int64) * Int64(fitq_tile_bytes(mul1))
-        r0, r1 = fitq_a16_codes(base, lane, mul1, global_tile=True)
+        r0, r1 = fitq2_a16_codes(base, lane, mul1, global_tile=True)
         return fitq_q_codes_to_half2x4(r0, r1, mul1)
     base = address + tile.to(Int64) * Int64(32 * bits)
     if cutlass.const_expr(is_fitq(mul1)):
@@ -2494,14 +2492,28 @@ class NativeTrellisLinear:
                     for n in cutlass.range_constexpr(4):
                         for v in cutlass.range_constexpr(4):
                             total[n, v] = total[n, v] + acc[n, v] * scale
-            for n in cutlass.range_constexpr(4):
-                col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
-                base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
-                if row0 < rows:
-                    partial[base], partial[base + Int64(1)] = total[n, 0], total[n, 1]
-                if row1 < rows:
-                    base += Int64(8 * self.splits * self.n)
-                    partial[base], partial[base + Int64(1)] = total[n, 2], total[n, 3]
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0 option C: n-half h column j is output 2j + h, so the lane's outputs of an n16 tile
+                # are 4c .. 4c+3, stored as one quad (h0 v0, h1 v0, h0 v1, h1 v1) per row.
+                for n16 in cutlass.range_constexpr(2):
+                    col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
+                    base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                    p_addr = partial.iterator.toint() + base * Int64(4)
+                    if row0 < rows:
+                        st_global_v4_f32(p_addr, total[2 * n16, 0], total[2 * n16 + 1, 0],
+                                         total[2 * n16, 1], total[2 * n16 + 1, 1])
+                    if row1 < rows:
+                        st_global_v4_f32(p_addr + Int64(8 * self.splits * self.n * 4), total[2 * n16, 2],
+                                         total[2 * n16 + 1, 2], total[2 * n16, 3], total[2 * n16 + 1, 3])
+            else:
+                for n in cutlass.range_constexpr(4):
+                    col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
+                    base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                    if row0 < rows:
+                        partial[base], partial[base + Int64(1)] = total[n, 0], total[n, 1]
+                    if row1 < rows:
+                        base += Int64(8 * self.splits * self.n)
+                        partial[base], partial[base + Int64(1)] = total[n, 2], total[n, 3]
             task += step
 
     @cute.kernel
@@ -2649,20 +2661,39 @@ class NativeTrellisLinear:
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
-                for n in cutlass.range_constexpr(4):
-                    col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
-                    base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
-                    t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
-                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
-                        partial[base], partial[base + Int64(1)] = t0, t1
-                        base += Int64(8 * self.splits * self.n)
-                        partial[base], partial[base + Int64(1)] = t2, t3
-                    else:
-                        if row0 < store_rows:
+                if cutlass.const_expr(self.fitq is not None):
+                    # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
+                    for n16 in cutlass.range_constexpr(2):
+                        col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
+                        base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                        p_addr = partial.iterator.toint() + base * Int64(4)
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        i0, i1 = 2 * n16, 2 * n16 + 1
+                        if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
+                            st_global_v4_f32(p_addr, total[mb, i0, 0], total[mb, i1, 0], total[mb, i0, 1], total[mb, i1, 1])
+                            st_global_v4_f32(p_addr1, total[mb, i0, 2], total[mb, i1, 2], total[mb, i0, 3], total[mb, i1, 3])
+                        else:
+                            if row0 < store_rows:
+                                st_global_v4_f32(p_addr, total[mb, i0, 0], total[mb, i1, 0],
+                                                 total[mb, i0, 1], total[mb, i1, 1])
+                            if row1 < store_rows:
+                                st_global_v4_f32(p_addr1, total[mb, i0, 2], total[mb, i1, 2],
+                                                 total[mb, i0, 3], total[mb, i1, 3])
+                else:
+                    for n in cutlass.range_constexpr(4):
+                        col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
+                        base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                        t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
+                        if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                             partial[base], partial[base + Int64(1)] = t0, t1
-                        if row1 < store_rows:
                             base += Int64(8 * self.splits * self.n)
                             partial[base], partial[base + Int64(1)] = t2, t3
+                        else:
+                            if row0 < store_rows:
+                                partial[base], partial[base + Int64(1)] = t0, t1
+                            if row1 < store_rows:
+                                base += Int64(8 * self.splits * self.n)
+                                partial[base], partial[base + Int64(1)] = t2, t3
             task += step
 
     @cute.kernel
@@ -2717,7 +2748,7 @@ class NativeTrellisLinear:
                 _cp_async_commit()
                 for dk in cutlass.range_constexpr(4):
                     ptr = w + Int64((stage * 4 + dk) * 8 * self.tile_bytes)
-                    r0, r1 = fitq_a16_codes(ptr, lane, self.fitq, global_tile=True)
+                    r0, r1 = fitq2_a16_codes(ptr, lane, self.fitq, global_tile=True)
                     b0, b1, b2, b3 = fitq_q_codes_to_half2x4(r0, r1, self.fitq)
                     _st_shared_v4_u32_offset(b, stage * stage_bytes + dk * 2048, b0, b1, b2, b3)
                 _cp_async_wait_n(0)
@@ -2753,16 +2784,29 @@ class NativeTrellisLinear:
         p0_cur = w_tile_base + (lane if self.bits == 4 else i0).to(Int64) * Int64(4)
         p1_cur = w_tile_base + i1.to(Int64) * Int64(4)
         p2_cur = w_tile_base + i2.to(Int64) * Int64(4)
+        fq_consts = None
+        if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 fq4: the lane's staged (c0, c1) pair at p0 and (f0, f1) pair at p1 (option-C lanes).
+            fq_first, fq_second = fitq2_lane_word_offsets(lane, self.fitq)
+            p0_cur = w_tile_base + fq_first.to(Int64)
+            p1_cur = w_tile_base + fq_second.to(Int64)
+            fq_consts = fitq2_lane_consts(lane, self.fitq)
         rem_rows = rows - (m0 + r0)
         x_cur = x_ptr + (m0 + r0).to(Int64) * Int64(self.k * 2) + (c * Int32(8)).to(Int64) * Int64(2)
-        w_words = 1 if self.bits == 4 else 3
+        w_words = 4 if self.fitq is not None else (1 if self.bits == 4 else 3)
         w_s0 = cute.make_rmem_tensor((4, w_words), Uint32)
         w_s1 = cute.make_rmem_tensor((4, w_words), Uint32)
         for k16_in_64 in cutlass.range_constexpr(4):
             off0 = k16_in_64 * 256 * self.bits
             off1 = (4 + k16_in_64) * 256 * self.bits
-            w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
-            w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
+            if cutlass.const_expr(self.fitq is not None):
+                w_s0[k16_in_64, 0], w_s0[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off0)
+                w_s0[k16_in_64, 2], w_s0[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p1_cur, off0)
+                w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off1)
+                w_s1[k16_in_64, 2], w_s1[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p1_cur, off1)
+            else:
+                w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
+                w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
             if cutlass.const_expr(self.bits != 4):
                 w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p1_cur, off0)
                 w_s0[k16_in_64, 2] = _ld_global_nc_u32_offset(p2_cur, off0)
@@ -2781,13 +2825,15 @@ class NativeTrellisLinear:
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
             _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
-                if cutlass.const_expr(self.bits == 4):
+                if cutlass.const_expr(self.fitq is not None):
+                    b0, b1, b2, b3 = fitq2_split_decode(
+                        w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], w_s0[k16_in_64, 2], w_s0[k16_in_64, 3],
+                        fq_consts, self.fitq, "f16")
+                elif cutlass.const_expr(self.bits == 4):
                     b = w_s0[k16_in_64, 0]
                     a = cute.arch.shuffle_sync(b, prev_lane)
                     wa, wb = b, (a << Uint32(16)) | (b >> Uint32(16))
-                    if cutlass.const_expr(self.fitq is not None):
-                        b0, b1, b2, b3 = fitq_t4_own_word_to_half2x4(b, lane)
-                    elif cutlass.const_expr(self.mul1):
+                    if cutlass.const_expr(self.mul1):
                         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 4)
                     else:
                         b0, b1, b2, b3 = packed_dequant_trellis_to_half2x4(wa, wb, 4)
@@ -2816,7 +2862,11 @@ class NativeTrellisLinear:
                 p2_cur = p2_cur + kb_w_stride
             for k16_in_64 in cutlass.range_constexpr(4):
                 off0 = k16_in_64 * 256 * self.bits
-                w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
+                if cutlass.const_expr(self.fitq is not None):
+                    w_s0[k16_in_64, 0], w_s0[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off0)
+                    w_s0[k16_in_64, 2], w_s0[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p1_cur, off0)
+                else:
+                    w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
                 if cutlass.const_expr(self.bits != 4):
                     w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p1_cur, off0)
                     w_s0[k16_in_64, 2] = _ld_global_nc_u32_offset(p2_cur, off0)
@@ -2832,13 +2882,15 @@ class NativeTrellisLinear:
             _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
-                if cutlass.const_expr(self.bits == 4):
+                if cutlass.const_expr(self.fitq is not None):
+                    b0, b1, b2, b3 = fitq2_split_decode(
+                        w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], w_s1[k16_in_64, 2], w_s1[k16_in_64, 3],
+                        fq_consts, self.fitq, "f16")
+                elif cutlass.const_expr(self.bits == 4):
                     b = w_s1[k16_in_64, 0]
                     a = cute.arch.shuffle_sync(b, prev_lane)
                     wa, wb = b, (a << Uint32(16)) | (b >> Uint32(16))
-                    if cutlass.const_expr(self.fitq is not None):
-                        b0, b1, b2, b3 = fitq_t4_own_word_to_half2x4(b, lane)
-                    elif cutlass.const_expr(self.mul1):
+                    if cutlass.const_expr(self.mul1):
                         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 4)
                     else:
                         b0, b1, b2, b3 = packed_dequant_trellis_to_half2x4(wa, wb, 4)
@@ -2863,7 +2915,11 @@ class NativeTrellisLinear:
                     _st_shared_v4_u32_offset(sw_base0, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 256 * self.bits
-                w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
+                if cutlass.const_expr(self.fitq is not None):
+                    w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off1)
+                    w_s1[k16_in_64, 2], w_s1[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p1_cur, off1)
+                else:
+                    w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
                 if cutlass.const_expr(self.bits != 4):
                     w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p1_cur, off1)
                     w_s1[k16_in_64, 2] = _ld_global_nc_u32_offset(p2_cur, off1)
@@ -2952,20 +3008,40 @@ class NativeTrellisLinear:
             for n8 in cutlass.range_constexpr(8):
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
-        col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
-        for m_sub in cutlass.range_constexpr(2):
-            row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
-            row1 = row0 + Int32(8)
-            if row0 < rows:
-                addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
-                for n8 in cutlass.range_constexpr(4):
-                    idx = m_sub * 4 + n8
-                    _st_global_cs_v2_f32_offset(addr0, n8 * 32, grand_total[idx, 0], grand_total[idx, 1])
-            if row1 < rows:
-                addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
-                for n8 in cutlass.range_constexpr(4):
-                    idx = m_sub * 4 + n8
-                    _st_global_cs_v2_f32_offset(addr1, n8 * 32, grand_total[idx, 2], grand_total[idx, 3])
+        if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
+            # outputs of n16 tile n_local are 4c .. 4c+3: (h0 v0, h1 v0) at 4c and (h0 v1, h1 v1) at 4c + 2.
+            col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
+            for m_sub in cutlass.range_constexpr(2):
+                row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
+                row1 = row0 + Int32(8)
+                if row0 < rows:
+                    addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
+                    for n_local in cutlass.range_constexpr(2):
+                        i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
+                        _st_global_cs_v2_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0])
+                        _st_global_cs_v2_f32_offset(addr0, n_local * 64 + 8, grand_total[i0, 1], grand_total[i1, 1])
+                if row1 < rows:
+                    addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
+                    for n_local in cutlass.range_constexpr(2):
+                        i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
+                        _st_global_cs_v2_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2])
+                        _st_global_cs_v2_f32_offset(addr1, n_local * 64 + 8, grand_total[i0, 3], grand_total[i1, 3])
+        else:
+            col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
+            for m_sub in cutlass.range_constexpr(2):
+                row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
+                row1 = row0 + Int32(8)
+                if row0 < rows:
+                    addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
+                    for n8 in cutlass.range_constexpr(4):
+                        idx = m_sub * 4 + n8
+                        _st_global_cs_v2_f32_offset(addr0, n8 * 32, grand_total[idx, 0], grand_total[idx, 1])
+                if row1 < rows:
+                    addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
+                    for n8 in cutlass.range_constexpr(4):
+                        idx = m_sub * 4 + n8
+                        _st_global_cs_v2_f32_offset(addr1, n8 * 32, grand_total[idx, 2], grand_total[idx, 3])
         return stage_cnt
 
 
@@ -4054,14 +4130,27 @@ class NativeTrellisLinear:
                     for n in cutlass.range_constexpr(4):
                         for v in cutlass.range_constexpr(4):
                             total[n, v] = total[n, v] + acc[n, v] * scale
-            for n in cutlass.range_constexpr(4):
-                col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
-                base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
-                if row0 < rows:
-                    partial[base], partial[base + Int64(1)] = total[n, 0], total[n, 1]
-                if row1 < rows:
-                    base += Int64(8 * self.splits * self.n)
-                    partial[base], partial[base + Int64(1)] = total[n, 2], total[n, 3]
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
+                for n16 in cutlass.range_constexpr(2):
+                    col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
+                    base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                    p_addr = partial.iterator.toint() + base * Int64(4)
+                    if row0 < rows:
+                        st_global_v4_f32(p_addr, total[2 * n16, 0], total[2 * n16 + 1, 0],
+                                         total[2 * n16, 1], total[2 * n16 + 1, 1])
+                    if row1 < rows:
+                        st_global_v4_f32(p_addr + Int64(8 * self.splits * self.n * 4), total[2 * n16, 2],
+                                         total[2 * n16 + 1, 2], total[2 * n16, 3], total[2 * n16 + 1, 3])
+            else:
+                for n in cutlass.range_constexpr(4):
+                    col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
+                    base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                    if row0 < rows:
+                        partial[base], partial[base + Int64(1)] = total[n, 0], total[n, 1]
+                    if row1 < rows:
+                        base += Int64(8 * self.splits * self.n)
+                        partial[base], partial[base + Int64(1)] = total[n, 2], total[n, 3]
             task += step
 
     @cute.kernel
@@ -4131,7 +4220,11 @@ class NativeTrellisLinear:
                         # Grouped live decode rejects sharded_side != 1 in live_rows_unsupported.
                         prev_lane = (lane + Int32(31)) & Int32(31)
                         tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + warp * Int32(2)
-                        if cutlass.const_expr(self.bits == 6):
+                        if cutlass.const_expr(self.bits == 6 and self.fitq is not None):
+                            # FITQ 2.0 fq6: _decode_k6_pair_shfl adds the lane's staged word offsets.
+                            shift = Int32(0)
+                            w_kb = payload_ptr + tile_kb.to(Int64) * Int64(192)
+                        elif cutlass.const_expr(self.bits == 6):
                             idx0 = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
                             shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
                             w_kb = payload_ptr + idx0.to(Int64) * Int64(4) + tile_kb.to(Int64) * Int64(192)
@@ -4248,19 +4341,38 @@ class NativeTrellisLinear:
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
-                for n in cutlass.range_constexpr(4):
-                    col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
-                    base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
-                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
-                        partial[base], partial[base + Int64(1)] = total[mb, n, 0], total[mb, n, 1]
-                        base += Int64(8 * self.splits * self.n)
-                        partial[base], partial[base + Int64(1)] = total[mb, n, 2], total[mb, n, 3]
-                    else:
-                        if row0 < rows:
+                if cutlass.const_expr(self.fitq is not None):
+                    # FITQ 2.0 option C: the lane's outputs of an n16 tile are 4c .. 4c+3 (one quad per row).
+                    for n16 in cutlass.range_constexpr(2):
+                        col = nb * Int32(128) + warp * Int32(32) + Int32(n16 * 16) + (lane & Int32(3)) * Int32(4)
+                        base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                        p_addr = partial.iterator.toint() + base * Int64(4)
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        i0, i1 = 2 * n16, 2 * n16 + 1
+                        if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
+                            st_global_v4_f32(p_addr, total[mb, i0, 0], total[mb, i1, 0], total[mb, i0, 1], total[mb, i1, 1])
+                            st_global_v4_f32(p_addr1, total[mb, i0, 2], total[mb, i1, 2], total[mb, i0, 3], total[mb, i1, 3])
+                        else:
+                            if row0 < rows:
+                                st_global_v4_f32(p_addr, total[mb, i0, 0], total[mb, i1, 0],
+                                                 total[mb, i0, 1], total[mb, i1, 1])
+                            if row1 < rows:
+                                st_global_v4_f32(p_addr1, total[mb, i0, 2], total[mb, i1, 2],
+                                                 total[mb, i0, 3], total[mb, i1, 3])
+                else:
+                    for n in cutlass.range_constexpr(4):
+                        col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
+                        base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
+                        if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                             partial[base], partial[base + Int64(1)] = total[mb, n, 0], total[mb, n, 1]
-                        if row1 < rows:
                             base += Int64(8 * self.splits * self.n)
                             partial[base], partial[base + Int64(1)] = total[mb, n, 2], total[mb, n, 3]
+                        else:
+                            if row0 < rows:
+                                partial[base], partial[base + Int64(1)] = total[mb, n, 0], total[mb, n, 1]
+                            if row1 < rows:
+                                base += Int64(8 * self.splits * self.n)
+                                partial[base], partial[base + Int64(1)] = total[mb, n, 2], total[mb, n, 3]
             task += step
 
     @cute.kernel
@@ -4579,17 +4691,31 @@ class NativeTrellisLinear:
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
         idx0 = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
         p0_cur = w_tile_base + idx0.to(Int64) * Int64(4)
+        fq_consts = fq_delta = None
+        if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 fq6: the lane's staged (c0, c1) pair at p0 and (f0, f1) pair at p0 + fq_delta (option C).
+            fq_first, fq_second = fitq2_lane_word_offsets(lane, self.fitq)
+            p0_cur = w_tile_base + fq_first.to(Int64)
+            fq_delta = (fq_second - fq_first).to(Int64)
+            fq_consts = fitq2_lane_consts(lane, self.fitq)
         rem_rows = rows - (m0 + r0)
         x_cur = x_ptr + (m0 + r0).to(Int64) * Int64(self.k * 2) + (c * Int32(8)).to(Int64) * Int64(2)
-        w_s0 = cute.make_rmem_tensor((4, 2), Uint32)
-        w_s1 = cute.make_rmem_tensor((4, 2), Uint32)
+        w_words = 4 if self.fitq is not None else 2
+        w_s0 = cute.make_rmem_tensor((4, w_words), Uint32)
+        w_s1 = cute.make_rmem_tensor((4, w_words), Uint32)
         for k16_in_64 in cutlass.range_constexpr(4):
             off0 = k16_in_64 * 1536
             off1 = (4 + k16_in_64) * 1536
-            w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
-            w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off0 + 4)
-            w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
-            w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off1 + 4)
+            if cutlass.const_expr(self.fitq is not None):
+                w_s0[k16_in_64, 0], w_s0[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off0)
+                w_s0[k16_in_64, 2], w_s0[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p0_cur + fq_delta, off0)
+                w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off1)
+                w_s1[k16_in_64, 2], w_s1[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p0_cur + fq_delta, off1)
+            else:
+                w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
+                w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off0 + 4)
+                w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
+                w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off1 + 4)
         sa_base0 = base + sa_lane_off
         sw_base0 = base + sw_pw_off
         num_kb = Int32(self.k // 128)
@@ -4610,13 +4736,16 @@ class NativeTrellisLinear:
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
             _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
-                wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.fitq is not None):
-                    b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], lane, self.fitq)
-                elif cutlass.const_expr(self.mul1):
-                    b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
+                    b0, b1, b2, b3 = fitq2_split_decode(
+                        w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], w_s0[k16_in_64, 2], w_s0[k16_in_64, 3],
+                        fq_consts, self.fitq, "f16")
                 else:
-                    b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
+                    wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
+                    if cutlass.const_expr(self.mul1):
+                        b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
+                    else:
+                        b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
@@ -4633,8 +4762,12 @@ class NativeTrellisLinear:
                 p0_cur = p0_cur + kb_w_stride
             for k16_in_64 in cutlass.range_constexpr(4):
                 off0 = k16_in_64 * 1536
-                w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
-                w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off0 + 4)
+                if cutlass.const_expr(self.fitq is not None):
+                    w_s0[k16_in_64, 0], w_s0[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off0)
+                    w_s0[k16_in_64, 2], w_s0[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p0_cur + fq_delta, off0)
+                else:
+                    w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
+                    w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off0 + 4)
 
             _mbar_wait(be_pair + Int32(8), phase)
             for i in cutlass.range_constexpr(8):
@@ -4644,13 +4777,16 @@ class NativeTrellisLinear:
             _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
-                wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.fitq is not None):
-                    b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], lane, self.fitq)
-                elif cutlass.const_expr(self.mul1):
-                    b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
+                    b0, b1, b2, b3 = fitq2_split_decode(
+                        w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], w_s1[k16_in_64, 2], w_s1[k16_in_64, 3],
+                        fq_consts, self.fitq, "f16")
                 else:
-                    b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
+                    wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
+                    if cutlass.const_expr(self.mul1):
+                        b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
+                    else:
+                        b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
@@ -4664,8 +4800,12 @@ class NativeTrellisLinear:
             _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 1536
-                w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
-                w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off1 + 4)
+                if cutlass.const_expr(self.fitq is not None):
+                    w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = _ld_global_nc_v2_u32_offset(p0_cur, off1)
+                    w_s1[k16_in_64, 2], w_s1[k16_in_64, 3] = _ld_global_nc_v2_u32_offset(p0_cur + fq_delta, off1)
+                else:
+                    w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
+                    w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off1 + 4)
             stage_cnt = stage_cnt + Int32(1)
         return stage_cnt
 
@@ -4856,20 +4996,40 @@ class NativeTrellisLinear:
             for n8 in cutlass.range_constexpr(8):
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
-        col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
-        for m_sub in cutlass.range_constexpr(2):
-            row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
-            row1 = row0 + Int32(8)
-            if row0 < rows:
-                addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
-                for n8 in cutlass.range_constexpr(4):
-                    idx = m_sub * 4 + n8
-                    _st_global_cs_v2_f32_offset(addr0, n8 * 32, grand_total[idx, 0], grand_total[idx, 1])
-            if row1 < rows:
-                addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
-                for n8 in cutlass.range_constexpr(4):
-                    idx = m_sub * 4 + n8
-                    _st_global_cs_v2_f32_offset(addr1, n8 * 32, grand_total[idx, 2], grand_total[idx, 3])
+        if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 option C: n8 = 2 * n_local + h, and n-half h column j is output 2j + h, so the lane's
+            # outputs of n16 tile n_local are 4c .. 4c+3: (h0 v0, h1 v0) at 4c and (h0 v1, h1 v1) at 4c + 2.
+            col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(4)
+            for m_sub in cutlass.range_constexpr(2):
+                row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
+                row1 = row0 + Int32(8)
+                if row0 < rows:
+                    addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
+                    for n_local in cutlass.range_constexpr(2):
+                        i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
+                        _st_global_cs_v2_f32_offset(addr0, n_local * 64, grand_total[i0, 0], grand_total[i1, 0])
+                        _st_global_cs_v2_f32_offset(addr0, n_local * 64 + 8, grand_total[i0, 1], grand_total[i1, 1])
+                if row1 < rows:
+                    addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
+                    for n_local in cutlass.range_constexpr(2):
+                        i0, i1 = m_sub * 4 + 2 * n_local, m_sub * 4 + 2 * n_local + 1
+                        _st_global_cs_v2_f32_offset(addr1, n_local * 64, grand_total[i0, 2], grand_total[i1, 2])
+                        _st_global_cs_v2_f32_offset(addr1, n_local * 64 + 8, grand_total[i0, 3], grand_total[i1, 3])
+        else:
+            col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
+            for m_sub in cutlass.range_constexpr(2):
+                row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
+                row1 = row0 + Int32(8)
+                if row0 < rows:
+                    addr0 = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
+                    for n8 in cutlass.range_constexpr(4):
+                        idx = m_sub * 4 + n8
+                        _st_global_cs_v2_f32_offset(addr0, n8 * 32, grand_total[idx, 0], grand_total[idx, 1])
+                if row1 < rows:
+                    addr1 = output_ptr + (row1.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
+                    for n8 in cutlass.range_constexpr(4):
+                        idx = m_sub * 4 + n8
+                        _st_global_cs_v2_f32_offset(addr1, n8 * 32, grand_total[idx, 2], grand_total[idx, 3])
         return stage_cnt
 
     @cute.jit
@@ -7318,12 +7478,19 @@ def _decode_k6_pair_shfl(
     e4m3: cutlass.Constexpr, mul1: cutlass.Constexpr, input_bf16: cutlass.Constexpr,
     policy: Int64,
 ):
+    if cutlass.const_expr(is_fitq(mul1)):
+        # FITQ 2.0 fq6 (``mul1`` is the fitq id): ``w_kb`` is the lane's tile-row base WITHOUT a lane offset;
+        # the lane reads its staged (c0, c1) and (f0, f1) pairs (``_fitq2``, option-C lanes).
+        lane = (prev_lane + Int32(1)) & Int32(31)
+        first, second = fitq2_lane_word_offsets(lane, mul1)
+        c0, c1 = _ld_l2_v2_off_pf(w_kb + first.to(Int64), offset, policy)
+        f0, f1 = _ld_l2_v2_off_pf(w_kb + second.to(Int64), offset, policy)
+        return fitq2_split_decode(c0, c1, f0, f1, fitq2_lane_consts(lane, mul1), mul1,
+                                  "bf16" if input_bf16 else "f16")
     w0 = _ld_l2_off_pure(w_kb, offset, policy)
     w1 = _ld_l2_off_pure(w_kb, offset + 4, policy)
     wa, wb = _k6_align_shfl(w0, w1, prev_lane, shift)
-    if cutlass.const_expr(is_fitq(mul1)):
-        b0, b1, b2, b3 = fitq_k6_pair_words_to_half2x4(w0, w1, (prev_lane + Int32(1)) & Int32(31), mul1)
-    elif cutlass.const_expr(mul1):
+    if cutlass.const_expr(mul1):
         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
     else:
         b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
