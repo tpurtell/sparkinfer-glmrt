@@ -1071,6 +1071,7 @@ def _emulate_fitq2_ws_a8_cpu(
     accum_shift: int,
     accum_bits: int,
     corrupt_s10_lo_swap: bool = False,
+    act_override: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Independent pure-CPU emulation of FITQ 2.0 WS A8 (using ``tests._reference.fitq2_trellis`` only).
 
@@ -1088,9 +1089,10 @@ def _emulate_fitq2_ws_a8_cpu(
         code2 = base.FITQ2_NAMES[tier_bits]
         raw = proj.trellis.cpu().numpy()
         k_dim, n_dim = raw.shape[0] * 16, raw.shape[1] * 16
-        q = ref2.decode_codes(raw.tobytes(), code2).reshape(k_dim // 16, n_dim // 16, 256)
-        w_s8 = ref2.s8_fragment(ref2.untile(q), code2).T.contiguous().numpy().astype(np.int64)
-        scale = ref2.engine_scale(proj.srow.cpu(), code2).numpy().astype(np.float32)
+        ref = base._ref(code2)  # fitq2_trellis, or fitq2_lowbit for the codes below 2 bits (#1052)
+        q = ref.decode_codes(raw.tobytes(), code2).reshape(k_dim // 16, n_dim // 16, 256)
+        w_s8 = ref.s8_fragment(ref.untile(q), code2).T.contiguous().numpy().astype(np.int64)
+        scale = ref.engine_scale(proj.srow.cpu(), code2).numpy().astype(np.float32)
         return w_s8, scale
 
     g_w = [decode_s8(gate[e], bits[base.GATE_TIERS[e]]) for e in range(len(gate))]
@@ -1170,6 +1172,21 @@ def _emulate_fitq2_ws_a8_cpu(
                         e_bits = np.uint32(1)
                     if e_bits > tok_exp[toks[idx_r]]:
                         tok_exp[toks[idx_r]] = e_bits
+
+    if act_override is not None:
+        # FC2-only emulation from given INT8 activations and block scales (e.g. the GPU's own), so the FC2
+        # half is checked exactly, independent of FC1's documented rcp/ex2 boundary flips.
+        act_q, act_sc = act_override[0].copy(), act_override[1].copy()
+        tok_exp[:] = 0
+        for tok, slot in np.argwhere(ids_np >= 0):
+            wt_abs = np.float32(abs(wt_np[tok, slot]))
+            for a_sc_v in act_sc[tok * top_k + slot]:
+                a_sc_v = np.float32(a_sc_v)
+                a_nz = (_cpu_f32_to_u32(a_sc_v) & np.uint32(0x7FFFFFFF)) > 0
+                w_nz = (_cpu_f32_to_u32(wt_abs) & np.uint32(0x7FFFFFFF)) > 0
+                if a_nz and w_nz:
+                    prod_u = _cpu_f32_to_u32(np.float32(a_sc_v * wt_abs)) & np.uint32(0x7FFFFFFF)
+                    tok_exp[tok] = max(tok_exp[tok], max(np.uint32(prod_u >> np.uint32(23)), np.uint32(1)))
 
     # Pass 2: FC2 INT8xINT8 IMMA -> H128 -> fixed-point S32/S64 accumulate -> finalize BF16
     acc_int = np.zeros((m, hidden), dtype=np.int64)

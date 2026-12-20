@@ -793,9 +793,13 @@ def test_fitq2_default_units():
     from tests._reference import fitq_trellis as ref
     from b12x.moe._shared.trellis_codebooks import FITQ_Q_WIDTHS
 
+    from tests._reference import fitq2_lowbit as lowref
+
     for code in FITQ_Q_WIDTHS.values():
         value = mixed_trellis_mod.fitq_q_default_unit(code)
-        assert struct.unpack("<I", struct.pack("<f", value))[0] == ref.UNIT_BITS[code]
+        low = code.removeprefix("fitq_")
+        want = lowref.CODES[low].unit_bits if low in lowref.CODES else ref.UNIT_BITS[code]
+        assert struct.unpack("<I", struct.pack("<f", value))[0] == want
 
 
 def test_fitq_q_tables_and_tile_geometry():
@@ -808,6 +812,9 @@ def test_fitq_q_tables_and_tile_geometry():
     assert tc.FITQ_Q_WIDTHS == {
         **{key: code for key, (code, _) in Q_CODES.items()},
         10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
+        # Codes below 2 bits (#1052, tests/moe/test_fitq2_lowbit_cpu.py).
+        20050: "fitq_fq0p5", 20075: "fitq_fq0p75", 20100: "fitq_fq1", 20125: "fitq_fq1p25",
+        20150: "fitq_fq1p5", 20175: "fitq_fq1p75",
     }
     for key, (code, qmax) in Q_CODES.items():
         k = ref.BITS[code]
