@@ -316,6 +316,24 @@ def test_a8_decode_n16_several_splits_per_warp(codebook: str):
               (1, 8, 9, 16, 17, 33, 49, 64))
 
 
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_plain8"))
+@pytest.mark.parametrize("k", (8192, 22528))
+@pytest.mark.parametrize("modes", ((0, 99, None), (0, 1, False)))
+@pytest.mark.parametrize("knobs", ((True, 2), (True, 3), (False, 1)))
+def test_a8_decode_latency_knobs_same_bits(codebook: str, k: int, modes, knobs):
+    """The RTX latency paths on both arches, forced: the N16 dynamic loop one block ahead (``dyn_pipe``; K22528 has
+    24 blocks per warp, its lookahead clamps at the warp's last block) and the shared-memory route's weight depth
+    (``s_ahead``), on the N16 and cross-CTA shared-memory routes: same bits as the reference."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
+
+    n = 256
+    case = _Case(np.random.default_rng(k + 11), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, dyn_pipe=knobs[0], s_ahead=knobs[1],
+                         routes=a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2]))
+    _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_knobs"), case, k, n,
+              (1, 8, 9, 16, 17, 33, 64))
+
+
 def _stage_program(core, name: str, ingress: bool):
     """The core's activation stage alone: the quantizer on rotated producer-order rows, or the INT8 ingress on
     normalized rows (rotation signs ``suh``)."""
@@ -339,9 +357,8 @@ def _stage_program(core, name: str, ingress: bool):
                                     cute.make_tensor(scales, cute.make_layout(k // 128)),
                                     cute.make_tensor(scratch, one), rows, rows, stream)
             else:
-                core.quantize(cute.make_tensor(inputs, one), cute.make_tensor(scales, one),
-                              cute.make_tensor(scratch, one), rows, cutlass.Int32(0), None).launch(
-                    grid=(rows, 1, 1), block=(32 * core.q_warps, 1, 1), stream=stream)
+                core.launch_quantize(cute.make_tensor(inputs, one), cute.make_tensor(scales, one),
+                                     cute.make_tensor(scratch, one), rows, cutlass.Int32(0), rows, stream)
 
     return compile_program(Stage(), name=name, operands=(
         Operand("x", torch.bfloat16, f"[rows,{k}]"), Operand("suh", torch.float16, f"[{k}]"),
@@ -353,8 +370,8 @@ def _stage_program(core, name: str, ingress: bool):
 @pytest.mark.parametrize("k", (2048, 8192, 22528))
 def test_a8_decode_ingress_matches_transform_quantizer(k: int):
     """The INT8 ingress (``trellis_input``'s rotation + the quantizer in one pass) writes exactly the scratch the
-    quantizer writes from ``trellis_input``'s BF16 producer-order rows: INT8 words, block factors and ``S``, at
-    every engine row count. The GEMM reads only the scratch, so the bitwise contract carries over."""
+    quantizer writes from ``trellis_input``'s BF16 producer-order rows: INT8 words, block factors and ``S``'s chain
+    values, at every engine row count. The GEMM reads only the scratch, so the bitwise contract carries over."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import (
         Fitq2A8Decode,
         a8d_routes,
@@ -394,7 +411,10 @@ def test_a8_decode_ingress_matches_transform_quantizer(k: int):
         fa = sc_a[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
         fb = sc_b[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
         assert torch.equal(fb, fa), rows
-        assert torch.equal(sc_b[s_off:s_off + 4 * rows], sc_a[s_off:s_off + 4 * rows]), rows
+        chains = min(32, nkb)
+        ca = sc_a[s_off:s_off + 128 * rows].view(torch.int32).view(rows, 32)[:, :chains]
+        cb = sc_b[s_off:s_off + 128 * rows].view(torch.int32).view(rows, 32)[:, :chains]
+        assert torch.equal(cb, ca), rows
 
 
 def test_a8_decode_division_tables_exhaustive():
