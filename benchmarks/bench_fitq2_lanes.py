@@ -49,9 +49,23 @@ def _arm_label(variant: str, pad: int) -> str:
     return variant if pad == 1 else f"{variant}_pad{pad}"
 
 
-def time_cell(arms: dict, flusher, repeats: int, borderline: float, pairs: int) -> dict:
-    graphs = {name: case.graph() for name, case in arms.items()}
-    runs = [time_interleaved_graphs(graphs, flusher, repeats=repeats)]
+def copies_for(case, args) -> int:
+    """Launches per timed graph: enough weight copies for ``--copy-bytes`` of cold stream (``--max-copies`` cap)."""
+    wbytes = case.weight[1].numel() * case.weight[1].element_size()
+    return max(1, min(args.max_copies, -(-args.copy_bytes // wbytes)))
+
+
+def time_cell(arms: dict, flusher, repeats: int, borderline: float, pairs: int, copies: int = 1) -> dict:
+    graphs = {name: case.graph(copies) for name, case in arms.items()}
+
+    def timed():
+        r = time_interleaved_graphs(graphs, flusher, repeats=repeats)
+        for v in r.values():
+            for key in ("median_us", "p10_us", "p90_us", "min_us"):
+                v[key] /= copies
+        return r
+
+    runs = [timed()]
     base = "mc"
 
     def ratios(rs):
@@ -61,11 +75,11 @@ def time_cell(arms: dict, flusher, repeats: int, borderline: float, pairs: int) 
     meds, rat = ratios(runs)
     near = [n for n in graphs if n != base and abs(rat[n] - 1.0) <= borderline]
     while near and len(runs) < pairs:
-        runs.append(time_interleaved_graphs(graphs, flusher, repeats=repeats))
+        runs.append(timed())
         meds, rat = ratios(runs)
     out = {}
     for n in graphs:
-        out[n] = {"median_us": meds[n], "vs_mc": rat[n], "runs": len(runs),
+        out[n] = {"median_us": meds[n], "vs_mc": rat[n], "runs": len(runs), "copies": copies,
                   "run_medians_us": [r[n]["median_us"] for r in runs],
                   "p10_us": runs[0][n]["p10_us"], "p90_us": runs[0][n]["p90_us"]}
     return out
@@ -96,12 +110,13 @@ def run_cell(label: dict, check_builders: dict, time_builders: dict, flusher, ar
         return
     timed = {name: (time_builders[name](arms[name]) if name in time_builders else arms[name]) for name in arms}
     rec["meta"] = {name: getattr(case, "meta", {}) for name, case in timed.items()}
-    rec["timing"] = time_cell(timed, flusher, args.repeats, args.borderline, args.borderline_pairs)
+    copies = copies_for(next(iter(timed.values())), args) if label["path"] in ("dense", "routed") else 1
+    rec["timing"] = time_cell(timed, flusher, args.repeats, args.borderline, args.borderline_pairs, copies)
     rec["status"] = "timed"
     rec["wall_s"] = round(time.perf_counter() - t0, 1)
     row = " ".join(f"{n}={v['median_us']:.1f}us({v['vs_mc']:.3f}x{'*' + str(v['runs']) if v['runs'] > 1 else ''})"
                    for n, v in rec["timing"].items())
-    print(f"{label} | {row}", flush=True)
+    print(f"{label} | x{copies} | {row}", flush=True)
     records.append(rec)
     del timed, arms
     torch.cuda.empty_cache()
@@ -181,6 +196,9 @@ def main(argv=None):
     p.add_argument("--borderline", type=float, default=0.02)
     p.add_argument("--borderline-pairs", type=int, default=3)
     p.add_argument("--check-only", action="store_true")
+    p.add_argument("--copy-bytes", type=int, default=0,
+                   help="dense/routed: launches per timed graph cover this many cold weight bytes (0: one launch)")
+    p.add_argument("--max-copies", type=int, default=16)
     p.add_argument("--out", required=True)
     args = p.parse_args(argv)
     split = lambda s: [x for x in s.split(",") if x]

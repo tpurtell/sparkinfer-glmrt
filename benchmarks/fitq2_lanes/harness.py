@@ -46,12 +46,30 @@ class Case:
         bad = 0 if same else int((got.view(torch.int32) != want.view(torch.int32)).sum())
         return {"bitwise": bool(same), "mismatches": bad, "elements": int(want.numel())}
 
-    def graph(self) -> torch.cuda.CUDAGraph:
-        self.launch()
+    # (argument index, torch tensor, cute dtype, dynamic layout) of the weight stream; set by the builders.
+    weight = None
+
+    def graph(self, copies: int = 1) -> torch.cuda.CUDAGraph:
+        """One graph of ``copies`` launches, each on its own copy of the weight stream (all cold after one L2 flush),
+        so short kernels are timed over a span far above the event timer's resolution."""
+        arg_sets = [self.args]
+        if copies > 1:
+            idx, w, dtype, dynamic = self.weight
+            self._copies = [w.clone() for _ in range(copies - 1)]
+            for c in self._copies:
+                a = list(self.args)
+                a[idx] = cute_tensor(c, dtype, dynamic)
+                arg_sets.append(tuple(a))
+
+        def run():
+            for a in arg_sets:
+                self.compiled(*a[:-1], stream())
+
+        run()
         torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            self.launch()
+            run()
         return g
 
 

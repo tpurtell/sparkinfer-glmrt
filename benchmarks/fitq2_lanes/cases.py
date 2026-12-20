@@ -48,6 +48,7 @@ def build_dense(kind: str, variant: str, n: int, k: int, rows: int, *, seed: int
             _DENSE_B[key] = data.fragment_matrix(kind, variant, tiles, u)
         want = data.reference(x_int, _DENSE_B[key], data.engine_scale(kind, srow))
     case = Case(f"dense/{kind}/{variant}/{n}x{k}/r{rows}", compiled, args, out, want, compile_s=secs)
+    case.weight = (1, pay, cutlass.Uint32, False)
     case.keep = (x, inputs, scales, partial, pay)
     case.meta = {"active": active, "route": list(route), "weight_bytes": int(tiles.numel() * 4)}
     return case
@@ -110,6 +111,7 @@ def build_routed(kind: str, variant: str, n: int, k: int, blocks: int, valid: in
     case = Case(f"routed/{kind}/{variant}/{n}x{k}/b{blocks}v{valid}", compiled, args, out, want,
                 view=lambda o: o[:, :valid], compile_s=secs)
     case.keep = (w, sr, x)
+    case.weight = (0, w, cutlass.Uint32, True)
     case.meta = {"weight_bytes": int(w.numel() * 4)}
     return case
 
@@ -172,5 +174,6 @@ def build_prefill(kind: str, variant: str, n: int, k: int, experts: int, rows_e:
     case = Case(f"{'a8' if a8 else 'prefill'}/{kind}/{variant}/{n}x{k}/e{experts}r{rows_e}a{active}", compiled, args,
                 out, want, view=view, compile_s=secs)
     case.keep = (w, sr, x)
+    case.weight = (0, w, cutlass.Uint32, True)
     case.meta = {"weight_bytes": int(w.numel() * 4)}
     return case
