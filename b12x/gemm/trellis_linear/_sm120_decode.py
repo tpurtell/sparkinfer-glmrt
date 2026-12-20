@@ -1,8 +1,9 @@
 """Unified SM120 (RTX PRO 6000) high-roofline dense trellis decode engine.
 
 Covers BF16 standalone projections (``N >= 512``, ``groups == 1``, non-compact-head)
-across all three codebooks (``mcg``, ``mul1``, and MC-FITQ ``fitq_t4`` / ``fitq_q4k6`` /
-``fitq_plain8``) and all three compact bit-widths (``K4``, ``K6``, ``K8``) for both
+across all three codebooks (``mcg``, ``mul1``, and FITQ 2.0 ``fitq_t4`` / ``fitq_q4k6`` /
+``fitq_plain8``, read in the 2.0 tile order of :mod:`._fitq2`: option-C lanes, each lane's outputs
+``4c .. 4c+3`` of an N16 tile stored as one quad) and all three compact bit-widths (``K4``, ``K6``, ``K8``) for both
 exact and ``*d_live_rows`` decode (``rows = 1..64``).
 
 Strictly gated on SM120 (``cc == (12, 0)``) via :func:`resolve_target_cc` so SM121
@@ -54,18 +55,16 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq_srow import load_srow_pair, load_srow_quad
+from ._fitq_srow import load_srow_quad
 from ._fitq import (
     FITQ_BITS, FITQ_Q4K6,
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
-    fitq_cf_to_bf16x2x4_hoisted,
-    fitq_lane_decode_consts,
     fitq_plain8_to_bf16x2x4,
-    fitq_split_to_bf16x2x4_hoisted,
     is_fitq,
 )
+from ._fitq2 import fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
 from ._fitq_decode import _ld_l2_u32_off_pf
 from ._native import (
     _dequant_k8_words_to_half2x4,
@@ -312,7 +311,7 @@ def _sm120_route_for_shape(k: int, n: int, splits: int, bits: int, is_fitq_cb: b
 
 
 class Sm120Decode:
-    """Unified SM120 high-roofline decode kernels for MCG, MUL1 (K4/K5/K6/K8), and MC-FITQ."""
+    """Unified SM120 high-roofline decode kernels for MCG, MUL1 (K4/K5/K6/K8), and FITQ 2.0."""
 
     def __init__(self, g: dict, routes=None, *, k6_v2: bool | None = None, k5_v2: bool | None = None):
         self.k = int(g["input_features"])
@@ -329,9 +328,15 @@ class Sm120Decode:
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
+        # FITQ 2.0 split codes: a lane's tile words are (c0, c1) from ``_load_tile_words`` plus the fine pair
+        # (f0, f1) from ``_load_fine_words`` (FITQ only; MCG/MUL1 keep their (u0, u1) words).
+        self.fitq_split = self.fitq in (FITQ_T4, FITQ_Q4K6)
         # Auto: True for MCG/MUL1 K6 on N16/N64 (24-lane LDG.E.64 wins 7-18%) and
         # MUL1 K5 in decode_n16_par (20-lane LDG.E.64, except active==0 & warps>=12);
-        # False for FITQ K6, K5 SMEM-A / unfused kernels (N64/N128/N16-unfused), and N128.
+        # False for K5 SMEM-A / unfused kernels (N64/N128/N16-unfused) and N128; never for FITQ (2.0 tiles
+        # have no shuffle-redistributed K6 staging).
+        if k6_v2 and self.fitq is not None:
+            raise ValueError(f"k6_v2 staging does not apply to FITQ 2.0 tiles ({self.codebook})")
         self.k6_v2_override = k6_v2
         self.k5_v2_override = k5_v2
         self.routes = (
@@ -341,12 +346,10 @@ class Sm120Decode:
         )
 
     def _use_k6_v2(self, n16_pw: int = 1) -> bool:
-        if self.bits != 6:
+        if self.bits != 6 or self.fitq is not None:
             return False
         if self.k6_v2_override is not None:
             return bool(self.k6_v2_override)
-        if self.fitq == FITQ_Q4K6:
-            return False
         return n16_pw == 1
 
     def _use_k5_v2(self, *, is_n16_par: bool, active: int = 1, warps: int = 4) -> bool:
@@ -393,15 +396,12 @@ class Sm120Decode:
             b = payload_ptr + lane.to(Int64) * Int64(8)
             return b, b
         if cutlass.const_expr(self.fitq is not None):
+            # FITQ 2.0 staged tile: plain8 lane bytes; fq4 / fq6 coarse pair and fine pair (8-byte loads each).
+            first, second = fitq2_lane_word_offsets(lane, self.fitq)
+            b = payload_ptr + first.to(Int64)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-                b = payload_ptr + lane.to(Int64) * Int64(8)
                 return b, b
-            if cutlass.const_expr(self.fitq == FITQ_T4):
-                b = payload_ptr + (lane & Int32(30)).to(Int64) * Int64(4)
-                return b, b
-            b = payload_ptr + ((lane >> Int32(1)) * Int32(12)).to(Int64)
-            bf = b + (Int32(1) + (lane & Int32(1))).to(Int64) * Int64(4)
-            return b, bf
+            return b, payload_ptr + second.to(Int64)
         if cutlass.const_expr(self.bits == 4):
             b = payload_ptr + lane.to(Int64) * Int64(4)
             return b, b
@@ -423,7 +423,8 @@ class Sm120Decode:
             return _ld_l2_v2_off_pf_pred(w_kb, byte_off, policy, lane_lt24)
         if cutlass.const_expr(not self.needs_u1):
             return _ld_l2_u32_off_pf(w_kb, byte_off, policy), Uint32(0)
-        if cutlass.const_expr(self.bits == 8 or self.fitq == FITQ_T4):
+        if cutlass.const_expr(self.bits == 8 or self.fitq_split):
+            # FITQ split codes: the coarse pair (c0, c1); the fine pair comes from ``_load_fine_words``.
             return _ld_l2_v2_off_pf(w_kb, byte_off, policy)
         if cutlass.const_expr(self.bits == 5):
             return (
@@ -434,6 +435,11 @@ class Sm120Decode:
             _ld_l2_u32_off_pf(w_kb, byte_off, policy),
             _ld_l2_u32_off_pf(w_kb_f, byte_off, policy),
         )
+
+    @cute.jit
+    def _load_fine_words(self, w_kb_f: Int64, byte_off: cutlass.Constexpr, policy: Uint64):
+        """FITQ 2.0 split codes: the lane's fine pair ``(f0, f1)`` of one tile (one 8-byte load)."""
+        return _ld_l2_v2_off_pf(w_kb_f, byte_off, policy)
 
     @cute.jit
     def _lane_consts(self, lane: Int32, use_k6_v2: cutlass.Constexpr):
@@ -463,34 +469,29 @@ class Sm120Decode:
             )
         prev_lane = (lane + Int32(31)) & Int32(31)
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
-        if cutlass.const_expr(self.fitq in (FITQ_T4, FITQ_Q4K6)):
-            prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+        if cutlass.const_expr(self.fitq_split):
+            # FITQ 2.0 consts (prev_lane, k0, k1, sck, sh, fsh) in the MC slots: k0_0 = k0, k1_0 = k1,
+            # k0_1 = sck (fq6 only), sh0 = sh (see ``_fitq2_consts``).
+            prev_lane, k0_0, k1_0, sck, sh0, fsh = fitq2_lane_consts(lane, self.fitq)
+            k0_1 = sck if cutlass.const_expr(self.fitq == FITQ_Q4K6) else Uint32(0)
+            k1_1 = Uint32(0)
+            sh1 = Int32(0)
         else:
             k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
             sh0 = sh1 = fsh = Int32(0)
         lane_lt24 = (lane < Int32(24)).to(Int32)
         if cutlass.const_expr(use_k6_v2):
-            if cutlass.const_expr(self.fitq == FITQ_Q4K6):
-                g = lane >> Int32(1)
-                pg = (g + Int32(15)) & Int32(15)
-                p_mod3_eq0 = (lane % Int32(3) == Int32(0)).to(Int32)
-                idx_a = (g >> Int32(1)) * Int32(3) + (g & Int32(1))
-                idx_b = (pg >> Int32(1)) * Int32(3) + (pg & Int32(1))
-                r3 = lane & Int32(3)
-                idx_c = (g >> Int32(1)) * Int32(3) + cutlass.select_(r3 == Int32(3), Int32(2), r3)
-                sel_flag = (r3 == Int32(3)).to(Int32)
-            else:
-                k4 = lane >> Int32(2)
-                r4 = lane & Int32(3)
-                p_mod3_eq0 = Int32(0)
-                idx_a = k4 * Int32(3) + cutlass.select_(
-                    r4 == Int32(0), Int32(0), cutlass.select_(r4 == Int32(1), Int32(1), Int32(2))
-                )
-                idx_b = k4 * Int32(3) + cutlass.select_(
-                    r4 <= Int32(1), Int32(0), cutlass.select_(r4 == Int32(2), Int32(1), Int32(2))
-                )
-                idx_c = Int32(0)
-                sel_flag = (r4 == Int32(1) or r4 == Int32(2)).to(Int32)
+            k4 = lane >> Int32(2)
+            r4 = lane & Int32(3)
+            p_mod3_eq0 = Int32(0)
+            idx_a = k4 * Int32(3) + cutlass.select_(
+                r4 == Int32(0), Int32(0), cutlass.select_(r4 == Int32(1), Int32(1), Int32(2))
+            )
+            idx_b = k4 * Int32(3) + cutlass.select_(
+                r4 <= Int32(1), Int32(0), cutlass.select_(r4 == Int32(2), Int32(1), Int32(2))
+            )
+            idx_c = Int32(0)
+            sel_flag = (r4 == Int32(1) or r4 == Int32(2)).to(Int32)
         else:
             p_mod3_eq0 = idx_a = idx_b = idx_c = sel_flag = Int32(0)
         return (
@@ -503,25 +504,16 @@ class Sm120Decode:
         self, u0: Uint32, u1: Uint32, prev_lane: Int32, shift: Int32,
         k0_0: Uint32, k1_0: Uint32, k0_1: Uint32, k1_1: Uint32, sh0: Int32, sh1: Int32, fsh: Int32,
         p_mod3_eq0: Int32, idx_a: Int32, idx_b: Int32, idx_c: Int32, sel_flag: Int32,
-        use_k6_v2: cutlass.Constexpr,
+        use_k6_v2: cutlass.Constexpr, fine=None,
     ):
+        """BF16 B pairs ``(half 0 b0, half 0 b1, half 1 b0, half 1 b1)`` of one tile. FITQ split codes take
+        ``u0, u1`` = the coarse pair and ``fine`` = the fine pair ``(f0, f1)`` (2.0 order, n-half ``h`` column
+        ``j`` = output ``2j + h``)."""
         if cutlass.const_expr(self.fitq is not None):
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 return fitq_plain8_to_bf16x2x4(u0, u1)
-            if cutlass.const_expr(use_k6_v2):
-                c_src = cutlass.select_(p_mod3_eq0 != Int32(0), u0, u1)
-                f_src = cutlass.select_(p_mod3_eq0 != Int32(0), u1, u0)
-                coarse = _k8_shfl_prev_pure(c_src, idx_a)
-                prev = _k8_shfl_prev_pure(c_src, idx_b)
-                fa = _k8_shfl_prev_pure(f_src, idx_c)
-                fb = _k8_shfl_prev_pure(u1, idx_c)
-                fine = cutlass.select_(sel_flag != Int32(0), fb, fa)
-                return fitq_split_to_bf16x2x4_hoisted(
-                    coarse, prev, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, self.fitq
-                )
-            return fitq_cf_to_bf16x2x4_hoisted(
-                u0, u1, prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, self.fitq
-            )
+            consts = self._fitq2_consts(prev_lane, k0_0, k1_0, k0_1, sh0, fsh)
+            return fitq2_split_decode(u0, u1, fine[0], fine[1], consts, self.fitq, "bf16")
         if cutlass.const_expr(self.bits == 4):
             if cutlass.const_expr(self.mul1):
                 aw = _k8_shfl_prev_pure(u0, prev_lane)
@@ -561,20 +553,18 @@ class Sm120Decode:
             _f16x2_to_bf16x2(h3),
         )
 
+    def _fitq2_consts(self, prev_lane, k0_0, k1_0, k0_1, sh0, fsh):
+        """The ``fitq2_lane_consts`` tuple from the slots ``_lane_consts`` stored it in."""
+        return prev_lane, k0_0, k1_0, (k0_1 if self.fitq == FITQ_Q4K6 else None), sh0, fsh
+
     @cute.jit
-    def _load_srow_pair(self, payload_ptr: Int64, col_base: Int32):
-        sc = cute.make_rmem_tensor((2, 2), Float32)
-        if cutlass.const_expr(self.fitq is not None):
-            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-            unit = u32_as_f32(Uint32(self.output_unit_bits))
-            for n in cutlass.range_constexpr(2):
-                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
-                sc[n, 0], sc[n, 1] = (
-                    (rs0, rs1)
-                    if cutlass.const_expr(self.fitq == FITQ_PLAIN8)
-                    else (rs0 * unit, rs1 * unit)
-                )
-        return sc
+    def _scale_quad(self, payload_ptr: Int64, col: Int32):
+        """FITQ output factors of physical outputs ``col .. col+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
+        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col, self.fitq_srow_bytes)
+        if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+            return rs
+        unit = u32_as_f32(Uint32(self.output_unit_bits))
+        return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
 
     # ------------------------------------------------------------------ #
     # 1. Single-barrier all-warp parallel-reduce fused-split N16 engine
@@ -586,35 +576,34 @@ class Sm120Decode:
         blocks_per_sub: cutlass.Constexpr, n16_global: Int32, rows: Int32,
         smem_base: Int32, scales_ptr: Int64, payload_ptr: Int64, output_ptr: Int64,
     ):
-        srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-        unit = u32_as_f32(Uint32(self.output_unit_bits))
-        pair = tid
-        while pair < Int32(64):
-            n_half = pair >> Int32(5)
-            p_lane = pair & Int32(31)
-            r = p_lane >> Int32(2)
-            if r < rows:
-                col = n16_global * Int32(16) + n_half * Int32(8) + (p_lane & Int32(3)) * Int32(2)
-                src = smem_base + pair * Int32(8)
-                s0, s1 = Float32(0.0), Float32(0.0)
-                for sp in cutlass.range_constexpr(self.splits):
-                    v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * 512)
-                    if cutlass.const_expr(stride > 1):
-                        for j in cutlass.range_constexpr(blocks_per_sub, 8):
-                            if cutlass.const_expr(sp * 8 + j < self.k // 128):
-                                f0, f1 = ld_shared_v2_f32_offset(src, (sp * stride + j) * 512)
-                                sc_j = _side_value(scales_ptr, Int32(sp * 8 + j))
-                                v0 = fma_rn_f32(f0, sc_j, v0)
-                                v1 = fma_rn_f32(f1, sc_j, v1)
-                    s0 = add_rn_f32(s0, v0)
-                    s1 = add_rn_f32(s1, v1)
-                if cutlass.const_expr(self.fitq is not None):
-                    rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
-                    if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
-                        rs0, rs1 = rs0 * unit, rs1 * unit
-                    s0, s1 = s0 * rs0, s1 * rs1
-                st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
-            pair += Int32(32 * warps)
+        if cutlass.const_expr(self.fitq is not None):
+            self._n16_par_reduce_fitq2(
+                tid, warps, stride, blocks_per_sub, n16_global, Int32(0), rows,
+                smem_base, scales_ptr, payload_ptr, output_ptr, 32, 512,
+            )
+        else:
+            pair = tid
+            while pair < Int32(64):
+                n_half = pair >> Int32(5)
+                p_lane = pair & Int32(31)
+                r = p_lane >> Int32(2)
+                if r < rows:
+                    col = n16_global * Int32(16) + n_half * Int32(8) + (p_lane & Int32(3)) * Int32(2)
+                    src = smem_base + pair * Int32(8)
+                    s0, s1 = Float32(0.0), Float32(0.0)
+                    for sp in cutlass.range_constexpr(self.splits):
+                        v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * 512)
+                        if cutlass.const_expr(stride > 1):
+                            for j in cutlass.range_constexpr(blocks_per_sub, 8):
+                                if cutlass.const_expr(sp * 8 + j < self.k // 128):
+                                    f0, f1 = ld_shared_v2_f32_offset(src, (sp * stride + j) * 512)
+                                    sc_j = _side_value(scales_ptr, Int32(sp * 8 + j))
+                                    v0 = fma_rn_f32(f0, sc_j, v0)
+                                    v1 = fma_rn_f32(f1, sc_j, v1)
+                        s0 = add_rn_f32(s0, v0)
+                        s1 = add_rn_f32(s1, v1)
+                    st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
+                pair += Int32(32 * warps)
 
     @cute.jit
     def _n16_par_reduce_m16(
@@ -622,35 +611,73 @@ class Sm120Decode:
         blocks_per_sub: cutlass.Constexpr, n16_global: Int32, mb_row_base: Int32, rows: Int32,
         smem_base: Int32, scales_ptr: Int64, payload_ptr: Int64, output_ptr: Int64,
     ):
-        srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-        unit = u32_as_f32(Uint32(self.output_unit_bits))
-        pair = tid
-        while pair < Int32(128):
-            off = pair >> Int32(5)
-            p_lane = pair & Int32(31)
-            r = mb_row_base + (off >> Int32(1)) * Int32(8) + (p_lane >> Int32(2))
+        if cutlass.const_expr(self.fitq is not None):
+            self._n16_par_reduce_fitq2(
+                tid, warps, stride, blocks_per_sub, n16_global, mb_row_base, rows,
+                smem_base, scales_ptr, payload_ptr, output_ptr, 64, 1024,
+            )
+        else:
+            pair = tid
+            while pair < Int32(128):
+                off = pair >> Int32(5)
+                p_lane = pair & Int32(31)
+                r = mb_row_base + (off >> Int32(1)) * Int32(8) + (p_lane >> Int32(2))
+                if r < rows:
+                    col = n16_global * Int32(16) + (off & Int32(1)) * Int32(8) + (p_lane & Int32(3)) * Int32(2)
+                    src = smem_base + pair * Int32(8)
+                    s0, s1 = Float32(0.0), Float32(0.0)
+                    for sp in cutlass.range_constexpr(self.splits):
+                        v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * 1024)
+                        if cutlass.const_expr(stride > 1):
+                            for j in cutlass.range_constexpr(blocks_per_sub, 8):
+                                if cutlass.const_expr(sp * 8 + j < self.k // 128):
+                                    f0, f1 = ld_shared_v2_f32_offset(src, (sp * stride + j) * 1024)
+                                    sc_j = _side_value(scales_ptr, Int32(sp * 8 + j))
+                                    v0 = fma_rn_f32(f0, sc_j, v0)
+                                    v1 = fma_rn_f32(f1, sc_j, v1)
+                        s0 = add_rn_f32(s0, v0)
+                        s1 = add_rn_f32(s1, v1)
+                    st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
+                pair += Int32(32 * warps)
+
+    @cute.jit
+    def _n16_par_reduce_fitq2(
+        self, tid: Int32, warps: cutlass.Constexpr, stride: cutlass.Constexpr,
+        blocks_per_sub: cutlass.Constexpr, n16_global: Int32, mb_row_base: Int32, rows: Int32,
+        smem_base: Int32, scales_ptr: Int64, payload_ptr: Int64, output_ptr: Int64,
+        n_quads: cutlass.Constexpr, slot_bytes: cutlass.Constexpr,
+    ):
+        """FITQ 2.0 split reduce: one item per lane quad (rows ``g`` / ``g + 8`` x ``c``), reading both n-halves'
+        slots (``+ h * 256``) and storing physical outputs ``4c .. 4c+3`` as ``(h0 v, h1 v, h0 v+1, h1 v+1)``.
+        Per-value FP32 order as the pair reduce; ``n_quads`` 32 (M8 slots of 512 B) or 64 (M16, 1024 B)."""
+        quad = tid
+        while quad < Int32(n_quads):
+            r_half = quad >> Int32(5)
+            q_lane = quad & Int32(31)
+            r = mb_row_base + r_half * Int32(8) + (q_lane >> Int32(2))
             if r < rows:
-                col = n16_global * Int32(16) + (off & Int32(1)) * Int32(8) + (p_lane & Int32(3)) * Int32(2)
-                src = smem_base + pair * Int32(8)
-                s0, s1 = Float32(0.0), Float32(0.0)
+                col = n16_global * Int32(16) + (q_lane & Int32(3)) * Int32(4)
+                src = smem_base + q_lane * Int32(8) + r_half * Int32(512)
+                acc = cute.make_rmem_tensor((2, 2), Float32)
+                acc.fill(Float32(0.0))
                 for sp in cutlass.range_constexpr(self.splits):
-                    v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * 1024)
-                    if cutlass.const_expr(stride > 1):
-                        for j in cutlass.range_constexpr(blocks_per_sub, 8):
-                            if cutlass.const_expr(sp * 8 + j < self.k // 128):
-                                f0, f1 = ld_shared_v2_f32_offset(src, (sp * stride + j) * 1024)
-                                sc_j = _side_value(scales_ptr, Int32(sp * 8 + j))
-                                v0 = fma_rn_f32(f0, sc_j, v0)
-                                v1 = fma_rn_f32(f1, sc_j, v1)
-                    s0 = add_rn_f32(s0, v0)
-                    s1 = add_rn_f32(s1, v1)
-                if cutlass.const_expr(self.fitq is not None):
-                    rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
-                    if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
-                        rs0, rs1 = rs0 * unit, rs1 * unit
-                    s0, s1 = s0 * rs0, s1 * rs1
-                st_global_v2_f32(output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4), s0, s1)
-            pair += Int32(32 * warps)
+                    for h in cutlass.range_constexpr(2):
+                        v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * slot_bytes + h * 256)
+                        if cutlass.const_expr(stride > 1):
+                            for j in cutlass.range_constexpr(blocks_per_sub, 8):
+                                if cutlass.const_expr(sp * 8 + j < self.k // 128):
+                                    f0, f1 = ld_shared_v2_f32_offset(src, (sp * stride + j) * slot_bytes + h * 256)
+                                    sc_j = _side_value(scales_ptr, Int32(sp * 8 + j))
+                                    v0 = fma_rn_f32(f0, sc_j, v0)
+                                    v1 = fma_rn_f32(f1, sc_j, v1)
+                        acc[h, 0] = add_rn_f32(acc[h, 0], v0)
+                        acc[h, 1] = add_rn_f32(acc[h, 1], v1)
+                sc = self._scale_quad(payload_ptr, col)
+                st_global_v4_f32(
+                    output_ptr + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4),
+                    acc[0, 0] * sc[0], acc[1, 0] * sc[1], acc[0, 1] * sc[2], acc[1, 1] * sc[3],
+                )
+            quad += Int32(32 * warps)
 
     @cute.jit
     def _n16_par_m8_loop(
@@ -697,6 +724,8 @@ class Sm120Decode:
                     u0_buf = cute.make_rmem_tensor((8,), Uint32)
                     if cutlass.const_expr(self.needs_u1):
                         u1_buf = cute.make_rmem_tensor((8,), Uint32)
+                    if cutlass.const_expr(self.fitq_split):
+                        f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                     for k16 in cutlass.range_constexpr(8):
                         u0, u1 = self._load_tile_words(
                             w_kb, w_kb_f, k16 * self.k16_byte_stride, policy, lane_lt24, use_k6_v2
@@ -704,14 +733,21 @@ class Sm120Decode:
                         u0_buf[k16] = u0
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf[k16] = u1
+                        if cutlass.const_expr(self.fitq_split):
+                            f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
+                                w_kb_f, k16 * self.k16_byte_stride, policy
+                            )
                     for k16 in cutlass.range_constexpr(8):
                         a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
                         a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                         u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                        fw = (
+                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                        )
                         b0, b1, b2, b3 = self._decode_words_bf16(
                             u0_buf[k16], u1_val, prev_lane, shift,
                             k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                         )
                         d0, d1, _, _ = bf16_mma_m16n8k16_f32(
                             acc[0, 0], acc[0, 1], Float32(0.0), Float32(0.0),
@@ -816,6 +852,8 @@ class Sm120Decode:
                     u0_buf = cute.make_rmem_tensor((8,), Uint32)
                     if cutlass.const_expr(self.needs_u1):
                         u1_buf = cute.make_rmem_tensor((8,), Uint32)
+                    if cutlass.const_expr(self.fitq_split):
+                        f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                     for k16 in cutlass.range_constexpr(8):
                         u0, u1 = self._load_tile_words(
                             w_kb, w_kb_f, k16 * self.k16_byte_stride, policy, lane_lt24, use_k6_v2
@@ -823,16 +861,23 @@ class Sm120Decode:
                         u0_buf[k16] = u0
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf[k16] = u1
+                        if cutlass.const_expr(self.fitq_split):
+                            f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
+                                w_kb_f, k16 * self.k16_byte_stride, policy
+                            )
                     for k16 in cutlass.range_constexpr(8):
                         a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
                         a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                         a1 = ld_global_nc_u32_offset(x1_kb, k16 * 32)
                         a3 = ld_global_nc_u32_offset(x1_kb, k16 * 32 + 16)
                         u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                        fw = (
+                            (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                        )
                         b0, b1, b2, b3 = self._decode_words_bf16(
                             u0_buf[k16], u1_val, prev_lane, shift,
                             k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                         )
                         d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                             acc[0, 0], acc[0, 1], acc[0, 2], acc[0, 3],
@@ -1013,6 +1058,8 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((8,), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((8,), Uint32)
+                        if cutlass.const_expr(self.fitq_split):
+                            f_buf = cute.make_rmem_tensor((8, 2), Uint32)
                         for k16 in cutlass.range_constexpr(8):
                             u0, u1 = self._load_tile_words(
                                 w_kb, w_kb_f, k16 * self.k16_byte_stride, policy, lane_lt24, use_k6_v2
@@ -1020,14 +1067,21 @@ class Sm120Decode:
                             u0_buf[k16] = u0
                             if cutlass.const_expr(self.needs_u1):
                                 u1_buf[k16] = u1
+                            if cutlass.const_expr(self.fitq_split):
+                                f_buf[k16, 0], f_buf[k16, 1] = self._load_fine_words(
+                                    w_kb_f, k16 * self.k16_byte_stride, policy
+                                )
                         for k16 in cutlass.range_constexpr(8):
                             a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
                             a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                             u1_val = u1_buf[k16] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                            fw = (
+                                (f_buf[k16, 0], f_buf[k16, 1]) if cutlass.const_expr(self.fitq_split) else None
+                            )
                             b0, b1, b2, b3 = self._decode_words_bf16(
                                 u0_buf[k16], u1_val, prev_lane, shift,
                                 k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                                p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                                p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                             )
                             d0, d1, _, _ = bf16_mma_m16n8k16_f32(
                                 acc[0, 0], acc[0, 1], Float32(0.0), Float32(0.0),
@@ -1069,14 +1123,21 @@ class Sm120Decode:
                                     total[n, 0] = fma_rn_f32(t0, scale_rem, total[n, 0])
                                     total[n, 1] = fma_rn_f32(t1, scale_rem, total[n, 1])
 
-                col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(2)
+                if cutlass.const_expr(self.fitq is not None):
+                    # FITQ 2.0: n-half h column j is output 2j + h, so the lane's outputs are 4c .. 4c+3.
+                    col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(4)
+                else:
+                    col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(2)
                 if sub == Int32(0) and row0 < rows:
                     p_addr = partial.iterator.toint() + (
                         (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
                         + col_base.to(Int64)
                     ) * Int64(4)
-                    for n in cutlass.range_constexpr(2):
-                        st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
+                    if cutlass.const_expr(self.fitq is not None):
+                        st_global_v4_f32(p_addr, total[0, 0], total[1, 0], total[0, 1], total[1, 1])
+                    else:
+                        for n in cutlass.range_constexpr(2):
+                            st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
 
                 if cutlass.const_expr(b_sub > 1):
                     if task + step < tiles:
@@ -1141,6 +1202,8 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
+                        if cutlass.const_expr(self.fitq_split):
+                            f_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16, 2), Uint32)
                         for ni in cutlass.range_constexpr(n16_pw):
                             n16_g = n16_base + Int32(ni)
                             nb = n16_g >> Int32(3)
@@ -1159,6 +1222,10 @@ class Sm120Decode:
                                 u0_buf[ni, ki] = u0
                                 if cutlass.const_expr(self.needs_u1):
                                     u1_buf[ni, ki] = u1
+                                if cutlass.const_expr(self.fitq_split):
+                                    f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
+                                        w_kb_f, ki * self.k16_byte_stride, policy
+                                    )
 
                         k_col = kb * Int32(128) + c * Int32(8)
                         for s in cutlass.range_constexpr(load_iters):
@@ -1194,16 +1261,23 @@ class Sm120Decode:
                                         u0_buf[ni, ki] = u0
                                         if cutlass.const_expr(self.needs_u1):
                                             u1_buf[ni, ki] = u1
+                                        if cutlass.const_expr(self.fitq_split):
+                                            f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
+                                                w_kb_f, (k_base + ki) * self.k16_byte_stride, policy
+                                            )
                             for ki in cutlass.range_constexpr(prefetch_k16):
                                 k16 = k_base + ki
                                 a0 = ld_shared_u32(sx_rd + Int32((2 * k16) * m_pad * 16))
                                 a2 = ld_shared_u32(sx_rd + Int32((2 * k16 + 1) * m_pad * 16))
                                 for ni in cutlass.range_constexpr(n16_pw):
                                     u1_val = u1_buf[ni, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                                    fw = (
+                                        (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                    )
                                     b0, b1, b2, b3 = self._decode_words_bf16(
                                         u0_buf[ni, ki], u1_val, prev_lane, shift,
                                         k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                                        p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                                        p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                                     )
                                     d0, d1, _, _ = bf16_mma_m16n8k16_f32(
                                         acc[2 * ni, 0], acc[2 * ni, 1], Float32(0.0), Float32(0.0),
@@ -1230,28 +1304,55 @@ class Sm120Decode:
                         grand[n, 0] = add_rn_f32(grand[n, 0], total[n, 0])
                         grand[n, 1] = add_rn_f32(grand[n, 1], total[n, 1])
 
-            col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
-            if row0 < rows:
-                if cutlass.const_expr(serial_splits or self.splits == 1):
-                    o_addr = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
-                    for ni in cutlass.range_constexpr(n16_pw):
-                        sc = self._load_srow_pair(payload_ptr, col_base + Int32(ni * 16))
-                        for n in cutlass.range_constexpr(2):
-                            if cutlass.const_expr(serial_splits):
-                                v0, v1 = grand[2 * ni + n, 0], grand[2 * ni + n, 1]
-                            else:
-                                v0 = add_rn_f32(Float32(0.0), total[2 * ni + n, 0])
-                                v1 = add_rn_f32(Float32(0.0), total[2 * ni + n, 1])
-                            if cutlass.const_expr(self.fitq is not None):
-                                v0, v1 = v0 * sc[n, 0], v1 * sc[n, 1]
-                            st_global_v2_f32(o_addr + Int64((2 * ni + n) * 32), v0, v1)
-                else:
-                    p_addr = partial_ptr + (
-                        (row0.to(Int64) * Int64(self.splits) + split_arg.to(Int64)) * Int64(self.n)
-                        + col_base.to(Int64)
-                    ) * Int64(4)
-                    for n in cutlass.range_constexpr(2 * n16_pw):
-                        st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0: the lane's accumulators (half h, v) of N16 tile ni are outputs ni*16 + 4c + 2v + h.
+                col_q = n16_base * Int32(16) + (lane & Int32(3)) * Int32(4)
+                if row0 < rows:
+                    if cutlass.const_expr(serial_splits or self.splits == 1):
+                        o_addr = output_ptr + (row0.to(Int64) * Int64(self.n) + col_q.to(Int64)) * Int64(4)
+                        for ni in cutlass.range_constexpr(n16_pw):
+                            sc = self._scale_quad(payload_ptr, col_q + Int32(ni * 16))
+                            vals = cute.make_rmem_tensor((2, 2), Float32)
+                            for n in cutlass.range_constexpr(2):
+                                if cutlass.const_expr(serial_splits):
+                                    vals[n, 0], vals[n, 1] = grand[2 * ni + n, 0], grand[2 * ni + n, 1]
+                                else:
+                                    vals[n, 0] = add_rn_f32(Float32(0.0), total[2 * ni + n, 0])
+                                    vals[n, 1] = add_rn_f32(Float32(0.0), total[2 * ni + n, 1])
+                            st_global_v4_f32(
+                                o_addr + Int64(ni * 64),
+                                vals[0, 0] * sc[0], vals[1, 0] * sc[1], vals[0, 1] * sc[2], vals[1, 1] * sc[3],
+                            )
+                    else:
+                        p_addr = partial_ptr + (
+                            (row0.to(Int64) * Int64(self.splits) + split_arg.to(Int64)) * Int64(self.n)
+                            + col_q.to(Int64)
+                        ) * Int64(4)
+                        for ni in cutlass.range_constexpr(n16_pw):
+                            st_global_v4_f32(
+                                p_addr + Int64(ni * 64),
+                                total[2 * ni, 0], total[2 * ni + 1, 0], total[2 * ni, 1], total[2 * ni + 1, 1],
+                            )
+            else:
+                col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
+                if row0 < rows:
+                    if cutlass.const_expr(serial_splits or self.splits == 1):
+                        o_addr = output_ptr + (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
+                        for ni in cutlass.range_constexpr(n16_pw):
+                            for n in cutlass.range_constexpr(2):
+                                if cutlass.const_expr(serial_splits):
+                                    v0, v1 = grand[2 * ni + n, 0], grand[2 * ni + n, 1]
+                                else:
+                                    v0 = add_rn_f32(Float32(0.0), total[2 * ni + n, 0])
+                                    v1 = add_rn_f32(Float32(0.0), total[2 * ni + n, 1])
+                                st_global_v2_f32(o_addr + Int64((2 * ni + n) * 32), v0, v1)
+                    else:
+                        p_addr = partial_ptr + (
+                            (row0.to(Int64) * Int64(self.splits) + split_arg.to(Int64)) * Int64(self.n)
+                            + col_base.to(Int64)
+                        ) * Int64(4)
+                        for n in cutlass.range_constexpr(2 * n16_pw):
+                            st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
             task += step
 
     @cute.kernel
@@ -1376,6 +1477,8 @@ class Sm120Decode:
                         u0_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
                         if cutlass.const_expr(self.needs_u1):
                             u1_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16), Uint32)
+                        if cutlass.const_expr(self.fitq_split):
+                            f_buf = cute.make_rmem_tensor((n16_pw, prefetch_k16, 2), Uint32)
                         w_kb_0 = Int64(0)
                         w_kb_f0 = Int64(0)
                         for ni in cutlass.range_constexpr(n16_pw):
@@ -1399,6 +1502,10 @@ class Sm120Decode:
                                 u0_buf[ni, ki] = u0
                                 if cutlass.const_expr(self.needs_u1):
                                     u1_buf[ni, ki] = u1
+                                if cutlass.const_expr(self.fitq_split):
+                                    f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
+                                        w_kb_f, ki * self.k16_byte_stride, policy
+                                    )
 
                         k_col = kb * Int32(128) + c * Int32(8)
                         for s in cutlass.range_constexpr(load_iters):
@@ -1429,6 +1536,10 @@ class Sm120Decode:
                                         u0_buf[0, ki] = u0
                                         if cutlass.const_expr(self.needs_u1):
                                             u1_buf[0, ki] = u1
+                                        if cutlass.const_expr(self.fitq_split):
+                                            f_buf[0, ki, 0], f_buf[0, ki, 1] = self._load_fine_words(
+                                                w_kb_f0, (k_base + ki) * self.k16_byte_stride, policy
+                                            )
                                 else:
                                     for ni in cutlass.range_constexpr(n16_pw):
                                         n16_g = n16_base + Int32(ni)
@@ -1448,14 +1559,21 @@ class Sm120Decode:
                                             u0_buf[ni, ki] = u0
                                             if cutlass.const_expr(self.needs_u1):
                                                 u1_buf[ni, ki] = u1
+                                            if cutlass.const_expr(self.fitq_split):
+                                                f_buf[ni, ki, 0], f_buf[ni, ki, 1] = self._load_fine_words(
+                                                    w_kb_f, (k_base + ki) * self.k16_byte_stride, policy
+                                                )
                             for ki in cutlass.range_constexpr(prefetch_k16):
                                 k16 = k_base + ki
                                 if cutlass.const_expr(n16_pw == 1):
                                     u1_val = u1_buf[0, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                                    fw = (
+                                        (f_buf[0, ki, 0], f_buf[0, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                    )
                                     b0, b1, b2, b3 = self._decode_words_bf16(
                                         u0_buf[0, ki], u1_val, prev_lane, shift,
                                         k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                                        p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                                        p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                                     )
                                     for mb in cutlass.range_constexpr(eff_active):
                                         a0 = ld_shared_u32(sx_rd + Int32(((2 * k16) * m_pad + mb * 16) * 16))
@@ -1481,10 +1599,13 @@ class Sm120Decode:
                                         a_buf[mb, 3] = ld_shared_u32(sx_rd + Int32(((2 * k16 + 1) * m_pad + mb * 16 + 8) * 16))
                                     for ni in cutlass.range_constexpr(n16_pw):
                                         u1_val = u1_buf[ni, ki] if cutlass.const_expr(self.needs_u1) else Uint32(0)
+                                        fw = (
+                                            (f_buf[ni, ki, 0], f_buf[ni, ki, 1]) if cutlass.const_expr(self.fitq_split) else None
+                                        )
                                         b0, b1, b2, b3 = self._decode_words_bf16(
                                             u0_buf[ni, ki], u1_val, prev_lane, shift,
                                             k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh,
-                                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2,
+                                            p_mod3_eq0, idx_a, idx_b, idx_c, sel_flag, use_k6_v2, fine=fw,
                                         )
                                         for mb in cutlass.range_constexpr(eff_active):
                                             a0, a1, a2, a3 = a_buf[mb, 0], a_buf[mb, 1], a_buf[mb, 2], a_buf[mb, 3]
@@ -1541,10 +1662,38 @@ class Sm120Decode:
                                     total[mb, n, 2] = add_rn_f32(g2, total[mb, n, 2])
                                     total[mb, n, 3] = add_rn_f32(g3, total[mb, n, 3])
 
-            col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
-            if cutlass.const_expr(serial_splits or self.splits == 1):
+            if cutlass.const_expr(self.fitq is not None):
+                # FITQ 2.0: the lane's accumulators (half h, v) of N16 tile ni are outputs ni*16 + 4c + 2(v & 1) + h,
+                # stored per row as the quad (h0 v, h1 v, h0 v+1, h1 v+1) (v = 0 row g, v = 2 row g + 8).
+                col_q = n16_base * Int32(16) + (lane & Int32(3)) * Int32(4)
+            else:
+                col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
+            if cutlass.const_expr((serial_splits or self.splits == 1) and self.fitq is not None):
                 for ni in cutlass.range_constexpr(n16_pw):
-                    sc = self._load_srow_pair(payload_ptr, col_base + Int32(ni * 16))
+                    sc = self._scale_quad(payload_ptr, col_q + Int32(ni * 16))
+                    for mb in cutlass.range_constexpr(eff_active):
+                        row0 = lane_r + Int32(mb * 16)
+                        o_addr = output_ptr + (
+                            row0.to(Int64) * Int64(self.n) + (col_q + Int32(ni * 16)).to(Int64)
+                        ) * Int64(4)
+                        for r_half in cutlass.range_constexpr(2):
+                            if row0 + Int32(8 * r_half) < rows:
+                                vals = cute.make_rmem_tensor((2, 2), Float32)
+                                for n in cutlass.range_constexpr(2):
+                                    for e in cutlass.range_constexpr(2):
+                                        v = 2 * r_half + e
+                                        if cutlass.const_expr(serial_splits and mb < g_reg_m):
+                                            vals[n, e] = grand[mb, 2 * ni + n, v]
+                                        elif cutlass.const_expr(serial_splits):
+                                            vals[n, e] = total[mb, 2 * ni + n, v]
+                                        else:
+                                            vals[n, e] = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, v])
+                                st_global_v4_f32(
+                                    o_addr + Int64(r_half * 8 * self.n * 4),
+                                    vals[0, 0] * sc[0], vals[1, 0] * sc[1], vals[0, 1] * sc[2], vals[1, 1] * sc[3],
+                                )
+            elif cutlass.const_expr(serial_splits or self.splits == 1):
+                for ni in cutlass.range_constexpr(n16_pw):
                     for mb in cutlass.range_constexpr(eff_active):
                         row0 = lane_r + Int32(mb * 16)
                         row1 = row0 + Int32(8)
@@ -1560,8 +1709,6 @@ class Sm120Decode:
                                 else:
                                     v0 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 0])
                                     v1 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 1])
-                                if cutlass.const_expr(self.fitq is not None):
-                                    v0, v1 = v0 * sc[n, 0], v1 * sc[n, 1]
                                 st_global_v2_f32(o_addr + Int64(n * 32), v0, v1)
                         if row1 < rows:
                             o_addr1 = o_addr + Int64(8 * self.n * 4)
@@ -1573,9 +1720,24 @@ class Sm120Decode:
                                 else:
                                     v2 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 2])
                                     v3 = add_rn_f32(Float32(0.0), total[mb, 2 * ni + n, 3])
-                                if cutlass.const_expr(self.fitq is not None):
-                                    v2, v3 = v2 * sc[n, 0], v3 * sc[n, 1]
                                 st_global_v2_f32(o_addr1 + Int64(n * 32), v2, v3)
+            elif cutlass.const_expr(self.fitq is not None):
+                for mb in cutlass.range_constexpr(eff_active):
+                    row0 = lane_r + Int32(mb * 16)
+                    row1 = row0 + Int32(8)
+                    p_addr = partial_ptr + (
+                        (row0.to(Int64) * Int64(self.splits) + split_arg.to(Int64)) * Int64(self.n)
+                        + col_q.to(Int64)
+                    ) * Int64(4)
+                    if row0 < rows:
+                        for ni in cutlass.range_constexpr(n16_pw):
+                            st_global_v4_f32(p_addr + Int64(ni * 64), total[mb, 2 * ni, 0], total[mb, 2 * ni + 1, 0],
+                                             total[mb, 2 * ni, 1], total[mb, 2 * ni + 1, 1])
+                    if row1 < rows:
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        for ni in cutlass.range_constexpr(n16_pw):
+                            st_global_v4_f32(p_addr1 + Int64(ni * 64), total[mb, 2 * ni, 2], total[mb, 2 * ni + 1, 2],
+                                             total[mb, 2 * ni, 3], total[mb, 2 * ni + 1, 3])
             else:
                 for mb in cutlass.range_constexpr(eff_active):
                     row0 = lane_r + Int32(mb * 16)
