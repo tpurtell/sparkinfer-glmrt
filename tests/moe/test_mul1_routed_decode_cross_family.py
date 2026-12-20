@@ -179,11 +179,23 @@ def _build_mul1_fixture(
     num_experts: int,
     route_num_experts: int,
     decode_dense: bool = True,
+    assign: str = "mixed",
 ):
     tile_cfg = _tile_cfg_for(hidden, intermediate)
-    g_tiers = tuple(i % 2 for i in range(num_experts))
-    u_tiers = tuple((i + 1) % 2 for i in range(num_experts))
-    d_tiers = tuple(1 if i % 3 == 0 else 0 for i in range(num_experts))
+    if assign == "mixed":
+        g_tiers = tuple(i % 2 for i in range(num_experts))
+        u_tiers = tuple((i + 1) % 2 for i in range(num_experts))
+        d_tiers = tuple(1 if i % 3 == 0 else 0 for i in range(num_experts))
+    elif assign == "tier0_only":
+        g_tiers = (0,) * num_experts
+        u_tiers = (0,) * num_experts
+        d_tiers = (0,) * num_experts
+    elif assign == "tier1_only":
+        g_tiers = (1,) * num_experts
+        u_tiers = (1,) * num_experts
+        d_tiers = (1,) * num_experts
+    else:
+        raise ValueError(f"Unknown assign mode: {assign}")
 
     rng = np.random.default_rng(seed)
     gate_t, up_t, down_t = [], [], []
@@ -676,7 +688,16 @@ def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
         assert selected[-1] == "W4A16MixedTrellisSM120K4Decode"
 
     # 4. SM121 K4 decode geometry (Hy4-flash TP2): default and explicit/context False keep
-    #    W4A16MixedTrellisK4Decode, while BOTH explicit True and context True fail closed on target_cc.
+    #    W4A16MixedTrellisK4Decode; sm120 context True fails closed on target_cc, while
+    #    explicit True and sm121 context True select W4A16MixedTrellisV41Mul1SM121Decode.
+    from b12x.moe._shared.kernels.w4a16.v41_mul1_decode import (
+        sm121_mul1_routed_decode_override,
+    )
+
+    with sm121_mul1_routed_decode_override(True):
+        with pytest.raises(ValueError, match=r"target_cc=\(12, 0\) != \(12, 1\)"):
+            compile_mixed_trellis(**base_sm120)
+
     target_cc[0] = (12, 1)
     monkeypatch.setattr(_mt_mod, "_CACHE", {})
     sm121_k4_kw = dict(
@@ -701,18 +722,31 @@ def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
         full_rotation_output_dtype="bf16",
         warp_specialized=False,
     )
-    compile_mixed_trellis(**sm121_k4_kw)
+    res_default = compile_mixed_trellis(**sm121_k4_kw)
     assert selected[-1] == "W4A16MixedTrellisK4Decode"
-    with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
-        compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=True)
+    assert not res_default.v41_mul1_inline_route_pack
+    res_explicit = compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=True)
+    assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+    assert res_explicit.v41_mul1_inline_route_pack
+    with sm121_mul1_routed_decode_override(True):
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_ctx = compile_mixed_trellis(**sm121_k4_kw)
+        assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
+        assert res_ctx.v41_mul1_inline_route_pack
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
+        res_off = compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=False)
+        assert selected[-1] == "W4A16MixedTrellisK4Decode"
+        assert not res_off.v41_mul1_inline_route_pack
     with sm120_mul1_routed_decode_override(True):
         with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
             compile_mixed_trellis(**sm121_k4_kw)
+        monkeypatch.setattr(_mt_mod, "_CACHE", {})
         compile_mixed_trellis(**sm121_k4_kw, _mul1_routed_decode_override=False)
         assert selected[-1] == "W4A16MixedTrellisK4Decode"
 
-    # 5. SM121 Kimi TP6 geometry: default keeps W4A16MixedTrellisKimiTP6, while BOTH explicit True
-    #    and context True fail closed on target_cc instead of bypassing into Kimi TP6.
+    # 5. SM121 Kimi TP6 geometry: default keeps W4A16MixedTrellisKimiTP6; sm120 context True
+    #    fails closed on target_cc, while explicit True / sm121 context True select SM121 MUL1
+    #    decode instead of bypassing into Kimi TP6.
     sm121_kimi_kw = dict(
         size_m=80,
         hidden_size=3584,
@@ -738,11 +772,17 @@ def test_mul1_routed_decode_override_resolution_and_sm121_ws_fail_closed_cpu(
     )
     compile_mixed_trellis(**sm121_kimi_kw)
     assert selected[-1] == "W4A16MixedTrellisKimiTP6"
-    with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
-        compile_mixed_trellis(**sm121_kimi_kw, _mul1_routed_decode_override=True)
+    compile_mixed_trellis(**sm121_kimi_kw, _mul1_routed_decode_override=True)
+    assert selected[-1] == "W4A16MixedTrellisV41Mul1SM121Decode"
     with sm120_mul1_routed_decode_override(True):
         with pytest.raises(ValueError, match=r"target_cc=\(12, 1\) != \(12, 0\)"):
             compile_mixed_trellis(**sm121_kimi_kw)
+
+    # 6. Non-SM120/SM121 target fails closed for explicit True override.
+    target_cc[0] = (10, 0)
+    monkeypatch.setattr(_mt_mod, "_CACHE", {})
+    with pytest.raises(ValueError, match=r"target_cc=\(10, 0\) not in"):
+        compile_mixed_trellis(**base_sm120, _mul1_routed_decode_override=True)
 
 
 # ---------------------------------------------------------------------------
