@@ -99,8 +99,6 @@ def _validate(channels, scalars):
     rows, slot_stride, launch_stride = scalars
     validate_staging_slot_stride(slot_stride, min_stride=64 * channels)
     validate_launch_rows_stride(launch_stride, min_channels=channels)
-    if slot_stride != 16 * 64 * channels:
-        raise ValueError("Ergo P1 requires a staging slot spanning 16 full layers")
     if type(rows) is not int or not 1 <= rows <= (2**31 - 1 if launch_stride else 64):
         raise ValueError("invalid Ergo P1 post row count")
 

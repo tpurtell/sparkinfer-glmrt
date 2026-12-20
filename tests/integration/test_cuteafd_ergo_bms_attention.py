@@ -1,4 +1,4 @@
-"""Exercise the actual reader's address and tile replacement logic on CPU."""
+"""Private Ergo paged attention ABI, CPU oracle and opt-in SM120 device checks."""
 import hashlib
 import inspect
 import math
@@ -23,10 +23,10 @@ def test_wrong_format(fmt):
 
 def test_exact_rows():
     for pair in ((1, 1), (64, 1), (65, 2), (2752, 43)):
-        reader._validate(pair)
+        reader._validate(1024, (*pair, 64 * 1024))
     for pair in ((True, 1), (1, False), (1, 0), (1, -1), (2**31, 1), (0, 1), (1, 2**31)):
         with pytest.raises(ValueError):
-            reader._validate(pair)
+            reader._validate(1024, (*pair, 64 * 1024))
 
 
 def _cpu_reader(monkeypatch, kernel, staged, pos, packed):
@@ -43,7 +43,8 @@ def _cpu_reader(monkeypatch, kernel, staged, pos, packed):
     start = 8192 if packed else 0
     offset = pos % 64
     row = start + offset if packed else 0
-    base = launch + start * size if packed else stage + 2 * 16 * 64 * size
+    slot_stride = 2 * 64 * kernel.channels
+    base = launch + start * size if packed else stage + 2 * slot_stride * 2
     slots = {row: -1 if packed else 2}
     monkeypatch.setattr(reader, "_view", lambda x: x)
     monkeypatch.setattr(reader, "Int64", int)
@@ -53,7 +54,7 @@ def _cpu_reader(monkeypatch, kernel, staged, pos, packed):
         AddressSpace=SimpleNamespace(gmem=0), arch=SimpleNamespace(sync_threads=lambda: None),
         make_layout=lambda x: x, make_ptr=lambda t, addr, space, **kw: addr,
         make_tensor=lambda addr, layout: {base: staged.flatten()}[addr]))
-    address = opened(kernel, stage, slots, launch, row, pos)
+    address = opened(kernel, stage, slots, launch, row, pos, slot_stride)
     assert address == base
 
     def apply(kv, history):
@@ -74,14 +75,19 @@ def _attention(query, k, v):
     return torch.einsum("hgt,thd->hgd", scores.softmax(-1), v.float())
 
 
-@pytest.mark.parametrize("fmt,channels,record,header,stride", CASES)
-def test_pinned_reader(monkeypatch, oracle, fmt, channels, record, header, stride):
+@pytest.fixture(scope="module")
+def projection():
     path = os.getenv("ERGO_BMS_PROJECTION")
     if not path:
         pytest.skip("needs sealed Ergo layer-zero BF16 projection")
     assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == (
         "2650d8109b2a61694067aa1d75a222045542bb8fc603e27c997bc2b1229a1bd3")
-    data = load_file(path, device="cpu")
+    return load_file(path, device="cpu")
+
+
+@pytest.mark.parametrize("fmt,channels,record,header,stride", CASES)
+def test_pinned_reader(monkeypatch, oracle, projection, fmt, channels, record, header, stride):
+    data = projection
     kernel = reader._ErgoFullReader(fmt)
     assert kernel.channels == channels and kernel.record_bytes == record
     assert kernel.page_stride_bytes == stride and kernel.page_layout.header_bytes == header
@@ -149,3 +155,112 @@ def test_page_ownership():
         validate_reader_plan((resume,), **dict(plan, restored={}))
     with pytest.raises(ValueError):
         validate_reader_plan(packed, **dict(plan, prefill=False))
+
+
+def test_staged_attention_contract():
+    class Staged(reader.MimoGqaAttention):
+        staged_open_page = True
+
+    params = dict(heads=64, kv_heads=8, head=128, tokens=1, window=0, paged=True,
+                  sink=False, direct=True, softmax_scale=128**-0.5, kv_int="i4m")
+    for change in (dict(tokens=2), dict(paged=False), dict(direct=False), dict(kv_int="i8")):
+        with pytest.raises(ValueError, match="staged open pages"):
+            Staged(**(params | change))
+
+
+def _offline_reader(fmt, channels, record, header, stride):
+    p = reader.compile_ergo_bms_attention_aot(kv_cache=fmt)
+    assert p.name == "ergo_attention_gqa_h64_full_" + fmt.replace(":", "_")
+    assert not p.scratch and "staging_slot_stride" not in p.geometry
+    assert dict(mode="attention", record_bytes=record, header_bytes=header,
+                page_stride_bytes=stride, staging_channels=channels,
+                launch_rows_stride=channels).items() <= p.geometry.items()
+    assert [op.name for op in p.operands] == [
+        "q", "kv", "positions", "page_table", "out", "staging", "staging_slots", "launch_rows"]
+    assert [op.align for op in p.operands] == [16, 16, 8, 4, 16, 16, 4, 16]
+    assert p.abi["scalars"] == [("rows", "int32"), ("table_stride", "int32"),
+                                 ("staging_slot_stride", "int64")]
+    for layers in (1, 2, 16, 65536):
+        p.validate_scalars((65, 2, layers * 64 * channels))
+    for bad in (True, 0, 64 * channels - 8, 64 * channels + 1):
+        with pytest.raises(ValueError):
+            p.validate_scalars((1, 2, bad))
+    assert not torch.cuda.is_initialized()
+
+
+def test_offline_reader():
+    from tests._lib.offline_child import described_target_process
+    with described_target_process("sm120") as pool:
+        for case in CASES:
+            pool.submit(_offline_reader, *case).result()
+
+
+def _reader_inputs(data, fmt, record, stride):
+    # Two overlapping windows of the pinned projection. History is sealed,
+    # whereas the current page retains original BF16 values for BMS planes.
+    k = data["k"]
+    v = data["qkv"].view(65, 80, 128)[:, 72:]
+    mixed = fmt == "i8:i4m"
+    layout = q.gqa_record_layout(8, 128, 128, "i8" if mixed else "i4m", "i4m")
+    history = q.seal_gqa_bms_page_torch(k[:64], v[:64], layout)
+    old = q.unpack_gqa_bms_page_torch(history, layout)
+    direct = q.gqa_record_layout(8, 128, 128, "i8" if mixed else "i4", "i4")
+    records = q.pack_gqa_record_torch(k[1:], v[1:], direct)
+    current = torch.empty(stride, dtype=torch.uint8)
+    current[:64 * record] = records.flatten()
+    current[64 * record:].zero_()
+    mirror = (v[1:] if mixed else torch.cat((k[1:], v[1:]), dim=1)).reshape(64, -1)
+    keys = q.unpack_gqa_record_torch(records, direct)[0] if mixed else k[1:]
+    query = data["q"][1:]
+    expected = torch.stack([
+        _attention(query[i], torch.cat((old[0], keys[:i+1])), torch.cat((old[1], v[1:i+2])))
+        for i in range(64)
+    ]).reshape_as(query)
+    return query, history, current, mirror, expected
+
+
+@pytest.mark.parametrize("fmt,channels,record,header,stride", CASES)
+def test_reader_reference(projection, fmt, channels, record, header, stride):
+    query, history, current, mirror, expected = _reader_inputs(projection, fmt, record, stride)
+    assert history.numel() == current.numel() == stride and mirror.shape == (64, channels)
+    assert query.shape == expected.shape == (64, 64, 128)
+    assert expected.isfinite().all() and expected.norm() > 0
+
+
+@pytest.mark.skipif(os.environ.get("ERGO_BMS_DEVICE_TEST") != "1", reason="requires separate SM120 qualification")
+@pytest.mark.parametrize("fmt,channels,record,header,stride", CASES)
+def test_device_reader(projection, fmt, channels, record, header, stride):
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    assert torch.cuda.get_device_capability() == (12, 0)
+    program = reader.compile_ergo_bms_attention_aot(kv_cache=fmt)
+    query, history, current, mirror, expected = _reader_inputs(projection, fmt, record, stride)
+    pid = (1 << 31) // stride + 2
+    pool = torch.empty((pid + 2, stride), dtype=torch.uint8, device="cuda")
+    pool[pid].copy_(history.flatten())
+    pool[pid + 1].copy_(current)
+    table = torch.tensor([[pid, pid + 1]], dtype=torch.int32, device="cuda").repeat(64, 1)
+    positions = torch.arange(64, 128, device="cuda")
+    query = query.contiguous().cuda()
+    out = torch.empty_like(query)
+    stage = torch.full((3, 2, 64, channels), float("nan"), dtype=torch.bfloat16, device="cuda")
+    slots = torch.empty(64, dtype=torch.int32, device="cuda")
+    launch = torch.empty_like(mirror, device="cuda")
+    with kernel_resolution_guard("Ergo full BMS paged attention"):
+        for packed in (False, True):
+            stage.fill_(float("nan"))
+            launch.fill_(float("nan"))
+            slots.fill_(-1 if packed else 2)
+            (launch if packed else stage[2, 1]).copy_(mirror)
+            # Packed pages must contain all 64 rows. Partial tails stay in staging.
+            for n in ((64,) if packed else (1, 3, 64)):
+                out.fill_(float("nan"))
+                program.launch(query, pool, positions, table, out, stage[0, 1], slots, launch,
+                               scalars=(n, 2, 2 * 64 * channels))
+                actual = out[:n].float().cpu()
+                assert out[n:].isnan().all()
+                similarity = torch.nn.functional.cosine_similarity(actual.flatten(1), expected[:n].flatten(1))
+                assert (similarity >= 0.9999).all()
+                if packed:
+                    assert torch.equal(actual, persistent[:n])
+                elif n == 64:
+                    persistent = actual

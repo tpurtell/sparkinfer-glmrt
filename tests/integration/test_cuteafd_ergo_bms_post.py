@@ -34,13 +34,14 @@ def _abi(fmt, channels):
     assert [op.align for op in p.operands] == [16, 16, 16, 8, 16, 16, 8, 16, 16, 16, 4, 16]
     assert p.abi["scalars"] == [("rows", "int32"), ("staging_slot_stride", "int64"),
                                  ("launch_rows_stride", "int64")]
-    stride = 16 * 64 * channels
+    stride = 2 * 64 * channels
+    p.validate_scalars((1, 64 * channels, 0))
     for rows in (1, 63, 64):
         p.validate_scalars((rows, stride, 0))
     for rows in (1, 64, 65, 2752):
         p.validate_scalars((rows, stride, channels))
     for args in ((0, stride, channels), (True, stride, 0), (65, stride, 0), (1 << 31, stride, channels),
-                 (1, 64*channels, 0), (1, stride-1, 0), (1, stride, channels+8), (1, stride, -1)):
+                 (1, 64*channels - 8, 0), (1, stride-1, 0), (1, stride, channels+8), (1, stride, -1)):
         with pytest.raises(ValueError):
             p.validate_scalars(args)
     assert not torch.cuda.is_initialized()
@@ -57,21 +58,22 @@ def _records(fmt, k, v):
     return q.pack_gqa_record_torch(k, v, plain), (torch.cat((k, v), dim=1) if fmt == "i4m" else v).flatten(1)
 
 
-def _expected(fmt, k, v, prefill, record, stride):
+def _expected(fmt, k, v, prefill, record, stride, n=3):
     """Resume row 63, then start a fresh physical page. Leave adjacent data poisoned."""
     packed, mirror = _records(fmt, k, v)
     page = torch.full((2, stride), 0xA5, dtype=torch.uint8)
     page[0, 63*record:64*record] = packed[0]
-    page[1, :record] = packed[1]
-    page[1, 64*record:].zero_()
+    if n > 1:
+        page[1, :record] = packed[1]
+        page[1, 64*record:].zero_()
     stage = torch.full((3, 16, 64, mirror.shape[1]), 0x5A, dtype=torch.uint16)
     launch = torch.full((3, mirror.shape[1]), 0x3C, dtype=torch.uint16)
     bits = mirror.view(torch.uint16)
     stage[2, 15, 63] = bits[0]
     if prefill:
         # Interior rows do not mirror to staging. A negative slot never writes.
-        launch[:2] = bits[:2]
-    else:
+        launch[:min(n, 2)] = bits[:min(n, 2)]
+    elif n > 1:
         stage[1, 15, 0] = bits[1]
     return page, stage, launch
 
@@ -121,8 +123,8 @@ def test_device_post(fmt, channels, record, header, stride):
     pool = torch.empty((pid+3, stride), dtype=torch.uint8, device="cuda")
     slots = torch.tensor([64*pid+63, 64*(pid+1), -1], device="cuda")
     with kernel_resolution_guard("Ergo full BMS post"):
-        for prefill in (False, True):
-            expected, stage, launch = _expected(fmt, k, v, prefill, record, stride)
+        for n, prefill in ((1, False), (3, False), (1, True), (3, True)):
+            expected, stage, launch = _expected(fmt, k, v, prefill, record, stride, n)
             result = torch.full_like(query, float("nan"))
             buf = torch.full_like(stage, 0x5A, device="cuda").view(torch.bfloat16)
             rows = torch.full_like(launch, 0x3C, device="cuda").view(torch.bfloat16)
@@ -131,7 +133,8 @@ def test_device_post(fmt, channels, record, header, stride):
             pool[0].fill_(0x5A)
             post.launch(*base, slots, result, pool, buf[0, 15:], stage_slots, rows,
                         scalars=(n, 16*64*channels, channels if prefill else 0))
-            assert _bytes(result) == _bytes(query)
+            assert _bytes(result[:n]) == _bytes(query[:n])
+            assert result[n:].isnan().all()
             assert _bytes(pool[pid:pid+2]) == _bytes(expected)
             assert (pool[0] == 0x5A).all() and (pool[pid-1] == 0xA5).all() and (pool[-1] == 0xA5).all()
             assert _bytes(buf) == _bytes(stage) and _bytes(rows) == _bytes(launch)

@@ -1,4 +1,6 @@
 """Private TP1 Ergo full-history reader. No serving or live-row registration."""
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -10,7 +12,7 @@ from b12x.attention._shared.kv_int_quant import KV_INT_LAYOUT_VERSION
 from ._common import Operand, Scalar, compile_program
 from ._mimo_kernels import MimoGqaAttention
 from .ergo_bms_seal import _FORMATS
-from .gqa_bms_seal import _bms_geometry_dict
+from .gqa_bms_seal import _bms_geometry_dict, validate_staging_slot_stride
 from .pointwise import _view
 
 
@@ -25,17 +27,14 @@ class _ErgoFullReader(MimoGqaAttention):
                          softmax_scale=128**-0.5, kv_int=fmt)
         if not self.smem_int_pipe or self.tile_n != 64 or self.threads != 128:
             raise ValueError("Ergo P1 requires a single 64-key integer tile per page")
-        # Use the all-warp V widen with its CTA barrier before replacing V.
-        self.pipe_v_in_qk_warps = False
         self.channels = integer_bms_channels(self.int_layout)
 
     @cute.jit
     def _open_page(self, staging: cute.Pointer, slots: cute.Pointer, launch: cute.Pointer,
-                   row: Int64, pos: Int64):
+                   row: Int64, pos: Int64, staging_slot_stride: Int64):
         slot = Int64(_view(slots)[row])
-        # Both pointers are layer-local. The writer interleaves 16 full
-        # layers per persistent slot. Packed rows contain one layer only.
-        address = Int64(staging.toint()) + slot * Int64(16 * 64 * self.channels * 2)
+        # The staging pointer is layer-local. Its slot stride counts BF16 elements.
+        address = Int64(staging.toint()) + slot * (staging_slot_stride * Int64(2))
         if slot < Int64(0):
             first = row - pos % Int64(64)
             address = Int64(launch.toint()) + first * Int64(self.channels * 2)
@@ -65,15 +64,19 @@ class _Paged:
     @cute.jit
     def __call__(self, q: cute.Pointer, kv: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
                  out: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
-                 launch_rows: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
+                 launch_rows: cute.Pointer, rows: Int32, table_stride: Int32,
+                 staging_slot_stride: Int64, stream: cuda.CUstream):
         if rows > Int32(0):
             unused = cute.recast_ptr(out, dtype=Float32)
-            self.attn(q, kv, staging, positions, page_table, launch_rows, staging_slots, q, out,
-                      unused, unused, rows, table_stride, Int32(1), stream)
+            self.attn._launch(q, kv, staging, positions, page_table, launch_rows, staging_slots, q, out,
+                              unused, unused, rows, table_stride, Int32(1), stream,
+                              staging_slot_stride=staging_slot_stride)
 
 
-def _validate(scalars):
-    if any(type(n) is not int or not 1 <= n < 2**31 for n in scalars):
+def _validate(channels, scalars):
+    rows, table_stride, slot_stride = scalars
+    validate_staging_slot_stride(slot_stride, min_stride=64 * channels)
+    if any(type(n) is not int or not 1 <= n < 2**31 for n in (rows, table_stride)):
         raise ValueError("Ergo reader requires positive rows and per-row table stride")
 
 
@@ -84,7 +87,7 @@ def compile_ergo_bms_attention_aot(*, kv_cache: str):
     geo = _bms_geometry_dict(layout, reader.page_layout, channels, kv_cache, "attention")
     geo.update(kind="full", heads=64, head_dim=128, window=0, kv_group=64,
                kv_layout_version=KV_INT_LAYOUT_VERSION, k_format=layout.k_fmt, v_format=layout.v_fmt,
-               rows_per_cta=1, staging_slot_stride=16 * 64 * channels, launch_rows_stride=channels)
+               rows_per_cta=1, launch_rows_stride=channels)
     return compile_program(
         _Paged(reader), name="ergo_attention_gqa_h64_full_" + kv_cache.replace(":", "_"),
         operands=(Operand("q", torch.bfloat16, "[rows,64,128]"),
@@ -95,5 +98,6 @@ def compile_ergo_bms_attention_aot(*, kv_cache: str):
                   Operand("staging", torch.bfloat16, f"[staging_slots,64,{channels}]"),
                   Operand("staging_slots", torch.int32, "[rows]", align=4),
                   Operand("launch_rows", torch.bfloat16, f"[rows,{channels}]")),
-        scalars=(Scalar("rows"), Scalar("table_stride")),
-        key=reader.key() + ("ergo_staged_open_v1",), geometry=geo, validate_scalars=_validate)
+        scalars=(Scalar("rows"), Scalar("table_stride"), Scalar("staging_slot_stride", "int64")),
+        key=reader.key() + ("ergo_staged_open_v2",), geometry=geo,
+        validate_scalars=partial(_validate, channels))

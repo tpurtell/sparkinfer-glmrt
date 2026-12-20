@@ -896,6 +896,8 @@ class MimoGqaAttention:
         self.tokens = int(tokens)
         self.window = int(window)
         self.paged, self.sink, self.direct = bool(paged), bool(sink), bool(direct)
+        if self.staged_open_page and not (self.paged and self.direct and self.tokens == 1 and self.is_bms):
+            raise ValueError("staged open pages require single-token paged direct BMS attention")
         self.softmax_scale = float(softmax_scale)
         self.page_rows, self.ring_rows = int(page_rows), int(ring_rows)
         self.head, self.v_head = int(head), int(v_head)
@@ -1030,6 +1032,7 @@ class MimoGqaAttention:
         )
         self.pipe_v_in_qk_warps = (
             self.smem_int_pipe
+            and not self.staged_open_page
             and self.qk_warps == 1
             and self.threads == 128
             and self.int_v_unaliased
@@ -1103,7 +1106,8 @@ class MimoGqaAttention:
                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None,
-                rht_v_signs: cute.Pointer | None = None):
+                rht_v_signs: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None):
         if const_expr(live_rows_ptr is not None and self.tokens != 1):
             raise ValueError("MimoGqaAttention live_rows is supported only for decode (tokens == 1)")
         if const_expr(rht_v_signs is not None):
@@ -1142,7 +1146,7 @@ class MimoGqaAttention:
             elif const_expr(live_rows_ptr is None):
                 k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                                 partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
-                                self._tiled_mma_qk(), self._tiled_mma_pv())
+                                self._tiled_mma_qk(), self._tiled_mma_pv(), staging_slot_stride=staging_slot_stride)
                 if const_expr(self.min_blocks_per_mp_hint > 0):
                     k.launch(
                         grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
@@ -2903,7 +2907,7 @@ class MimoGqaAttention:
                 )
                 cute.arch.cp_async_commit_group()
             self._widen_int_plane(kv_head, s_v_stage, s_v, s_v_meta, thread, False, unaliased=self.int_v_unaliased)
-            if const_expr(self.staged_open_page):
+            if const_expr(self.staged_open_page and self.v_is_bms):
                 self._replace_open(s_v, step_first, kv_head, thread, hi, has_next, False)
             if const_expr(self.int_v_unaliased):
                 if has_next:
@@ -3015,7 +3019,8 @@ class MimoGqaAttention:
                table_stride: Int32, depth: Int32, q_layout: cute.ComposedLayout, k_layout: cute.ComposedLayout,
                v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma,
                tiled_mma_pv: cute.TiledMma, live_rows_ptr: cute.Pointer | None = None,
-               rht_v_signs: cute.Pointer | None = None):
+               rht_v_signs: cute.Pointer | None = None,
+               staging_slot_stride: Int64 | None = None):
         if const_expr(live_rows_ptr is not None):
             if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
                 exit_thread()
@@ -3037,7 +3042,7 @@ class MimoGqaAttention:
         else:
             self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                       partial_lse, rows, table_stride, depth, depth, q_layout, k_layout, v_layout, p_layout,
-                      tiled_mma_qk, tiled_mma_pv)
+                      tiled_mma_qk, tiled_mma_pv, staging_slot_stride=staging_slot_stride)
 
     @cute.jit
     def _cta(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
@@ -3046,7 +3051,8 @@ class MimoGqaAttention:
              table_stride: Int32, splits: Int32, row_splits: Int32, q_layout: cute.ComposedLayout,
              k_layout: cute.ComposedLayout, v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout,
              tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma,
-             rht_v_signs: cute.Pointer | None = None):
+             rht_v_signs: cute.Pointer | None = None,
+             staging_slot_stride: Int64 | None = None):
         """One CTA. Tile ``t`` of the row belongs to split ``t % row_splits``; partials and LSE
         are laid out with the launch-wide ``splits`` stride."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
@@ -3236,7 +3242,7 @@ class MimoGqaAttention:
                 if const_expr(self.staged_open_page):
                     # Paged attention has no ring. Carry the current page address
                     # through the otherwise unused step_first argument.
-                    step_first = self._open_page(kv_step, seq_first, ring_slots, row0, hi)
+                    step_first = self._open_page(kv_step, seq_first, ring_slots, row0, hi, staging_slot_stride)
             else:
                 first_t = cute.make_tensor(seq_first, cute.make_layout((Int64(rows),)))
                 ring_t = cute.make_tensor(ring_slots, cute.make_layout((Int64(rows),)))
