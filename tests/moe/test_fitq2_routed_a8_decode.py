@@ -13,6 +13,8 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import a8r_route_override
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     bind_mixed_trellis,
@@ -24,6 +26,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
 from tests._reference import fitq2_routed_a8_decode as a8ref
 from tests.moe import test_fitq_q_routed_experts as q
 from tests.moe import test_fitq_routed_experts as base
+from tests.moe import test_nemochonk_ungated_fitq as ungated_fix
 from tests.moe.test_mul1_routed_experts import (
     _run_exact_fc2_rot_f32,
     _run_exact_had128_f32,
@@ -52,10 +55,12 @@ def _a8_gemm(a16: torch.Tensor, proj) -> torch.Tensor:
     return torch.from_numpy(a8ref.gemm(a16, proj.fragments, proj.scale)).to(a16.device)
 
 
-def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations):
-    """``base.reference_fitq_routed_moe`` (silu, BF16 output) with the INT8 GEMM."""
+def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations,
+                            *, activation: str = "silu", swiglu_limit: float | None = None):
+    """``base.reference_fitq_routed_moe`` (gated or ungated, BF16 output) with the INT8 GEMM."""
     m, hidden = x.shape
     top_k = topk_ids.shape[1]
+    is_gated = activation not in ("relu2", CLAMPED_RELU2)
     routes = torch.zeros((m, top_k, hidden), dtype=torch.float32, device=x.device)
     ids = topk_ids.cpu().numpy()
     for expert in sorted({int(e) for e in ids.reshape(-1) if int(e) >= 0}):
@@ -63,10 +68,17 @@ def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations
         token = torch.from_numpy(where[:, 0]).to(x.device, torch.long)
         slot = torch.from_numpy(where[:, 1]).to(x.device, torch.long)
         x_e = x.index_select(0, token).to(torch.float16).to(torch.float32)
-        rot_g = _run_exact_had128_f32((x_e * rotations.gate_suh[expert].float()).half().float()).half()
         rot_u = _run_exact_had128_f32((x_e * rotations.up_suh[expert].float()).half().float()).half()
-        act = _run_exact_inter_rot_act_f16(_a8_gemm(rot_g, gate[expert]), _a8_gemm(rot_u, up[expert]),
-                                           rotations.intermediate[expert], activation="silu", swiglu_limit=None)
+        if is_gated:
+            rot_g = _run_exact_had128_f32((x_e * rotations.gate_suh[expert].float()).half().float()).half()
+            act = _run_exact_inter_rot_act_f16(_a8_gemm(rot_g, gate[expert]), _a8_gemm(rot_u, up[expert]),
+                                               rotations.intermediate[expert], activation=activation,
+                                               swiglu_limit=swiglu_limit)
+        else:
+            act = ungated_fix._run_exact_inter_rot_ungated_f16(
+                _a8_gemm(rot_u, up[expert]), rotations.intermediate[expert],
+                activation=activation, swiglu_limit=swiglu_limit,
+            )
         routes[token, slot] = _run_exact_fc2_rot_f32(_a8_gemm(act, down[expert]), rotations.down_svh[expert])
     acc = torch.zeros((m, hidden), dtype=torch.float32, device=x.device)
     for s in range(top_k):
@@ -74,33 +86,57 @@ def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations
     return acc.to(torch.bfloat16)
 
 
-def _setup(capacity, shape, bits, seed_salt):
+def _setup(capacity, shape, bits, seed_salt, *, live_rows: bool = False,
+           activation: str = "silu", swiglu_limit: float | None = None, assign=None):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
-    assign = base.UNIFORM_TIERS if bits[0] == bits[1] else None
-    tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=1_052_800 + capacity + seed_salt, bits=bits,
-        assign=assign)
+    is_gated = activation not in ("relu2", CLAMPED_RELU2)
     units = _units(bits)
+    if is_gated:
+        if assign is None:
+            assign = base.UNIFORM_TIERS if bits[0] == bits[1] else None
+        tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
+            hidden, intermediate, tile_config, activation, device, seed=1_052_800 + capacity + seed_salt, bits=bits,
+            assign=assign)
+        tier_slots = (counts[0][0], counts[1][0])
+        gate_counts = (counts[0][1], counts[1][1])
+        up_counts = (counts[0][2], counts[1][2])
+        tier_assign = assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)
+    else:
+        up_tiers = tuple(i % 2 for i in range(experts)) if bits[0] != bits[1] else (0,) * experts
+        down_tiers = tuple((i + 1) % 2 for i in range(experts)) if bits[0] != bits[1] else (0,) * experts
+        tiers, mapping, descriptor, rotations, up, down, tier_slots, up_counts = ungated_fix._make_ungated_fitq_fixture(
+            hidden, intermediate, bits, device, seed=1_052_800 + capacity + seed_salt,
+            num_experts=experts, up_tiers=up_tiers, down_tiers=down_tiers,
+        )
+        gate = None
+        gate_counts = None
+        tier_assign = (None, up_tiers, down_tiers)
     slots = max_packed_route_slots(capacity * top_k, 8, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
-        tier0_num_experts=counts[0][0], tier1_num_experts=counts[1][0], route_num_experts=experts, top_k=top_k,
+        tier0_num_experts=tier_slots[0], tier1_num_experts=tier_slots[1], route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile_config,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=8,
+        activation=activation, swiglu_limit=swiglu_limit,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", direct_topk_routes=False,
-        activations="a8", a8_decode=True)
+        activations="a8", a8_decode=True, live_rows=live_rows)
     assert launch.fitq_a8_decode and launch.activations == "a8"
-    for projections, tier_ids in zip((gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):
+    for projections, tier_ids in zip((gate, up, down), tier_assign):
+        if projections is None:
+            continue
         for proj, tier in zip(projections, tier_ids):
             if units[tier] is not None:
                 proj.scale = q._scale(proj, bits[tier], units[tier])
-    binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
-                                 fitq_units=units if any(u is not None for u in units) else None)
+    binding = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+        gate_experts=gate_counts,
+        up_experts=up_counts,
+        fitq_units=units if any(u is not None for u in units) else None,
+    )
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     rng = torch.Generator(device="cpu").manual_seed(1052 + capacity + seed_salt)
     x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
@@ -206,3 +242,89 @@ def test_a8_decode_graph_replay(bits):
     assert torch.equal(replayed, eager)
     assert_bitwise_equal(replayed, reference_a8_routed_moe(xs, ids_s, ws, gate, up, down, rotations),
                          f"a8 decode replay {bits}")
+
+
+@pytest.mark.parametrize("bits", [(20050, 2020), (20175, 2020), (2020, 2030), (4, 4)],
+                         ids=["fq0p5+fq2", "fq1p75+fq2", "fq2+fq3", "fq4"])
+def test_a8_decode_live_rows_graph_replay(bits):
+    """Capacity-64 CUDA graph with ``live_rows=True`` replays across live counts 1..64 with zero allocation,
+    zero recompilation, bitwise match to CPU oracle and single-row output, and untouched tail."""
+    launch, binding, buffers, (x, ids, weights), (gate, up, down, rotations) = _setup(
+        64, QWEN, bits, 19, live_rows=True)
+    live_rows = torch.tensor([1], dtype=torch.int32, device=x.device)
+    run_bound_mixed_trellis(x, weights, ids, binding, buffers, live_rows_ptr=live_rows)
+    torch.cuda.synchronize()
+    with kernel_resolution_guard("routed INT8 decode live_rows graph replay"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run_bound_mixed_trellis(x, weights, ids, binding, buffers, live_rows_ptr=live_rows)
+        first_row = None
+        for rows in (1, 2, 5, 8, 17, 33, 64):
+            _poison(buffers)
+            buffers.output.fill_(float("nan"))
+            live_rows.fill_(rows)
+            before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+            got = buffers.output[:rows].clone()
+            expected = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
+            assert_bitwise_equal(got, expected, f"live_rows {bits} rows={rows}")
+            if first_row is None:
+                first_row = got[0].clone()
+            else:
+                assert torch.equal(got[0], first_row), f"live_rows {bits} rows={rows}: row 0 drifted"
+            if rows < 64:
+                assert torch.isnan(buffers.output[rows:]).all(), f"live_rows {bits} rows={rows}: tail clobbered"
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [
+        ((64, (2, 0), (2, 0)),),
+        ((64, (4, 0), (4, 0)),),
+        ((64, (8, 0), (8, 0)),),
+        ((64, (1, 4), (1, 4)),),
+        ((64, (2, 2), (2, 2)),),
+        ((64, (4, 1), (4, 1)),),
+    ],
+    ids=["coop-n32", "coop-n64", "coop-n128", "split-1x4", "split-2x2", "split-4x1"],
+)
+def test_a8_decode_route_modes_bitwise_identical(routes):
+    """Every cooperative (b_sub=0) and split-K (b_sub>=1) route produces bit-identical outputs."""
+    bits = (20075, 2030)  # fq0p75 (W=6, odd half-quad) + fq3 (W=24)
+    with a8r_route_override(routes):
+        _check_rows(16, QWEN, bits, [1, 4, 8, 16], seed_salt=23, poison=True)
+
+
+@pytest.mark.parametrize("activation,swiglu_limit", [(CLAMPED_RELU2, 16.0), (CLAMPED_RELU2, 8.0), ("relu2", None)])
+@pytest.mark.parametrize("bits", [(20050, 2020), (10325, 10235), (2020, 2030)],
+                         ids=["fq0p5+fq2", "fq2p5+fq3p5", "fq2+fq3"])
+def test_a8_decode_ungated_bitwise(activation, swiglu_limit, bits):
+    """Ungated NemoChonk clamped_relu2 / relu2 matches the exact CPU INT8 GEMM reference bit for bit."""
+    shape = (256, 256, (64, 128, 64, 128))
+    _, binding, buffers, (x, ids, weights), (gate, up, down, rotations) = _setup(
+        32, shape, bits, 31, activation=activation, swiglu_limit=swiglu_limit)
+    for rows in (1, 8, 32):
+        _poison(buffers)
+        buffers.output.fill_(float("nan"))
+        got = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding, buffers).clone()
+        torch.cuda.synchronize()
+        expected = reference_a8_routed_moe(
+            x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
+            activation=activation, swiglu_limit=swiglu_limit)
+        assert_bitwise_equal(got, expected, f"ungated {activation} lim={swiglu_limit} {bits} rows={rows}")
+
+
+@pytest.mark.parametrize("empty_tier", [0, 1])
+def test_a8_decode_empty_tier_bitwise(empty_tier):
+    """Mixed pair with one tier empty (all experts assigned to the other tier) stays bitwise."""
+    assign = ([1 - empty_tier] * 4,) * 3
+    _, binding, buffers, (x, ids, weights), (gate, up, down, rotations) = _setup(
+        16, (256, 256, (64, 128, 64, 128)), (20050, 2030), 41 + empty_tier, assign=assign)
+    for rows in (1, 5, 16):
+        _poison(buffers)
+        got = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding, buffers).clone()
+        torch.cuda.synchronize()
+        expected = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
+        assert_bitwise_equal(got, expected, f"empty_tier={empty_tier} rows={rows}")

@@ -93,11 +93,12 @@ def test_kinds_and_refusals():
         a8r.a8r_tier_kinds((1035, 4))
 
 
+@pytest.mark.parametrize("is_gated", [True, False])
 @pytest.mark.parametrize("routes", [1, 2, 8, 64, 512])
 @pytest.mark.parametrize(("hidden", "intermediate"), SHAPES)
-def test_scratch_fits_the_a16_buffers(routes, hidden, intermediate):
-    layout = a8r.a8r_scratch_layout(routes, hidden, intermediate)
-    sizes = a8r.a8r_buffer_bytes(routes, hidden, intermediate)
+def test_scratch_fits_the_a16_buffers(is_gated, routes, hidden, intermediate):
+    layout = a8r.a8r_scratch_layout(routes, hidden, intermediate, is_gated=is_gated)
+    sizes = a8r.a8r_buffer_bytes(routes, hidden, intermediate, is_gated=is_gated)
     for name, (buf, off, nbytes) in layout.items():
         assert off + nbytes <= sizes[buf], name
         assert off % 4 == 0
@@ -105,7 +106,13 @@ def test_scratch_fits_the_a16_buffers(routes, hidden, intermediate):
     assert layout["aq_up"][1] % 16 == 0 and hidden % 16 == 0 and intermediate % 16 == 0
     # FC1 inputs share no bytes with the FC1 output; the FC2 output only overwrites dead FC1 inputs.
     assert layout["fc1"][0] == "fc1"
-    assert {layout[n][0] for n in ("aq_gate", "aq_up", "fc2")} == {"rotation_gate"}
+    if is_gated:
+        assert {layout[n][0] for n in ("aq_gate", "aq_up", "fc2")} == {"rotation_gate"}
+    else:
+        assert {layout[n][0] for n in ("aq_up", "asc_up", "fc2")} == {"rotation_gate"}
+        assert {layout[n][0] for n in ("aq_act", "asc_act")} == {"activated"}
+        # Ungated asc_act lives in activated (never overwritten by FC2's rotation_gate output).
+        assert layout["aq_act"][1] + layout["aq_act"][2] <= layout["asc_act"][1]
 
 
 @pytest.mark.parametrize("sm121", [False, True])
@@ -119,11 +126,14 @@ def test_route_table(sm121, capacity, hidden, intermediate, words):
     for _, fc1, fc2 in routes:
         for k, n16, (nt, b_sub) in ((hidden, intermediate // 16, fc1), (intermediate, hidden // 16, fc2)):
             splits = (k + 1023) // 1024
-            assert nt in (1, 2, 4, 8) and n16 % nt == 0
-            assert b_sub in (1, 2, 4, 8) and b_sub <= min(8, k // 128)
-            assert nt * splits * b_sub <= 32
+            if b_sub == a8r.A8R_COOP_BSUB:
+                assert nt in (2, 4, 8) and n16 % nt == 0
+            else:
+                assert nt in (1, 2, 4, 8) and n16 % nt == 0
+                assert b_sub in (1, 2, 4, 8) and b_sub <= min(8, k // 128)
+                assert nt * splits * b_sub <= 32
             assert a8r.a8r_gemm_smem_bytes(k, nt, b_sub, words) <= A8D_SMEM_LIMIT
-    # The kernel's own validation accepts every heuristic route.
+    # The kernel's own validation accepts every route.
     a8r.a8r_check_routes(hidden, intermediate, routes, words)
 
 
@@ -132,19 +142,26 @@ def test_routes_tile_each_gemm_by_its_own_n16_when_hidden_equals_intermediate():
     routes = a8r.a8r_routes(128, 128, max_rows=48, sm121=True, tile_words=14)
     assert routes[-1][2][0] == 8  # FC2 nt = 8 over its 8 N16 tiles
     a8r.a8r_check_routes(128, 128, routes, 14)
+    a8r.a8r_check_routes(128, 128, ((64, (8, 0), (8, 0)),), 32)
     a8r.a8r_check_routes(128, 128, ((64, (8, 1), (8, 1)),), 32)
     with pytest.raises(ValueError, match="FC2 route"):
         a8r.a8r_check_routes(128, 128, ((64, (1, 1), (16, 1)),), 32)
     with pytest.raises(ValueError, match="FC1 route"):
         a8r.a8r_check_routes(128, 128, ((64, (16, 1), (1, 1)),), 32)
+    with pytest.raises(ValueError, match="FC1 route"):
+        a8r.a8r_check_routes(128, 128, ((64, (1, 0), (4, 0)),), 32)
 
 
-def test_timed_shape_routes_are_unchanged():
-    """The per-projection FC1 count is only a validation change: the timed shapes keep their routes."""
-    assert a8r.a8r_routes(2048, 512, max_rows=64, sm121=False, tile_words=32) == (
-        (8, (1, 4), (1, 4)), (32, (2, 2), (2, 4)), (64, (4, 1), (4, 2)))
-    assert a8r.a8r_routes(2048, 512, max_rows=64, sm121=True, tile_words=32) == (
-        (8, (2, 2), (2, 4)), (32, (4, 1), (4, 2)), (64, (4, 1), (8, 1)))
+def test_coop_smem_bounds_all_codes_and_widths():
+    """Cooperative contiguous-N routes fit cleanly inside SMEM for every code fq0p5..fq6."""
+    for nt in (2, 4, 8):
+        for words in (4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 48):
+            a_off, asc_off, b_off, stages, total = a8r.a8r_coop_smem_layout(nt, words)
+            assert a_off == 128 and stages in (2, 3, 4)
+            assert asc_off >= a_off + stages * 8 * a8r.A8R_STAGE_STRIDE
+            assert b_off % 128 == 0 and b_off >= asc_off + stages * 32
+            assert total <= A8D_SMEM_LIMIT
+            assert (nt * words) % 4 == 0  # 16-byte aligned K16 slab for every even tile width
 
 
 def test_route_table_refuses_capacity_above_the_decode_cap():
@@ -171,13 +188,12 @@ def test_a8_decode_is_default_off():
     (dict(warp_specialized=True), "warp_specialized"),
     (dict(size_m=65), "1..64"),
     (dict(moe_block_size=16), "moe_block_size"),
-    (dict(activation="relu2"), "gated"),
+    (dict(activation="swigluoai_uninterleave"), "a8_decode supports"),
     (dict(tier0_bits=1035, tier1_bits=4), "half-unit"),
     (dict(trellis_codebook="mcg", tier0_bits=3, tier1_bits=4), "FITQ"),
     (dict(direct_topk_routes=True), "direct_topk_routes"),
     (dict(broadcast_suh=True), "broadcast_suh"),
     (dict(fused_input_rotation=True), "fused_input_rotation"),
-    (dict(live_rows=True), "live_rows"),
     (dict(decode_schedule="evict_first"), "decode_schedule"),
     (dict(hidden_size=2000), "multiples of 128"),
 ])
@@ -186,6 +202,18 @@ def test_a8_decode_refusals(override, match):
     plan = {**_PLAN, "activations": "a8", **override}
     with pytest.raises(ValueError, match=match):
         compile_mixed_trellis(**plan, a8_decode=True)
+
+
+@pytest.mark.parametrize("activation", ["silu", "silu_post_clamp", "situ", "relu2", "clamped_relu2"])
+@pytest.mark.parametrize("live_rows", [False, True])
+def test_a8_decode_validate_plan_accepts_live_rows_and_ungated(activation, live_rows):
+    kinds = a8r.a8r_validate_plan(
+        size_m=64, hidden_size=2048, intermediate_size=512, moe_block_size=8,
+        activation=activation, activations="a8", warp_specialized=False,
+        trellis_codebook="fitq", tier_bits=(20050, 2020),
+        options=dict(live_rows=live_rows, direct_topk_routes=False),
+    )
+    assert kinds == ("fq0p5", "fq2")
 
 
 @pytest.mark.parametrize(("lo", "hi"), CASES)

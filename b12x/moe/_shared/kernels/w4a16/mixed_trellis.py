@@ -3371,6 +3371,7 @@ def compile_mixed_trellis(
                 tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                 tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                 descriptor_bits=descriptor_bits,
+                live_rows=live_rows,
             )
         if _sm120_mul1_ovr is True or _sm121_mul1_ovr is True:
             from .fitq_ws_a8 import _resolve_target_cc as _mul1_routed_target_cc
