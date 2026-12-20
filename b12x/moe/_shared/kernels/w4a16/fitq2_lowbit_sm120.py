@@ -1,13 +1,14 @@
 """SM120 dedicated kernels for paired FITQ 2.0 layers with a code below 2 bits (#1052).
 
 A low code (``fq0p5 .. fq1p75``, tiles of W = 4 .. 14 U32 words) pairs with one routed code ``fq2`` (W 16), ``fq2p5``
-(W 20), ``fq3`` (W 24) or ``fq4`` (W 32). These are native-width subclasses of C6's two dedicated SM120 kernels:
+(W 20), ``fq3`` (W 24), ``fq4`` (W 32) or ``fq6`` (W 48, marker 1046, static unit like fq4). These are native-width subclasses of C6's two dedicated SM120 kernels:
 
 - :class:`W4A16MixedTrellisSM120FitqLowDecode` (decode, ``size_m <= 80``, block 8, K64/K128) subclasses
   :class:`W4A16MixedTrellisSM120FitqDecode`. It overrides only the tier width hooks: tile words from
   :func:`trellis_tile_u32` of the marker, B ring depth and stride, the hoisted 16-byte slab copy plan and the tile
   decode of the native tiers. The k8 tiers (``fq2, fq3, fq4``) keep every C6 code path (their staged word order,
-  #1056, stays C6's). The tile address math stays in the base's one helper ``_b_tile_address``.
+  #1056, stays C6's); ``fq6`` copies its loader-staged words with the native slab copy and decodes through C6's
+  k8 helpers (``fitq2_k8_*``), never with hardcoded offsets. The tile address math stays in the base's one helper ``_b_tile_address``.
 - :class:`FitqMixedTrellisSM120LowWSA8Kernel` (INT8 prefill) subclasses :class:`FitqMixedTrellisSM120WSA8Kernel`.
   That kernel already sizes its weight ring by the widest native tile and addresses by ``ws_tile_words``; the
   subclass hoists the low code's lane constants out of the K loop and decodes with :func:`fitq2_low_decode`.
@@ -28,7 +29,8 @@ from b12x._lib.intrinsics import (
     f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32,
     ldmatrix_m8n8x2_b16,
 )
-from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, trellis_tile_u32
+from b12x.gemm.trellis_linear._fitq import FITQ_Q4K6, FITQ_T4
+from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, FITQ_Q4K6_KEY, trellis_tile_u32
 
 from .fitq2_lowbit import fitq2_is_low, fitq2_low_decode, fitq2_low_lane_consts
 from .fitq2_routed import fitq2_codes_to_half2x4, fitq2_load_lane_codes_shared
@@ -36,27 +38,34 @@ from .fitq_ws_a8_sm120 import FitqMixedTrellisSM120WSA8Kernel
 from .mixed_trellis_fitq_decode_sm120 import W4A16MixedTrellisSM120FitqDecode, _q_persistent_smem_layout
 from .mixed_trellis_k4 import _cp_async4_l2hint, _cp_async4_pred_l2hint
 
-# Planner markers of the routed codes a low code pairs with on these kernels: fq2, fq2p5, fq3, fq4.
-FITQ_SM120_LOW_HIGH_MARKERS = (2020, 10325, 2030, 4)
-# The same tiers as kernel stream widths (W4A16FusedMoeKernel.trellis_bits): k8 codes 2, 3, 4 and fq2p5's marker.
-_HIGH_STREAM_BITS = (2, 10325, 3, 4)
+# Planner markers of the routed codes a low code pairs with on these kernels: fq2, fq2p5, fq3, fq4, fq6.
+FITQ_SM120_LOW_HIGH_MARKERS = (2020, 10325, 2030, 4, FITQ_Q4K6_KEY)
+# The same tiers as kernel stream widths (W4A16FusedMoeKernel.trellis_bits): k8 codes 2, 3, 4, 6 and fq2p5's marker.
+_HIGH_STREAM_BITS = (2, 10325, 3, 4, 6)
+# Tiers whose slabs C6's loaders copy (fq2, fq3, fq4); fq6 (6) decodes with C6's k8 helpers but copies natively.
 _K8_BITS = (2, 3, 4)
+_FQ6_BITS = 6
 _LOW_RING_TARGET_BYTES = 8192
 _LOW_RING_DEPTH = (4, 8)
 
 
 def _one_low(b0: int, b1: int, high) -> bool:
+    """A low code with one ``high`` partner, or a flat low layer (the same low marker in both tiers: C6's uniform
+    "same" form, every expert in tier 0 and one dummy slot in tier 1)."""
+    if b0 == b1:
+        return b0 in FITQ_LOW_LAYOUTS
     return (b0 in FITQ_LOW_LAYOUTS and b1 in high) or (b1 in FITQ_LOW_LAYOUTS and b0 in high)
 
 
 def fitq_sm120_low_pair(bits) -> bool:
-    """True for planner markers ``(tier0, tier1)`` of one low code and one of fq2, fq2p5, fq3, fq4."""
+    """True for planner markers ``(tier0, tier1)`` of one low code and one of fq2, fq2p5, fq3, fq4, fq6, or of a
+    flat low layer ``(X, X)``."""
     b0, b1 = (int(b) for b in bits)
     return _one_low(b0, b1, FITQ_SM120_LOW_HIGH_MARKERS)
 
 
 class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
-    """C6's SM120 persistent FITQ decode at native tile widths for a low code paired with fq2/fq2p5/fq3/fq4."""
+    """C6's SM120 persistent FITQ decode at native tile widths for a low code paired with fq2/fq2p5/fq3/fq4/fq6."""
 
     SM120_FITQ_LOW_DECODE_VERSION = 1
 
@@ -67,6 +76,9 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
     # -------------------------------------------------------------- host-side width hooks
     def _sm120_tier_widths_supported(self) -> bool:
         return _one_low(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits), _HIGH_STREAM_BITS)
+
+    def _sm120_static_codes(self) -> tuple[str, ...]:
+        return (FITQ_T4, FITQ_Q4K6)
 
     def _sm120_sizing_bits(self) -> int:
         # The base's T4 rules (tile N, three-stage T4 ring, narrow N32) apply when fq4 is the high side; every
@@ -80,9 +92,10 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
         return self._native_rings(tile_n, ovr)[int(bits)]
 
     def _native_rings(self, tile_n: int, ovr: dict) -> dict[int, tuple[int, int]]:
-        """Per-tier ``(depth, slab bytes)``. k8 and fq2p5 tiers keep the base depth rule; a low tier targets
-        ``clamp(ceil(8 KiB / slab), 4, 8)`` stages, reduced (deepest first) until the persistent SMEM layout still
-        fits the base's resident CTAs per SM (the base budget: 102400 B / CTAs, 1 KiB reserved per CTA)."""
+        """Per-tier ``(depth, slab bytes)``. k8 and fq2p5 tiers keep the base depth rule, fq6 (6 KiB N64 slabs)
+        starts at three like T4; a low tier targets ``clamp(ceil(8 KiB / slab), 4, 8)`` stages. Depths are reduced
+        (low rings deepest first, down to 4, then fq6 down to 2) until the persistent SMEM layout fits the base's
+        resident CTAs per SM (the base budget: 102400 B / CTAs, 1 KiB reserved per CTA)."""
         cta_n_blocks = tile_n // 16
         bits = (int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         rings = []
@@ -94,7 +107,7 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
                 lo, hi = _LOW_RING_DEPTH
                 depth = min(hi, max(lo, -(-_LOW_RING_TARGET_BYTES // slab)))
             else:
-                depth = 3 if b == 4 and tile_n == 64 else 4
+                depth = 3 if b in (4, _FQ6_BITS) and tile_n == 64 else 4
             rings.append([depth, slab])
         budget = 102400 // int(ovr.get("ctas_per_sm", 4))
         while "stages" not in ovr:
@@ -102,6 +115,7 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
                 tile_n, tuple(rings[0]), tuple(rings[1]), self.persistent_a_slab_bytes
             )[-1]
             deep = [r for b, r in zip(bits, rings) if b in FITQ_LOW_LAYOUTS and r[0] > _LOW_RING_DEPTH[0]]
+            deep = deep or [r for b, r in zip(bits, rings) if b == _FQ6_BITS and r[0] > 2]
             if words * 4 + 1024 <= budget or not deep:
                 break
             max(deep, key=lambda r: r[0])[0] -= 1
@@ -119,7 +133,7 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
 
     # -------------------------------------------------------------- device-side width hooks
     def _slab_lane_consts(self, bits, lane):
-        if int(bits) in _K8_BITS:
+        if int(bits) in _K8_BITS or int(bits) == _FQ6_BITS:
             return super()._slab_lane_consts(bits, lane)
         kind = self.kind_by_bits[int(bits)]
         return kind, lane, (fitq2_low_lane_consts(lane, kind) if fitq2_is_low(kind) else ())
@@ -185,7 +199,7 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
     def _consume_slab(
         self, bits, tile_n, n_frags, b_stage_base, a_rd_stage0, a_rd_stage1, a_sub_stride, warp_row, w_n, consts, acc
     ):
-        if int(bits) in _K8_BITS:
+        if int(bits) in _K8_BITS or int(bits) == _FQ6_BITS:
             return super()._consume_slab(
                 bits, tile_n, n_frags, b_stage_base, a_rd_stage0, a_rd_stage1, a_sub_stride, warp_row, w_n,
                 consts, acc,
@@ -250,7 +264,7 @@ class W4A16MixedTrellisSM120FitqLowDecode(W4A16MixedTrellisSM120FitqDecode):
 
 
 class FitqMixedTrellisSM120LowWSA8Kernel(FitqMixedTrellisSM120WSA8Kernel):
-    """C6's SM120 FITQ WS INT8 prefill for a low code paired with fq2/fq2p5/fq3/fq4.
+    """C6's SM120 FITQ WS INT8 prefill for a low code paired with fq2/fq2p5/fq3/fq4/fq6.
 
     The base already runs native tiers at their own width (weight ring slot of the widest tile, ``ws_tile_words``
     addressing, no cooperative or M128 FC2 for native pairs); this subclass decodes the low tier with lane
@@ -262,7 +276,7 @@ class FitqMixedTrellisSM120LowWSA8Kernel(FitqMixedTrellisSM120WSA8Kernel):
         super().__init__(**kwargs)
         if not _one_low(*self.ws_bits, _HIGH_STREAM_BITS):
             raise ValueError(
-                f"FitqMixedTrellisSM120LowWSA8Kernel requires a low code with fq2/fq2p5/fq3/fq4, got {self.ws_bits}"
+                f"FitqMixedTrellisSM120LowWSA8Kernel requires a low code with fq2/fq2p5/fq3/fq4/fq6, got {self.ws_bits}"
             )
 
     @property

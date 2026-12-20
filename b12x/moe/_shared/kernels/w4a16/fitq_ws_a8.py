@@ -115,6 +115,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_Q4K6_KEY,
     FITQ_A16_LAYOUTS,
+    FITQ_LOW_LAYOUTS,
     FITQ_Q_STREAM_BITS,
     FITQ_Q_WIDTHS,
     normalize_mixed_codebook,
@@ -1215,7 +1216,9 @@ def fitq_ws_a8_fused_eligibility(
         return False, "requires projection-major non-pair trellis256 weights"
     t0_b, t1_b = int(tier0_bits), int(tier1_bits)
     q_tiers = {t0_b, t1_b} <= set(FITQ_WS_A8_Q_BITS)
-    native = native_pair and {t0_b, t1_b} <= {2, 3, 4, *FITQ_A16_LAYOUTS}
+    # A code below 2 bits (#1052) also pairs with fq6 (stored width 6, static unit).
+    low = bool({t0_b, t1_b} & set(FITQ_LOW_LAYOUTS))
+    native = native_pair and {t0_b, t1_b} <= {2, 3, 4, *((6,) if low else ()), *FITQ_A16_LAYOUTS}
     if not ({t0_b, t1_b} <= {4, 6} or q_tiers or native or (t0_b == t1_b and t0_b in FITQ_A16_LAYOUTS)):
         return (
             False,
@@ -1935,7 +1938,8 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_store_fc2_row_sum = self.ws_needs_row_sum or (
             self.ws_flat_rotation and self.ws_bits[0] in (4, 10345)
         )
-        if self.ws_q and not all(t.fc1.fitq_q or t.fc1.fitq_code == FITQ_T4 for t in (tier0, tier1)):
+        static_ok = (FITQ_T4, FITQ_Q4K6) if any(b in FITQ_LOW_LAYOUTS for b in self.ws_bits) else (FITQ_T4,)
+        if self.ws_q and not all(t.fc1.fitq_q or t.fc1.fitq_code in static_ok for t in (tier0, tier1)):
             raise ValueError("fitq Q code tiers cannot be mixed with other fitq codes")
         self.ws_q_kinds = (tier0.fc1.fitq_code, tier1.fc1.fitq_code) if self.ws_q else (None, None)
         # The code each tier's K loop decodes.
