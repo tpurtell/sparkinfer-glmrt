@@ -222,7 +222,7 @@ def a8r_routes(hidden: int, intermediate: int, *, max_rows: int = A8R_MAX_ROWS, 
         raise ValueError(f"routed INT8 decode supports capacity 1..{A8R_MAX_ROWS} rows, got {max_rows}")
     routes = []
     for rows in A8R_BUCKETS:
-        cfg = (rows, _gemm_route(hidden, 2 * intermediate // 16, rows, sm121, tile_words),
+        cfg = (rows, _gemm_route(hidden, intermediate // 16, rows, sm121, tile_words),
                _gemm_route(intermediate, hidden // 16, rows, sm121, tile_words))
         if routes and routes[-1][1:] == cfg[1:]:
             routes[-1] = cfg
@@ -231,6 +231,29 @@ def a8r_routes(hidden: int, intermediate: int, *, max_rows: int = A8R_MAX_ROWS, 
         if rows >= max_rows:
             break
     return tuple(routes)
+
+
+def a8r_check_routes(hidden: int, intermediate: int, routes, tile_words: int) -> int:
+    """Validate routes against both GEMMs, each with its own per-projection N16 count (FC1: ``I/16`` per gate/up
+    projection, FC2: ``H/16``; never inferred from K, so ``H == I`` is fine). Returns the largest CTA shared
+    memory in bytes."""
+    smem = 0
+    for _, fc1_cfg, fc2_cfg in routes:
+        for name, k, n16, (nt, b_sub) in (("FC1", hidden, intermediate // 16, fc1_cfg),
+                                          ("FC2", intermediate, hidden // 16, fc2_cfg)):
+            splits = (k + 1023) // 1024
+            if nt not in (1, 2, 4, 8) or b_sub not in (1, 2, 4, 8) or n16 % nt:
+                raise ValueError(f"routed INT8 decode {name} route (nt={nt}, b_sub={b_sub}) does not tile its "
+                                 f"{n16} N16 tiles per projection")
+            if nt * splits * b_sub > 32:
+                raise ValueError(f"routed INT8 decode {name} K={k}: route (nt={nt}, b_sub={b_sub}) needs "
+                                 f"{nt * splits * b_sub} warps (> 32)")
+            need = a8r_gemm_smem_bytes(k, nt, b_sub, tile_words)
+            if need > A8D_SMEM_LIMIT:
+                raise ValueError(f"routed INT8 decode {name} K={k}: route (nt={nt}, b_sub={b_sub}) needs {need} B "
+                                 f"of shared memory (> {A8D_SMEM_LIMIT})")
+            smem = max(smem, need)
+    return smem
 
 
 def a8r_validate_plan(*, size_m, hidden_size, intermediate_size, moe_block_size, activation, activations,
@@ -383,22 +406,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         self.routes = tuple((int(r), tuple(f1), tuple(f2)) for r, f1, f2 in routes)
         if not self.routes or self.routes[-1][0] < int(self.size_m):
             raise ValueError("routed INT8 decode routes must cover the planned capacity")
-        smem = 0
-        for _, fc1_cfg, fc2_cfg in self.routes:
-            for k, n16, (nt, b_sub) in ((self.hidden_size, 2 * self.intermediate_size // 16, fc1_cfg),
-                                         (self.intermediate_size, self.hidden_size // 16, fc2_cfg)):
-                splits = (k + 1023) // 1024
-                if nt not in (1, 2, 4, 8) or b_sub not in (1, 2, 4, 8) or (n16 // 2 if k == self.hidden_size
-                                                                            else n16) % nt:
-                    raise ValueError(f"routed INT8 decode route (nt={nt}, b_sub={b_sub}) does not tile N16={n16}")
-                if nt * splits * b_sub > 32:
-                    raise ValueError(f"routed INT8 decode K={k}: route (nt={nt}, b_sub={b_sub}) needs "
-                                     f"{nt * splits * b_sub} warps (> 32)")
-                need = a8r_gemm_smem_bytes(k, nt, b_sub, max(self.tile_words))
-                if need > A8D_SMEM_LIMIT:
-                    raise ValueError(f"routed INT8 decode K={k}: route (nt={nt}, b_sub={b_sub}) needs {need} B of "
-                                     f"shared memory (> {A8D_SMEM_LIMIT})")
-                smem = max(smem, need)
+        smem = a8r_check_routes(self.hidden_size, self.intermediate_size, self.routes, max(self.tile_words))
         # The planner's shared-memory check reads this (the INT8 GEMM CTAs are the largest consumers).
         self.shared_words = (smem + 3) // 4
 
@@ -799,8 +807,14 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     r_lane = packed_route_indices[rb * Int32(8) + lane].to(Int32)
                 is_valid = (lane < Int32(8) and r_lane >= Int32(0) and r_lane < live_routes).to(Int32)
                 valid_rows = cute.arch.warp_redux_sync(is_valid, "add")
-                # Padding rows read route 0's (always allocated) row; their outputs are never stored.
-                route_lane = Int32(0)
+                # Padding rows read the block's first valid route (written by this launch's quantiser; route 0
+                # may be invalid or nonlocal); their outputs are never stored.
+                first = cutlass.select_(is_valid != Int32(0), lane, Int32(31))
+                for si in cutlass.range_constexpr(3):  # min over lanes 0..7 (the block's rows)
+                    other = cute.arch.shuffle_sync_bfly(first, offset=1 << si)
+                    first = cutlass.select_(other < first, other, first)
+                first_route = cute.arch.shuffle_sync(r_lane, first)
+                route_lane = first_route
                 if is_valid != Int32(0):
                     route_lane = r_lane
                 if valid_rows > Int32(0):

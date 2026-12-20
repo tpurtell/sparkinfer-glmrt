@@ -113,30 +113,68 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-30))
 
 
-@pytest.mark.parametrize("bits", CASES, ids=IDS)
-@pytest.mark.parametrize(("capacity", "shape", "rows_list"), DECODE, ids=["m8", "m64"])
-def test_a8_decode_bitwise(capacity, shape, rows_list, bits):
-    launch, binding, buffers, (x, ids, weights), (gate, up, down, rotations) = _setup(capacity, shape, bits, 3)
+def _poison(buffers):
+    """0xff bytes in every scratch the INT8 decode reads (NaN FP16/FP32 words, -1 INT8): a read of a row this
+    launch did not write turns a stored output into NaN or a wrong value."""
+    for name in ("rotation_gate", "rotation_up", "fc1", "activated"):
+        getattr(buffers, name).view(torch.uint8).fill_(0xFF)
+
+
+def _check_rows(capacity, shape, bits, rows_list, *, seed_salt, invalid=(), poison=False):
+    """Run every live row count of one compiled program under frozen kernel resolution and compare bitwise with
+    the oracle. ``invalid`` lists ``(token, slot)`` routes set to -1 (vLLM's padded / unmapped route)."""
+    launch, binding, buffers, (x, ids, weights), (gate, up, down, rotations) = _setup(capacity, shape, bits,
+                                                                                      seed_salt)
+    for token, slot in invalid:
+        ids[token, slot] = -1
     # Warm the route packer at every live count, then freeze: all live counts reuse the one compiled program.
     for rows in rows_list:
         run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding, buffers)
     actuals = {}
     with kernel_resolution_guard("routed INT8 decode: live rows reuse one compiled program"):
         for rows in rows_list:
+            if poison:
+                _poison(buffers)
             buffers.output.fill_(float("nan"))
             actuals[rows] = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding, buffers).clone()
         torch.cuda.synchronize()
     for rows, actual in actuals.items():
         expected = reference_a8_routed_moe(x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations)
-        label = f"a8 decode {bits} m{capacity} rows{rows}"
+        label = f"a8 decode {bits} H{shape[0]} I{shape[1]} m{capacity} rows{rows} invalid={invalid}"
         assert torch.isfinite(actual).all(), label
         assert_bitwise_equal(actual, expected, label)
         assert torch.equal(actual[0], actuals[rows_list[0]][0]), f"{label}: row 0 differs across row counts"
+    return actuals[rows_list[-1]], (x, ids, weights), (gate, up, down, rotations)
+
+
+@pytest.mark.parametrize("bits", CASES, ids=IDS)
+@pytest.mark.parametrize(("capacity", "shape", "rows_list"), DECODE, ids=["m8", "m64"])
+def test_a8_decode_bitwise(capacity, shape, rows_list, bits):
+    actual, (x, ids, weights), (gate, up, down, rotations) = _check_rows(capacity, shape, bits, rows_list,
+                                                                        seed_salt=3)
+    rows = rows_list[-1]
     # Sanity of the INT8 contract against the exact A16 oracle (not a bitwise gate).
     a16 = base.reference_fitq_routed_moe(
         x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations, activation="silu", swiglu_limit=None,
         output_dtype=torch.bfloat16, tile_k=shape[2][0])
     assert _cos(actual, a16) > 0.999, f"a8 decode {bits}: cos vs A16 {_cos(actual, a16)}"
+
+
+@pytest.mark.parametrize("bits", [(20175, 2020), (20150, 4), (4, 4)], ids=["fq1p75+fq2", "fq1p5+fq4", "fq4"])
+def test_a8_decode_invalid_route0_partial_blocks_poisoned(bits):
+    """Route 0 (and another route) invalid while later routes fill partial expert blocks; all scratch poisoned
+    before each run. The block's padding rows take the first valid route of the block (never route 0, which no
+    quantiser writes here); stored outputs stay bitwise. A padding row's own output is never stored, so a stale
+    padding read is visible to ``compute-sanitizer --tool initcheck`` rather than to this comparison; any read of a
+    wrong row for a stored output shows here as NaN or a mismatch."""
+    _check_rows(8, (256, 256, (64, 128, 64, 128)), bits, [1, 2, 5, 8], seed_salt=5, invalid=((0, 0), (3, 1)),
+                poison=True)
+
+
+@pytest.mark.parametrize("bits", [(20175, 2020), (4, 4)], ids=["fq1p75+fq2", "fq4"])
+def test_a8_decode_hidden_equals_intermediate(bits):
+    """H == I (128): each GEMM tiles its own N16 count (SM121 picks FC2 nt=8 over its 8 tiles at 48 rows)."""
+    _check_rows(48, (128, 128, (64, 128, 64, 128)), bits, [1, 2, 8, 25, 48], seed_salt=7, poison=True)
 
 
 @pytest.mark.parametrize("bits", [(20175, 2020), (4, 4)], ids=["fq1p75+fq2", "fq4"])
