@@ -764,15 +764,22 @@ def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side):
     assert is_glmf_k8_mcg(cand.geometry)
     case.launch(64)
     ref_64 = case.output.clone()
+    assert torch.isfinite(ref_64).all()
+    assert (torch.count_nonzero(ref_64, dim=1) > 0).all()
     inputs = case.inputs[1:].clone()
     with kernel_resolution_guard("glmf_k8 mul1 decode uses precompiled kernels"):
         for rows in (1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64):
-            case.partial.fill_(float("nan"))
-            case.output.fill_(float("nan"))
-            cand.launch(inputs, case.payload, case.scales, case.partial.flatten(),
-                        case.output.flatten(), scalars=(rows, 0, 188*4))
-            assert torch.equal(case.output[:rows].view(torch.int32), ref_64[:rows].view(torch.int32)), (k, n, side, rows)
-            assert torch.isnan(case.output[rows:]).all()
+            for limit in (1, 752):
+                context = (k, n, side, rows, limit)
+                case.partial.fill_(float("nan"))
+                case.output.fill_(float("nan"))
+                cand.launch(inputs, case.payload, case.scales, case.partial.flatten(),
+                            case.output.flatten(), scalars=(rows, 0, limit))
+                live = case.output[:rows]
+                assert torch.isfinite(live).all(), context
+                assert (torch.count_nonzero(live, dim=1) > 0).all(), context
+                assert torch.equal(live.view(torch.int32), ref_64[:rows].view(torch.int32)), context
+                assert torch.isnan(case.output[rows:]).all(), context
 
 
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
