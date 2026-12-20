@@ -2587,7 +2587,10 @@ class NativeTrellisLinear:
                             for n in cutlass.range_constexpr(4):
                                 for v in cutlass.range_constexpr(4):
                                     total[mb, n, v] = total[mb, n, v] + acc[mb, n, v] * scale
-                    elif cutlass.const_expr(active == 3 and self.fitq not in FITQ_PLANAR):
+                    # GLM K8's stock fallback requests four K16s per iteration.
+                    # Fully unrolling M48 here spills even at 255 registers.
+                    elif cutlass.const_expr(active == 3 and self.fitq not in FITQ_PLANAR
+                                            and not (self.glmf_k8 is not None and self.mul1)):
                         scale = _side_value(scales.iterator.toint(), kb)
                         for n16 in cutlass.range_constexpr(2):
                             acc = cute.make_rmem_tensor((active, 2, 4), Float32)

@@ -997,6 +997,10 @@ class GlmfK8Decode:
                 )
                 smem_bytes = smem_slots * active * 1024
                 min_bmp = 3 if (warps <= 4 and active >= 3 and smem_bytes <= 28 * 1024) else (2 if warps <= 4 else 1)
+                # Split-K MUL1 M48/M64 spills at the three-CTA register
+                # limit (168). Allow two resident CTAs for these buckets.
+                if cutlass.const_expr(self.codec is True and not fuse and active >= 3):
+                    min_bmp = 2
                 self.multiply_wide(
                     inputs, payload, scales, partial, output, rows, rotation_id, active, fuse, b_sub
                 ).launch(

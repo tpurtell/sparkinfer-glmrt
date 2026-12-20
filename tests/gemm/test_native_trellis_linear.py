@@ -741,6 +741,9 @@ def test_prefill_128_body_bitwise_equality(codebook, bits, k, n, side, monkeypat
     (4096, 6144, 1),
     (6144, 4096, 2),
     (8192, 4096, 2),
+    (4096, 512, 1),
+    (4096, 1024, 1),
+    (4096, 1536, 1),
 ])
 def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side, monkeypatch):
     require_b12x()
