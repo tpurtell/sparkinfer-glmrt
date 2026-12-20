@@ -11,6 +11,9 @@ def _dev(x: torch.Tensor, device: str) -> torch.Tensor:
     return x.to(device).contiguous()
 
 
+_DENSE_B: dict = {}
+
+
 def build_dense(kind: str, variant: str, n: int, k: int, rows: int, *, seed: int = 1036, check: bool = True,
                 smem_pad: int = 1, device: str = "cuda", sms: int = 188) -> Case:
     import cutlass
@@ -38,8 +41,12 @@ def build_dense(kind: str, variant: str, n: int, k: int, rows: int, *, seed: int
     compiled, secs = compile_timed(kern.run, *args, active, route)
     want = None
     if check:
-        b = data.fragment_matrix(kind, variant, tiles, u)
-        want = data.reference(x_int, b, data.engine_scale(kind, srow))
+        key = (kind, variant == "mc", n, k, seed)
+        if key not in _DENSE_B:
+            for old in [o for o in _DENSE_B if o[0::2] != key[0::2] or o[3] != k]:
+                del _DENSE_B[old]
+            _DENSE_B[key] = data.fragment_matrix(kind, variant, tiles, u)
+        want = data.reference(x_int, _DENSE_B[key], data.engine_scale(kind, srow))
     case = Case(f"dense/{kind}/{variant}/{n}x{k}/r{rows}", compiled, args, out, want, compile_s=secs)
     case.keep = (x, inputs, scales, partial, pay)
     case.meta = {"active": active, "route": list(route), "weight_bytes": int(tiles.numel() * 4)}
