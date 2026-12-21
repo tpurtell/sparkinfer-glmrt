@@ -222,6 +222,20 @@ def compile_fitq2_slots(
     ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
     defaults (:func:`a8r_validate_plan`)."""
+    if activations == "a16" and warp_specialized and not a8_decode:
+        # WS A16 prefill (ticket (e)): its own class binary and host (fitq2_slots_ws_a16_host).
+        from .fitq2_slots_ws_a16_host import compile_fitq2_slots_ws_a16
+
+        return compile_fitq2_slots_ws_a16(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
+            route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
+            force_tile_config=force_tile_config, tier_bits=tier_bits, slot_class=slot_class,
+            trellis_codebook=trellis_codebook, fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order,
+            fitq_n64_major=fitq_n64_major, swiglu_limit=swiglu_limit, activation=activation,
+            moe_block_size=moe_block_size, rotation_input_dtype=rotation_input_dtype,
+            full_rotation_output_dtype=full_rotation_output_dtype, route_ids_dtype=route_ids_dtype,
+            workspace_sms=workspace_sms, live_rows=live_rows, **options,
+        )
     if not a8_decode or activations != "a8":
         raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode kernel only (activations='a8', "
                          "a8_decode=True); the other paths run the paired kernels")
