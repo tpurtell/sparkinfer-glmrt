@@ -2200,11 +2200,11 @@ def test_fitq2_tile_order_compile_axis_and_bool_agreement():
         FITQ2_TILE_ORDER_N64_MAJOR,
         fitq2_n64_major_tile_offset,
         fitq2_routed_layout_tag,
-        fitq2_tile_order_is_n64_major,
         normalize_fitq2_tile_order,
         restage_fitq2_expert_n64_major,
         unstage_fitq2_expert_n64_major,
     )
+    from b12x.moe._shared.trellis_codebooks import fitq2_tile_order_is_n64_major
     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
     # 1. Alias normalization + boolean axis agreement.
