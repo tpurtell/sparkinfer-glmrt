@@ -755,6 +755,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # Keep one scale pair per lane live across the mixed K loop.
         if separate_act and tier0.fc1.fitq_code != tier1.fc1.fitq_code:
             self.ws_gather_scales = True
+        # A code below 2 bits beside t4 runs a lane decoder and t4's native
+        # fragment decoder in one K loop: no register is left to hold the pair
+        # (14 spills at the 168 cap, #1067); its epilogue loads the scales.
+        if any(int(moe.trellis_bits) in FITQ_LOW_LAYOUTS for moe in (tier0, tier1)) and any(
+            moe.fc1.fitq_code == "fitq_t4" for moe in (tier0, tier1)
+        ):
+            self.ws_gather_scales = False
         self.ws_bidir_claim = bool(
             ws_policy.bidir_claim and self.ws_dynamic and not compact_weights
         )
@@ -4423,10 +4430,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         fitq_sc = []
         if cutlass.const_expr(row_scales is not None):
             # FITQ 2.0 Option C: lane q holds physical cols 4q..4q+3 of each 16-col tile jj.
-            # From an unhoistable tid copy, per tile: hoisted out of the tile
-            # loop, the lane offsets spilled at the 168-register cap (#1067).
-            t_sc = _tid_here(tid)
-            sc_base = (t_sc >> Int32(5)) * Int32(warp_cols) + Int32(4) * (t_sc & Int32(3))
             if cutlass.const_expr(scale_lane is not None):
                 for jj in cutlass.range_constexpr(jj_count):
                     src0 = Int32(8 * jj) + Int32(2) * q
@@ -4437,6 +4440,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     rs3 = cute.arch.shuffle_sync(scale_lane[1], src1)
                     fitq_sc.append((rs0 * scale, rs1 * scale, rs2 * scale, rs3 * scale))
             else:
+                # From an unhoistable tid copy, per tile: hoisted out of the tile
+                # loop, the lane offsets spilled at the 168-register cap (#1067).
+                t_sc = _tid_here(tid)
+                sc_base = (t_sc >> Int32(5)) * Int32(warp_cols) + Int32(4) * (t_sc & Int32(3))
                 for jj in cutlass.range_constexpr(jj_count):
                     rs0, rs1 = self._fitq_load_pair(row_scales, (sc_base + Int32(16 * jj)).to(Int64))
                     rs2, rs3 = self._fitq_load_pair(row_scales, (sc_base + Int32(16 * jj + 2)).to(Int64))
