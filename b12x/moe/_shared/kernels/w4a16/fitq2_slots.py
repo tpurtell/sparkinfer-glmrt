@@ -22,7 +22,9 @@ Entry points:
 - :func:`fitq2_slots_dispatch`: which program a layer runs by default (the old one for one or two codes).
 - :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
 
-Only the routed INT8 decode (``activations="a8", a8_decode=True``) has a slot kernel so far (ticket (b)).
+Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)) and the A16 decode
+(``activations="a16"``, ticket (d)): the SM120 C6 dedicated kernel (:mod:`.fitq2_slots_c6_decode`) where every code
+of the layer has a C6 body and the geometry is C6's, else the generic A16 decode (:mod:`.fitq2_slots_a16_decode`).
 """
 from __future__ import annotations
 
@@ -143,9 +145,10 @@ class FitqSlotsCompileResult:
     fitq_code_menu: int
     slot_count: int = SLOT_COUNT
     slot_abi_version: int = SLOT_ABI_VERSION
-    path: str = "a8_decode"
+    path: str = "a8_decode"          # "a8_decode" (ticket (b)) | "a16_decode" (ticket (d))
     activations: str = "a8"
     fitq_a8_decode: bool = True
+    slot_kernel: str = "a8"          # "a8" | "c6" (SM120 C6 dedicated A16 decode) | "generic" (A16 decode)
     direct_topk_routes: bool = False
     broadcast_suh: bool = False
     broadcast_svh: bool = False
@@ -222,9 +225,22 @@ def compile_fitq2_slots(
     ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
     defaults (:func:`a8r_validate_plan`)."""
+    if activations == "a16" and not a8_decode and not warp_specialized:
+        return _compile_fitq2_slots_a16(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
+            route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
+            force_tile_config=force_tile_config, tier_bits=tier_bits, slot_class=slot_class,
+            trellis_codebook=trellis_codebook, fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order,
+            fitq_n64_major=fitq_n64_major, swiglu_limit=swiglu_limit, activation=activation,
+            moe_block_size=moe_block_size, rotation_input_dtype=rotation_input_dtype,
+            full_rotation_output_dtype=full_rotation_output_dtype, route_ids_dtype=route_ids_dtype,
+            workspace_sms=workspace_sms, live_rows=live_rows, **options,
+        )
     if not a8_decode or activations != "a8":
-        raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode kernel only (activations='a8', "
-                         "a8_decode=True); the other paths run the paired kernels")
+        raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode (activations='a8', a8_decode=True) and an "
+                         "A16 decode (activations='a16', a8_decode=False, warp_specialized=False); prefill runs the "
+                         "paired kernels")
+    options.pop("slot_kernel", None)
     options.pop("tier0_num_experts", None)
     options.pop("tier1_num_experts", None)
     activation = normalize_moe_activation(activation)
@@ -402,6 +418,288 @@ def compile_fitq2_slots(
     return result
 
 
+# ----------------------------------------------------------------------------------------------- A16 decode (d)
+# Planner options the A16 decode slot kernels do not take: the value each must keep (ticket (d)).
+_A16_SLOT_DEFAULTS = {
+    "direct_topk_routes": False, "broadcast_suh": False, "broadcast_svh": False, "paired_boundary": None,
+    "compact_weights": False, "token_major_rotation": False, "fused_input_rotation": False, "input_format": "bf16",
+    "fc2_dtype": "fp16", "decode_schedule": None, "a8_schedule": None, "ws_accum_bits": None,
+    "ws_shared_fc1_rotation": False, "ws_dynamic_tiles": False, "ws_input_stages": None, "ws_prerotate": None,
+    "row_addresses": False, "ling_fixed64": False, "force_blocks_per_sm": None, "_kimi_tp6_override": None,
+    "_k4_decode_override": None, "_mul1_routed_decode_override": None, "_sm121_mul1_routed_decode_override": None,
+}
+SLOT_KERNELS = ("c6", "generic")
+# Planner markers (the slot ABI's runtime code ids) of every FITQ 2.0 code an A16 decode slot kernel decodes.
+A16_MARKER_OF: dict[str, int] = {
+    "fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175, "fq2": 2020,
+    "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046,
+}
+
+
+def a16s_marker_kind(marker: int) -> str:
+    """FITQ 2.0 kind of a planner marker for the A16 decode (any routed FITQ 2.0 code; stored widths 2 / 3 / 6 are
+    read as fq2 / fq3 / fq6 and refused later by :func:`canonical_slot_marker`)."""
+    from b12x.moe._shared.trellis_codebooks import FITQ_CODES, fitq_stored_width
+
+    from .fitq2_routed import fitq2_kind
+
+    by_width = {fitq_stored_width(k): code for k, code in FITQ_CODES.items()}
+    code = by_width.get(fitq_stored_width(int(marker)))
+    if code is None:
+        raise ValueError(f"A16 decode slots: width key {marker!r} is not a FITQ 2.0 code")
+    return fitq2_kind(code)
+
+
+def a16s_canonical_kind(code: int, where: str) -> str:
+    """The A16 twin of :func:`canonical_slot_marker` (fq5 has an A16 body but no INT8 one)."""
+    kind = a16s_marker_kind(code)
+    canonical = A16_MARKER_OF.get(kind)
+    if canonical is None:
+        raise ValueError(f"{where}: {kind} has no A16 decode slot body")
+    if int(code) != canonical:
+        raise ValueError(f"{where}: code {int(code)} is the stored-width alias of {kind}; use its marker {canonical}")
+    return kind
+
+
+def a16s_c6_eligible(*, arch, activation: str, size_m: int, moe_block_size: int, hidden_size: int,
+                     intermediate_size: int, force_tile_config, rotation_input_dtype: str,
+                     full_rotation_output_dtype: str) -> bool:
+    """The paired planner's SM120 C6 decode conditions (``compile_mixed_trellis``), codes aside."""
+    fc1_k, fc1_n, fc2_k, fc2_n = (int(v) for v in force_tile_config)
+    return (tuple(arch) == (12, 0) and normalize_moe_activation(activation) in ("silu", "silu_post_clamp", "situ")
+            and 0 < int(size_m) <= 80 and int(moe_block_size) == 8 and fc1_k in (64, 128) and fc2_k == fc1_k
+            and fc1_n in (128, 256) and fc2_n in (128, 256) and int(hidden_size) % 128 == 0
+            and int(intermediate_size) % 128 == 0 and rotation_input_dtype == "bf16"
+            and full_rotation_output_dtype in ("fp32", "bf16"))
+
+
+def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, slot_kernel: str | None = None,
+              c6_ok: bool = True) -> tuple[str, str]:
+    """``(slot_kernel, slot_class)`` of an A16 decode layer: the SM120 C6 class binary when every code has a C6 body
+    and the geometry is C6's (``c6_ok``), else the generic class binary; the smallest class holding the codes."""
+    from .fitq2_slots_c6_decode import C6S_CLASSES, c6s_class_for_kinds
+
+    if slot_kernel not in (None, *SLOT_KERNELS):
+        raise ValueError(f"slot_kernel must be one of {SLOT_KERNELS}, got {slot_kernel!r}")
+    kinds = None
+    if markers is not None:
+        kinds = [a16s_canonical_kind(m, "A16 decode slots") for m in markers]
+        if not 1 <= len(kinds) <= SLOT_COUNT or len(set(kinds)) != len(kinds):
+            raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} distinct codes per layer, got {tuple(markers)}")
+    if slot_kernel is None:
+        c6_class = c6s_class_for_kinds(kinds) if kinds is not None else (slot_class if slot_class in C6S_CLASSES
+                                                                         else None)
+        slot_kernel = "c6" if c6_ok and c6_class is not None else "generic"
+    if slot_kernel == "c6":
+        classes, a16g_class_for = C6S_CLASSES, None
+    else:
+        from .fitq2_slots_a16_decode import A16G_CLASSES as classes
+        from .fitq2_slots_a16_decode import a16g_class_for
+    if slot_kernel == "c6" and not c6_ok:
+        raise ValueError("the C6 slot kernel needs SM120 and C6's decode geometry (gated, <= 80 rows, block 8)")
+    need = None
+    if kinds is not None:
+        need = (c6s_class_for_kinds(kinds) if slot_kernel == "c6"
+                else a16g_class_for([A16_MARKER_OF[k] for k in kinds]))
+        if need is None:
+            raise ValueError(f"codes {tuple(kinds)} have no {slot_kernel} A16 decode class")
+    if slot_class is None:
+        if need is None:
+            raise ValueError("A16 decode slots need tier_bits or slot_class")
+        slot_class = need
+    if slot_class not in classes:
+        raise ValueError(f"{slot_kernel} A16 decode slots: unknown class {slot_class!r}")
+    if kinds is not None and set(kinds) - set(classes[slot_class]):
+        raise ValueError(f"codes {tuple(kinds)} are not all in {slot_kernel} class {slot_class} {classes[slot_class]}")
+    return slot_kernel, slot_class
+
+
+def _compile_fitq2_slots_a16(
+    *, size_m, hidden_size, intermediate_size, top_k, route_num_experts, max_m_blocks, sms, max_shared_mem,
+    force_tile_config, tier_bits, slot_class, trellis_codebook, fitq_srow_bytes, tile_order, fitq_n64_major,
+    swiglu_limit, activation, moe_block_size, rotation_input_dtype, full_rotation_output_dtype, route_ids_dtype,
+    workspace_sms, live_rows, slot_kernel=None, **options,
+) -> FitqSlotsCompileResult:
+    """The A16 decode class binary (ticket (d)): the SM120 C6 dedicated kernel on slots where every code has a C6
+    body and the geometry is C6's, else the generic A16 decode on slots (SM121; fq2p5 / fq3p5 / fq4p5 / fq5)."""
+    from b12x.moe._shared.trellis_codebooks import normalize_mixed_codebook
+
+    from .fitq2_slots_c6_decode import C6S_VERSION, W4A16MixedTrellisSM120FitqDecodeSlots, c6s_class_menu
+    from .fitq_ws_a8 import _resolve_target_cc
+    from .mixed_trellis import _descriptor_bits
+    from .mixed_trellis_k4 import _WS_HEADER
+
+    options.pop("tier0_num_experts", None)
+    options.pop("tier1_num_experts", None)
+    for name, value in options.items():
+        if name not in _A16_SLOT_DEFAULTS:
+            raise TypeError(f"A16 decode slots: unexpected option {name!r}")
+        if value != _A16_SLOT_DEFAULTS[name]:
+            raise ValueError(f"A16 decode slots do not support {name}={value!r}")
+    if live_rows:
+        raise ValueError("A16 decode slots run exact rows (live_rows=False): the paired A16 decode programs do")
+    if normalize_mixed_codebook(trellis_codebook) != FITQ:
+        raise ValueError("A16 decode slots require the FITQ codebook")
+    activation = normalize_moe_activation(activation)
+    is_gated = is_gated_moe_activation(activation)
+    if not is_gated:
+        swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
+    tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+    if int(moe_block_size) != 8:
+        raise ValueError("A16 decode slots require moe_block_size=8 (the decode route block)")
+    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
+    if tile_order != "input_major" and (int(hidden_size) % 64 or int(intermediate_size) % 64):
+        raise ValueError("FITQ 2.0 tile_order='n64_major' requires hidden and intermediate sizes divisible by 64")
+    if route_ids_dtype not in (torch.int32, torch.int64):
+        raise TypeError("mixed Trellis route IDs must be int32 or int64")
+    if rotation_input_dtype != "bf16" or full_rotation_output_dtype not in ("fp32", "bf16"):
+        raise ValueError("A16 decode slots take bf16 input and an fp32 or bf16 output")
+    arch = _resolve_target_cc()
+    c6_ok = a16s_c6_eligible(arch=arch, activation=activation, size_m=size_m, moe_block_size=moe_block_size,
+                             hidden_size=hidden_size, intermediate_size=intermediate_size,
+                             force_tile_config=force_tile_config, rotation_input_dtype=rotation_input_dtype,
+                             full_rotation_output_dtype=full_rotation_output_dtype)
+    markers = None if tier_bits is None else tuple(int(b) for b in tier_bits)
+    slot_kernel, slot_class = a16s_plan(markers, slot_class=slot_class, slot_kernel=slot_kernel, c6_ok=c6_ok)
+    if slot_kernel == "c6":
+        menu = c6s_class_menu(slot_class)
+    else:
+        from .fitq2_slots_a16_decode import A16G_VERSION, W4A16MixedTrellisSlotsKernel, a16g_class_menu
+
+        menu = a16g_class_menu(slot_class)
+    if slot_kernel == "c6" and _WS_HEADER + int(max_m_blocks) > 4 * int(workspace_sms or sms):
+        raise ValueError(f"C6 slot kernel: {max_m_blocks} route blocks need C6's multi-kernel fallback at "
+                         f"{workspace_sms or sms} SMs (the slot kernel runs the persistent schedule only)")
+    route_num_experts = int(route_num_experts)
+    descriptor_bits = _descriptor_bits(route_num_experts)
+    fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (int(v) for v in force_tile_config)
+
+    def make_kernel(num_experts: int, marker: int) -> W4A16FusedMoeKernel:
+        # compile_mixed_trellis's make_kernel for the A16 decode tiers (no decode schedule, block-8 FC2).
+        return W4A16FusedMoeKernel(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, num_experts=num_experts,
+            top_k=top_k, activation=activation, swiglu_limit=swiglu_limit, apply_router_weight_on_input=False,
+            zero_fc2_output=False, fc1_tile_n=fc1_tile_n, fc1_tile_k=fc1_tile_k, fc2_tile_n=fc2_tile_n,
+            fc2_tile_k=fc2_tile_k, moe_block_size=moe_block_size, max_m_blocks=max_m_blocks,
+            fc2_moe_block_size=moe_block_size, fc2_schedule_route_block_factor=1, element_dtype="fp16",
+            fc2_dtype="fp16", weight_layout="trellis_t256", scale_format="e4m3_k32", w13_layout="trellis_t256_proj",
+            trellis_bits=int(marker), trellis_codebook=FITQ, mixed_fitq_row_scales=True,
+            fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
+            workspace_sms=workspace_sms, rotation_input_dtype=rotation_input_dtype, broadcast_suh=False,
+            direct_topk_routes=False, schedule_whole_tiles=True, fused_input_rotation=False,
+            activation_output_a8=False,
+        )
+
+    menu_tiers = tuple(make_kernel(route_num_experts, m) for m in menu)
+    driver = make_kernel(2 * route_num_experts, menu[0])
+    if slot_kernel == "c6":
+        kernel = W4A16MixedTrellisSM120FitqDecodeSlots(driver=driver, menu_tiers=menu_tiers, slot_class=slot_class,
+                                                       descriptor_bits=descriptor_bits)
+        version, smem_bytes = C6S_VERSION, kernel.smem_bytes()
+    else:
+        kernel = W4A16MixedTrellisSlotsKernel(driver=driver, menu_tiers=menu_tiers, slot_class=slot_class,
+                                              descriptor_bits=descriptor_bits)
+        version, smem_bytes = A16G_VERSION, int(kernel.shared_words) * 4
+        if smem_bytes > int(max_shared_mem):
+            raise ValueError(f"generic A16 slot class {slot_class} needs {smem_bytes} B of shared memory "
+                             f"(device limit {int(max_shared_mem)})")
+    device = int(torch.cuda.current_device())
+    from . import mixed_trellis as mt     # compile entry points looked up there: the planner's AOT fakes apply
+
+    topk_sum = mt.compile_w4a16_topk_sum(
+        m=size_m, topk=top_k, hidden_size=hidden_size, element_dtype="fp16", full_rotation=True,
+        full_rotation_output_dtype=full_rotation_output_dtype, num_experts=route_num_experts,
+        route_num_experts=route_num_experts, route_ids_dtype=route_ids_dtype, use_expert_map=True,
+        broadcast_svh=False, row_addresses=False, live_rows=False,
+    )
+    cache_key = (f"fitq2_slots_a16_{slot_kernel}", device, kernel.__cache_key__, str(route_ids_dtype), int(size_m),
+                 int(max_m_blocks))
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        return replace(cached, topk_sum=topk_sum, sms=int(sms), workspace_sms=workspace_sms,
+                       route_num_experts=route_num_experts, total_experts=route_num_experts)
+
+    compile_rows = _fake_m_for_specialization(size_m) * top_k
+    fc1_cols = (2 if is_gated else 1) * intermediate_size
+    f16 = cutlass.Float16
+
+    def tensor(dtype, elements: int, *, align: int = 16):
+        return cute.runtime.make_fake_compact_tensor(dtype, (max(int(elements), 1),), assumed_align=align)
+
+    def gptr(dtype, align=16):
+        return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+    def slot_args():
+        return (gptr(cutlass.Int32), gptr(cutlass.Int32), gptr(cutlass.Int32), gptr(cutlass.Int32),
+                gptr(cutlass.Float32), gptr(cutlass.Float32))
+
+    scratch = max(fc1_cols * compile_rows, hidden_size * compile_rows, 4 * 256 * moe_block_size * 256)
+    placeholder = Int32(max(route_num_experts, 1))
+    compile_args = (
+        gptr(_cutlass_element_dtype(rotation_input_dtype)),
+        tensor(f16, compile_rows * hidden_size),
+        tensor(f16, compile_rows * hidden_size),
+        *(a for _ in range(SLOT_COUNT) for a in slot_args()),
+        tensor(f16, compile_rows * fc1_cols),
+        tensor(f16, compile_rows * intermediate_size),
+        tensor(f16, compile_rows * hidden_size),
+        tensor(cutlass.Int32, moe_block_size),
+        tensor(cutlass.Int64 if route_ids_dtype == torch.int64 else cutlass.Int32, compile_rows),
+        tensor(cutlass.Int32, 1),
+        tensor(cutlass.Int32, 1, align=4),
+        gptr(cutlass.Int32, 4),
+        gptr(cutlass.Int32, 4),
+        gptr(cutlass.Float32, 4),
+        tensor(cutlass.Float32, scratch),
+        tensor(cutlass.Float32, scratch),
+        tensor(cutlass.Int32, 4 * 256 + 2),
+        gptr(f16),
+        gptr(f16),
+        gptr(f16),
+        gptr(cutlass.Uint8),
+        placeholder,                                       # total_experts
+        1,                                                 # active_m
+        1,                                                 # grid_x
+        mt.current_cuda_stream(),
+        # Codes, then gate / up / down counts per slot: runtime scalars, never constants of the binary.
+        *(Int32(menu[s % len(menu)]) for s in range(SLOT_COUNT)),
+        *(placeholder for _ in range(3 * SLOT_COUNT)),
+        Int32(route_num_experts),
+    )
+    raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
+    compiled = mt.b12x_compile(
+        kernel,
+        *compile_args,
+        compile_spec=KernelCompileSpec.from_key(f"moe.w4a16.fitq2_slots_a16_{slot_kernel}", version, cache_key),
+        dsl_compile_options=OptLevel(2),
+    )
+    result = FitqSlotsCompileResult(
+        compiled=compiled, topk_sum=topk_sum,
+        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), FITQ), kernel=kernel,
+        size_m=int(size_m), hidden_size=int(hidden_size), intermediate_size=int(intermediate_size),
+        top_k=int(top_k), total_experts=route_num_experts, route_num_experts=route_num_experts,
+        trellis_codebook=FITQ, moe_block_size=int(moe_block_size), max_m_blocks=int(max_m_blocks), sms=int(sms),
+        shared_memory_bytes=int(smem_bytes), rotation_input_dtype=str(rotation_input_dtype),
+        route_ids_dtype=route_ids_dtype, fitq_srow_bytes=int(fitq_srow_bytes), tile_order=tile_order,
+        fitq2_routed_layout=fitq2_routed_layout_tag(FITQ, tile_order), activation=activation, live_rows=False,
+        slot_class=slot_class, code_menu=tuple(menu), fitq_code_menu=fitq2_code_menu_mask_a16(menu),
+        path="a16_decode", activations="a16", fitq_a8_decode=False, slot_kernel=slot_kernel,
+        workspace_sms=workspace_sms, blocks_per_sm=int(kernel.blocks_per_sm),
+        fc1_tile_k=fc1_tile_k, fc1_tile_n=fc1_tile_n, fc2_tile_k=fc2_tile_k, fc2_tile_n=fc2_tile_n,
+    )
+    _CACHE[cache_key] = result
+    return result
+
+
+def fitq2_code_menu_mask_a16(markers: Sequence[int]) -> int:
+    """Bitmask of an A16 menu over :data:`FITQ2_CODE_LADDER`."""
+    mask = 0
+    for m in markers:
+        mask |= 1 << FITQ2_CODE_LADDER.index(a16s_marker_kind(m))
+    return mask
+
+
 # ----------------------------------------------------------------------------------------------- dispatch
 # Default program of one routed layer, the same policy on every path. TJ's answer to Ask #336: the general slot kernel
 # may replace the old programs directly only if it is never slower; otherwise he decides once it is done and dueled.
@@ -412,7 +710,7 @@ def compile_fitq2_slots(
 SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 # The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
 # body for). A path without one is refused by name.
-_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker}
+_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canonical_kind}
 # One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
 # the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
 # ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
@@ -502,9 +800,11 @@ def validate_slot_layer(
     gated: bool,
     descriptor_bits: int,
     experts: int,
+    path: str = "a8_decode",
 ) -> None:
     """Host checks of DESIGN-1053 section 1.4(i), on plain lists (CPU-testable). Raises ``ValueError`` naming the
-    offending slot or descriptor entry.
+    offending slot or descriptor entry. ``path`` names the kernel family whose code table applies (the A16 decode
+    also decodes fq5).
 
     - ``1 <= k <= 4`` resident codes, distinct, every one in the binary's class ``menu``;
     - per resident slot ``(gate, up, down)`` counts in ``[0, 2**descriptor_bits]``, at least one nonzero, gate 0
@@ -519,11 +819,15 @@ def validate_slot_layer(
     if len(counts) != k:
         raise ValueError(f"slot ABI: {k} codes but {len(counts)} count triples")
     kinds = []
-    menu_kinds = {a8s_marker_kind(m) for m in menu}
+    if path not in ("a8_decode", "a16_decode"):
+        raise ValueError(f"slot ABI: unknown path {path!r}")
+    kind_of = a16s_marker_kind if path == "a16_decode" else a8s_marker_kind
+    canonical = a16s_canonical_kind if path == "a16_decode" else canonical_slot_marker
+    menu_kinds = {kind_of(m) for m in menu}
     for s, code in enumerate(codes):
         if int(code) == A8S_ABSENT_CODE:
             raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
-        kind = canonical_slot_marker(code, f"slot ABI: slot {s}")
+        kind = canonical(code, f"slot ABI: slot {s}")
         if kind not in menu_kinds:
             raise ValueError(f"slot ABI: slot {s} code {code} ({kind}) is not in the binary's menu")
         if kind in kinds:
@@ -641,7 +945,7 @@ def bind_mixed_trellis_slots(
         raise ValueError("slot ABI: global_to_combined must be a permutation of [0, E) (every expert resident)")
     rows = descriptor_map.detach().cpu().view(3, E).tolist()
     validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
-                        experts=E)
+                        experts=E, path=launch.path)
 
     bound = []
     for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts)):
@@ -802,6 +1106,15 @@ def run_bound_mixed_trellis_slots(
     if blocks > launch.max_m_blocks or buffers.packed_route_indices.numel() < slots \
             or buffers.block_expert_ids.numel() < blocks:
         raise RuntimeError("slot ABI request exceeds the launch's route-block capacity")
+    grid_x = 1                       # the routed INT8 decode sizes its own grids
+    if launch.path == "a16_decode":
+        grid_x = max(int(launch.blocks_per_sm) * int(launch.sms), 1)
+        if launch.slot_kernel == "c6":
+            from .mixed_trellis_k4 import _WS_HEADER
+
+            if _WS_HEADER + int(launch.max_m_blocks) > 4 * int(launch.sms):
+                raise RuntimeError("C6 slot kernel: the launch's route blocks need C6's multi-kernel fallback at "
+                                   f"{launch.sms} SMs (the slot kernel runs the persistent schedule only)")
     live = live_rows_ptr if launch.live_rows else None
     packed, block_experts, packed_count = pack_topk_routes_by_expert(
         topk_ids, launch.moe_block_size, binding.route_num_experts, expert_map=binding.global_to_combined,
@@ -846,7 +1159,7 @@ def run_bound_mixed_trellis_slots(
         make_ptr(cutlass.Uint8, launch.trellis_lut.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
         Int32(binding.total_experts),
         m,
-        1,
+        grid_x,
         stream,
         tier0_code=Int32(codes[0]), tier1_code=Int32(codes[1]), tier2_code=Int32(codes[2]),
         tier3_code=Int32(codes[3]),
@@ -880,23 +1193,31 @@ def run_bound_mixed_trellis_slots(
 
 # ----------------------------------------------------------------------------------------------- bench (f)
 class _BenchBackend:
-    """General backend of ``benchmarks/bench_fitq2_general.py`` (``--general auto``): the routed INT8 decode."""
+    """General backend of ``benchmarks/bench_fitq2_general.py`` (``--general auto``): the routed INT8 decode
+    (``a8d``, ticket (b)) and the A16 decode (``a16d``, ticket (d): C6 on SM120, the generic kernel elsewhere)."""
 
     name = "fitq2-slots"
 
     def refuse(self, path, markers):
-        if path != "a8d":
-            return f"fitq2-slots: no slot kernel for path {path} yet (ticket (b) is the routed INT8 decode)"
+        if path not in ("a8d", "a16d"):
+            return f"fitq2-slots: no slot kernel for path {path} yet (tickets (b), (d): the routed decodes)"
         if not 1 <= len(markers) <= SLOT_COUNT:
             return f"fitq2-slots: {len(markers)} codes (1..{SLOT_COUNT})"
         try:
-            a8s_class_for(markers)
+            if path == "a8d":
+                a8s_class_for(markers)
+            else:
+                a16s_plan(tuple(markers), c6_ok=False)
         except ValueError as e:
             return f"fitq2-slots: {e}"
         return None
 
     def compile(self, options, markers):
-        return compile_fitq2_slots(**dict(options, tier_bits=tuple(markers)))
+        opts = dict(options, tier_bits=tuple(markers))
+        if not opts.get("a8_decode"):
+            opts.setdefault("activations", "a16")
+            opts["a8_decode"] = False
+        return compile_fitq2_slots(**opts)
 
     def bind(self, launch, layer):
         return bind_mixed_trellis_slots(layer.tiers, layer.markers, layer.global_to_combined, layer.descriptor,
@@ -909,8 +1230,9 @@ class _BenchBackend:
         return run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers, live_rows_ptr=live_rows_ptr)
 
     def route(self, launch, capacity):
-        return {"slot_class": launch.slot_class, "menu": list(launch.code_menu),
-                "launches": [list(r) for r in launch.route_launches]}
+        return {"slot_kernel": launch.slot_kernel, "slot_class": launch.slot_class, "menu": list(launch.code_menu),
+                "launches": [list(r) for r in launch.route_launches], "blocks_per_sm": launch.blocks_per_sm,
+                "smem": launch.shared_memory_bytes}
 
 
 def bench_backend():
@@ -926,6 +1248,7 @@ __all__ = [
     "FitqSlotsCompileResult",
     "bench_backend",
     "bind_mixed_trellis_slots",
+    "a16s_plan",
     "compile_fitq2_slots",
     "fitq2_code_menu_mask",
     "fitq2_slots_dispatch",
