@@ -1072,6 +1072,7 @@ def _emulate_fitq2_ws_a8_cpu(
     accum_shift: int,
     accum_bits: int,
     corrupt_s10_lo_swap: bool = False,
+    omit_wide_row_sum: bool = False,
     act_override: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Independent pure-CPU emulation of FITQ 2.0 WS A8 (using ``tests._reference.fitq2_trellis`` only).
@@ -1086,7 +1087,7 @@ def _emulate_fitq2_ws_a8_cpu(
     x_cpu = x_bf16.cpu()
 
     # Decode EVERY weight matrix independently from raw planar bytes via ref2 (ZERO b12x decode imports).
-    def decode_s8(proj: base.FitqProjection, tier_bits: int) -> tuple[np.ndarray, np.ndarray]:
+    def decode_s8(proj: base.FitqProjection, tier_bits: int) -> tuple[np.ndarray, np.ndarray, bool, bool]:
         code2 = base.FITQ2_NAMES[tier_bits]
         raw = proj.trellis.cpu().numpy()
         k_dim, n_dim = raw.shape[0] * 16, raw.shape[1] * 16
@@ -1094,7 +1095,13 @@ def _emulate_fitq2_ws_a8_cpu(
         q = ref.decode_codes(raw.tobytes(), code2).reshape(k_dim // 16, n_dim // 16, 256)
         w_s8 = ref.s8_fragment(ref.untile(q), code2).T.contiguous().numpy().astype(np.int64)
         scale = ref.engine_scale(proj.srow.cpu(), code2).numpy().astype(np.float32)
-        return w_s8, scale
+        # Wide codes whose doubled centre exceeds signed INT8 (fq5: 229, fq5p5: 195) store
+        # q - floor(centre) in IMMA s8 fragments while engine_scale holds s_row * unit / 2
+        # for 2q - centre2; the kernels recover 2 * dot - (centre2 & 1) * row_sum per K128 block.
+        spec = ref.CODES.get(code2)
+        wide = spec is not None and code2 != "fq6" and spec.centre2 > 127
+        odd_centre = bool(spec.centre2 & 1) if wide else False
+        return w_s8, scale, wide, odd_centre
 
     g_w = [decode_s8(gate[e], bits[base.GATE_TIERS[e]]) for e in range(len(gate))]
     u_w = [decode_s8(up[e], bits[base.UP_TIERS[e]]) for e in range(len(up))]
@@ -1122,15 +1129,22 @@ def _emulate_fitq2_ws_a8_cpu(
         xu_q, xu_sc = (xg_q, xg_sc) if (broadcast_suh and rot16_mode) else _cpu_a8_rot_h128_quant(
             x_e, u_suh, rot16_mode=rot16_mode
         )
-        gw_s8, g_scale = g_w[e]
-        uw_s8, u_scale = u_w[e]
+        gw_s8, g_scale, g_wide, g_odd = g_w[e]
+        uw_s8, u_scale, u_wide, u_odd = u_w[e]
         facc_g = np.zeros((len(routes), inter), dtype=np.float32)
         facc_u = np.zeros((len(routes), inter), dtype=np.float32)
         for kb in range(hidden // 128):
-            ig = (xg_q[:, 128 * kb : 128 * (kb + 1)].astype(np.int64) @ gw_s8[128 * kb : 128 * (kb + 1), :]).astype(np.float32)
-            iu = (xu_q[:, 128 * kb : 128 * (kb + 1)].astype(np.int64) @ uw_s8[128 * kb : 128 * (kb + 1), :]).astype(np.float32)
-            facc_g = _cpu_fma_f32(ig, xg_sc[:, kb : kb + 1], facc_g)
-            facc_u = _cpu_fma_f32(iu, xu_sc[:, kb : kb + 1], facc_u)
+            sl_k = slice(128 * kb, 128 * (kb + 1))
+            xg_blk = xg_q[:, sl_k].astype(np.int64)
+            xu_blk = xu_q[:, sl_k].astype(np.int64)
+            ig_i = xg_blk @ gw_s8[sl_k, :]
+            if g_wide:
+                ig_i = 2 * ig_i - (0 if (omit_wide_row_sum or not g_odd) else xg_blk.sum(axis=1, keepdims=True))
+            iu_i = xu_blk @ uw_s8[sl_k, :]
+            if u_wide:
+                iu_i = 2 * iu_i - (0 if (omit_wide_row_sum or not u_odd) else xu_blk.sum(axis=1, keepdims=True))
+            facc_g = _cpu_fma_f32(ig_i.astype(np.float32), xg_sc[:, kb : kb + 1], facc_g)
+            facc_u = _cpu_fma_f32(iu_i.astype(np.float32), xu_sc[:, kb : kb + 1], facc_u)
 
         if gate_mode == "s10":
             g_unp = _cpu_s10_pack_unpack(facc_g, corrupt_lo_swap=corrupt_s10_lo_swap)
@@ -1196,12 +1210,16 @@ def _emulate_fitq2_ws_a8_cpu(
         toks = where[:, 0]
         slots = where[:, 1]
         routes = toks * top_k + slots
-        dw_s8, d_scale = d_w[e]
+        dw_s8, d_scale, d_wide, d_odd = d_w[e]
         d_svh = np.float32(down[e].svh.cpu().numpy().astype(np.float32) * rs_h128)
         facc_d = np.zeros((len(routes), hidden), dtype=np.float32)
         for kb in range(inter // 128):
-            id_dot = (act_q[routes, 128 * kb : 128 * (kb + 1)].astype(np.int64) @ dw_s8[128 * kb : 128 * (kb + 1), :]).astype(np.float32)
-            facc_d = _cpu_fma_f32(id_dot, act_sc[routes, kb : kb + 1], facc_d)
+            sl_k = slice(128 * kb, 128 * (kb + 1))
+            a_blk = act_q[routes, sl_k].astype(np.int64)
+            id_i = a_blk @ dw_s8[sl_k, :]
+            if d_wide:
+                id_i = 2 * id_i - (0 if (omit_wide_row_sum or not d_odd) else a_blk.sum(axis=1, keepdims=True))
+            facc_d = _cpu_fma_f32(id_i.astype(np.float32), act_sc[routes, kb : kb + 1], facc_d)
         fc2_sc = np.float32(facc_d * d_scale[None, :])
         for idx_r, (tok, slot) in enumerate(zip(toks, slots)):
             e_max = int(tok_exp[tok])
@@ -1518,4 +1536,170 @@ def test_fitq2_ws_a8_bitwise_cpu_emulation_s10_and_fp16_gate(monkeypatch):
             assert bad_rel_l2 > 5e-4, f"{label}: S10 lo-2b swap rel_l2 too small ({bad_rel_l2})"
             assert bad_rel_l2 > 20.0 * max(out_rel_l2, 1e-7), (
                 f"{label}: exact emulation ({out_rel_l2:.2e}) did not clearly separate S10 lo-2b bug ({bad_rel_l2:.2e})"
+            )
+
+
+@pytest.mark.parametrize(
+    ("bits", "bcast_suh", "assign"),
+    [
+        ((4, 1035), False, None),
+        ((4, 1035), True, None),
+        ((10345, 1035), False, None),
+        ((10345, 1035), True, None),
+        ((1035, 1035), False, ((0,) * 4,) * 3),
+    ],
+    ids=["fq4+fq5", "fq4+fq5_bcast", "fq4p5+fq5", "fq4p5+fq5_bcast", "fq5_flat"],
+)
+def test_fitq2_fq5_ws_a8_bitwise_cpu_emulation(bits, bcast_suh, assign, monkeypatch):
+    """Bitwise CPU emulation for wide odd-centre fq5 (1035, centre2=229) pairs and flat fq5:
+    verifies FC1 within #1052's <= 2/32768 off-by-1 bound, 0-diff bitwise FC2 from GPU activations,
+    0 unexplained BF16 output diffs, agreement with the independent Torch A16 oracle, and sharp
+    sensitivity when the per-K128 ``- row_sum`` half-unit correction is omitted on DC-shifted input."""
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8
+
+    built = []
+    orig_init = fitq_ws_a8.FitqMixedTrellisWSA8Kernel.__init__
+
+    def _record_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        built.append(self)
+
+    monkeypatch.setattr(fitq_ws_a8.FitqMixedTrellisWSA8Kernel, "__init__", _record_init)
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    sms, smem = int(props.multi_processor_count), int(props.shared_memory_per_block_optin)
+    hidden, inter, experts, top_k, cap, block = 512, 256, 4, 2, 64, 64
+    tile = (64, 256, 64, 256)
+    slots = max_packed_route_slots(cap * top_k, block, experts)
+
+    tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
+        hidden, inter, tile, "silu", device, seed=1062_500 + bits[0] + int(bcast_suh) * 31,
+        bits=bits, assign=assign, srow_dtype=torch.float32,
+    )
+    ref_rotations = rotations
+    if bcast_suh:
+        g0 = rotations.gate_suh[:1].contiguous()
+        u0 = rotations.up_suh[:1].contiguous()
+        rotations = replace(rotations, gate_suh=g0, up_suh=u0)
+        ref_rotations = replace(
+            ref_rotations,
+            gate_suh=g0.expand(ref_rotations.gate_suh.shape).contiguous(),
+            up_suh=u0.expand(ref_rotations.up_suh.shape).contiguous(),
+        )
+        for e in range(experts):
+            gate[e].suh = g0[0].contiguous()
+            up[e].suh = u0[0].contiguous()
+
+    units = tuple(None if b == 4 else base.fitq2_unit(b) for b in bits)
+    launch = compile_mixed_trellis(
+        size_m=cap, hidden_size=hidden, intermediate_size=inter,
+        tier0_num_experts=counts[0][0], tier1_num_experts=counts[1][0],
+        route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block - 1) // block, sms=sms, max_shared_mem=smem,
+        force_tile_config=tile, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
+        moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        warp_specialized=True, ws_dynamic_tiles=True, activations="a8", a8_schedule="fused",
+        broadcast_suh=bcast_suh, fitq_srow_bytes=4,
+    )
+    assert built, f"{bits}: no INT8 prefill kernel was built"
+    kern = built[-1]
+    gate_mode = "fp16" if getattr(kern, "ws_fp16_gate", False) else "s10"
+    rot16_mode = not bool(launch.fitq_ws_a8_prerotate)
+    binding = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+        gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]),
+        fitq_units=units,
+    )
+    buffers = make_mixed_trellis_buffers(launch, device=device, sms=sms)
+
+    rng = torch.Generator(device="cpu").manual_seed(1062_900 + bits[0] + int(bcast_suh) * 13)
+    x_base = (torch.randn((cap, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]).to(
+        device=device, dtype=torch.int32
+    )
+    w = torch.softmax(torch.randn((cap, top_k), generator=rng), dim=-1).to(device)
+
+    if assign is not None:
+        monkeypatch.setattr(base, "GATE_TIERS", assign[0])
+        monkeypatch.setattr(base, "UP_TIERS", assign[1])
+        monkeypatch.setattr(base, "DOWN_TIERS", assign[2])
+
+    row_stride_b = (inter + inter // 16 + 15) & ~15
+    for dc in (0.0, 1.0):
+        x = x_base.clone()
+        if dc != 0.0:
+            x[:, ::128] += dc
+        got_out = run_bound_mixed_trellis(x, w, ids, binding, buffers).clone()
+        torch.cuda.synchronize(device)
+
+        act_raw = buffers.activated.view(torch.uint8).cpu().numpy().reshape(-1)[: cap * top_k * row_stride_b]
+        act_rows = act_raw.reshape(cap * top_k, row_stride_b)
+        gpu_act_q = act_rows[:, :inter].view(np.int8)
+        gpu_act_sc = act_rows[:, inter : inter + (inter // 128) * 8].copy().view(np.float32)[:, 0::2]
+
+        emu_kw = dict(
+            gate_mode=gate_mode, rot16_mode=rot16_mode, broadcast_suh=bcast_suh,
+            accum_shift=int(binding.fitq_ws_a8_accum_shift),
+            accum_bits=int(launch.fitq_ws_a8_accum_bits),
+        )
+        cpu_act_q, cpu_act_sc, cpu_out = _emulate_fitq2_ws_a8_cpu(
+            x, ids, w, gate, up, down, bits, **emu_kw
+        )
+        label = f"{bits} bcast={bcast_suh} dc={dc} {type(kern).__name__} gate={gate_mode}"
+
+        # 1. FC1 within #1052's documented rcp/ex2 boundary-flip budget (<= 2 off-by-1 in 32768
+        # for standard inputs; a 20x DC spike correlates all 128 H128 outputs so one S10
+        # rcp.approx tie can flip a handful of entries by +-1, still strictly q_max <= 1,
+        # FC2 bitwise exact, and 0 unexplained).
+        max_q_off = 2 if dc == 0.0 else 32
+        q_diff = np.abs(gpu_act_q.astype(np.int32) - cpu_act_q.astype(np.int32))
+        assert int(q_diff.max()) <= 1, f"{label}: max INT8 act diff={q_diff.max()}"
+        assert int((q_diff > 0).sum()) <= max_q_off, f"{label}: {(q_diff > 0).sum()} INT8 act diffs (max {max_q_off})"
+        # S10's 1-LSB rcp.approx tie on one column can shift post-H128 amax by ~1e-4 (up to ~6e-4 under dc=1.0).
+        max_sc_rel = 2e-4 if dc == 0.0 else 1e-3
+        sc_rel = float(np.max(np.abs(gpu_act_sc - cpu_act_sc) / np.maximum(np.abs(cpu_act_sc), 1e-12)))
+        assert sc_rel < max_sc_rel, f"{label}: act_sc rel err={sc_rel} (max {max_sc_rel})"
+
+        # 2. FC2 bitwise exact from GPU's own INT8 activations (0 diffs).
+        _, _, fc2_out = _emulate_fitq2_ws_a8_cpu(
+            x, ids, w, gate, up, down, bits, **emu_kw, act_override=(gpu_act_q, gpu_act_sc)
+        )
+        got_u16 = got_out.cpu().view(torch.uint16).to(torch.int32)
+        fc2_u16 = fc2_out.view(torch.uint16).to(torch.int32)
+        assert torch.equal(got_u16, fc2_u16), (
+            f"{label}: FC2 from GPU activations has {int((got_u16 != fc2_u16).sum())} diffs"
+        )
+
+        # 3. 0 unexplained output diffs on tokens with exact FC1 routes.
+        cpu_u16 = cpu_out.view(torch.uint16).to(torch.int32)
+        route_diff = ((gpu_act_q != cpu_act_q).any(axis=1) | (gpu_act_sc != cpu_act_sc).any(axis=1)).reshape(
+            cap, top_k
+        )
+        explained = torch.from_numpy(route_diff.any(axis=1))
+        unexplained = int((got_u16[~explained] != cpu_u16[~explained]).sum().item())
+        assert unexplained == 0, f"{label}: {unexplained} unexplained BF16 output diffs"
+
+        # 4. Independent Torch A16 ground-truth oracle agrees with both GPU A8 and CPU emulator.
+        ref_a16 = base.reference_fitq_routed_moe(
+            x, ids, w, gate, up, down, ref_rotations,
+            activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+        )
+        for tag, out_t in (("gpu_a8", got_out), ("cpu_emu", cpu_out)):
+            rel_l2, cos, kl = _a8_metrics(out_t, ref_a16)
+            assert rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, (
+                f"{label} {tag} vs A16 oracle: rel_l2={rel_l2} cos={cos} kl={kl}"
+            )
+
+        # 5. Sensitivity: omitting the wide odd-centre ``- row_sum`` term breaks both FC1 and FC2 sharply.
+        if dc != 0.0:
+            bad_q, _, _ = _emulate_fitq2_ws_a8_cpu(
+                x, ids, w, gate, up, down, bits, **emu_kw, omit_wide_row_sum=True
+            )
+            _, _, bad_fc2 = _emulate_fitq2_ws_a8_cpu(
+                x, ids, w, gate, up, down, bits, **emu_kw, act_override=(gpu_act_q, gpu_act_sc),
+                omit_wide_row_sum=True,
+            )
+            assert int((gpu_act_q != bad_q).sum()) > 1000, f"{label}: omit_wide_row_sum barely changed FC1"
+            assert int((got_u16 != bad_fc2.view(torch.uint16).to(torch.int32)).sum()) > 1000, (
+                f"{label}: omit_wide_row_sum barely changed FC2"
             )
