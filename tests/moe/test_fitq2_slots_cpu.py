@@ -347,7 +347,8 @@ def test_buffer_spec_cache_is_per_workspace_geometry(monkeypatch):
 
 def test_default_dispatch_keeps_the_flat_program_only_on_confirmed_cells():
     """TJ Ask #336 + coordinator rule: the general kernel is the default except on measured cells confirmed slower in
-    the main run and the placement-swapped confirm (RTX #30979: q4 one:fq6 at capacities 8 and 16)."""
+    the main run and the placement-swapped confirm (RTX #30979: q4 one:fq6 at capacities 8 and 16; Spark #31002:
+    glmf2 at one row on fq4, fq6, fq3 + fq4 and fq0p75 + fq4)."""
     q4, glmf = (2048, 512), (4096, 2048)
     for arch in ("sm_120", "sm_120a", "sm120", (12, 0)):
         for cap in (8, 16):
@@ -360,6 +361,17 @@ def test_default_dispatch_keeps_the_flat_program_only_on_confirmed_cells():
         assert fs.fitq2_slots_dispatch("sm_120", [M["fq1p75"], M["fq3"], M["fq6"]], *q4, cap) == "general"
         assert fs.fitq2_slots_dispatch("sm_120", [M["fq4"], M["fq6"]], *q4, cap) == "general"
         assert fs.fitq2_slots_dispatch("sm_120", [M["fq0p75"]], *q4, cap) == "general"
+    glmf2 = (4096, 1024)                                  # Spark #31002: GB10 GLM Flash, one row, class H sets
+    for markers, base in (([M["fq4"]], "flat"), ([M["fq6"]], "flat"), ([M["fq3"], M["fq4"]], "paired"),
+                          ([M["fq4"], M["fq0p75"]], "paired")):
+        assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, 1) == base
+        assert fs.fitq2_slots_dispatch((12, 1), markers, *glmf2, 1) == base
+        for cap in (4, 8, 16, 64):
+            assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, cap) == "general"
+        assert fs.fitq2_slots_dispatch("sm_120", markers, *glmf2, 1) == "general"
+        assert fs.fitq2_slots_dispatch("sm_121", markers, *q4, 1) == "general"
+    for markers in ([M["fq3"]], [M["fq0p75"]], [M["fq3p5"], M["fq4p5"]], [M["fq0p75"], M["fq2"], M["fq4"]]):
+        assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, 1) == "general"
     with pytest.raises(ValueError, match="stored-width alias"):
         fs.fitq2_slots_dispatch("sm_120", [6], *q4, 8)
     for (arch, kinds, geom, cap), evidence in fs.FITQ2_SLOTS_BASE_CELLS.items():

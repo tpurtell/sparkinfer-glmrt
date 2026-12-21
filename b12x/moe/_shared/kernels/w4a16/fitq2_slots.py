@@ -411,10 +411,25 @@ def compile_fitq2_slots(
 FITQ2_SLOTS_BASE_CELLS: dict[tuple[str, tuple[str, ...], tuple[int, int], int], str] = {
     # Class H coop4 runs at the class's 5 CTAs/SM, which trims fq6's ring to 3 stages (22144 B needed, 19456 B
     # budget); the flat fq6 program keeps its own depth. GLM Flash (4096 x 2048) fq6 is not slower at any row count.
+    # RTX PRO 6000, Qwen4 (2048 x 512):
     ("sm_120", ("fq6",), (2048, 512), 8):
         "q4 T6 one:fq6 vs flat, 8 rows uniform: main 1.0480 [1.0445, 1.0523], swapped 1.0460 [1.0441, 1.0508]",
     ("sm_120", ("fq6",), (2048, 512), 16):
         "q4 T6 one:fq6 vs flat, 16 rows zipf: main 1.0324 [1.0280, 1.0352], swapped 1.0281 [1.0254, 1.0297]",
+    # GB10, GLM Flash on one of two Sparks (4096 x 1024), one row: class H sets holding fq4 or fq6 (fq3, fq0p75, fq2,
+    # fq1p75 alone and fq3p5 + fq4p5 are not slower there; no other row count confirms).
+    ("sm_121", ("fq4",), (4096, 1024), 1):
+        "glmf2 one:fq4 vs flat, 1 row: T4 uniform main 1.0334 [1.0115, 1.0386], swapped 1.0327 [1.0283, 1.0375]; "
+        "P:fq3+fq4 uniform main 1.0357, swapped 1.0300; zipf main 1.0323, swapped 1.0336",
+    ("sm_121", ("fq6",), (4096, 1024), 1):
+        "glmf2 T6 one:fq6 vs flat, 1 row: uniform main 1.0299 [1.0241, 1.0343], swapped 1.0354 [1.0271, 1.0579]; "
+        "zipf main 1.0333 [1.0314, 1.0359], swapped 1.0346 [1.0285, 1.0563]",
+    ("sm_121", ("fq3", "fq4"), (4096, 1024), 1):
+        "glmf2 P:fq3+fq4 vs paired, 1 row: hi25/hi50/hi75 uniform main 1.0329/1.0319/1.0385, swapped "
+        "1.0428/1.0333/1.0401; zipf main 1.0344/1.0345/1.0393, swapped 1.0344/1.0368/1.0349; split zipf main 1.0286, "
+        "swapped 1.0302",
+    ("sm_121", ("fq0p75", "fq4"), (4096, 1024), 1):
+        "glmf2 T4 subset vs paired, 1 row zipf: main 1.0301 [1.0191, 1.0353], swapped 1.0313 [1.0276, 1.0758]",
 }
 
 
