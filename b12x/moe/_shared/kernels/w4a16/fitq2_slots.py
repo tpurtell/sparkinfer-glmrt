@@ -233,10 +233,15 @@ def compile_fitq2_slots(
     if a8_decode is None:
         a8_decode = not warp_specialized
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
-    if ws_a8 or (activations == "a16" and not a8_decode and not warp_specialized):
+    ws_a16 = activations == "a16" and warp_specialized and not a8_decode
+    if ws_a8 or ws_a16 or (activations == "a16" and not a8_decode):
         if ws_a8:
             from .fitq2_slots_ws_a8_host import WS8S_MOE_BLOCK_SIZE as default_block
             from .fitq2_slots_ws_a8_host import compile_fitq2_slots_ws_a8 as compile_path
+        elif ws_a16:
+            from .fitq2_slots_ws_a16_host import compile_fitq2_slots_ws_a16 as compile_path
+
+            default_block = 64
         else:
             default_block, compile_path = 8, _compile_fitq2_slots_a16
         if moe_block_size is None:
