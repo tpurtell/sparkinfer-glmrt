@@ -47,7 +47,7 @@ def test_generic_classes_cover_every_a16_code():
     every = set(M)
     top = a16g.A16G_CLASSES[a16g.A16G_CLASS_ORDER[-1]]
     assert set(top) == every
-    for a, b in zip(a16g.A16G_CLASS_ORDER, a16g.A16G_CLASS_ORDER[1:]):
+    for a, b in zip(a16g.A16G_CLASS_ORDER, a16g.A16G_CLASS_ORDER[1:], strict=False):
         assert set(a16g.A16G_CLASSES[a]) < set(a16g.A16G_CLASSES[b])
     assert a16g.a16g_class_for(_markers("fq1", "fq1p5", "fq2p5")) == a16g.A16G_CLASS_ORDER[0]
     assert a16g.a16g_class_for(_markers("fq4", "fq5")) == a16g.A16G_CLASS_ORDER[-1]

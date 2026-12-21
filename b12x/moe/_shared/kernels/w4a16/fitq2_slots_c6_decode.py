@@ -87,7 +87,6 @@ from .mixed_trellis_k4 import (
     _atomic_add_relaxed_gpu_i32,
     _ld_global_acquire_gpu_i32,
     _ld_global_nc_v2_u32_l2hint,
-    _nanosleep,
     _st_global_relaxed_gpu_i32,
 )
 
@@ -1117,7 +1116,6 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
                                     dep_mask = Int32(_ROT_MASK)
                                     dep_val = Int32(rot_ready_val)
 
-                                cta_n_blocks = tile_n // 16
                                 ws_state_addr = ws_state_base + Int64(rb) * Int64(4)
                                 self._code_dispatch(
                                     0, len(self.dispatch_order), code, is_fc1_rt, proj, local_expert, local_n_tile,

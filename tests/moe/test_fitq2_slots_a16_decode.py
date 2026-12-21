@@ -1,7 +1,8 @@
 """#1053 ticket (d): the FITQ 2.0 slot ABI on the A16 decode (SM120 C6 dedicated + generic), bitwise on the GPU.
 
-Oracle: ``test_fitq_routed_experts.reference_fitq_routed_moe`` (the independent A16 routed oracle; K64 FP32 order),
-per expert, so it takes any number of codes. Every layer of the fixed set (DESIGN-1053 section 5.1: T1-T6, #1054's
+Oracle: ``test_fitq_routed_experts.reference_fitq_routed_moe`` (the independent A16 routed oracle; K64 FP32 order;
+ungated layers: ``test_nemochonk_ungated_fitq.reference_ungated_fitq_routed_moe``), per expert, so it takes any number
+of codes. Every layer of the fixed set (DESIGN-1053 section 5.1: T1-T6, #1054's
 11 scored pairs, every code alone for F) and every pattern runs through the class binary of its codes, on the
 kernel the planner picks (SM120: C6 when every code has a C6 body, else generic; SM121: generic):
 
@@ -37,6 +38,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
 from tests.moe import test_fitq2_slots_a8_decode as a8t
 from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
+from tests.moe.test_nemochonk_ungated_fitq import reference_ungated_fitq_routed_moe
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
@@ -102,6 +104,10 @@ def launch_for(kernel, slot_class, capacity, shape, *, order="input_major", gate
 
 
 def oracle(x, ids, w, gate, up, down, rotations, *, gated=True):
+    if not gated:
+        return reference_ungated_fitq_routed_moe(
+            x, ids, w, up, down, rotations, activation=CLAMPED_RELU2, swiglu_limit=16.0,
+            output_dtype=torch.float32 if _out_dtype() == "fp32" else torch.bfloat16, tile_k=64)
     return base.reference_fitq_routed_moe(
         x, ids, w, gate, up, down, rotations, activation="silu" if gated else CLAMPED_RELU2,
         swiglu_limit=None if gated else 16.0,
@@ -231,7 +237,7 @@ def test_a16_slots_layers_with_different_subsets_share_one_binary_in_one_graph(k
             buffers.output.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-    for (b, buffers), want in zip(runs, wants):
+    for (b, buffers), want in zip(runs, wants, strict=True):
         assert_bitwise_equal(buffers.output, want, f"{kernel} layer {b.codes} in a shared graph")
 
 
