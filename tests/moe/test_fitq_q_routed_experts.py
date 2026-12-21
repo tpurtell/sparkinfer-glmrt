@@ -923,6 +923,34 @@ def _cpu_u32_to_f32(u: np.ndarray) -> np.ndarray:
     return np.asarray(u, dtype=np.uint32).view(np.float32)
 
 
+# ``rcp.approx.ftz.f32`` (MUFU.RCP) is not correctly rounded. On the FP16-valued inputs the A8 front end gives it (the
+# INT8 x quantizer's block amax and its FP16 inverse in ``_a8_rot16_h2`` / ``_a8_rot32_h2``, and the BF16 S10 gate group
+# scale in ``_ws_store_gate_s10_a8``) it returns RN(1/x) + 1 ulp for 90 and RN(1/x) - 1 ulp for 40 of the 1024 FP16
+# mantissas, the same at every exponent. Measured over every FP32 mantissa on SM120 and SM121 (identical, #1097);
+# ``test_cpu_rcp_approx_ftz_matches_the_gpu`` measures it again. Bit i: FP16 mantissa i (little-endian bytes).
+_RCP_APPROX_F16_UP = int.from_bytes(bytes.fromhex(
+    "0008160000000100000000080603020000041802000000000018020006000010100000000005030000000004000008000418080302028000"
+    "620408000201040a80030980080018000000000000000800800d000818800030000010010000000000002e00a02080000000000000550020"
+    "00000009010001000001001820000000"), "little")
+_RCP_APPROX_F16_DN = int.from_bytes(bytes.fromhex(
+    "40400000014000404020c001000000c080000000010009000000402800000000000004800000000020000020000000000000028000000028"
+    "0000000600000000000000000040000000000000400000000000000000000000000000000080000000800000000000000000000000000000"
+    "00000000000040342000000000000401"), "little")
+
+
+def _cpu_rcp_approx_ftz_f32(x) -> np.float32:
+    """Bit-exact ``rcp.approx.ftz.f32`` of a normal positive FP32 with FP16 mantissa precision (or +inf -> 0)."""
+    u = int(_cpu_f32_to_u32(np.float32(x)))
+    if u == 0x7F800000:
+        return np.float32(0.0)
+    assert 0x00800000 <= u < 0x7F800000 and (u & 0x1FFF) == 0, f"rcp.approx table holds FP16 mantissas only: {u:#010x}"
+    mant = u & 0x7FFFFF
+    r = int(_cpu_f32_to_u32(np.float32(1.0 / float(_cpu_u32_to_f32(np.uint32(0x3F800000 | mant))))))
+    r += ((_RCP_APPROX_F16_UP >> (mant >> 13)) & 1) - ((_RCP_APPROX_F16_DN >> (mant >> 13)) & 1)
+    r -= ((u >> 23) - 127) << 23
+    return np.float32(0.0) if r < 0x00800000 else np.float32(_cpu_u32_to_f32(np.uint32(r)))
+
+
 def _cpu_bf16_mul_to_f16(xb_bf16: torch.Tensor, pre_bf16_u16: int) -> np.ndarray:
     pre_f32 = _cpu_u32_to_f32(np.uint32(pre_bf16_u16) << np.uint32(16))
     prod = (xb_bf16.float() * float(pre_f32)).to(torch.bfloat16)
@@ -988,10 +1016,10 @@ def _cpu_a8_rot_h128_quant(
                     w = np.float16(w * np.float16(4096.0))
                     amax = np.float32(amax * np.float32(4096.0))
                     unscale = np.float32(1.0 / (np.sqrt(128.0) * 4096.0))
-            inv = np.float32((np.float32(1.0) / amax) * c_126_9995) if amax > min_norm else np.float32(0.0)
+            inv = np.float32(_cpu_rcp_approx_ftz_f32(amax) * c_126_9995) if amax > min_norm else np.float32(0.0)
             inv_f16 = np.float16(inv)
             inv_r = np.float32(inv_f16)
-            a_sc = np.float32(unscale * (np.float32(1.0) / inv_r)) if inv_r > min_norm else np.float32(0.0)
+            a_sc = np.float32(unscale * _cpu_rcp_approx_ftz_f32(inv_r)) if inv_r > min_norm else np.float32(0.0)
             # Exact FP16 fma(w, inv_f16, 1536.0) -> low 8 bits in two's complement
             rounded_f16 = np.float16(w.astype(np.float64) * np.float64(inv_f16) + 1536.0)
             q_bytes = (rounded_f16.view(np.uint16) & np.uint16(0xFF)).astype(np.uint8).view(np.int8)
@@ -1038,7 +1066,7 @@ def _cpu_s10_pack_unpack(facc: np.ndarray, *, corrupt_lo_swap: bool = False) -> 
             up = ((u + np.uint32(0xFFFF)) & np.uint32(0xFFFF0000)) if u > min_norm_u32 else np.uint32(0)
             sc_f32 = _cpu_u32_to_f32(up)
             inv = (
-                np.float32(np.float32(0.999996) * (np.float32(1.0) / sc_f32))
+                np.float32(np.float32(0.999996) * _cpu_rcp_approx_ftz_f32(sc_f32))
                 if sc_f32 > _cpu_u32_to_f32(min_norm_u32)
                 else np.float32(0.0)
             )
@@ -1267,6 +1295,42 @@ def _emulate_fitq2_ws_a8_cpu(
             f = np.float32(f * r1)
         out_f32[tok] = f
     return act_q, act_sc, torch.from_numpy(out_f32).to(torch.bfloat16)
+
+
+def test_cpu_rcp_approx_ftz_matches_the_gpu():
+    """``_cpu_rcp_approx_ftz_f32`` equals the GPU's ``rcp.approx.ftz.f32`` (through the kernels' own
+    ``_rcp_approx_div_f32``) on every FP16 mantissa at FP32 exponents -120..120, and on +inf; the table is needed:
+    RN(1/x) misses 130 mantissas per binade."""
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import _rcp_approx_div_f32
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    exps = np.arange(-120, 121, dtype=np.int64)
+    u = (((exps + 127) << 23)[:, None] | (np.arange(1024, dtype=np.int64) << 13)[None, :]).reshape(-1)
+    xs = np.concatenate([u, [0x7F800000]]).astype(np.uint32).view(np.float32)
+    src = torch.from_numpy(xs.copy()).to(device)
+    dst = torch.full_like(src, float("nan"))
+
+    @cute.kernel
+    def _rcp(src: cute.Tensor, dst: cute.Tensor, n: Int32):
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        i = bid * Int32(256) + tid
+        if i < n:
+            dst[i] = _rcp_approx_div_f32(Float32(1.0), src[i])
+
+    @cute.jit
+    def _launch(src: cute.Tensor, dst: cute.Tensor, n: Int32, stream):
+        _rcp(src, dst, n).launch(grid=((n + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream)
+
+    _launch(from_dlpack(src), from_dlpack(dst), Int32(xs.size), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    torch.cuda.synchronize(device)
+    got = dst.cpu().numpy().view(np.uint32)
+    want = np.array([_cpu_rcp_approx_ftz_f32(v) for v in xs], dtype=np.float32).view(np.uint32)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, f"{bad.size} differ, first x={xs[bad[0]]!r} gpu={got[bad[0]]:#010x} cpu={want[bad[0]]:#010x}"
+    binade = np.repeat(exps == 0, 1024)
+    rn = np.float32(1.0 / xs[:-1][binade].astype(np.float64)).view(np.uint32)
+    assert int((rn != got[:-1][binade]).sum()) == 130
 
 
 def test_fitq2_s10_gate_pack_unpack_bitwise_and_lo2b_sensitivity():
