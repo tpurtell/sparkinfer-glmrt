@@ -700,3 +700,19 @@ print("OK", {arch!r}, len(programs))
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Offline {arch} AOT check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert f"OK {arch}" in proc.stdout
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "i8", "i4mr", "i8:i4mr"])
+def test_non_live_split_decode_rejects_max_rows_above_grid_y_limit(kv_cache):
+    with pytest.raises(ValueError, match="max_rows <= 65535"):
+        mg.compile_muse_glimmer_attention_aot(
+            mg.MUSE_GLIMMER,
+            kind="full",
+            route="decode",
+            max_rows=65536,
+            kv_cache=kv_cache,
+            max_splits=32,
+            split_chunk=1024,
+            live_rows=False,
+        )
+
