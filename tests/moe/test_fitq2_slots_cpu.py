@@ -343,3 +343,25 @@ def test_buffer_spec_cache_is_per_workspace_geometry(monkeypatch):
     fs.slot_buffer_spec(other, 16, other.sms)
     assert len(calls) == 2 and len(launch.buffer_specs) == 2
     assert {name for name, *_ in spec} == set(fs.SLOT_BUFFER_FIELDS)
+
+
+def test_default_dispatch_keeps_the_flat_program_only_on_confirmed_cells():
+    """TJ Ask #336 + coordinator rule: the general kernel is the default except on measured cells confirmed slower in
+    the main run and the placement-swapped confirm (RTX #30979: q4 one:fq6 at capacities 8 and 16)."""
+    q4, glmf = (2048, 512), (4096, 2048)
+    for arch in ("sm_120", "sm_120a", "sm120", (12, 0)):
+        for cap in (8, 16):
+            assert fs.fitq2_slots_dispatch(arch, [M["fq6"]], *q4, cap) == "flat"
+    for cap in (1, 4, 24, 32, 64):                        # other row bands of the same cell
+        assert fs.fitq2_slots_dispatch("sm_120", [M["fq6"]], *q4, cap) == "general"
+    for cap in (8, 16):
+        assert fs.fitq2_slots_dispatch("sm_121", [M["fq6"]], *q4, cap) == "general"        # other arch
+        assert fs.fitq2_slots_dispatch("sm_120", [M["fq6"]], *glmf, cap) == "general"      # other geometry
+        assert fs.fitq2_slots_dispatch("sm_120", [M["fq1p75"], M["fq3"], M["fq6"]], *q4, cap) == "general"
+        assert fs.fitq2_slots_dispatch("sm_120", [M["fq4"], M["fq6"]], *q4, cap) == "general"
+        assert fs.fitq2_slots_dispatch("sm_120", [M["fq0p75"]], *q4, cap) == "general"
+    with pytest.raises(ValueError, match="stored-width alias"):
+        fs.fitq2_slots_dispatch("sm_120", [6], *q4, 8)
+    for (arch, kinds, geom, cap), evidence in fs.FITQ2_SLOTS_BASE_CELLS.items():
+        assert len(kinds) <= 2 and arch in ("sm_120", "sm_121") and cap in (1, 4, 8, 16, 24, 32, 64)
+        assert "main" in evidence and "swapped" in evidence      # both runs cited for every entry
