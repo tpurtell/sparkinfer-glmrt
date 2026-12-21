@@ -302,3 +302,55 @@ def test_ws16s_rotation_placement_is_the_flat_programs(arch):
         assert all(choice["glmf", cap] for cap in (1024, 2048, 4096))
     else:
         assert not any(choice.values())
+
+
+def test_ws16s_no_device_function_overwrites_a_parameter():
+    """#1053 (d)'s RTX hang: a copied stock body stored locals under the names of slot-kernel parameters, so later
+    tasks of the CTA read garbage. Here every device function the class resolves to is checked, inherited stock bodies
+    included: a kernel stores to none of its parameters, and a helper only to a cursor it returns (``step`` / ``blk``,
+    ``j`` / ``nclaimed``; the caller assigns it back). One source serves every variant (classes, tile orders, rotation
+    placement). The slot table on ``self`` is written once, at the start of each GEMM kernel."""
+    import ast
+    import inspect
+    import sys
+    from pathlib import Path
+
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a16 as mod
+
+    cls, trees, found = mod.FitqWsA16Slots, {}, {}
+    for owner in reversed(cls.__mro__):
+        if not owner.__module__.startswith("b12x."):
+            continue
+        path = Path(inspect.getsourcefile(sys.modules[owner.__module__]))
+        tree = trees.setdefault(path, ast.parse(path.read_text()))
+        body = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == owner.__name__).body
+        found.update({f.name: f for f in body if isinstance(f, ast.FunctionDef)})
+    reached, todo = set(), ["__call__"]
+    while todo:
+        name = todo.pop()
+        if name in found and name not in reached:
+            reached.add(name)
+            todo += [n.attr for n in ast.walk(found[name]) if isinstance(n, ast.Attribute)
+                     and isinstance(n.value, ast.Name) and n.value.id == "self"]
+    kernels, cursors = set(), {}
+    for name in reached:
+        fn = found[name]
+        params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+        stored = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} & params
+        if any(isinstance(d, ast.Attribute) and d.attr == "kernel" for d in fn.decorator_list):
+            kernels.add(name)
+            assert not stored, (name, sorted(stored))
+        returned = [{e.id for e in getattr(r.value, "elts", [r.value]) if isinstance(e, ast.Name)}
+                    for r in ast.walk(fn) if isinstance(r, ast.Return)]
+        assert all(stored <= r for r in returned) and (returned or not stored), (name, sorted(stored))
+        if stored:
+            cursors[name] = stored
+    assert {"ws_fc1_kernel", "ws_fc2_kernel", "ws_act_slots_kernel"} <= kernels and len(reached) > 40
+    assert cursors == {"_ws_code_dispatch": {"step", "blk"}, "_ws_kloop": {"step", "blk"},
+                       "_ws_kloop_q_pipe": {"step", "blk"}, "_ws_next_claim": {"j", "nclaimed"}}
+    writers = [name for name, fn in found.items() if any(
+        isinstance(n, ast.Attribute) and n.attr == "_slot" and isinstance(n.ctx, ast.Store) for n in ast.walk(fn))]
+    assert writers == ["_slot_bind"]
+    for name in ("ws_fc1_kernel", "ws_fc2_kernel"):
+        first = next(s for s in found[name].body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)))
+        assert "_slot_bind" in ast.unparse(first), name
