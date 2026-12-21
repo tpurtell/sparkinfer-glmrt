@@ -413,9 +413,10 @@ SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 # The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
 # body for). A path without one is refused by name.
 _DISPATCH_KINDS = {"a8_decode": canonical_slot_marker}
-# One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program in the
-# main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ ruling). Key: (path, arch,
-# code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios. #1053 (b)'s runs confirm none.
+# One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
+# the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
+# ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
+# #1053 (b)'s runs confirm none.
 FITQ2_SLOTS_FASTER_CELLS: dict[tuple[str, str, tuple[str, ...], tuple[int, int], int], str] = {}
 
 
