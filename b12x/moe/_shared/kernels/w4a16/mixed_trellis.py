@@ -2909,8 +2909,8 @@ def compile_mixed_trellis(
     size_m: int,
     hidden_size: int,
     intermediate_size: int,
-    tier0_num_experts: int,
-    tier1_num_experts: int,
+    tier0_num_experts: int | None = None,
+    tier1_num_experts: int | None = None,
     top_k: int,
     max_m_blocks: int,
     sms: int,
@@ -2957,7 +2957,40 @@ def compile_mixed_trellis(
     ling_fixed64: bool = False,
     live_rows: bool = False,
     a8_decode: bool = False,
+    tier_bits: Sequence[int] | None = None,
 ) -> MixedTrellisCompileResult:
+    if tier_bits is not None:
+        # FITQ 2.0 slot ABI (#1053): one class binary for layers of 1..4 runtime codes (fitq2_slots). No tier
+        # counts: the descriptor and rotation stride is route_num_experts = E.
+        if (int(tier0_bits), int(tier1_bits)) != (3, 4) or tier0_num_experts is not None \
+                or tier1_num_experts is not None:
+            raise ValueError("tier_bits replaces tier0_bits/tier1_bits and the tier counts (slot ABI)")
+        if route_num_experts is None:
+            raise ValueError("the slot ABI needs route_num_experts (E)")
+        from .fitq2_slots import compile_fitq2_slots
+
+        return compile_fitq2_slots(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
+            route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
+            force_tile_config=force_tile_config, tier_bits=tier_bits, trellis_codebook=trellis_codebook,
+            fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order, fitq_n64_major=fitq_n64_major,
+            swiglu_limit=swiglu_limit, activation=activation, moe_block_size=moe_block_size,
+            rotation_input_dtype=rotation_input_dtype, full_rotation_output_dtype=full_rotation_output_dtype,
+            route_ids_dtype=route_ids_dtype, workspace_sms=workspace_sms, activations=activations,
+            a8_decode=a8_decode, live_rows=live_rows, warp_specialized=warp_specialized,
+            direct_topk_routes=direct_topk_routes, broadcast_suh=broadcast_suh, broadcast_svh=broadcast_svh,
+            paired_boundary=paired_boundary, compact_weights=compact_weights,
+            token_major_rotation=token_major_rotation, fused_input_rotation=fused_input_rotation,
+            input_format=input_format, fc2_dtype=fc2_dtype, decode_schedule=decode_schedule,
+            a8_schedule=a8_schedule, ws_accum_bits=ws_accum_bits, ws_shared_fc1_rotation=ws_shared_fc1_rotation,
+            ws_dynamic_tiles=ws_dynamic_tiles, ws_input_stages=ws_input_stages, ws_prerotate=ws_prerotate,
+            row_addresses=row_addresses, ling_fixed64=ling_fixed64, force_blocks_per_sm=force_blocks_per_sm,
+            _kimi_tp6_override=_kimi_tp6_override, _k4_decode_override=_k4_decode_override,
+            _mul1_routed_decode_override=_mul1_routed_decode_override,
+            _sm121_mul1_routed_decode_override=_sm121_mul1_routed_decode_override,
+        )
+    if tier0_num_experts is None or tier1_num_experts is None:
+        raise TypeError("compile_mixed_trellis needs tier0_num_experts and tier1_num_experts")
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
     tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)

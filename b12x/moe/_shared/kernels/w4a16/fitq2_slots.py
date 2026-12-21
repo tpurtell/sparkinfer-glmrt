@@ -1,0 +1,812 @@
+"""The FITQ 2.0 slot ABI (#1053, DESIGN-1053 section 1.4(i)): planner, binder and runner of the general routed kernel.
+
+A layer uses ``k`` distinct codes (``1 <= k <= 4``). The general kernel binds all :data:`SLOT_COUNT` = 4 ABI slots:
+
+| slot state | when | pointers | counts (gate, up, down) | code |
+|---|---|---|---|---|
+| resident | ``s < k`` | the slot's weight and row-scale regions (Q codes: row-scale tables with their unit header) | the layer's | the slot's marker |
+| absent | ``k <= s < 4`` | one shared per-device sentinel guard (64 B, 128-B aligned, zero but a valid Q unit header) | 0, 0, 0 | 0 |
+
+The descriptor and rotation stride is one ``total_experts = E``: descriptors ``int32[3 * E]`` (rows gate, up, down;
+column = the combined expert id, CuteAFD's identity ``global_to_combined``), one ``E``-row set of rotation tables
+(D10). The binder validates on the host and fails closed (:func:`validate_slot_layer`); the device dispatch tree's
+default leaf traps.
+
+Entry points:
+
+- :func:`compile_fitq2_slots` (also ``compile_mixed_trellis(..., tier_bits=[...])``): one class binary per
+  (arch, geometry, width class, tile order). ``tier_bits`` picks the smallest class holding those codes (any layer
+  whose codes lie in that class's menu then binds to the same binary); ``slot_class`` names a class directly.
+- :func:`bind_mixed_trellis_slots`: the section 1.4(i) binding of one layer.
+- :func:`run_bound_mixed_trellis_slots`: graph-safe launch from a binding.
+- :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
+
+Only the routed INT8 decode (``activations="a8", a8_decode=True``) has a slot kernel so far (ticket (b)).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Sequence
+
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass.base_dsl.compiler import OptLevel
+from cutlass.cutlass_dsl import Int32
+
+from b12x._lib.compiler import KernelCompileSpec
+from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.utils import current_cuda_stream, make_ptr
+from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
+    normalize_moe_activation,
+    normalize_swiglu_limit_for_activation,
+)
+from b12x.moe._shared.trellis_codebooks import (
+    FITQ,
+    FITQ_Q_WIDTHS,
+    fitq2_routed_layout_tag,
+    normalize_codebook,
+    normalize_fitq2_tile_order,
+    trellis_tile_u32,
+)
+
+from .fitq2_slots_a8_decode import (
+    A8S_ABSENT_CODE,
+    A8S_CLASSES,
+    A8S_SLOTS,
+    A8S_VERSION,
+    W4A16MixedTrellisFitqA8DecodeSlots,
+    a8s_class_for,
+    a8s_class_menu,
+    a8s_marker_kind,
+)
+from .host import max_packed_route_slots
+from .kernel import (
+    W4A16FusedMoeKernel,
+    _cutlass_element_dtype,
+    _fake_m_for_specialization,
+    pack_topk_routes_by_expert,
+)
+
+SLOT_COUNT = A8S_SLOTS
+SLOT_ABI_VERSION = 1
+# One bit per FITQ 2.0 routed code, in ladder order (the bridge info's ``fitq_code_menu`` bitmask, section 3).
+FITQ2_CODE_LADDER = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4",
+                     "fq4p5", "fq5", "fq5p5", "fq6")
+SENTINEL_BYTES = 64
+_SENTINEL_UNIT = 0.5          # any positive finite fp32: the Q header a body would read for an absent slot
+_SENTINELS: dict[torch.device, torch.Tensor] = {}
+_CACHE: dict[tuple[object, ...], "FitqSlotsCompileResult"] = {}
+
+
+def fitq2_code_menu_mask(markers: Sequence[int]) -> int:
+    """Bitmask of a menu over :data:`FITQ2_CODE_LADDER`."""
+    mask = 0
+    for m in markers:
+        mask |= 1 << FITQ2_CODE_LADDER.index(a8s_marker_kind(m))
+    return mask
+
+
+def slot_sentinel(device: torch.device) -> torch.Tensor:
+    """The shared per-device guard every absent slot binds (64 B, 128-B aligned): zero words except the fp32 Q unit
+    header in bytes 12..15, so a row-scale pointer ``guard + 16`` has a valid header before it. Allocated once,
+    before any capture, and never freed (a few bytes per device)."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    guard = _SENTINELS.get(device)
+    if guard is None:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("the slot sentinel must be allocated before graph capture")
+        raw = torch.zeros(64, dtype=torch.int32, device=device)     # 256 B: holds a 128-B-aligned 64-B window
+        off = (-int(raw.data_ptr()) % 128) // 4
+        guard = raw[off:off + SENTINEL_BYTES // 4]
+        guard.view(torch.float32)[3] = _SENTINEL_UNIT
+        guard._fitq2_slot_storage = raw  # keep the allocation alive with the view
+        _SENTINELS[device] = guard
+    return guard
+
+
+# ----------------------------------------------------------------------------------------------- compile
+@dataclass(frozen=True)
+class FitqSlotsCompileResult:
+    """Launch metadata of one slot-ABI class binary (the fields run/bind need; buffers via
+    :func:`make_slot_buffers`)."""
+
+    compiled: object
+    topk_sum: object
+    trellis_lut: torch.Tensor
+    kernel: object
+    size_m: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    total_experts: int
+    route_num_experts: int
+    trellis_codebook: str
+    moe_block_size: int
+    max_m_blocks: int
+    sms: int
+    shared_memory_bytes: int
+    rotation_input_dtype: str
+    route_ids_dtype: torch.dtype
+    fitq_srow_bytes: int
+    tile_order: str
+    fitq2_routed_layout: str
+    activation: str
+    live_rows: bool
+    slot_class: str
+    code_menu: tuple[int, ...]
+    fitq_code_menu: int
+    slot_count: int = SLOT_COUNT
+    slot_abi_version: int = SLOT_ABI_VERSION
+    path: str = "a8_decode"
+    activations: str = "a8"
+    fitq_a8_decode: bool = True
+    direct_topk_routes: bool = False
+    broadcast_suh: bool = False
+    broadcast_svh: bool = False
+    workspace_sms: int | None = None
+    fc2_dtype: str = "fp16"
+    row_addresses: bool = False
+    fitq_ws_a8_fused_reduce: bool = False
+    blocks_per_sm: int = 1
+    fc1_tile_k: int = 64
+    fc1_tile_n: int = 256
+    fc2_tile_k: int = 64
+    fc2_tile_n: int = 256
+    warp_specialized: bool = False
+    ws_prerotate: bool = False
+    fused_input_rotation: bool = False
+    # Pinned launch bound and shared bytes per GEMM route, trace order: (is_fc1, nt, b_sub, threads, ctas, smem).
+    route_launches: tuple[tuple[int, ...], ...] = field(default=())
+
+
+def _validate_slot_plan(**kw) -> None:
+    """The routed INT8 decode's refusals (:func:`a8r_validate_plan`) for a slot plan."""
+    from .fitq2_routed_a8_decode import a8r_validate_plan
+
+    a8r_validate_plan(**kw)
+
+
+def compile_fitq2_slots(
+    *,
+    size_m: int,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    route_num_experts: int,
+    max_m_blocks: int,
+    sms: int,
+    max_shared_mem: int,
+    force_tile_config: tuple[int, int, int, int],
+    tier_bits: Sequence[int] | None = None,
+    slot_class: str | None = None,
+    trellis_codebook: str | int = FITQ,
+    fitq_srow_bytes: int = 2,
+    tile_order: str | None = None,
+    fitq_n64_major: bool | None = None,
+    swiglu_limit: float | None = None,
+    activation: str = "silu",
+    moe_block_size: int = 8,
+    rotation_input_dtype: str = "bf16",
+    full_rotation_output_dtype: str = "fp32",
+    route_ids_dtype: torch.dtype = torch.int32,
+    workspace_sms: int | None = None,
+    activations: str = "a8",
+    a8_decode: bool = True,
+    live_rows: bool = False,
+    warp_specialized: bool = False,
+    **options,
+) -> FitqSlotsCompileResult:
+    """Compile the routed INT8 decode class binary serving layers with up to four codes of one class menu.
+
+    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
+    ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
+    ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
+    defaults (:func:`a8r_validate_plan`)."""
+    if not a8_decode or activations != "a8":
+        raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode kernel only (activations='a8', "
+                         "a8_decode=True); the other paths run the paired kernels")
+    options.pop("tier0_num_experts", None)
+    options.pop("tier1_num_experts", None)
+    activation = normalize_moe_activation(activation)
+    is_gated = is_gated_moe_activation(activation)
+    if not is_gated:
+        swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
+    tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
+    if tier_bits is not None:
+        tier_bits = tuple(int(b) for b in tier_bits)
+        if not 1 <= len(tier_bits) <= SLOT_COUNT:
+            raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} codes per layer, got {len(tier_bits)}")
+        kinds = [a8s_marker_kind(b) for b in tier_bits]
+        if len(set(kinds)) != len(kinds):
+            raise ValueError(f"slot codes must be distinct, got {tier_bits}")
+        need = a8s_class_for(tier_bits)
+        if slot_class is None:
+            slot_class = need
+        elif set(kinds) - set(A8S_CLASSES[slot_class]):
+            raise ValueError(f"codes {tier_bits} are not all in class {slot_class} {A8S_CLASSES[slot_class]}")
+    elif slot_class is None:
+        raise ValueError("compile_fitq2_slots needs tier_bits or slot_class")
+    menu = a8s_class_menu(slot_class)
+    _validate_slot_plan(
+        size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, moe_block_size=moe_block_size,
+        activation=activation, activations=activations, warp_specialized=warp_specialized,
+        trellis_codebook=trellis_codebook, tier_bits=menu,
+        options=dict(options, rotation_input_dtype=rotation_input_dtype),
+    )
+    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
+    if tile_order != "input_major" and (int(hidden_size) % 64 or int(intermediate_size) % 64):
+        raise ValueError("FITQ 2.0 tile_order='n64_major' requires hidden and intermediate sizes divisible by 64")
+    if route_ids_dtype not in (torch.int32, torch.int64):
+        raise TypeError("mixed Trellis route IDs must be int32 or int64")
+    from .mixed_trellis import _descriptor_bits
+
+    route_num_experts = int(route_num_experts)
+    descriptor_bits = _descriptor_bits(route_num_experts)
+    fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (int(v) for v in force_tile_config)
+
+    def make_kernel(num_experts: int, marker: int) -> W4A16FusedMoeKernel:
+        # The routed INT8 decode's tier objects as compile_mixed_trellis(a8_decode=True) builds them.
+        return W4A16FusedMoeKernel(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, num_experts=num_experts,
+            top_k=top_k, activation=activation, swiglu_limit=swiglu_limit, apply_router_weight_on_input=False,
+            zero_fc2_output=False, fc1_tile_n=fc1_tile_n, fc1_tile_k=fc1_tile_k, fc2_tile_n=fc2_tile_n,
+            fc2_tile_k=fc2_tile_k, moe_block_size=moe_block_size, max_m_blocks=max_m_blocks,
+            fc2_moe_block_size=moe_block_size, fc2_schedule_route_block_factor=1, element_dtype="fp16",
+            fc2_dtype="fp16", weight_layout="trellis_t256", scale_format="e4m3_k32", w13_layout="trellis_t256_proj",
+            trellis_bits=int(marker), trellis_codebook=FITQ, mixed_fitq_row_scales=True,
+            fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
+            workspace_sms=workspace_sms, rotation_input_dtype=rotation_input_dtype, broadcast_suh=False,
+            direct_topk_routes=False, schedule_whole_tiles=True, fused_input_rotation=False,
+            activation_output_a8=False,
+        )
+
+    # Expert counts are runtime data: the paired constructor's driver/tier count check sees E = E + 0 placeholders.
+    menu_tiers = tuple(make_kernel(route_num_experts, m) for m in menu)
+    driver = make_kernel(2 * route_num_experts, menu[0])
+    kernel = W4A16MixedTrellisFitqA8DecodeSlots(
+        driver=driver, menu_tiers=menu_tiers, slot_class=slot_class, descriptor_bits=descriptor_bits,
+        live_rows=live_rows, tile_order=tile_order,
+    )
+    if kernel.shared_words * 4 > int(max_shared_mem):
+        raise ValueError(f"slot class {slot_class} needs {kernel.shared_words * 4} B of shared memory "
+                         f"(device limit {int(max_shared_mem)})")
+    device = int(torch.cuda.current_device())
+    from . import mixed_trellis as mt     # compile entry points looked up there: the planner's AOT fakes apply
+
+    topk_sum = mt.compile_w4a16_topk_sum(
+        m=size_m, topk=top_k, hidden_size=hidden_size, element_dtype="fp16", full_rotation=True,
+        full_rotation_output_dtype=full_rotation_output_dtype, num_experts=route_num_experts,
+        route_num_experts=route_num_experts, route_ids_dtype=route_ids_dtype, use_expert_map=True,
+        broadcast_svh=False, row_addresses=False, live_rows=bool(live_rows),
+    )
+    cache_key = ("fitq2_slots_a8_decode", device, kernel.__cache_key__, str(route_ids_dtype), int(size_m),
+                 int(max_m_blocks))
+    launches = tuple(
+        (int(p.is_fc1), p.nt, p.b_sub, p.threads, p.ctas, p.smem) for p in kernel.route_launches()
+    )
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        return replace(cached, topk_sum=topk_sum, sms=int(sms), workspace_sms=workspace_sms,
+                       route_num_experts=route_num_experts, total_experts=route_num_experts)
+
+    compile_rows = _fake_m_for_specialization(size_m) * top_k
+    fc1_cols = (2 if is_gated else 1) * intermediate_size
+    f16 = cutlass.Float16
+
+    def tensor(dtype, elements: int, *, align: int = 16):
+        return cute.runtime.make_fake_compact_tensor(dtype, (max(int(elements), 1),), assumed_align=align)
+
+    def gptr(dtype, align=16):
+        return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+    def slot_args():
+        return (gptr(cutlass.Int32), gptr(cutlass.Int32), gptr(cutlass.Int32), gptr(cutlass.Int32),
+                gptr(cutlass.Float32), gptr(cutlass.Float32))
+
+    scratch = max(fc1_cols * compile_rows, hidden_size * compile_rows, 4 * 256 * moe_block_size * 256)
+    placeholder = Int32(max(route_num_experts, 1))
+    compile_args = (
+        gptr(_cutlass_element_dtype(rotation_input_dtype)),
+        tensor(f16, compile_rows * hidden_size),
+        tensor(f16, compile_rows * hidden_size),
+        *(a for _ in range(SLOT_COUNT) for a in slot_args()),
+        tensor(f16, compile_rows * fc1_cols),
+        tensor(f16, compile_rows * intermediate_size),
+        tensor(f16, compile_rows * hidden_size),
+        tensor(cutlass.Int32, moe_block_size),
+        tensor(cutlass.Int64 if route_ids_dtype == torch.int64 else cutlass.Int32, compile_rows),
+        tensor(cutlass.Int32, 1),
+        tensor(cutlass.Int32, 1, align=4),
+        gptr(cutlass.Int32, 4),
+        gptr(cutlass.Int32, 4),
+        gptr(cutlass.Float32, 4),
+        tensor(cutlass.Float32, scratch),
+        tensor(cutlass.Float32, scratch),
+        tensor(cutlass.Int32, 4 * 256 + 2),
+        gptr(f16),
+        gptr(f16),
+        gptr(f16),
+        gptr(cutlass.Uint8),
+        placeholder,                                       # total_experts
+        1,                                                 # active_m
+        1,                                                 # grid_x
+        mt.current_cuda_stream(),
+        # Codes, then gate / up / down counts per slot: runtime scalars, never constants of the binary.
+        *(Int32(menu[s % len(menu)]) for s in range(SLOT_COUNT)),
+        *(placeholder for _ in range(3 * SLOT_COUNT)),
+        Int32(route_num_experts),
+    )
+    if live_rows:
+        compile_args = (*compile_args, gptr(cutlass.Int32, 4))
+    raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
+    compiled = mt.b12x_compile(
+        kernel,
+        *compile_args,
+        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq2_slots_a8_decode", A8S_VERSION, cache_key),
+        dsl_compile_options=OptLevel(2),
+    )
+    result = FitqSlotsCompileResult(
+        compiled=compiled,
+        topk_sum=topk_sum,
+        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), FITQ),
+        kernel=kernel,
+        size_m=int(size_m),
+        hidden_size=int(hidden_size),
+        intermediate_size=int(intermediate_size),
+        top_k=int(top_k),
+        total_experts=route_num_experts,
+        route_num_experts=route_num_experts,
+        trellis_codebook=FITQ,
+        moe_block_size=int(moe_block_size),
+        max_m_blocks=int(max_m_blocks),
+        sms=int(sms),
+        shared_memory_bytes=int(kernel.shared_words * 4),
+        rotation_input_dtype=str(rotation_input_dtype),
+        route_ids_dtype=route_ids_dtype,
+        fitq_srow_bytes=int(fitq_srow_bytes),
+        tile_order=tile_order,
+        fitq2_routed_layout=fitq2_routed_layout_tag(FITQ, tile_order),
+        activation=activation,
+        live_rows=bool(live_rows),
+        slot_class=slot_class,
+        code_menu=tuple(menu),
+        fitq_code_menu=fitq2_code_menu_mask(menu),
+        workspace_sms=workspace_sms,
+        blocks_per_sm=int(kernel.blocks_per_sm),
+        fc1_tile_k=int(force_tile_config[0]), fc1_tile_n=int(force_tile_config[1]),
+        fc2_tile_k=int(force_tile_config[2]), fc2_tile_n=int(force_tile_config[3]),
+        route_launches=launches,
+    )
+    _CACHE[cache_key] = result
+    return result
+
+
+def make_slot_buffers(launch: FitqSlotsCompileResult, *, device: torch.device, sms: int):
+    """The routed INT8 decode's fixed buffers (``make_mixed_trellis_buffers``'s A16 decode set)."""
+    from .mixed_trellis import _make_mixed_trellis_buffers
+
+    return _make_mixed_trellis_buffers(launch, device=device, sms=sms, route_num_experts=launch.route_num_experts)
+
+
+# ----------------------------------------------------------------------------------------------- bind
+@dataclass(frozen=True)
+class FitqSlotsBinding:
+    """Validated fixed artifacts of one layer in the slot ABI (all four slots bound)."""
+
+    launch: FitqSlotsCompileResult
+    k: int
+    codes: tuple[int, ...]                        # SLOT_COUNT markers; absent slots 0
+    counts: tuple[tuple[int, int, int], ...]      # SLOT_COUNT (gate, up, down); absent slots zeros
+    tiers: tuple[object, ...]                     # the k resident tiers as bound (Q unit headers attached)
+    global_to_combined: torch.Tensor
+    descriptor_map: torch.Tensor
+    rotations: object
+    total_experts: int
+    route_num_experts: int
+    device: torch.device
+    sentinel: torch.Tensor
+    tier_pointers: tuple[tuple[object, ...], ...]
+    descriptor_map_ptr: object
+    intermediate_rotations_ptr: object
+    gate_suh_ptr: object
+    up_suh_ptr: object
+    global_to_combined_ptr: object
+    down_svh_ptr: object
+
+
+def validate_slot_layer(
+    codes: Sequence[int],
+    counts: Sequence[Sequence[int]],
+    descriptor_rows: Sequence[Sequence[int]],
+    *,
+    menu: Sequence[int],
+    gated: bool,
+    descriptor_bits: int,
+    experts: int,
+) -> None:
+    """Host checks of DESIGN-1053 section 1.4(i), on plain lists (CPU-testable). Raises ``ValueError`` naming the
+    offending slot or descriptor entry.
+
+    - ``1 <= k <= 4`` resident codes, distinct, every one in the binary's class ``menu``;
+    - per resident slot ``(gate, up, down)`` counts in ``[0, 2**descriptor_bits]``, at least one nonzero, gate 0
+      when ungated;
+    - descriptor ``3 x E``: the used rows (gate when gated, up, down) decode every column to ``slot < k`` with
+      ``local < count``, and each (row, slot)'s locals are exactly ``0 .. count - 1``; an ungated gate row is
+      all ``-1``. (No column is padding at stride E, and every expert is resident.)
+    """
+    k = len(codes)
+    if not 1 <= k <= SLOT_COUNT:
+        raise ValueError(f"slot ABI: a layer binds 1..{SLOT_COUNT} codes, got {k}")
+    if len(counts) != k:
+        raise ValueError(f"slot ABI: {k} codes but {len(counts)} count triples")
+    kinds = []
+    menu_kinds = {a8s_marker_kind(m) for m in menu}
+    for s, code in enumerate(codes):
+        if int(code) == A8S_ABSENT_CODE:
+            raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
+        kind = a8s_marker_kind(code)
+        if kind not in menu_kinds:
+            raise ValueError(f"slot ABI: slot {s} code {code} ({kind}) is not in the binary's menu")
+        if kind in kinds:
+            raise ValueError(f"slot ABI: duplicate code {code} ({kind}) in slot {s}")
+        kinds.append(kind)
+    limit = 1 << descriptor_bits
+    for s, triple in enumerate(counts):
+        if len(triple) != 3:
+            raise ValueError(f"slot ABI: slot {s} counts must be (gate, up, down), got {tuple(triple)}")
+        gate, up, down = (int(v) for v in triple)
+        if min(gate, up, down) < 0 or max(gate, up, down) > limit:
+            raise ValueError(f"slot ABI: slot {s} counts {tuple(triple)} outside [0, {limit}]")
+        if not gated and gate:
+            raise ValueError(f"slot ABI: ungated slot {s} has gate count {gate}")
+        if gate + up + down == 0:
+            raise ValueError(f"slot ABI: resident slot {s} has no expert in any projection")
+    if len(descriptor_rows) != 3 or any(len(r) != experts for r in descriptor_rows):
+        raise ValueError(f"slot ABI: descriptor must be 3 rows x E={experts}")
+    mask = limit - 1
+    for row, name in enumerate(("gate", "up", "down")):
+        entries = descriptor_rows[row]
+        if row == 0 and not gated:
+            bad = next((e for e, v in enumerate(entries) if int(v) != -1), None)
+            if bad is not None:
+                raise ValueError(f"slot ABI: ungated gate row must be -1, expert {bad} holds {entries[bad]}")
+            continue
+        seen: list[set[int]] = [set() for _ in range(k)]
+        for e, value in enumerate(entries):
+            value = int(value)
+            if value < 0:
+                raise ValueError(f"slot ABI: {name} descriptor of expert {e} is {value} (every expert is resident)")
+            slot, local = value >> descriptor_bits, value & mask
+            if slot >= k:
+                raise ValueError(f"slot ABI: {name} descriptor of expert {e} names slot {slot} >= k={k}")
+            if local >= int(counts[slot][row]):
+                raise ValueError(f"slot ABI: {name} descriptor of expert {e}: local {local} >= slot {slot} count "
+                                 f"{counts[slot][row]}")
+            if local in seen[slot]:
+                raise ValueError(f"slot ABI: {name} descriptor of expert {e}: slot {slot} local {local} repeats")
+            seen[slot].add(local)
+        for s in range(k):
+            if len(seen[s]) != int(counts[s][row]):
+                raise ValueError(f"slot ABI: slot {s} {name} count {counts[s][row]} but the descriptor names "
+                                 f"{len(seen[s])} experts")
+
+
+def validate_abi_slots(codes: Sequence[int], counts: Sequence[Sequence[int]], k: int) -> None:
+    """The four ABI slots as bound: ``k`` resident slots first (nonzero codes), then absent ones with code 0 and
+    zero counts."""
+    if len(codes) != SLOT_COUNT or len(counts) != SLOT_COUNT:
+        raise ValueError(f"slot ABI binds exactly {SLOT_COUNT} slots, got {len(codes)} codes / {len(counts)} counts")
+    for s in range(SLOT_COUNT):
+        if s < k and int(codes[s]) == A8S_ABSENT_CODE:
+            raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
+        if s >= k and (int(codes[s]) != A8S_ABSENT_CODE or any(int(v) for v in counts[s])):
+            raise ValueError(f"slot ABI: absent slot {s} must have code 0 and zero counts, got code {codes[s]} "
+                             f"counts {tuple(counts[s])}")
+
+
+def _tier_codebook(tier) -> str:
+    cb = tier.trellis_codebook
+    return normalize_codebook(cb) if isinstance(cb, int) and not isinstance(cb, bool) else str(cb).strip().lower()
+
+
+def bind_mixed_trellis_slots(
+    tiers: Sequence[object],
+    codes: Sequence[int],
+    global_to_combined: torch.Tensor,
+    descriptor_map: torch.Tensor,
+    rotations,
+    launch: FitqSlotsCompileResult,
+    *,
+    counts: Sequence[Sequence[int]],
+    fitq_units: Sequence[float | None] | None = None,
+) -> FitqSlotsBinding:
+    """Validate one layer's resident slots and bind all :data:`SLOT_COUNT` ABI slots (DESIGN-1053 section 1.4(i)).
+
+    ``tiers[s]`` is resident slot ``s``'s prepared storage, projection-tight: ``w13`` = its gate planes then its up
+    planes (one dummy plane when both are empty), ``w2`` = its down experts (one dummy expert when empty),
+    ``w13_global_scale`` / ``w2_global_scale`` = the matching ``fitq_srow`` rows. ``codes[s]`` is its marker and
+    ``counts[s]`` its ``(gate, up, down)`` expert counts. ``descriptor_map`` is ``int32[3 * E]`` (``slot << bits |
+    local``), ``global_to_combined`` a permutation of ``[0, E)`` (CuteAFD binds the identity), the rotations ``E``
+    rows each. Q-code slots get their marker's unit header (``fitq_units`` may restate it). Host only: bind before
+    graph capture."""
+    from .mixed_trellis import (
+        _descriptor_bits,
+        _fitq_q_bind_tier,
+        _mixed_trellis_tier_pointers,
+        _validate_mixed_trellis_tier_storage,
+    )
+
+    if tiers and tiers[0].w13.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("slot ABI binding validates on the host; bind before graph capture")
+    if not isinstance(launch, FitqSlotsCompileResult):
+        raise TypeError("bind_mixed_trellis_slots needs a slot-ABI launch (compile_fitq2_slots)")
+    k = len(codes)
+    if len(tiers) != k:
+        raise ValueError(f"slot ABI: {k} codes but {len(tiers)} tiers")
+    if fitq_units is not None and len(fitq_units) != k:
+        raise ValueError(f"slot ABI: fitq_units must hold {k} entries")
+    gated = is_gated_moe_activation(launch.activation)
+    E = int(launch.route_num_experts)
+    descriptor_bits = _descriptor_bits(E)
+    counts = tuple(tuple(int(v) for v in c) for c in counts)
+    if not tiers:
+        raise ValueError("slot ABI: a layer binds at least one code")
+    device = tiers[0].w13.device
+    for name, mapping in (("global_to_combined", global_to_combined), ("descriptor_map", descriptor_map)):
+        expected = E if name == "global_to_combined" else 3 * E
+        if (mapping.dtype != torch.int32 or mapping.device != device or not mapping.is_contiguous()
+                or int(mapping.numel()) != expected):
+            raise ValueError(f"slot ABI: {name} must be contiguous int32 on {device} with {expected} elements")
+    g2c = global_to_combined.detach().cpu().tolist()
+    if sorted(g2c) != list(range(E)):
+        raise ValueError("slot ABI: global_to_combined must be a permutation of [0, E) (every expert resident)")
+    rows = descriptor_map.detach().cpu().view(3, E).tolist()
+    validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
+                        experts=E)
+
+    bound = []
+    for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts)):
+        if _tier_codebook(tier) != FITQ:
+            raise ValueError(f"slot ABI: slot {s} uses codebook {_tier_codebook(tier)!r}, expected 'fitq'")
+        tier_order = normalize_fitq2_tile_order(getattr(tier, "tile_order", "input_major"))
+        if tier_order != launch.tile_order:
+            raise ValueError(f"slot ABI: slot {s} uses tile_order {tier_order!r}, the binary {launch.tile_order!r}")
+        q_code = FITQ_Q_WIDTHS.get(int(code))
+        unit = None if fitq_units is None else fitq_units[s]
+        tier, _ = _fitq_q_bind_tier(tier, q_code, unit)
+        fc2 = _validate_mixed_trellis_tier_storage(
+            name=f"slot{s}", tier=tier, expected_experts=max(gate, up, 1), bits=int(code),
+            hidden_size=launch.hidden_size, intermediate_size=launch.intermediate_size, device=device,
+            gate_experts=gate, up_experts=up, fitq=True, fitq_srow_bytes=launch.fitq_srow_bytes,
+        )
+        if fc2 != down:
+            raise ValueError(f"slot ABI: slot {s} W2 holds {fc2} down experts, counts say {down}")
+        bound.append((tier, q_code))
+
+    inter_cols = (3 if gated else 2) * launch.intermediate_size
+    checks = [("intermediate rotations", rotations.intermediate, E * inter_cols),
+              ("up SUH", rotations.up_suh, E * launch.hidden_size),
+              ("down SVH", rotations.down_svh, E * launch.hidden_size)]
+    if gated:
+        if rotations.gate_suh is None:
+            raise ValueError("slot ABI: gate SUH is required for gated activations")
+        checks.append(("gate SUH", rotations.gate_suh, E * launch.hidden_size))
+    elif rotations.gate_suh is not None:
+        raise ValueError("slot ABI: gate SUH must be None for ungated activations")
+    for name, table, n in checks:
+        if (table.dtype != torch.float16 or table.device != device or not table.is_contiguous()
+                or int(table.numel()) != n or int(table.data_ptr()) % 16):
+            raise ValueError(f"slot ABI: {name} must be contiguous fp16 on {device}, {n} elements, 16-B aligned")
+
+    guard = slot_sentinel(device)
+    gaddr = int(guard.data_ptr())
+
+    def absent_pointers():
+        w = make_ptr(cutlass.Int32, gaddr, cute.AddressSpace.gmem, assumed_align=16)
+        g = make_ptr(cutlass.Float32, gaddr + 16, cute.AddressSpace.gmem, assumed_align=16)
+        return (w, w, w, w, g, g)
+
+    pointers = tuple(_mixed_trellis_tier_pointers(t, q_headers=q is not None) for t, q in bound)
+    pointers += tuple(absent_pointers() for _ in range(SLOT_COUNT - k))
+    abi_codes = tuple(int(c) for c in codes) + (A8S_ABSENT_CODE,) * (SLOT_COUNT - k)
+    abi_counts = counts + ((0, 0, 0),) * (SLOT_COUNT - k)
+    validate_abi_slots(abi_codes, abi_counts, k)
+
+    def f16_ptr(t):
+        return make_ptr(cutlass.Float16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+
+    return FitqSlotsBinding(
+        launch=launch, k=k, codes=abi_codes, counts=abi_counts, tiers=tuple(t for t, _ in bound),
+        global_to_combined=global_to_combined, descriptor_map=descriptor_map, rotations=rotations,
+        total_experts=E, route_num_experts=E, device=device, sentinel=guard, tier_pointers=pointers,
+        descriptor_map_ptr=make_ptr(cutlass.Int32, descriptor_map.data_ptr(), cute.AddressSpace.gmem,
+                                    assumed_align=4),
+        intermediate_rotations_ptr=f16_ptr(rotations.intermediate),
+        gate_suh_ptr=f16_ptr(rotations.gate_suh if gated else rotations.up_suh),
+        up_suh_ptr=f16_ptr(rotations.up_suh),
+        global_to_combined_ptr=make_ptr(cutlass.Int32, global_to_combined.data_ptr(), cute.AddressSpace.gmem,
+                                        assumed_align=4),
+        down_svh_ptr=f16_ptr(rotations.down_svh),
+    )
+
+
+# ----------------------------------------------------------------------------------------------- run
+def run_bound_mixed_trellis_slots(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    binding: FitqSlotsBinding,
+    buffers,
+    *,
+    live_rows_ptr: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run a graph-safe slot-ABI launch: route pack, rot+quant, FC1, act+quant, FC2, top-k sum."""
+    launch = binding.launch
+    if x.ndim != 2 or int(x.shape[1]) != launch.hidden_size:
+        raise ValueError(f"slot ABI input must have shape [M, {launch.hidden_size}], got {tuple(x.shape)}")
+    m = int(x.shape[0])
+    if not 0 < m <= launch.size_m:
+        raise ValueError(f"slot ABI: active rows {m} outside 1..{launch.size_m}")
+    expected = (m, launch.top_k)
+    for name, t, dtype in (("input", x, torch.bfloat16), ("topk_ids", topk_ids, launch.route_ids_dtype),
+                           ("topk_weights", topk_weights, torch.float32)):
+        if name != "input" and tuple(t.shape) != expected:
+            raise ValueError(f"slot ABI {name} must have shape {expected}, got {tuple(t.shape)}")
+        if t.dtype != dtype or t.device != binding.device or not t.is_contiguous():
+            raise ValueError(f"slot ABI {name} must be contiguous {dtype} on {binding.device}")
+    if int(x.data_ptr()) % 16:
+        raise ValueError("slot ABI input must have at least 16-byte alignment")
+    out_dtype = torch.bfloat16 if launch.topk_sum.full_rotation_output_dtype == "bf16" else torch.float32
+    if (tuple(buffers.output.shape) not in {(m, launch.hidden_size), (launch.size_m, launch.hidden_size)}
+            or buffers.output.dtype != out_dtype or buffers.output.device != binding.device
+            or not buffers.output.is_contiguous() or int(buffers.output.data_ptr()) % 16):
+        raise ValueError("slot ABI output buffer has the wrong shape, dtype, device or alignment")
+    if live_rows_ptr is not None:
+        if not launch.live_rows:
+            raise ValueError("live_rows_ptr passed to a slot launch compiled with live_rows=False")
+        if (not isinstance(live_rows_ptr, torch.Tensor) or live_rows_ptr.dtype != torch.int32
+                or live_rows_ptr.device != binding.device or not live_rows_ptr.is_contiguous()
+                or int(live_rows_ptr.numel()) < 1 or int(live_rows_ptr.data_ptr()) % 4):
+            raise ValueError("slot ABI live_rows_ptr must be a contiguous, 4-B aligned int32 tensor on the device")
+    live_routes = m * launch.top_k
+    slots = max_packed_route_slots(live_routes, launch.moe_block_size, binding.route_num_experts)
+    blocks = (slots + launch.moe_block_size - 1) // launch.moe_block_size
+    if blocks > launch.max_m_blocks or buffers.packed_route_indices.numel() < slots \
+            or buffers.block_expert_ids.numel() < blocks:
+        raise RuntimeError("slot ABI request exceeds the launch's route-block capacity")
+    live = live_rows_ptr if launch.live_rows else None
+    packed, block_experts, packed_count = pack_topk_routes_by_expert(
+        topk_ids, launch.moe_block_size, binding.route_num_experts, expert_map=binding.global_to_combined,
+        packed_route_indices=buffers.packed_route_indices, block_expert_ids=buffers.block_expert_ids,
+        packed_route_count=buffers.packed_route_count, expert_offsets=buffers.expert_offsets,
+        expert_counts=buffers.expert_counts, live_rows_ptr=live,
+    )
+    raw_topk_ids = topk_ids.reshape(-1)
+    stream = current_cuda_stream()
+    extra = {}
+    live_cute = None
+    if launch.live_rows:
+        live_cute = make_ptr(cutlass.Int32, 0 if live_rows_ptr is None else live_rows_ptr.data_ptr(),
+                             cute.AddressSpace.gmem, assumed_align=4)
+        extra["live_rows_ptr"] = live_cute
+    codes = binding.codes
+    gate = tuple(c[0] for c in binding.counts)
+    up = tuple(c[1] for c in binding.counts)
+    down = tuple(c[2] for c in binding.counts)
+    launch.compiled(
+        make_ptr(_cutlass_element_dtype(launch.rotation_input_dtype), x.data_ptr(), cute.AddressSpace.gmem,
+                 assumed_align=16),
+        buffers.rotation_gate.view(-1),
+        buffers.rotation_up.view(-1),
+        *(p for ptrs in binding.tier_pointers for p in ptrs),
+        buffers.fc1.view(-1),
+        buffers.activated.view(-1),
+        buffers.fc2.view(-1),
+        packed,
+        raw_topk_ids,
+        block_experts,
+        packed_count,
+        binding.descriptor_map_ptr,
+        binding.global_to_combined_ptr,
+        make_ptr(cutlass.Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        buffers.fc1_scratch,
+        buffers.fc2_scratch,
+        buffers.workspace,
+        binding.intermediate_rotations_ptr,
+        binding.gate_suh_ptr,
+        binding.up_suh_ptr,
+        make_ptr(cutlass.Uint8, launch.trellis_lut.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        Int32(binding.total_experts),
+        m,
+        1,
+        stream,
+        tier0_code=Int32(codes[0]), tier1_code=Int32(codes[1]), tier2_code=Int32(codes[2]),
+        tier3_code=Int32(codes[3]),
+        tier0_gate_experts=Int32(gate[0]), tier1_gate_experts=Int32(gate[1]),
+        tier2_gate_experts=Int32(gate[2]), tier3_gate_experts=Int32(gate[3]),
+        tier0_up_experts=Int32(up[0]), tier1_up_experts=Int32(up[1]),
+        tier2_up_experts=Int32(up[2]), tier3_up_experts=Int32(up[3]),
+        tier0_fc2_experts=Int32(down[0]), tier1_fc2_experts=Int32(down[1]),
+        tier2_fc2_experts=Int32(down[2]), tier3_fc2_experts=Int32(down[3]),
+        route_num_experts=Int32(binding.route_num_experts),
+        **extra,
+    )
+    topk_extra = (live_cute,) if live_cute is not None and bool(getattr(launch.topk_sum, "live_rows", False)) else ()
+    launch.topk_sum.compiled(
+        make_ptr(cutlass.Float16, buffers.fc2.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.BFloat16 if out_dtype == torch.bfloat16 else cutlass.Float32, buffers.output.data_ptr(),
+                 cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(cutlass.Int32 if topk_ids.dtype == torch.int32 else cutlass.Int64, topk_ids.data_ptr(),
+                 cute.AddressSpace.gmem, assumed_align=4 if topk_ids.dtype == torch.int32 else 8),
+        binding.global_to_combined_ptr,
+        binding.down_svh_ptr,
+        Int32(launch.topk_sum.num_experts),
+        Int32(launch.topk_sum.route_num_experts),
+        m,
+        stream,
+        *topk_extra,
+    )
+    return buffers.output[:m]
+
+
+# ----------------------------------------------------------------------------------------------- bench (f)
+class _BenchBackend:
+    """General backend of ``benchmarks/bench_fitq2_general.py`` (``--general auto``): the routed INT8 decode."""
+
+    name = "fitq2-slots"
+
+    def refuse(self, path, markers):
+        if path != "a8d":
+            return f"fitq2-slots: no slot kernel for path {path} yet (ticket (b) is the routed INT8 decode)"
+        if not 1 <= len(markers) <= SLOT_COUNT:
+            return f"fitq2-slots: {len(markers)} codes (1..{SLOT_COUNT})"
+        try:
+            a8s_class_for(markers)
+        except ValueError as e:
+            return f"fitq2-slots: {e}"
+        return None
+
+    def compile(self, options, markers):
+        return compile_fitq2_slots(**dict(options, tier_bits=tuple(markers)))
+
+    def bind(self, launch, layer):
+        return bind_mixed_trellis_slots(layer.tiers, layer.markers, layer.global_to_combined, layer.descriptor,
+                                        layer.rotations, launch, counts=layer.counts)
+
+    def buffers(self, launch, device, sms):
+        return make_slot_buffers(launch, device=device, sms=sms)
+
+    def run(self, x, weights, ids, binding, buffers, live_rows_ptr=None):
+        return run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers, live_rows_ptr=live_rows_ptr)
+
+    def route(self, launch, capacity):
+        return {"slot_class": launch.slot_class, "menu": list(launch.code_menu),
+                "launches": [list(r) for r in launch.route_launches]}
+
+
+def bench_backend():
+    return _BenchBackend()
+
+
+__all__ = [
+    "FITQ2_CODE_LADDER",
+    "SLOT_COUNT",
+    "FitqSlotsBinding",
+    "FitqSlotsCompileResult",
+    "bench_backend",
+    "bind_mixed_trellis_slots",
+    "compile_fitq2_slots",
+    "fitq2_code_menu_mask",
+    "make_slot_buffers",
+    "run_bound_mixed_trellis_slots",
+    "slot_sentinel",
+    "trellis_tile_u32",
+    "validate_abi_slots",
+    "validate_slot_layer",
+]
