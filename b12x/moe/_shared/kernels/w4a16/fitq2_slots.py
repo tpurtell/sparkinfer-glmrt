@@ -22,7 +22,8 @@ Entry points:
 - :func:`fitq2_slots_dispatch`: which program a layer runs by default (the old one for one or two codes).
 - :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
 
-Only the routed INT8 decode (``activations="a8", a8_decode=True``) has a slot kernel so far (ticket (b)).
+Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)), here; the WS A16 prefill
+(``activations="a16", warp_specialized=True``, ticket (e)), in :mod:`.fitq2_slots_ws_a16_host`.
 """
 from __future__ import annotations
 
@@ -63,6 +64,7 @@ from .fitq2_slots_a8_decode import (
     a8s_marker,
     a8s_marker_kind,
 )
+from .fitq2_slots_ws_a16 import ws16s_canonical_kind
 from .host import max_packed_route_slots
 from .kernel import (
     W4A16FusedMoeKernel,
@@ -426,7 +428,7 @@ def compile_fitq2_slots(
 SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 # The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
 # body for). A path without one is refused by name.
-_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker}
+_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_prefill": ws16s_canonical_kind}
 # One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
 # the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
 # ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
