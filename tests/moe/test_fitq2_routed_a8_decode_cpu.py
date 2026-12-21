@@ -283,22 +283,32 @@ def test_a8_decode_route_min_blocks_per_mp_targets():
     """Pinned ``min_blocks_per_mp`` matches SM120/SM121 hardware occupancy targets across all 13 codes & routes."""
     from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 
-    all_tws = [trellis_tile_u32(MARKERS[c]) for c in a8r.A8R_CODES]
-    for tw in all_tws:
+    for c in a8r.A8R_CODES:
+        tw = trellis_tile_u32(MARKERS[c])
         # Coop nt=8 (256 threads): always 3 CTAs/SM (REG <= 80).
         mb8 = a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (tw, tw))
         assert mb8 == 3 and a8r.a8r_route_reg_cap(mb8, 256) == 80
-        # Coop nt=4 (128 threads): 6 CTAs/SM for <= fq2p5 (REG <= 80), 5 for fq3/fq3p5/fq4p5 (<= 96), 4 for fq4/fq6 (<= 128).
+        # Coop nt=4 (128 threads): 7 CTAs/SM for <= fq2 (REG <= 72), 6 for fq2p5 (<= 80),
+        # 5 for fq3/fq3p5/fq4p5 (<= 96), 4 for fq4/fq6 (<= 128).
         mb4 = a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (tw, tw))
-        assert 4 <= mb4 <= 6
-        assert a8r.a8r_route_reg_cap(mb4, 128) >= 80
+        if tw <= 16:
+            assert mb4 == 7 and a8r.a8r_route_reg_cap(mb4, 128) == 72, (c, tw, mb4)
+        elif tw == 20:
+            assert mb4 == 6 and a8r.a8r_route_reg_cap(mb4, 128) == 80, (c, tw, mb4)
+        elif tw in (24, 28, 36):
+            assert mb4 == 5 and a8r.a8r_route_reg_cap(mb4, 128) == 96, (c, tw, mb4)
+        else:
+            assert mb4 == 4 and a8r.a8r_route_reg_cap(mb4, 128) == 128, (c, tw, mb4)
         # Split-K q4 FC1@1 (nt=2, splits=2, b_sub=2 -> 256 threads): 3 CTAs/SM when smem fits, else 2.
         mb_sp = a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw, tw))
         assert mb_sp in (2, 3)
         assert a8r.a8r_route_reg_cap(mb_sp, 256) >= 80
 
-    # Mixed non-monotonic stage-depth pair (fq4 + fq4p5): max SMEM comes from fq4 (21248 B -> 4 CTAs/SM at nt=4).
-    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (32, 36)) == 4
+    # Mixed pairs: max SMEM across both tiers governs residency.
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (4, 8)) == 7     # fq0p5 + fq1
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (14, 16)) == 7   # fq1p75 + fq2
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (14, 20)) == 6   # fq1p75 + fq2p5
+    assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (32, 36)) == 4   # fq4 + fq4p5
     assert a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (32, 48)) == 3
     assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (32, 48)) == 2
 

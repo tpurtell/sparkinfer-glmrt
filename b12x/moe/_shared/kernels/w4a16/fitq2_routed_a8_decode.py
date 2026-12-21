@@ -117,7 +117,8 @@ A8R_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
 A8R_STAGES = 3
 A8R_STAGE_STRIDE = 144  # 128 B/row + 16 B padding -> 0-way bank conflicts for LDS.128
 A8R_COOP_BSUB = 0       # b_sub == 0 sentinel: cooperative contiguous N_CTA serial-K GEMM
-A8R_TARGET_MAX_REGS = 80  # SM120/SM121 zero-spill occupancy cap (3 CTAs @ 256 thr, 6 CTAs @ 128 thr)
+A8R_TARGET_MAX_REGS = 80       # SM120/SM121 zero-spill occupancy cap (3 CTAs @ 256 thr, 6..12 @ <=128 thr)
+A8R_COOP4_TARGET_MAX_REGS = 72 # Coop nt=4 (128 thr) fits in <=72 regs w/ 0 spills -> 7 CTAs/SM for <= fq2
 A8R_CODES = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
              "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq6")
 # q - floor(centre) fragments (half-unit centre): need a -0.5 * S correction this version does not carry.
@@ -290,15 +291,23 @@ def a8r_route_min_blocks_per_mp(
     b_sub: int,
     tile_words: int | tuple[int, ...],
     *,
-    target_max_regs: int = A8R_TARGET_MAX_REGS,
+    target_max_regs: int | None = None,
 ) -> int:
     """Pinned ``min_blocks_per_mp`` launch bound for one GEMM route on SM120 / SM121.
 
     Matches the SM120/SM121 hardware occupancy model (64K regs in 4 sub-partitions,
     256-reg warp alloc unit, 100 KiB SMEM with 1 KiB CTA reserve and 128 B granularity,
-    1536 max threads/SM) capped at ``target_max_regs`` so every cooperative (``nt=2/4/8``)
-    and split-K route preserves full measured occupancy with zero register spills.
+    1536 max threads/SM) capped at ``A8R_COOP4_TARGET_MAX_REGS`` (72 regs -> 7 CTAs/SM for
+    ``<= fq2``) on cooperative ``nt=4`` routes and ``A8R_TARGET_MAX_REGS`` (80 regs) on all
+    other routes so every cooperative (``nt=2/4/8``) and split-K route preserves full
+    measured occupancy with zero register spills.
     """
+    if target_max_regs is None:
+        target_max_regs = (
+            A8R_COOP4_TARGET_MAX_REGS
+            if (int(b_sub) == A8R_COOP_BSUB and int(nt) == 4)
+            else A8R_TARGET_MAX_REGS
+        )
     tws = (int(tile_words),) if isinstance(tile_words, int) else tuple(int(w) for w in tile_words)
     if int(b_sub) == A8R_COOP_BSUB:
         threads = 32 * int(nt)
@@ -1164,8 +1173,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         use_evict_first: Int32,
         b_l2_policy: Uint64,
         smem_base: Int32,
-        check_g_valid: cutlass.Constexpr[bool] = False,
-        g_valid: Int32 = Int32(1),
     ):
         """CTA-cooperative 16-byte ``cp.async.cg`` of N64-major K128 weight slab(s) for ``nt in (4, 8)``.
 
@@ -1177,16 +1184,15 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         for p in cutlass.range_constexpr(group_passes):
             off_bytes = p * 128 * 16
             if cutlass.const_expr((p + 1) * 128 <= group_chunks):
-                if cutlass.const_expr(not check_g_valid) or g_valid != Int32(0):
-                    dst = b_stage_g + Int32(off_bytes)
-                    src = b_group_kb + Int64(off_bytes)
-                    if use_evict_first != Int32(0):
-                        _cp_async4_l2hint(dst, src, b_l2_policy)
-                    else:
-                        cp_async4_shared_global(dst, src)
+                dst = b_stage_g + Int32(off_bytes)
+                src = b_group_kb + Int64(off_bytes)
+                if use_evict_first != Int32(0):
+                    _cp_async4_l2hint(dst, src, b_l2_policy)
+                else:
+                    cp_async4_shared_global(dst, src)
             else:
                 rem = group_chunks - p * 128
-                if (cutlass.const_expr(not check_g_valid) or g_valid != Int32(0)) and g_tid < Int32(rem):
+                if g_tid < Int32(rem):
                     dst = b_stage_g + Int32(off_bytes)
                     src = b_group_kb + Int64(off_bytes)
                     if use_evict_first != Int32(0):
@@ -1301,6 +1307,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         else:
             unit = Float32(self.static_units[tier])
 
+        assert n16_proj % nt == 0, f"coop route nt={nt} requires n16_proj={n16_proj} % nt == 0"
         use_n64_group_slab = self.fitq_n64_major and nt in (4, 8)
         if cutlass.const_expr(use_n64_group_slab):
             group_slab_bytes = 8 * 4 * tile_bytes
@@ -1322,19 +1329,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     (warp >> Int32(2)) * Int32(group_slab_bytes)
                     + (warp & Int32(3)) * Int32(tile_bytes)
                 )
-                has_g1_tail = (n16_proj % 8) != 0
-                g_valid = (
-                    ((group * Int32(2) + g_idx) < Int32(n16_proj // 4)).to(Int32)
-                    if cutlass.const_expr(has_g1_tail)
-                    else Int32(1)
-                )
             else:
                 g_tid = tid
                 b_group_base = g0_base + (tid * Int32(16)).to(Int64)
                 b_group_smem_off = tid * Int32(16)
                 b_warp_off = warp * Int32(tile_bytes)
-                has_g1_tail = False
-                g_valid = Int32(1)
         else:
             b_tile_base = self._tile_addr(
                 w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
@@ -1370,7 +1369,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             self._issue_coop_b_slab_n64(
                 Int32(0), g_tid, b_group_base, b_group_smem_off,
                 b_off, b_slab_bytes, group_chunks, group_passes,
-                use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+                use_evict_first, b_l2_policy, smem_base,
             )
         else:
             self._issue_coop_b_slab(
@@ -1391,7 +1390,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 self._issue_coop_b_slab_n64(
                     Int32(s), g_tid, b_group_base + Int64(s) * b_k128_stride_bytes, b_group_smem_off,
                     b_off, b_slab_bytes, group_chunks, group_passes,
-                    use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+                    use_evict_first, b_l2_policy, smem_base,
                 )
             else:
                 self._issue_coop_b_slab(
@@ -1432,7 +1431,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     self._issue_coop_b_slab_n64(
                         next_stage, g_tid, b_group_base + next_kb.to(Int64) * b_k128_stride_bytes,
                         b_group_smem_off, b_off, b_slab_bytes, group_chunks, group_passes,
-                        use_evict_first, b_l2_policy, smem_base, has_g1_tail, g_valid,
+                        use_evict_first, b_l2_policy, smem_base,
                     )
                 else:
                     self._issue_coop_b_slab(

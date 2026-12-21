@@ -55,7 +55,6 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ2_TILE_ORDER_N64_MAJOR,
     FITQ2_TILE_ORDERS,
     fitq2_routed_layout_tag,
-    fitq2_tile_order_is_n64_major,
     normalize_fitq2_tile_order,
 )
 from b12x.gemm.trellis_linear._fitq import (
