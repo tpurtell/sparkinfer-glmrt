@@ -222,7 +222,7 @@ def _cpu_tier(marker, g, d, order="input_major", hidden=128, inter=128, gated=Tr
         w2_global_scale=torch.ones(d * hidden, dtype=torch.float16))
 
 
-def _cpu_bind(codes, fc1, fc2, *, order="input_major", tier_order=None, w2_extra=0):
+def _cpu_bind(codes, fc1, fc2, *, order="input_major", tier_order=None, w2_extra=0, markers=None):
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
 
     E, k = len(fc1), len(codes)
@@ -235,7 +235,8 @@ def _cpu_bind(codes, fc1, fc2, *, order="input_major", tier_order=None, w2_extra
                                 gate_suh=torch.ones(E, 128, dtype=torch.float16),
                                 up_suh=torch.ones(E, 128, dtype=torch.float16),
                                 down_svh=torch.ones(E, 128, dtype=torch.float16))
-    return fs.bind_mixed_trellis_slots(tiers, [M[c] for c in codes], torch.arange(E, dtype=torch.int32), desc, rot,
+    markers = list(markers) if markers is not None else [M[c] for c in codes]
+    return fs.bind_mixed_trellis_slots(tiers, markers, torch.arange(E, dtype=torch.int32), desc, rot,
                                        _fake_launch(order, E=E), counts=counts)
 
 
@@ -269,6 +270,48 @@ def test_planner_entry_refusals_before_any_device_work():
     with pytest.raises(ValueError, match="routed INT8 decode"):
         fs.compile_fitq2_slots(tier_bits=[2020], route_num_experts=8, **dict(common, a8_decode=False))
     with pytest.raises(ValueError, match="distinct"):
-        fs.compile_fitq2_slots(tier_bits=[2020, 2], route_num_experts=8, **common)
+        fs.compile_fitq2_slots(tier_bits=[2020, 2020], route_num_experts=8, **common)
+    for alias, canonical in ((2, 2020), (3, 2030), (6, 1046)):     # review #3997: stored-width aliases refused
+        with pytest.raises(ValueError, match=f"code {alias} is the stored-width alias .*marker {canonical}"):
+            fs.compile_fitq2_slots(tier_bits=[alias], route_num_experts=8, **common)
     with pytest.raises(ValueError, match="not all in class L"):
         fs.compile_fitq2_slots(tier_bits=[2020, 4], slot_class="L", route_num_experts=8, **common)
+
+
+@pytest.mark.parametrize("code,alias,canonical", [("fq2", 2, 2020), ("fq3", 3, 2030), ("fq6", 6, 1046)])
+def test_binder_refuses_stored_width_aliases(code, alias, canonical):
+    """Review #3997: the device dispatch tree holds canonical markers only, so the host refuses the stored-width
+    aliases 2 / 3 / 6 before the storage check, the Q-header lookup and the ABI packing."""
+    with pytest.raises(ValueError, match=f"slot 0: code {alias} is the stored-width alias of {code}.*{canonical}"):
+        fs.validate_slot_layer([alias], [(8, 8, 8)], _rows(1, (0,) * 8, (0,) * 8), menu=MENU_H, gated=True,
+                               descriptor_bits=9, experts=8)
+    with pytest.raises(ValueError, match=f"code {alias} is the stored-width alias"):
+        _cpu_bind((code, "fq1p5"), LAYERS[2][1], LAYERS[2][2], markers=[alias, M["fq1p5"]])
+    assert _cpu_bind((code, "fq1p5"), LAYERS[2][1], LAYERS[2][2]).codes[0] == canonical
+
+
+def _spec():
+    return (("a", torch.float16, 64, "a"), ("b", torch.int32, 16, "b"), ("c", torch.int32, 16, "b"))
+
+
+def test_workspace_check_refuses_small_wrong_or_overlapping_buffers():
+    """Review #3997 BLOCKER: every workspace buffer is checked against the compiled capacity, dtype, device,
+    alignment and non-aliasing before packing and launch (CPU tensors stand in for device buffers)."""
+    dev = torch.device("cpu")
+    ok = SimpleNamespace(a=torch.empty(64, dtype=torch.float16), b=torch.empty(16, dtype=torch.int32))
+    ok.c = ok.b                                        # one alias group may share memory
+    fs.check_slot_buffers(_spec(), ok, dev, others=(("output", torch.empty(8)),))
+    small = SimpleNamespace(a=torch.empty(32, dtype=torch.float16), b=ok.b, c=ok.b)
+    with pytest.raises(ValueError, match="buffer a .*at least 64 elements"):
+        fs.check_slot_buffers(_spec(), small, dev)
+    wrong = SimpleNamespace(a=torch.empty(64, dtype=torch.float32), b=ok.b, c=ok.b)
+    with pytest.raises(ValueError, match="buffer a must be contiguous torch.float16"):
+        fs.check_slot_buffers(_spec(), wrong, dev)
+    base = torch.empty(256, dtype=torch.int32)
+    overlap = SimpleNamespace(a=base.view(torch.float16)[:64], b=base[8:24], c=base[8:24])
+    with pytest.raises(ValueError, match="buffers a and b overlap"):
+        fs.check_slot_buffers(_spec(), overlap, dev)
+    with pytest.raises(ValueError, match="buffers a and output overlap"):
+        fs.check_slot_buffers(_spec(), ok, dev, others=(("output", ok.a),))
+    with pytest.raises(ValueError, match="buffer b must be"):
+        fs.check_slot_buffers(_spec(), SimpleNamespace(a=ok.a, b=None, c=ok.b), dev)
