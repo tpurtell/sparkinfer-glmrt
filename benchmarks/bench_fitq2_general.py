@@ -33,8 +33,8 @@ share (experts the routes touch, each once) and the scheduled-work share ``w_c``
 partial blocks whole), with ``E_active``, ``E_work``. Floors: weight + FP32 row-scale bytes of the touched
 experts at the arch's DRAM bandwidth; ``E/floor``, ``M/floor``; the COMMON safeguard flag ``E < 1.1/1.02 floor``.
 
-Verdict (TJ Ask #336): the general kernel replaces the paired kernels by default only if it is NEVER slower in
-any measured cell. Per cell, general against the paired program (two-code layers) and against the flat program
+Verdict (TJ Ask #336): the general kernel may replace the paired kernels by default directly only if it is NEVER
+slower in any measured cell; otherwise TJ decides once it is done and dueled. Per cell, general against the paired program (two-code layers) and against the flat program
 (``one:<c>`` against ``flat:<c>``): ``slower`` if the ratio exceeds 1 by more than the cell's A/A noise,
 ``within noise`` if above 1 but not beyond it, else ``not slower``. Cells not ``not slower`` are timed again
 (``--confirm``, default 2 more tries: 3 matched pairs only if borderline) and judged on the mean ratio. The

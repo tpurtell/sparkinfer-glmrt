@@ -19,6 +19,7 @@ Entry points:
   whose codes lie in that class's menu then binds to the same binary); ``slot_class`` names a class directly.
 - :func:`bind_mixed_trellis_slots`: the section 1.4(i) binding of one layer.
 - :func:`run_bound_mixed_trellis_slots`: graph-safe launch from a binding.
+- :func:`fitq2_slots_dispatch`: which program a layer runs by default (the old one for one or two codes).
 - :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
 
 Only the routed INT8 decode (``activations="a8", a8_decode=True``) has a slot kernel so far (ticket (b)).
@@ -402,35 +403,20 @@ def compile_fitq2_slots(
 
 
 # ----------------------------------------------------------------------------------------------- dispatch
-# Default-dispatch table (TJ Ask #336: the general slot kernel replaces the paired kernels by default only where it is
-# never slower). Each entry is a measured cell where the general kernel was confirmed slower than its base under the
-# #35802 floor (median per-round ratio above max(1.02, 1 + 2 x 1.024 us / T_base) with the 95% CI above 1) in the
-# main matched-round run AND in the placement-swapped confirm run: such layers keep the flat (one code) or paired
-# (two codes) program. Key: (arch, code kinds in ladder order, (hidden, intermediate), capacity). Every other cell
-# dispatches to the general kernel. Evidence: #1053 (b) retime on 5f5c209a (RTX #30979, Spark #31002).
-FITQ2_SLOTS_BASE_CELLS: dict[tuple[str, tuple[str, ...], tuple[int, int], int], str] = {
-    # Class H coop4 runs at the class's 5 CTAs/SM, which trims fq6's ring to 3 stages (22144 B needed, 19456 B
-    # budget); the flat fq6 program keeps its own depth. GLM Flash (4096 x 2048) fq6 is not slower at any row count.
-    # RTX PRO 6000, Qwen4 (2048 x 512):
-    ("sm_120", ("fq6",), (2048, 512), 8):
-        "q4 T6 one:fq6 vs flat, 8 rows uniform: main 1.0480 [1.0445, 1.0523], swapped 1.0460 [1.0441, 1.0508]",
-    ("sm_120", ("fq6",), (2048, 512), 16):
-        "q4 T6 one:fq6 vs flat, 16 rows zipf: main 1.0324 [1.0280, 1.0352], swapped 1.0281 [1.0254, 1.0297]",
-    # GB10, GLM Flash on one of two Sparks (4096 x 1024), one row: class H sets holding fq4 or fq6 (fq3, fq0p75, fq2,
-    # fq1p75 alone and fq3p5 + fq4p5 are not slower there; no other row count confirms).
-    ("sm_121", ("fq4",), (4096, 1024), 1):
-        "glmf2 one:fq4 vs flat, 1 row: T4 uniform main 1.0334 [1.0115, 1.0386], swapped 1.0327 [1.0283, 1.0375]; "
-        "P:fq3+fq4 uniform main 1.0357, swapped 1.0300; zipf main 1.0323, swapped 1.0336",
-    ("sm_121", ("fq6",), (4096, 1024), 1):
-        "glmf2 T6 one:fq6 vs flat, 1 row: uniform main 1.0299 [1.0241, 1.0343], swapped 1.0354 [1.0271, 1.0579]; "
-        "zipf main 1.0333 [1.0314, 1.0359], swapped 1.0346 [1.0285, 1.0563]",
-    ("sm_121", ("fq3", "fq4"), (4096, 1024), 1):
-        "glmf2 P:fq3+fq4 vs paired, 1 row: hi25/hi50/hi75 uniform main 1.0329/1.0319/1.0385, swapped "
-        "1.0428/1.0333/1.0401; zipf main 1.0344/1.0345/1.0393, swapped 1.0344/1.0368/1.0349; split zipf main 1.0286, "
-        "swapped 1.0302",
-    ("sm_121", ("fq0p75", "fq4"), (4096, 1024), 1):
-        "glmf2 T4 subset vs paired, 1 row zipf: main 1.0301 [1.0191, 1.0353], swapped 1.0313 [1.0276, 1.0758]",
-}
+# Default program of one routed layer, the same policy on every path. TJ's answer to Ask #336: the general slot kernel
+# may replace the old programs directly only if it is never slower; otherwise he decides once it is done and dueled.
+# "Never slower" is not established (#1053 (b): 1-row Qwen4 decode on RTX PRO 6000 measures up to 1.13x in the main
+# run), so a layer an old program can serve keeps it: the flat program for one code, the paired program for two. The
+# slot kernel is the default only where no old program exists: layers of 3-4 codes, and every layer of a slot-class
+# package (one slot program and one slot layout bound for the whole package).
+SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
+# The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
+# body for). A path without one is refused by name.
+_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker}
+# One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program in the
+# main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ ruling). Key: (path, arch,
+# code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios. #1053 (b)'s runs confirm none.
+FITQ2_SLOTS_FASTER_CELLS: dict[tuple[str, str, tuple[str, ...], tuple[int, int], int], str] = {}
 
 
 def _dispatch_arch(arch) -> str:
@@ -444,17 +430,33 @@ def _dispatch_arch(arch) -> str:
 
 
 def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, intermediate_size: int,
-                         capacity: int) -> str:
-    """Default kernel of one routed INT8 decode layer: ``"general"`` (the slot class binary), or ``"flat"`` /
-    ``"paired"`` (the existing one- / two-code program) where :data:`FITQ2_SLOTS_BASE_CELLS` holds a confirmed
-    slower cell for this arch, code set, geometry and capacity."""
-    kinds = sorted({canonical_slot_marker(m, "fitq2_slots_dispatch") for m in markers}, key=FITQ2_CODE_LADDER.index)
+                         capacity: int, *, path: str = "a8_decode", slot_package: bool = False,
+                         force: str | None = None) -> str:
+    """Program of one routed layer on ``path`` (:data:`SLOT_DISPATCH_PATHS`): ``"flat"`` / ``"paired"`` (the old one- /
+    two-code program) or ``"general"`` (the slot class binary).
+
+    Default: the old program for one or two codes unless :data:`FITQ2_SLOTS_FASTER_CELLS` holds the cell, the slot
+    kernel for three or four. ``slot_package``: the layer belongs to a slot-class package, which binds slot programs
+    only, so it is always ``"general"``. ``force`` names the program outright (benches, duels) and is refused where
+    that program cannot serve the layer. A path whose slot kernel this tree does not have is refused."""
+    where = "fitq2_slots_dispatch"
+    if path not in SLOT_DISPATCH_PATHS:
+        raise ValueError(f"{where}: unknown path {path!r} (expected one of {SLOT_DISPATCH_PATHS})")
+    if path not in _DISPATCH_KINDS:
+        raise ValueError(f"{where}: path {path!r} has no slot kernel in this tree (only {tuple(_DISPATCH_KINDS)})")
+    kinds = tuple(sorted({_DISPATCH_KINDS[path](m, where) for m in markers}, key=FITQ2_CODE_LADDER.index))
     if not 1 <= len(kinds) <= SLOT_COUNT:
-        raise ValueError(f"fitq2_slots_dispatch: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
-    key = (_dispatch_arch(arch), tuple(kinds), (int(hidden_size), int(intermediate_size)), int(capacity))
-    if key in FITQ2_SLOTS_BASE_CELLS:
-        return "flat" if len(kinds) == 1 else "paired"
-    return "general"
+        raise ValueError(f"{where}: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
+    old = {1: "flat", 2: "paired"}.get(len(kinds))
+    if force is not None:
+        if force not in ("flat", "paired", "general"):
+            raise ValueError(f"{where}: unknown program {force!r} (expected 'flat', 'paired' or 'general')")
+        if force != "general" and (force != old or slot_package):
+            raise ValueError(f"{where}: the {force} program cannot serve "
+                             + ("a slot-class package" if slot_package else f"a layer of {len(kinds)} codes"))
+        return force
+    key = (path, _dispatch_arch(arch), kinds, (int(hidden_size), int(intermediate_size)), int(capacity))
+    return "general" if slot_package or old is None or key in FITQ2_SLOTS_FASTER_CELLS else old
 
 
 def make_slot_buffers(launch: FitqSlotsCompileResult, *, device: torch.device, sms: int):
@@ -916,13 +918,16 @@ def bench_backend():
 
 __all__ = [
     "FITQ2_CODE_LADDER",
+    "FITQ2_SLOTS_FASTER_CELLS",
     "SLOT_COUNT",
+    "SLOT_DISPATCH_PATHS",
     "FitqSlotsBinding",
     "FitqSlotsCompileResult",
     "bench_backend",
     "bind_mixed_trellis_slots",
     "compile_fitq2_slots",
     "fitq2_code_menu_mask",
+    "fitq2_slots_dispatch",
     "make_slot_buffers",
     "run_bound_mixed_trellis_slots",
     "slot_sentinel",

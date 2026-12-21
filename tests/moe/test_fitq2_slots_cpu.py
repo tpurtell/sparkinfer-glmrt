@@ -345,35 +345,76 @@ def test_buffer_spec_cache_is_per_workspace_geometry(monkeypatch):
     assert {name for name, *_ in spec} == set(fs.SLOT_BUFFER_FIELDS)
 
 
-def test_default_dispatch_keeps_the_flat_program_only_on_confirmed_cells():
-    """TJ Ask #336 + coordinator rule: the general kernel is the default except on measured cells confirmed slower in
-    the main run and the placement-swapped confirm (RTX #30979: q4 one:fq6 at capacities 8 and 16; Spark #31002:
-    glmf2 at one row on fq4, fq6, fq3 + fq4 and fq0p75 + fq4)."""
-    q4, glmf = (2048, 512), (4096, 2048)
-    for arch in ("sm_120", "sm_120a", "sm120", (12, 0)):
-        for cap in (8, 16):
-            assert fs.fitq2_slots_dispatch(arch, [M["fq6"]], *q4, cap) == "flat"
-    for cap in (1, 4, 24, 32, 64):                        # other row bands of the same cell
-        assert fs.fitq2_slots_dispatch("sm_120", [M["fq6"]], *q4, cap) == "general"
-    for cap in (8, 16):
-        assert fs.fitq2_slots_dispatch("sm_121", [M["fq6"]], *q4, cap) == "general"        # other arch
-        assert fs.fitq2_slots_dispatch("sm_120", [M["fq6"]], *glmf, cap) == "general"      # other geometry
-        assert fs.fitq2_slots_dispatch("sm_120", [M["fq1p75"], M["fq3"], M["fq6"]], *q4, cap) == "general"
-        assert fs.fitq2_slots_dispatch("sm_120", [M["fq4"], M["fq6"]], *q4, cap) == "general"
-        assert fs.fitq2_slots_dispatch("sm_120", [M["fq0p75"]], *q4, cap) == "general"
-    glmf2 = (4096, 1024)                                  # Spark #31002: GB10 GLM Flash, one row, class H sets
-    for markers, base in (([M["fq4"]], "flat"), ([M["fq6"]], "flat"), ([M["fq3"], M["fq4"]], "paired"),
-                          ([M["fq4"], M["fq0p75"]], "paired")):
-        assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, 1) == base
-        assert fs.fitq2_slots_dispatch((12, 1), markers, *glmf2, 1) == base
-        for cap in (4, 8, 16, 64):
-            assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, cap) == "general"
-        assert fs.fitq2_slots_dispatch("sm_120", markers, *glmf2, 1) == "general"
-        assert fs.fitq2_slots_dispatch("sm_121", markers, *q4, 1) == "general"
-    for markers in ([M["fq3"]], [M["fq0p75"]], [M["fq3p5"], M["fq4p5"]], [M["fq0p75"], M["fq2"], M["fq4"]]):
-        assert fs.fitq2_slots_dispatch("sm_121", markers, *glmf2, 1) == "general"
+Q4, GLMF = (2048, 512), (4096, 2048)
+CAPS = (1, 4, 8, 16, 24, 32, 64)
+
+
+@pytest.mark.parametrize("arch", ["sm_120", "sm_120a", "sm121", (12, 0), (12, 1)])
+def test_dispatch_keeps_the_old_program_for_one_and_two_codes(arch):
+    """TJ Ask #336: the slot kernel is not shown to be never slower, so it is the default only where no old program
+    exists (3-4 codes)."""
+    codes = [c for c in M if M[c] in MENU_H]
+    for geom in (Q4, GLMF):
+        for cap in CAPS:
+            for i, a in enumerate(codes):
+                assert fs.fitq2_slots_dispatch(arch, [M[a]], *geom, cap) == "flat"
+                for b in codes[i + 1:]:
+                    assert fs.fitq2_slots_dispatch(arch, [M[b], M[a], M[b]], *geom, cap) == "paired"
+            for k in (3, 4):
+                assert fs.fitq2_slots_dispatch(arch, [M[c] for c in LAYERS[k][0]], *geom, cap) == "general"
+
+
+def test_dispatch_runs_every_layer_of_a_slot_package_on_the_slot_kernel():
+    """A slot-class package binds one slot program for all its layers (CuteAFD #1053 (a4))."""
+    for k in LAYERS:
+        markers = [M[c] for c in LAYERS[k][0]]
+        assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 1, slot_package=True) == "general"
+        assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 1, slot_package=True, force="general") == "general"
+    with pytest.raises(ValueError, match="cannot serve a slot-class package"):
+        fs.fitq2_slots_dispatch("sm_120", [M["fq2"]], *Q4, 1, slot_package=True, force="flat")
+
+
+def test_dispatch_force_names_the_program_and_refuses_one_that_cannot_serve():
+    one, two, three = ([M[c] for c in LAYERS[k][0]] for k in (1, 2, 3))
+    for markers, old in ((one, "flat"), (two, "paired")):
+        assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 1, force="general") == "general"
+        assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 1, force=old) == old
+    for markers, program in ((one, "paired"), (two, "flat"), (three, "flat"), (three, "paired")):
+        with pytest.raises(ValueError, match=f"the {program} program cannot serve a layer of"):
+            fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 1, force=program)
+    with pytest.raises(ValueError, match="unknown program"):
+        fs.fitq2_slots_dispatch("sm_120", one, *Q4, 1, force="slots")
+
+
+def test_dispatch_allowlist_flips_only_its_own_cell(monkeypatch):
+    assert fs.FITQ2_SLOTS_FASTER_CELLS == {}               # #1053 (b): no cell is over 2% faster in both runs
+    cell = ("a8_decode", "sm_120", ("fq1", "fq1p5"), Q4, 1)
+    monkeypatch.setitem(fs.FITQ2_SLOTS_FASTER_CELLS, cell, "main 0.90, swapped 0.91")
+    markers = [M["fq1p5"], M["fq1"]]
+    assert fs.fitq2_slots_dispatch("sm_120a", markers, *Q4, 1) == "general"
+    assert fs.fitq2_slots_dispatch("sm_120a", markers, *Q4, 1, force="paired") == "paired"
+    assert fs.fitq2_slots_dispatch("sm_121", markers, *Q4, 1) == "paired"
+    assert fs.fitq2_slots_dispatch("sm_120", markers, *GLMF, 1) == "paired"
+    assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 4) == "paired"
+    assert fs.fitq2_slots_dispatch("sm_120", [M["fq1"]], *Q4, 1) == "flat"
+
+
+def test_dispatch_refusals():
+    for path in fs.SLOT_DISPATCH_PATHS:
+        for k in LAYERS:
+            markers = [M[c] for c in LAYERS[k][0]]
+            if path in fs._DISPATCH_KINDS:
+                assert fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 8, path=path) in ("flat", "paired", "general")
+                continue
+            for kw in ({}, {"slot_package": True}, {"force": "general"}):
+                with pytest.raises(ValueError, match=f"path '{path}' has no slot kernel in this tree"):
+                    fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 8, path=path, **kw)
+    with pytest.raises(ValueError, match="unknown path 'a8d'"):
+        fs.fitq2_slots_dispatch("sm_120", [M["fq2"]], *Q4, 8, path="a8d")
     with pytest.raises(ValueError, match="stored-width alias"):
-        fs.fitq2_slots_dispatch("sm_120", [6], *q4, 8)
-    for (arch, kinds, geom, cap), evidence in fs.FITQ2_SLOTS_BASE_CELLS.items():
-        assert len(kinds) <= 2 and arch in ("sm_120", "sm_121") and cap in (1, 4, 8, 16, 24, 32, 64)
-        assert "main" in evidence and "swapped" in evidence      # both runs cited for every entry
+        fs.fitq2_slots_dispatch("sm_120", [6], *Q4, 8)
+    with pytest.raises(ValueError, match="does not support fq5"):
+        fs.fitq2_slots_dispatch("sm_120", [M["fq5"]], *Q4, 8)
+    for markers in ([], [M[c] for c in ("fq0p5", "fq1", "fq2", "fq3", "fq4")]):
+        with pytest.raises(ValueError, match="holds 1..4 distinct codes"):
+            fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 8)
