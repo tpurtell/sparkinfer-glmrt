@@ -855,6 +855,7 @@ class MimoGqaAttention:
 
     allow_scalar_page_tile = True
     dec_k_row_strided = False
+    use_dec_k_row_strided = False
     _bms_sink_supported = False
     staged_open_page = False
 
@@ -1017,7 +1018,20 @@ class MimoGqaAttention:
         self.int_v_sq_tail = (
             muse_sram and self.scalar_key_bounds and not k_is_i4 and not v_is_i4
         )
-        self.int_k_unaliased = (self.smem_int_pipe and self.head > 64) or self.int_k_in_sq
+        self.dec_k_row_strided = (
+            bool(self.use_dec_k_row_strided)
+            and self.smem_int_pipe
+            and self.head == 128
+            and self.tile_n == 64
+            and self.threads == 128
+            and self.int_layout is not None
+            and self.int_layout.k_fmt == "i8"
+            and self.int_layout.k_groups_per_head == 2
+        )
+        self.int_k_unaliased = (
+            (self.smem_int_pipe and self.head > 64 and not self.dec_k_row_strided)
+            or self.int_k_in_sq
+        )
         self.int_v_unaliased = (
             (self.smem_int_pipe and self.head > 64)
             or self.int_v_in_sq
@@ -1064,8 +1078,8 @@ class MimoGqaAttention:
         # Keep this static predicate outside the CuTe preprocessor. Rewriting
         # its long boolean chain expands the AST even for non-RHT launches.
         return (
-            self.direct and not self.pipe2 and self.is_bms and self.v_is_bms
-            and not self.sink and not self.use_d256_verify_i8 and not self.per_row_splits
+            (self.direct or self.per_row_splits) and not self.pipe2 and self.is_bms and self.v_is_bms
+            and not self.sink and not self.use_d256_verify_i8
             and not self.use_m_row0_only and self.v_head in (128, 256)
             and self.head >= self.v_head and self.tile_m <= self.tile_n
         )
@@ -1078,6 +1092,7 @@ class MimoGqaAttention:
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
                     (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v9") if self.int_layout is not None else ()) + (
+                    ("dec_k_row_strided_v1",) if (self.use_dec_k_row_strided and self.dec_k_row_strided) else ()) + (
                     ("bms_sealkv_i4_v1",) if self.is_bms else ()) + (
                     ("row_splits_v4", self.split_chunk, self.split_cap) if self.per_row_splits else ()) + (
                     ("d256_mismatch_reduction_v1",) if self.use_d256_verify_i8 else ())
@@ -1111,10 +1126,10 @@ class MimoGqaAttention:
         if const_expr(live_rows_ptr is not None and self.tokens != 1):
             raise ValueError("MimoGqaAttention live_rows is supported only for decode (tokens == 1)")
         if const_expr(rht_v_signs is not None):
-            if const_expr(not self._supports_rht_v() or live_rows_ptr is not None):
+            if const_expr(not self._supports_rht_v()):
                 raise ValueError(
-                    "MimoGqaAttention rht_v_signs requires direct non-pipe2 sinkless BMS attention "
-                    "with v_head in (128, 256), head >= v_head, tile_m <= tile_n, and live_rows=False"
+                    "MimoGqaAttention rht_v_signs requires direct or per_row_splits non-pipe2 sinkless "
+                    "BMS attention with v_head in (128, 256), head >= v_head, and tile_m <= tile_n"
                 )
         grid_splits = splits
         if const_expr(self.per_row_splits and self.paged and not self.contiguous):
@@ -1136,13 +1151,22 @@ class MimoGqaAttention:
         else:
             q_layout, k_layout, v_layout, p_layout = self._layouts()
             if const_expr(rht_v_signs is not None):
-                if rows > Int32(0):
-                    k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
-                                    partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
-                                    self._tiled_mma_qk(), self._tiled_mma_pv(), rht_v_signs=rht_v_signs)
-                    k.launch(
-                        grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
-                        block=(self.threads, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    if (rows > Int32(0)) & (grid_splits > Int32(0)):
+                        k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                        partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                        self._tiled_mma_qk(), self._tiled_mma_pv(), rht_v_signs=rht_v_signs)
+                        k.launch(
+                            grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                            block=(self.threads, 1, 1), stream=stream)
+                else:
+                    if (rows > Int32(0)) & (grid_splits > Int32(0)):
+                        k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                        partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                        self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr, rht_v_signs=rht_v_signs)
+                        k.launch(
+                            grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                            block=(self.threads, 1, 1), stream=stream)
             elif const_expr(live_rows_ptr is None):
                 k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                                 partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
@@ -3034,7 +3058,7 @@ class MimoGqaAttention:
             if Int32(split_z) < row_splits:
                 self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                           partial_lse, rows, table_stride, cap, row_splits, q_layout, k_layout, v_layout,
-                          p_layout, tiled_mma_qk, tiled_mma_pv)
+                          p_layout, tiled_mma_qk, tiled_mma_pv, rht_v_signs=rht_v_signs)
         elif const_expr(rht_v_signs is not None):
             self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                       partial_lse, rows, table_stride, depth, depth, q_layout, k_layout, v_layout, p_layout,
@@ -3126,11 +3150,12 @@ class MimoGqaAttention:
                 element_type=Float32, layout=cute.make_layout((v_meta_f32,)), byte_alignment=16
             )
             if const_expr(self.head > 64):
-                s_k_raw = allocator.allocate_tensor(
-                    element_type=cutlass.Uint8,
-                    layout=cute.make_layout((self.tile_n * self.int_layout.k_head_payload_bytes,)),
-                    byte_alignment=128,
-                )
+                if const_expr(not self.dec_k_row_strided):
+                    s_k_raw = allocator.allocate_tensor(
+                        element_type=cutlass.Uint8,
+                        layout=cute.make_layout((self.tile_n * self.int_layout.k_head_payload_bytes,)),
+                        byte_alignment=128,
+                    )
                 s_v_raw = allocator.allocate_tensor(
                     element_type=cutlass.Uint8,
                     layout=cute.make_layout((self.tile_n * self.int_layout.v_head_payload_bytes,)),
@@ -3465,51 +3490,70 @@ class MimoGqaAttention:
         if const_expr(rht_v_signs is not None):
             # Fuse inverse RHT_128 directly before BF16 store via dead s_k / s_v SMEM
             # (0 extra SMEM, 0 extra global scratch, single BF16 rounding).
-            half_rows: cutlass.Constexpr = self.tile_n // 2
-            s_out_lo_addr = shared_ptr_to_u32(s_k.iterator)
-            s_out_hi_addr = shared_ptr_to_u32(s_v.iterator)
-            for m in cutlass.range_constexpr(o_rows):
-                o_row = o_coords[m, 0][0]
-                o_scale = Float32(s_scale[o_row])
-                o_token = o_row // Int32(self.group)
-                if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
-                    if const_expr(self.tile_m <= half_rows):
-                        row_base_addr = s_out_lo_addr + o_row * Int32(self.v_head * 4)
-                    else:
-                        is_hi = o_row >= Int32(half_rows)
-                        row_in_buf = cutlass.select_(is_hi, o_row - Int32(half_rows), o_row)
-                        buf_base = cutlass.select_(is_hi, s_out_hi_addr, s_out_lo_addr)
-                        row_base_addr = buf_base + row_in_buf * Int32(self.v_head * 4)
-                    for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
-                        col = o_coords[m, n][1]
-                        st_shared_f32(row_base_addr + col * Int32(4), Float32(o_mn[m, n]) * o_scale)
-            cute.arch.sync_threads()
-            warp_id = thread // Int32(32)
-            lane = thread % Int32(32)
-            signs_addr = Int64(rht_v_signs.toint())
-            v_per: cutlass.Constexpr = self.v_head // 32
-            o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
-            for r_iter in cutlass.range_constexpr((self.tile_m + self.pv_warps - 1) // self.pv_warps):
-                m_row = warp_id + Int32(r_iter * self.pv_warps)
-                if m_row < Int32(self.tile_m):
-                    o_token = m_row // Int32(self.group)
-                    if (o_token < live) & (m_row < Int32(self.tokens * self.group)):
+            # Under per_row_splits, 1-split rows take this exact fused direct path (matching
+            # direct=True bit for bit), while multi-split rows emit normalized FP32 partials
+            # for _RhtRowSplitMerge128.
+            write_direct_rht = True if const_expr(self.direct) else (row_splits == Int32(1))
+            if write_direct_rht:
+                half_rows: cutlass.Constexpr = self.tile_n // 2
+                s_out_lo_addr = shared_ptr_to_u32(s_k.iterator)
+                s_out_hi_addr = shared_ptr_to_u32(s_v.iterator)
+                for m in cutlass.range_constexpr(o_rows):
+                    o_row = o_coords[m, 0][0]
+                    o_scale = Float32(s_scale[o_row])
+                    o_token = o_row // Int32(self.group)
+                    if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
                         if const_expr(self.tile_m <= half_rows):
-                            row_base_addr = s_out_lo_addr + m_row * Int32(self.v_head * 4)
+                            row_base_addr = s_out_lo_addr + o_row * Int32(self.v_head * 4)
                         else:
-                            is_hi = m_row >= Int32(half_rows)
-                            row_in_buf = cutlass.select_(is_hi, m_row - Int32(half_rows), m_row)
+                            is_hi = o_row >= Int32(half_rows)
+                            row_in_buf = cutlass.select_(is_hi, o_row - Int32(half_rows), o_row)
                             buf_base = cutlass.select_(is_hi, s_out_hi_addr, s_out_lo_addr)
                             row_base_addr = buf_base + row_in_buf * Int32(self.v_head * 4)
-                        vals = cute.make_rmem_tensor((v_per,), Float32)
-                        for j in cutlass.range_constexpr(v_per):
-                            vals[j] = ld_shared_f32(row_base_addr + (lane + Int32(32 * j)) * Int32(4))
-                        rht_bms_head_strided32(vals, signs_addr, lane, self.v_head, inverse=True)
-                        o_head = Int64(kv_head * Int32(self.group) + m_row % Int32(self.group))
+                        for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
+                            col = o_coords[m, n][1]
+                            st_shared_f32(row_base_addr + col * Int32(4), Float32(o_mn[m, n]) * o_scale)
+                cute.arch.sync_threads()
+                warp_id = thread // Int32(32)
+                lane = thread % Int32(32)
+                signs_addr = Int64(rht_v_signs.toint())
+                v_per: cutlass.Constexpr = self.v_head // 32
+                o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
+                for r_iter in cutlass.range_constexpr((self.tile_m + self.pv_warps - 1) // self.pv_warps):
+                    m_row = warp_id + Int32(r_iter * self.pv_warps)
+                    if m_row < Int32(self.tile_m):
+                        o_token = m_row // Int32(self.group)
+                        if (o_token < live) & (m_row < Int32(self.tokens * self.group)):
+                            if const_expr(self.tile_m <= half_rows):
+                                row_base_addr = s_out_lo_addr + m_row * Int32(self.v_head * 4)
+                            else:
+                                is_hi = m_row >= Int32(half_rows)
+                                row_in_buf = cutlass.select_(is_hi, m_row - Int32(half_rows), m_row)
+                                buf_base = cutlass.select_(is_hi, s_out_hi_addr, s_out_lo_addr)
+                                row_base_addr = buf_base + row_in_buf * Int32(self.v_head * 4)
+                            vals = cute.make_rmem_tensor((v_per,), Float32)
+                            for j in cutlass.range_constexpr(v_per):
+                                vals[j] = ld_shared_f32(row_base_addr + (lane + Int32(32 * j)) * Int32(4))
+                            rht_bms_head_strided32(vals, signs_addr, lane, self.v_head, inverse=True)
+                            o_head = Int64(kv_head * Int32(self.group) + m_row % Int32(self.group))
+                            row = row0 + Int64(o_token)
+                            out_base = (row * Int64(self.heads) + o_head) * Int64(self.v_head)
+                            for j in cutlass.range_constexpr(v_per):
+                                o_t[out_base + Int64(lane + Int32(32 * j))] = BFloat16(vals[j])
+            else:
+                po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
+                    MAX_SPLITS * self.heads * self.v_head),)))
+                for m in cutlass.range_constexpr(o_rows):
+                    o_row = o_coords[m, 0][0]
+                    o_scale = Float32(s_scale[o_row])
+                    o_token = o_row // Int32(self.group)
+                    if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
+                        o_head = Int64(kv_head * Int32(self.group) + o_row % Int32(self.group))
                         row = row0 + Int64(o_token)
-                        out_base = (row * Int64(self.heads) + o_head) * Int64(self.v_head)
-                        for j in cutlass.range_constexpr(v_per):
-                            o_t[out_base + Int64(lane + Int32(32 * j))] = BFloat16(vals[j])
+                        for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
+                            dim = Int64(o_coords[m, n][1])
+                            po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head)
+                               * Int64(self.v_head) + dim] = Float32(o_mn[m, n]) * o_scale
         else:
             for m in cutlass.range_constexpr(o_rows):
                 o_row = o_coords[m, 0][0]
@@ -4203,6 +4247,137 @@ class MimoRowSplitMerge:
                         if total > Float32(0.0):
                             result = acc / total
                     o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
+                work_idx += stride
+
+
+class _RhtRowSplitMerge128:
+    """Per-row split-K merge for D128 with fused register-block inverse RHT_128 before BF16.
+
+    One-split rows were already finalized with fused inverse RHT_128 in
+    :class:`MimoGqaAttention` and exit here; longer rows reduce in exact split
+    order, normalize in FP32, apply ``rht_bms_head_strided32(..., inverse=True)``
+    in strided32 layout, and store BF16 once (failing loud with ``NaN`` when
+    ``row_splits > depth``).
+    """
+
+    MAX_LIVE_MERGE_CTAS = 2048
+
+    def __init__(self, *, heads: int, split_chunk: int, split_cap: int, window: int = 0):
+        self.heads = int(heads)
+        self.split_chunk, self.split_cap, self.window = int(split_chunk), int(split_cap), int(window)
+        if self.split_chunk <= 0:
+            raise ValueError("split_chunk must be positive")
+        if not 1 <= self.split_cap <= MAX_SPLITS:
+            raise ValueError(f"split_cap must be in 1..{MAX_SPLITS}")
+
+    def key(self) -> tuple:
+        return ("rht_row_split_merge_128_v1", self.heads, self.split_chunk, self.split_cap, self.window)
+
+    @cute.jit
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                out: cute.Pointer, v_signs: cute.Pointer, rows: Int32, depth: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if (rows > Int32(0)) & (depth > Int32(0)):
+            if const_expr(live_rows_ptr is None):
+                self.kernel(partial_out, partial_lse, positions, out, v_signs, rows, depth).launch(
+                    grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream
+                )
+            else:
+                grid_x = Int32(min(Int64(self.heads) * Int64(rows), Int64(self.MAX_LIVE_MERGE_CTAS)))
+                self.kernel(
+                    partial_out, partial_lse, positions, out, v_signs, rows, depth, live_rows_ptr
+                ).launch(grid=(grid_x, 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
+    def _merge_head(self, lse_ptr: Int64, po_ptr: Int64, out_t: cute.Tensor, signs_addr: Int64,
+                    row: Int64, head: Int64, row_splits: Int32, depth: Int32, lane: Int32):
+        splits = Int32(self.split_cap)
+        acc = cute.make_rmem_tensor((4,), Float32)
+        for j in cutlass.range_constexpr(4):
+            acc[j] = Float32(0.0)
+        too_shallow = row_splits > depth
+        total = Float32(0.0)
+        if row_splits <= depth:
+            lse_base = row * Int64(splits) * Int64(self.heads) + head
+            lse_step = Int64(self.heads) * Int64(4)
+            top = Float32(-Float32.inf)
+            for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                s = p * Int32(32) + lane
+                if s < row_splits:
+                    v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s) * lse_step)
+                    if v > top:
+                        top = v
+            for off in cutlass.range_constexpr(5):
+                other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
+                if other > top:
+                    top = other
+            for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                s_lane = p * Int32(32) + lane
+                w_lane = Float32(0.0)
+                if s_lane < row_splits:
+                    v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s_lane) * lse_step)
+                    if v > -Float32.inf:
+                        w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
+                w_sum = w_lane
+                for off in cutlass.range_constexpr(5):
+                    w_sum = w_sum + Float32(cute.arch.shuffle_sync_bfly(w_sum, offset=1 << off))
+                total = total + w_sum
+                valid_in_pass = row_splits - p * Int32(32)
+                if valid_in_pass > Int32(32):
+                    valid_in_pass = Int32(32)
+                for s_off in cutlass.range(valid_in_pass, unroll=1):
+                    w = shfl_idx_f32(w_lane, s_off)
+                    if w > Float32(0.0):
+                        s_cur = Int64(p * Int32(32) + s_off)
+                        src = po_ptr + (((row * Int64(splits) + s_cur) * Int64(self.heads) + head) * Int64(128)) * Int64(4)
+                        for j in cutlass.range_constexpr(4):
+                            val = ld_global_nc_f32(src + Int64(32 * j + lane) * Int64(4))
+                            acc[j] = acc[j] + w * val
+            inv = Float32(0.0)
+            if total > Float32(0.0):
+                inv = Float32(1.0) / total
+            for j in cutlass.range_constexpr(4):
+                acc[j] = acc[j] * inv
+            rht_bms_head_strided32(acc, signs_addr, lane, 128, inverse=True)
+        out_base = (row * Int64(self.heads) + head) * Int64(128)
+        nan_f = Float32(float("nan"))
+        for j in cutlass.range_constexpr(4):
+            res = cutlass.select_(too_shallow, nan_f, acc[j])
+            out_t[out_base + Int64(32 * j) + Int64(lane)] = BFloat16(res)
+
+    @cute.kernel
+    def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+               out: cute.Pointer, v_signs: cute.Pointer, rows: Int32, depth: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        splits = Int32(self.split_cap)
+        lane = Int32(cute.arch.thread_idx()[0])
+        pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+        lse_ptr = Int64(partial_lse.toint())
+        po_ptr = Int64(partial_out.toint())
+        out_t = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
+        signs_addr = Int64(v_signs.toint())
+        if const_expr(live_rows_ptr is None):
+            head_i, row_i, _ = cute.arch.block_idx()
+            head, row = Int64(head_i), Int64(row_i)
+            row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+            if row_splits > Int32(1):
+                self._merge_head(lse_ptr, po_ptr, out_t, signs_addr, row, head, row_splits, depth, lane)
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
+                exit_thread()
+            active_work = Int64(live) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                head = work_idx - row * Int64(self.heads)
+                row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+                if row_splits > Int32(1):
+                    self._merge_head(lse_ptr, po_ptr, out_t, signs_addr, row, head, row_splits, depth, lane)
                 work_idx += stride
 
 

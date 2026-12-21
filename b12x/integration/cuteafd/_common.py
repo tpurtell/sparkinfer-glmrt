@@ -58,7 +58,10 @@ __all__ = [
     "MIMO_V2_FLASH",
     "MIMO_V26_FLASH",
     "MIMO_V26_PRO",
+    "MUSE_GLIMMER",
+    "MUSE_GLIMMER_TP2",
     "MiMoGeometry",
+    "MuseGlimmerGeometry",
     "NEMOCHONK_FLASH",
     "NEMOCHONK_NANO",
     "NemoChonkGeometry",
@@ -285,6 +288,87 @@ MIMO_V26_PRO = MiMoGeometry(
     name="mimo_v2_pro", hidden=6144, heads=128, full_kv_heads=8, swa_kv_heads=8, v_scale=0.612,
     full_rope_theta=1.0e7, swa_rope_theta=1.0e4, dense_inter=16384, routed_experts=384, router_fp32=False,
     qkv_k_stride=256,
+)
+
+
+@dataclass(frozen=True)
+class MuseGlimmerGeometry:
+    """Static Muse-Glimmer-1.5-30B (``muse_glimmer``) text geometry baked into ``muse_glimmer_*`` programs.
+
+    52-layer dense 3:1 hybrid GQA (39 sliding-window layers with ``window=2048``
+    and split-half full-128 RoPE ``theta=500000``, 13 full-attention NoPE layers
+    at ``layer % 4 == 3``). Uniform D128 heads with 16:1 GQA ratio: 32 query /
+    2 KV heads (TP1) or 16 query / 1 KV head (TP2), weightless per-head QK-norm
+    (``rms_norm_eps=1e-5``) with query scale ``3.87``, no attention bias, no
+    attention logit softcapping, no attention sinks, and elementwise BF16
+    sigmoid attention output gating. Full layers use 64-token paged KV caches;
+    sliding layers use per-slot circular append rings of ``ring_rows`` records
+    (``align64(window + decode_rows)`` = 2112 for ``decode_rows <= 64``).
+    """
+
+    name: str = "muse_glimmer"
+    hidden: int = 6656
+    heads: int = 32
+    kv_heads: int = 2
+    head_dim: int = 128
+    window: int = 2048
+    ring_rows: int = 2112
+    page_rows: int = 64
+    rope_theta: float = 500_000.0
+    qk_scale: float = 3.87
+    rms_norm_eps: float = 1.0e-5
+    post_norm_eps: float = 1.0e-8
+    intermediate: int = 19968
+    vocab_size: int = 202048
+    num_layers: int = 52
+    output_multiplier: float = 0.19611613513818404
+    final_logit_softcapping: float = 20.0
+
+    def __post_init__(self) -> None:
+        if self.head_dim != 128:
+            raise ValueError("Muse-Glimmer programs require head_dim == 128")
+        if self.heads <= 0 or self.kv_heads <= 0 or self.heads % self.kv_heads:
+            raise ValueError("Muse-Glimmer query heads must be a positive multiple of kv_heads")
+        if self.heads // self.kv_heads != 16:
+            raise ValueError(
+                f"Muse-Glimmer requires 16:1 GQA ratio, got {self.heads}/{self.kv_heads}"
+            )
+        if self.page_rows != 64:
+            raise ValueError("Muse-Glimmer programs require page_rows == 64")
+        if self.window <= 0 or self.ring_rows < self.window or self.ring_rows % self.page_rows:
+            raise ValueError("Muse-Glimmer ring_rows must be page-aligned and >= window")
+        if not math.isfinite(self.qk_scale) or self.qk_scale <= 0.0:
+            raise ValueError("Muse-Glimmer qk_scale must be finite and positive")
+        if not math.isfinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0:
+            raise ValueError("Muse-Glimmer rms_norm_eps must be finite and positive")
+        if not math.isfinite(self.rope_theta) or self.rope_theta <= 0.0:
+            raise ValueError("Muse-Glimmer rope_theta must be finite and positive")
+
+    @property
+    def gqa_ratio(self) -> int:
+        return self.heads // self.kv_heads
+
+    @property
+    def softmax_scale(self) -> float:
+        return self.head_dim ** -0.5
+
+    @property
+    def q_width(self) -> int:
+        return self.heads * self.head_dim
+
+    @property
+    def kv_width(self) -> int:
+        return self.kv_heads * self.head_dim
+
+    @property
+    def record_elems(self) -> int:
+        """BF16 elements of one token's KV record: K heads then V heads."""
+        return 2 * self.kv_heads * self.head_dim
+
+
+MUSE_GLIMMER = MuseGlimmerGeometry()
+MUSE_GLIMMER_TP2 = MuseGlimmerGeometry(
+    name="muse_glimmer_tp2", heads=16, kv_heads=1, intermediate=9984,
 )
 
 
