@@ -315,3 +315,31 @@ def test_workspace_check_refuses_small_wrong_or_overlapping_buffers():
         fs.check_slot_buffers(_spec(), ok, dev, others=(("output", ok.a),))
     with pytest.raises(ValueError, match="buffer b must be"):
         fs.check_slot_buffers(_spec(), SimpleNamespace(a=ok.a, b=None, c=ok.b), dev)
+
+
+def test_buffer_spec_cache_is_per_workspace_geometry(monkeypatch):
+    """Review #3998 NIT: the spec cache lives on the compiled result and is shared by its compile-cache replace()
+    copies, keyed by (route_num_experts, sms, workspace_sms): it holds one entry per geometry, not one per launch."""
+    from dataclasses import replace
+
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis
+
+    calls = []
+
+    def fake_buffers(launch, *, device, sms, route_num_experts):
+        calls.append((sms, route_num_experts))
+        t = lambda n, dt=torch.int32: torch.empty(n, dtype=dt, device=device)  # noqa: E731
+        return SimpleNamespace(**{name: t(route_num_experts + 4) for name in fs.SLOT_BUFFER_FIELDS})
+
+    monkeypatch.setattr(mixed_trellis, "_make_mixed_trellis_buffers", fake_buffers)
+    launch = _fake_launch(E=8)
+    spec = fs.slot_buffer_spec(launch, 8, launch.sms)
+    for _ in range(5):                                   # compile-cache hits: fresh replace() copies, same geometry
+        copy = replace(launch, topk_sum=None)
+        assert copy.buffer_specs is launch.buffer_specs
+        assert fs.slot_buffer_spec(copy, 8, copy.sms) == spec
+    assert len(calls) == 1 and len(launch.buffer_specs) == 1
+    other = replace(launch, route_num_experts=16, total_experts=16)
+    fs.slot_buffer_spec(other, 16, other.sms)
+    assert len(calls) == 2 and len(launch.buffer_specs) == 2
+    assert {name for name, *_ in spec} == set(fs.SLOT_BUFFER_FIELDS)
