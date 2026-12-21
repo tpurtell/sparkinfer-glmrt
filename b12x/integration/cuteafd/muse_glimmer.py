@@ -49,7 +49,6 @@ from b12x.attention._shared.gqa_bms_rht128 import (
 from b12x.attention._shared.gqa_int_cache import (
     GQA_ALL_INT_FORMATS,
     GQA_BMS_FORMATS,
-    GQA_INT_FORMATS,
     integer_bms_channels,
     integer_page_layout,
     integer_record_layout,
@@ -734,6 +733,11 @@ def compile_muse_glimmer_attention_aot(
         max_splits = min(max_splits, (g.window + split_chunk - 1) // split_chunk)
     if max_splits == 1:
         split_chunk = 0
+    if max_splits > 1 and not live_rows and max_rows > 65535:
+        raise ValueError(
+            f"Non-live split Muse-Glimmer attention uses CUDA gridDim.y=rows and requires "
+            f"max_rows <= 65535 (got {max_rows}); pass live_rows=True for larger capacities"
+        )
 
     base_kv = _base_kv(kv_cache)
     is_bms = base_kv in GQA_BMS_FORMATS
