@@ -559,3 +559,21 @@ def test_slots_repeat_under_load_bitwise(set_name, cap, order):
             bad += (out.view(torch.int16) != first.view(torch.int16)).any().to(torch.int64)
     torch.cuda.synchronize()
     assert int(bad) == 0, f"{set_name} cap={cap} {order}: {int(bad)} of {n} launches differ from the first"
+
+
+def test_slots_refuse_workspace_smaller_than_the_compiled_capacity():
+    """Review #3997 BLOCKER: a gated capacity-64 launch run with one row must refuse one-row (capacity-1) buffers,
+    whose rotation scratch is shorter than the capacity-64 layout the kernel addresses (aq_up starts at
+    64 * top_k * hidden bytes); refused before any packing or launch, and the right buffers still run."""
+    codes, fc1, fc2 = make_layer("T1", "run2")
+    cls = a8s_class_for([MARKERS[c] for c in codes])
+    layer, _ = build_layer(QWEN, codes, fc1, fc2)
+    x, ids, w = inputs(QWEN[0], 41, rows=1)
+    launch64, buffers64 = launch_for(cls, 64, QWEN, live_rows=False)
+    _, buffers1 = launch_for(cls, 1, QWEN, live_rows=False)
+    b = bind(layer, launch64)
+    with pytest.raises(ValueError, match="compiled capacity"):
+        run_bound_mixed_trellis_slots(x, w, ids, b, buffers1)
+    out = run_bound_mixed_trellis_slots(x, w, ids, b, buffers64)
+    torch.cuda.synchronize()
+    assert bool(torch.isfinite(out[:1]).all())

@@ -59,6 +59,7 @@ from .fitq2_slots_a8_decode import (
     W4A16MixedTrellisFitqA8DecodeSlots,
     a8s_class_for,
     a8s_class_menu,
+    a8s_marker,
     a8s_marker_kind,
 )
 from .host import max_packed_route_slots
@@ -170,6 +171,17 @@ def _validate_slot_plan(**kw) -> None:
     a8r_validate_plan(**kw)
 
 
+def canonical_slot_marker(code: int, where: str) -> str:
+    """FITQ 2.0 kind of a slot code that must be its canonical planner marker. The stored-width aliases 2 / 3 / 6
+    (fq2 / fq3 / fq6) are refused: the slot ABI packs, header-checks and dispatches markers as given, and the
+    device dispatch tree holds only the canonical ones (2020 / 2030 / 1046)."""
+    kind = a8s_marker_kind(code)
+    canonical = a8s_marker(kind)
+    if int(code) != canonical:
+        raise ValueError(f"{where}: code {int(code)} is the stored-width alias of {kind}; use its marker {canonical}")
+    return kind
+
+
 def compile_fitq2_slots(
     *,
     size_m: int,
@@ -220,7 +232,7 @@ def compile_fitq2_slots(
         tier_bits = tuple(int(b) for b in tier_bits)
         if not 1 <= len(tier_bits) <= SLOT_COUNT:
             raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} codes per layer, got {len(tier_bits)}")
-        kinds = [a8s_marker_kind(b) for b in tier_bits]
+        kinds = [canonical_slot_marker(b, "compile_fitq2_slots tier_bits") for b in tier_bits]
         if len(set(kinds)) != len(kinds):
             raise ValueError(f"slot codes must be distinct, got {tier_bits}")
         need = a8s_class_for(tier_bits)
@@ -449,7 +461,7 @@ def validate_slot_layer(
     for s, code in enumerate(codes):
         if int(code) == A8S_ABSENT_CODE:
             raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
-        kind = a8s_marker_kind(code)
+        kind = canonical_slot_marker(code, f"slot ABI: slot {s}")
         if kind not in menu_kinds:
             raise ValueError(f"slot ABI: slot {s} code {code} ({kind}) is not in the binary's menu")
         if kind in kinds:
@@ -636,6 +648,52 @@ def bind_mixed_trellis_slots(
 
 
 # ----------------------------------------------------------------------------------------------- run
+SLOT_BUFFER_FIELDS = ("rotation_gate", "rotation_up", "fc1", "activated", "fc2", "packed_route_indices",
+                      "block_expert_ids", "packed_route_count", "expert_offsets", "expert_counts", "fc1_scratch",
+                      "fc2_scratch", "workspace")
+_BUFFER_SPECS: dict = {}
+
+
+def slot_buffer_spec(launch, route_num_experts: int, sms: int) -> tuple[tuple[str, torch.dtype, int, str], ...]:
+    """``(name, dtype, numel, alias group)`` of every workspace buffer the compiled launch reads or writes, at its
+    compiled capacity: the buffers :func:`make_slot_buffers` allocates, built on the meta device. Buffers that are one
+    tensor there share an alias group (they may overlap); all others must not."""
+    key = (id(launch), int(route_num_experts), int(sms))
+    hit = _BUFFER_SPECS.get(key)
+    if hit is not None and hit[0] is launch:
+        return hit[1]
+    from .mixed_trellis import _make_mixed_trellis_buffers
+
+    ref = _make_mixed_trellis_buffers(launch, device=torch.device("meta"), sms=int(sms),
+                                      route_num_experts=int(route_num_experts))
+    groups: dict[int, str] = {}
+    spec = tuple((name, getattr(ref, name).dtype, int(getattr(ref, name).numel()),
+                  groups.setdefault(id(getattr(ref, name)), name)) for name in SLOT_BUFFER_FIELDS)
+    _BUFFER_SPECS[key] = (launch, spec)
+    return spec
+
+
+def check_slot_buffers(spec, buffers, device: torch.device, others=()) -> None:
+    """Refuse a workspace the compiled launch could overrun or corrupt: every buffer of ``spec`` contiguous, of its
+    dtype, on ``device``, 16-B aligned and at least its compiled-capacity element count; no two buffers of different
+    alias groups, and none of the ``others`` (name, tensor) pairs (output and inputs), overlapping in memory."""
+    spans = []
+    for name, dtype, numel, group in spec:
+        t = getattr(buffers, name, None)
+        if (not isinstance(t, torch.Tensor) or t.dtype != dtype or t.device != device or not t.is_contiguous()
+                or int(t.numel()) < numel or int(t.data_ptr()) % 16):
+            raise ValueError(f"slot ABI buffer {name} must be contiguous {dtype} on {device}, 16-B aligned, with at "
+                             f"least {numel} elements (the compiled capacity)")
+        spans.append((name, group, int(t.data_ptr()), int(t.data_ptr()) + int(t.numel()) * t.element_size()))
+    for name, t in others:
+        if t is not None and t.numel():
+            spans.append((name, name, int(t.data_ptr()), int(t.data_ptr()) + int(t.numel()) * t.element_size()))
+    for i, a in enumerate(spans):
+        for b in spans[i + 1:]:
+            if a[1] != b[1] and a[2] < b[3] and b[2] < a[3]:
+                raise ValueError(f"slot ABI buffers {a[0]} and {b[0]} overlap")
+
+
 def run_bound_mixed_trellis_slots(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -673,6 +731,9 @@ def run_bound_mixed_trellis_slots(
                 or live_rows_ptr.device != binding.device or not live_rows_ptr.is_contiguous()
                 or int(live_rows_ptr.numel()) < 1 or int(live_rows_ptr.data_ptr()) % 4):
             raise ValueError("slot ABI live_rows_ptr must be a contiguous, 4-B aligned int32 tensor on the device")
+    check_slot_buffers(slot_buffer_spec(launch, binding.route_num_experts, launch.sms), buffers, binding.device,
+                       others=(("output", buffers.output), ("input", x), ("topk_ids", topk_ids),
+                               ("topk_weights", topk_weights), ("live_rows_ptr", live_rows_ptr)))
     live_routes = m * launch.top_k
     slots = max_packed_route_slots(live_routes, launch.moe_block_size, binding.route_num_experts)
     blocks = (slots + launch.moe_block_size - 1) // launch.moe_block_size
