@@ -134,18 +134,22 @@ def test_ws16s_validate_refuses(case, match):
         _check(codes, fc1, fc2, **kw)
 
 
-def test_ws16s_dispatch_defaults_to_general():
-    assert host.fitq2_slots_ws_a16_dispatch("sm_120", [M["fq1p25"], M["fq2"]], 2048, 512, 1024) == "general"
-    assert host.fitq2_slots_ws_a16_dispatch((12, 1), [M["fq4"]], 4096, 1024, 2048) == "general"
-    key = ("sm_120", ("fq2", "fq3"), (2048, 512), 4096)
-    host.FITQ2_SLOTS_A16P_BASE_CELLS[key] = "test"
-    try:
-        assert host.fitq2_slots_ws_a16_dispatch("sm120a", [M["fq3"], M["fq2"]], 2048, 512, 4096) == "paired"
-        assert host.fitq2_slots_ws_a16_dispatch("sm120a", [M["fq3"], M["fq2"]], 2048, 512, 2048) == "general"
-    finally:
-        del host.FITQ2_SLOTS_A16P_BASE_CELLS[key]
+def test_ws16s_dispatch_keeps_the_old_programs_and_takes_fq5(monkeypatch):
+    """The shared policy on this path: old programs for one and two codes, the slot kernel for three or four; fq5 is an
+    A16 prefill code (the INT8 decode refuses it)."""
+    def go(codes, arch="sm_120", geom=(2048, 512), cap=2048, **kw):
+        return fitq2_slots.fitq2_slots_dispatch(arch, [M[c] for c in codes], *geom, cap, path="a16_prefill", **kw)
+
+    for arch in ("sm_120", "sm_121"):
+        assert go(["fq5"], arch) == "flat" and go(["fq4", "fq5"], arch) == "paired"
+        assert go(["fq1p25", "fq2", "fq5"], arch) == go(["fq0p5", "fq1p25", "fq2", "fq3"], arch) == "general"
+    assert go(["fq5"], slot_package=True) == "general" and go(["fq4", "fq5"], force="general") == "general"
+    monkeypatch.setitem(fitq2_slots.FITQ2_SLOTS_FASTER_CELLS,
+                        ("a16_prefill", "sm_120", ("fq2", "fq3"), (2048, 512), 2048), "test")
+    assert go(["fq3", "fq2"]) == "general" and go(["fq3", "fq2"], cap=4096) == "paired"
+    assert fitq2_slots.fitq2_slots_dispatch("sm_120", [M["fq2"], M["fq3"]], 2048, 512, 2048) == "paired"   # a8_decode
     with pytest.raises(ValueError, match="alias"):
-        host.fitq2_slots_ws_a16_dispatch("sm_120", [2], 2048, 512, 1024)
+        fitq2_slots.fitq2_slots_dispatch("sm_120", [2], 2048, 512, 1024, path="a16_prefill")
 
 
 def test_ws16s_compile_fitq2_slots_delegates(monkeypatch):

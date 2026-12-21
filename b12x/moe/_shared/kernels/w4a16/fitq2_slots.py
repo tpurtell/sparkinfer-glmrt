@@ -24,9 +24,10 @@ Entry points:
 
 Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)); the A16 decode
 (``activations="a16"``, ticket (d)): the SM120 C6 dedicated kernel (:mod:`.fitq2_slots_c6_decode`) where every code
-of the layer has a C6 body and the geometry is C6's, else the generic A16 decode (:mod:`.fitq2_slots_a16_decode`); and
+of the layer has a C6 body and the geometry is C6's, else the generic A16 decode (:mod:`.fitq2_slots_a16_decode`);
 the WS INT8 prefill (``activations="a8", warp_specialized=True``, ticket (c): :mod:`.fitq2_slots_ws_a8`, host side in
-:mod:`.fitq2_slots_ws_a8_host`).
+:mod:`.fitq2_slots_ws_a8_host`); and the WS A16 prefill (``activations="a16", warp_specialized=True``, ticket (e):
+:mod:`.fitq2_slots_ws_a16`, host side in :mod:`.fitq2_slots_ws_a16_host`).
 """
 from __future__ import annotations
 
@@ -67,6 +68,7 @@ from .fitq2_slots_a8_decode import (
     a8s_marker,
     a8s_marker_kind,
 )
+from .fitq2_slots_ws_a16 import ws16s_canonical_kind
 from .fitq2_slots_ws_a8 import ws8s_canonical_kind
 from .host import max_packed_route_slots
 from .kernel import (
@@ -733,7 +735,7 @@ SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 # The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
 # body for). A path without one is refused by name.
 _DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canonical_kind,
-                   "a8_prefill": ws8s_canonical_kind}
+                   "a8_prefill": ws8s_canonical_kind, "a16_prefill": ws16s_canonical_kind}
 # One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
 # the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
 # ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.

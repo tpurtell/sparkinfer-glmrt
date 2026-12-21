@@ -1,4 +1,4 @@
-"""Host side of the WS A16 prefill on the FITQ 2.0 slot ABI (#1053 ticket (e)): compile, bind, buffers, run, dispatch.
+"""Host side of the WS A16 prefill on the FITQ 2.0 slot ABI (#1053 ticket (e)): compile, bind, buffers, run.
 
 The kernel is :mod:`.fitq2_slots_ws_a16` (generated). The ABI is ticket (b)'s (:mod:`.fitq2_slots`, DESIGN-1053
 section 1.4(i)): all four slots bound, absent slots on the shared sentinel guard with code 0 and zero counts, one
@@ -11,12 +11,11 @@ Entry points:
 - :func:`bind_ws_a16_slots`: the section 1.4(i) binding of one layer (host validation, fails closed);
 - :func:`make_ws_a16_slot_buffers`, :func:`run_bound_ws_a16_slots`: the paired WS A16 program's buffers and launch
   sequence (route pack, FC1, activation, FC2, top-k sum);
-- :func:`fitq2_slots_ws_a16_dispatch`: the default kernel of a WS A16 prefill layer (general unless a measured cell
-  is confirmed slower than the paired / flat program, TJ Ask #336);
 - :func:`bench_backend`: the ``a16p`` backend of ``benchmarks/bench_fitq2_general.py`` (``--general
   b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host:bench_backend``).
 
-The slot path stays opt-in (no default route changes) until the switch-over, ticket (g).
+Which program a layer runs by default is :func:`.fitq2_slots.fitq2_slots_dispatch` with ``path="a16_prefill"``; nothing
+calls it for a package until the switch-over, ticket (g).
 """
 from __future__ import annotations
 
@@ -330,32 +329,6 @@ def compile_fitq2_slots_ws_a16(
     )
     _CACHE[cache_key] = result
     return result
-
-
-# ----------------------------------------------------------------------------------------------- dispatch
-# Default-dispatch table (TJ Ask #336: the general slot kernel replaces the paired kernels by default only where it is
-# never slower), the routed INT8 decode's rule and key (:data:`.fitq2_slots.FITQ2_SLOTS_BASE_CELLS`): a measured cell
-# where the general kernel was confirmed slower than its base in the main matched run AND the placement-swapped
-# confirm keeps the flat (one code) or paired (two codes) program. Key: (arch, code kinds in ladder order,
-# (hidden, intermediate), capacity).
-FITQ2_SLOTS_A16P_BASE_CELLS: dict[tuple[str, tuple[str, ...], tuple[int, int], int], str] = {}
-
-
-def fitq2_slots_ws_a16_dispatch(arch, markers: Sequence[int], hidden_size: int, intermediate_size: int,
-                                capacity: int) -> str:
-    """Default kernel of one WS A16 prefill layer: ``"general"`` (the slot class binary), or ``"flat"`` /
-    ``"paired"`` where :data:`FITQ2_SLOTS_A16P_BASE_CELLS` holds a confirmed slower cell."""
-    from .fitq2_slots import _dispatch_arch
-
-    kinds = sorted({ws16s_canonical_kind(m, "fitq2_slots_ws_a16_dispatch") for m in markers},
-                   key=FITQ2_CODE_LADDER.index)
-    if not 1 <= len(kinds) <= SLOT_COUNT:
-        raise ValueError(f"fitq2_slots_ws_a16_dispatch: a layer holds 1..{SLOT_COUNT} distinct codes, "
-                         f"got {list(markers)}")
-    key = (_dispatch_arch(arch), tuple(kinds), (int(hidden_size), int(intermediate_size)), int(capacity))
-    if key in FITQ2_SLOTS_A16P_BASE_CELLS:
-        return "flat" if len(kinds) == 1 else "paired"
-    return "general"
 
 
 # ----------------------------------------------------------------------------------------------- bind
@@ -710,13 +683,11 @@ def bench_backend():
 
 
 __all__ = [
-    "FITQ2_SLOTS_A16P_BASE_CELLS",
     "FitqWsA16SlotsCompileResult",
     "bench_backend",
     "bind_ws_a16_slots",
     "compile_fitq2_slots_ws_a16",
     "fitq2_code_menu_mask_ws_a16",
-    "fitq2_slots_ws_a16_dispatch",
     "make_ws_a16_slot_buffers",
     "run_bound_ws_a16_slots",
     "validate_ws_a16_slot_layer",
