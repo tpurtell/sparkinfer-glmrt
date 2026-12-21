@@ -180,3 +180,73 @@ def test_ws16s_compile_refuses_unsupported_options():
         host.compile_fitq2_slots_ws_a16(**dict(common, tier_bits=[2020, 2020]))
     with pytest.raises(ValueError, match="not all in class"):
         host.compile_fitq2_slots_ws_a16(**dict(common, tier_bits=[2030], slot_class="L"))
+
+
+_FIT_CHILD = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, os.path.join(sys.argv[1], "benchmarks"))
+from b12x._lib.aot_target import describe_target
+target = describe_target(sys.argv[2])
+import bench_fitq2_general as bench
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a16_host as host
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16 import FitqWsA16Slots
+
+
+class Built(Exception):
+    pass
+
+
+def capture(kernel, *a, **k):
+    if isinstance(kernel, FitqWsA16Slots):
+        raise Built(kernel)
+    return None
+
+
+mt.b12x_compile = capture
+mt.compile_w4a16_topk_sum = lambda *a, **k: None
+arch = "sm121" if target.compute_capability == (12, 1) else "sm120"
+out = []
+for model in (("q4", "glmf2") if arch == "sm121" else ("q4", "glmf")):
+    for cap in (1024, 4096):
+        for cls in ("L", "M", "H"):
+            for order in ("input_major", "n64_major"):
+                opt = dict(bench.planner_options(model, "a16p", cap, arch), tile_order=order, slot_class=cls)
+                try:
+                    host.compile_fitq2_slots_ws_a16(**opt)
+                except Built as e:
+                    k = e.args[0]
+                    out.append(dict(model=model, cap=cap, cls=cls, order=order, smem=int(k.shared_words) * 4,
+                                    blocks_per_sm=int(k.blocks_per_sm), max_smem=int(opt["max_shared_mem"])))
+print(json.dumps(dict(optin=int(target.shared_memory_per_block_optin),
+                      per_sm=int(target.shared_memory_per_multiprocessor),
+                      reserve=int(target.reserved_shared_memory_per_block), rows=out)))
+"""
+
+# Static shared memory every class cubin carries (cuobjdump -res-usage SHARED:1024 on ws_fc1_kernel / ws_fc2_kernel,
+# census1 on both arches); the driver's per-CTA reserve is the target's reserved_shared_memory_per_block. Ticket (d)'s C6 decode hung when its CTA budget left the
+# static part out (fewer CTAs resident than its persistent grid assumed).
+_STATIC_SMEM = 1024
+
+
+@pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
+def test_ws16s_shared_memory_fits_the_claimed_ctas_per_sm(arch):
+    """Every class binary's layout + static + reserve fits ``blocks_per_sm`` CTAs on one SM, and layout + static
+    fits the per-block opt-in (the persistent grid is ``blocks_per_sm * sms``: every CTA must be resident)."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    proc = subprocess.run([sys.executable, "-c", _FIT_CHILD, root, arch], capture_output=True, text=True,
+                          timeout=900, env=dict(os.environ, PYTHONPATH=root, CUDA_VISIBLE_DEVICES=""))
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-3000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert len(got["rows"]) == 24 and got["reserve"] >= 1024
+    for r in got["rows"]:
+        label = f"{arch} {r}"
+        assert r["blocks_per_sm"] >= 1, label
+        assert r["smem"] + _STATIC_SMEM <= got["optin"], label
+        assert r["blocks_per_sm"] * (r["smem"] + _STATIC_SMEM + got["reserve"]) <= got["per_sm"], label

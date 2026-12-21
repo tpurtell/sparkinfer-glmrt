@@ -491,7 +491,8 @@ def test_ws16s_refuse_workspace_smaller_than_the_compiled_capacity():
     launch4k, buffers4k = launch_for(cls, 4096, QWEN)
     _, buffers1k = launch_for(cls, ROWS, QWEN)
     b = bind(layer, launch4k)
-    with pytest.raises(ValueError, match="compiled capacity"):
+    # The output buffer (capacity rows) is checked first, then every workspace buffer against the compiled capacity.
+    with pytest.raises(ValueError, match="compiled capacity|output buffer has the wrong shape"):
         run_bound_ws_a16_slots(x, w, ids, b, buffers1k)
     out = run_bound_ws_a16_slots(x, w, ids, b, buffers4k)
     torch.cuda.synchronize()
