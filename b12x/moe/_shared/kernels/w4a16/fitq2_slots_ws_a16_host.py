@@ -66,7 +66,9 @@ from .fitq2_slots_ws_a16 import (
     ws16s_marker_kind,
 )
 from .host import max_packed_route_slots
+from .k4_mul1_policy import resolve_k4_mul1_ws_policy
 from .kernel import W4A16FusedMoeKernel, _cutlass_element_dtype, _fake_m_for_specialization, pack_topk_routes_by_expert
+from .mixed_trellis_ws import ws_prerotate_default
 
 PATH = "a16_prefill"
 _CACHE: dict[tuple[object, ...], FitqSlotsCompileResult] = {}
@@ -79,6 +81,26 @@ _FIXED_OPTIONS = {
     "_kimi_tp6_override": None, "_k4_decode_override": None, "_mul1_routed_decode_override": None,
     "_sm121_mul1_routed_decode_override": None, "a8_decode": False, "live_rows": False,
 }
+
+
+def ws16s_prerotate_default(*, size_m: int, hidden_size: int, intermediate_size: int, top_k: int, activation: str,
+                            has_swiglu_limit: bool, moe_block_size: int, capability=None) -> bool:
+    """Whether a class binary hoists FC1's input rotation: the choice the stock WS policy measured for flat FITQ Q
+    programs (``tier0_bits == tier1_bits``).
+
+    On SM120 the stock policy moves the rotation into the FC1 tiles for flat Qwen4 programs from capacity 2048, and
+    keeps the hoist for flat GLM Flash ones; the paired programs miss both and run about 7% slower there (#1053 (e),
+    bench (f) #31588). The choice depends on the shape only, never on the codes, and the two forms are bit-identical.
+    SM121 has no flat-only rule."""
+    policy = resolve_k4_mul1_ws_policy(
+        hidden_size=int(hidden_size), intermediate_size=int(intermediate_size), top_k=int(top_k), tier0_bits=2,
+        tier1_bits=2, codebook=FITQ, activation=str(activation), has_swiglu_limit=bool(has_swiglu_limit),
+        compact_weights=False, row_addresses=False, ws_wire=False, activations="a16", capacity=int(size_m),
+        block=int(moe_block_size), fitq_q=True, capability=capability,
+    )
+    if policy.override_prerotate is not None:
+        return bool(policy.override_prerotate)
+    return ws_prerotate_default(False, "a16", capability)
 
 
 def fitq2_code_menu_mask_ws_a16(markers: Sequence[int]) -> int:
@@ -177,6 +199,10 @@ def compile_fitq2_slots_ws_a16(
     elif slot_class is None:
         raise ValueError("compile_fitq2_slots_ws_a16 needs tier_bits or slot_class")
     menu = ws16s_class_menu(slot_class)
+    if ws_prerotate is None:
+        ws_prerotate = ws16s_prerotate_default(
+            size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
+            activation=activation, has_swiglu_limit=swiglu_limit is not None, moe_block_size=moe_block_size)
     from .mixed_trellis import _descriptor_bits
 
     route_num_experts = int(route_num_experts)

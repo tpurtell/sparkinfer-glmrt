@@ -202,6 +202,26 @@ def test_ws16s_engine_rows_bitwise(set_name, order):
 
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("set_name", ["T1", "T5", "T6"])
+@pytest.mark.parametrize("shape", [QWEN, GLMF], ids=["qwen", "glmf"])
+def test_ws16s_cap2048_and_glmf_engine_rows_bitwise(shape, set_name, order):
+    """The capacities where the rotation placement differs from the paired program's (Qwen4 2048 rotates in the tile,
+    GLM Flash from 2048 hoists): 2048 rows on the capacity-2048 program, and GLM Flash's 2752 / 4096."""
+    codes, fc1, fc2 = make_layer(set_name, "split")
+    slot_class = class_of(codes)
+    rows = 4096 if shape is GLMF else 2048
+    x, ids, w = inputs(shape[0], 1_053_160, rows=rows)
+    layer, oracle_args = build_layer(shape, codes, fc1, fc2, order=order)
+    want = oracle(x, ids, w, *oracle_args)
+    label = f"{set_name} {shape[:2]} {order}"
+    check_rows(layer, slot_class, shape, x, ids, w, want, label, order=order, cap=2048, rows_list=(1, 1025, 2048),
+               single=(0, 1024, 2047))
+    if shape is GLMF:
+        check_rows(layer, slot_class, shape, x, ids, w, want, label, order=order, cap=4096, rows_list=(2752, 4096),
+                   single=(0, 2751, 4095))
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("set_name", ["T1", "T5", "T6"])
 def test_ws16s_permuted_order_same_bits_on_device(set_name, order):
     """Same experts, slot order reversed, on the same binary: the device output is bit-identical."""
     codes, fc1, fc2 = make_layer(set_name, "run2")
@@ -362,7 +382,7 @@ def _paired_and_general(model: str, program: tuple[str, str], cap: int):
     return bench, _PAIRED[key]
 
 
-@pytest.mark.parametrize("rows", [1024, 2752])
+@pytest.mark.parametrize("rows", [1024, 2048, 2752])
 @pytest.mark.parametrize("program", [p for p in PAIRS] + [(c, c) for c in ("fq0p75", "fq1p25", "fq2", "fq2p5", "fq3",
                                                                             "fq4", "fq5")],
                          ids=lambda p: "+".join(p))
@@ -374,7 +394,7 @@ def test_ws16s_equals_paired_program_bitwise(program, rows):
     oracle's K order."""
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import run_bound_mixed_trellis
 
-    cap = 1024 if rows <= 1024 else 4096
+    cap = 4096 if rows > 2048 else rows
     bench, (paired, pbuf, general, gbuf) = _paired_and_general("q4", program, cap)
     device = torch.device("cuda", torch.cuda.current_device())
     w = _BENCH_W.setdefault("q4", bench.Weights("q4", device))

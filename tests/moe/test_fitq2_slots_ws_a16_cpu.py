@@ -250,3 +250,51 @@ def test_ws16s_shared_memory_fits_the_claimed_ctas_per_sm(arch):
         assert r["blocks_per_sm"] >= 1, label
         assert r["smem"] + _STATIC_SMEM <= got["optin"], label
         assert r["blocks_per_sm"] * (r["smem"] + _STATIC_SMEM + got["reserve"]) <= got["per_sm"], label
+
+
+_PREROTATE_CHILD = _FIT_CHILD[:_FIT_CHILD.index("arch = ")].replace(
+    "if isinstance(kernel, FitqWsA16Slots):\n        raise Built(kernel)\n    return None", "raise Built(kernel)") + r"""
+arch = "sm121" if target.compute_capability == (12, 1) else "sm120"
+
+
+def built(compile_, **opt):
+    try:
+        compile_(**opt)
+    except Built as e:
+        return bool(e.args[0].ws_prerotate)
+
+
+out = []
+for model in ("q4", "glmf", "glmf2"):
+    for cap in (1024, 2048, 4096):
+        opt = bench.planner_options(model, "a16p", cap, arch)
+        flat = {c: built(mt.compile_mixed_trellis, **dict(opt, tier0_bits=bench.MARKERS[c], tier1_bits=bench.MARKERS[c]))
+                for c in ("fq0p5", "fq1p75", "fq2", "fq3", "fq3p5", "fq4", "fq5")}
+        slot = {c: built(host.compile_fitq2_slots_ws_a16, **dict(opt, slot_class=c)) for c in "LMH"}
+        out.append((model, cap, flat, slot))
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
+def test_ws16s_rotation_placement_is_the_flat_programs(arch):
+    """Every class rotates FC1's input where the flat FITQ Q program of that shape does (the stock policy's measured
+    flat-only rule, which the paired programs miss)."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    proc = subprocess.run([sys.executable, "-c", _PREROTATE_CHILD, root, arch], capture_output=True, text=True,
+                          timeout=900, env=dict(os.environ, PYTHONPATH=root, CUDA_VISIBLE_DEVICES=""))
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-3000:]
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    for model, cap, flat, slot in got:
+        assert set(flat.values()) | set(slot.values()) in ({True}, {False}), (arch, model, cap, flat, slot)
+    choice = {(model, cap): slot["L"] for model, cap, _, slot in got}
+    if arch == "sm_120a":
+        assert choice["q4", 1024] and not choice["q4", 2048] and not choice["q4", 4096]
+        assert all(choice["glmf", cap] for cap in (1024, 2048, 4096))
+    else:
+        assert not any(choice.values())
