@@ -61,18 +61,21 @@ from b12x._lib.intrinsics import (
     ld_global_nc_f32,
     ld_global_nc_v2_u32,
     ld_shared_i32,
+    ld_shared_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     pack_f32x2_to_f16x2,
     shared_ptr_to_u32,
-    st_global_f32,
     st_global_u32,
     st_shared_i32,
     st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.live_rows import load_live_rows
+from b12x.gemm.trellis_linear._fitq import FITQ_K0, FITQ_K1
 from b12x.gemm.trellis_linear._fitq2 import (
     FITQ2_CODES,
+    _fitq2_split_lines,
     fitq2_codes_to_s8x4x2,
     fitq2_lane_codes,
     fitq2_lane_states,
@@ -101,16 +104,16 @@ from .fitq2_routed import (
     fitq2_k8_lane_consts,
     fitq2_k8_lane_offsets,
     fitq2_k8_load_shared,
+    fitq2_k8_to_codes,
     fitq2_k8_to_s8x4x2,
     fitq2_kind,
 )
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
-from .mixed_trellis_fitq_decode_sm120 import _cp_async_wait_rem
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
-from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, imma_m16n8k32_s8
+from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, dp4a_s8_ones, imma_m16n8k32_s8
 
-A8R_VERSION = 2
+A8R_VERSION = 9
 A8R_MAX_ROWS = 64
 A8R_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
 A8R_STAGES = 3
@@ -204,23 +207,24 @@ def a8r_scratch_layout(
     so ungated stores ``asc_up`` in the upper half of ``rotation_gate`` and ``asc_act`` in the upper half of
     ``activated`` (zero overlap with ``fc2``)."""
     r, h, i = int(capacity_routes), int(hidden), int(intermediate)
+    # 8 bytes per (route, K128) block in asc_*: (f32 scale, i32 sum_a) for factored 2*acc_q - centre2*sum_a.
     if is_gated:
         return {
             "aq_gate": ("rotation_gate", 0, r * h),
             "aq_up": ("rotation_gate", r * h, r * h),
-            "asc_gate": ("rotation_up", 0, r * (h // 128) * 4),
-            "asc_up": ("rotation_up", r * (h // 128) * 4, r * (h // 128) * 4),
+            "asc_gate": ("rotation_up", 0, r * (h // 128) * 8),
+            "asc_up": ("rotation_up", r * (h // 128) * 8, r * (h // 128) * 8),
             "fc1": ("fc1", 0, r * 2 * i * 2),
             "aq_act": ("activated", 0, r * i),
-            "asc_act": ("rotation_up", 0, r * (i // 128) * 4),
+            "asc_act": ("rotation_up", 0, r * (i // 128) * 8),
             "fc2": ("rotation_gate", 0, r * h * 2),
         }
     return {
         "aq_up": ("rotation_gate", 0, r * h),
-        "asc_up": ("rotation_gate", r * h, r * (h // 128) * 4),
+        "asc_up": ("rotation_gate", r * h, r * (h // 128) * 8),
         "fc1": ("fc1", 0, r * i * 2),
         "aq_act": ("activated", 0, r * i),
-        "asc_act": ("activated", r * i, r * (i // 128) * 4),
+        "asc_act": ("activated", r * i, r * (i // 128) * 8),
         "fc2": ("rotation_gate", 0, r * h * 2),
     }
 
@@ -249,23 +253,74 @@ def a8r_buffer_bytes(
     }
 
 
-def a8r_coop_stages(nt: int, tile_words: int) -> int:
-    """Ring depth of one cooperative contiguous-N CTA targeting >= 3-4 CTAs/SM residency."""
-    b_slab_bytes = 32 * int(nt) * int(tile_words)
-    if b_slab_bytes <= 4096:
-        return 4
-    if b_slab_bytes <= 8192:
-        return 3
-    return 2
+def _a8r_is_sm121(sm121: bool | None = None) -> bool:
+    if sm121 is not None:
+        return bool(sm121)
+    from .fitq_ws_a8 import _resolve_target_cc
+
+    return _resolve_target_cc() == (12, 1)
 
 
-def a8r_coop_smem_layout(nt: int, tile_words: int) -> tuple[int, int, int, int, int]:
+def a8r_coop_config(
+    nt: int,
+    tile_words: int,
+    nkb: int = 0,
+    sm121: bool | None = None,
+    max_tile_words: int | None = None,
+) -> tuple[int, int, int, int]:
+    """``(npw, n_warps, k_step, stages)`` for ``gemm_coop_kernel``.
+
+    - On SM120 (RTX), ``nt == 8`` always uses 4 warps x 2 N16 (128 threads/CTA -> 2x A/asc reuse, 2x fewer
+      barriers, 4-7 CTAs/SM), with K256 super-slabs (16 IMMAs/barrier) for ``tile_words <= 16``.
+    - On SM121 (Spark, LPDDR5X DRAM-BW bound above ~1.25b), ``nt == 8`` uses 4w x 2 N16 + K256 (``stages = 3``)
+      for compute-bound low codes (``max_tile_words <= 10``) and 8w x 1 N16 + K128 (256 threads/CTA,
+      ``stages = 4/3``) for ``max_tile_words >= 12`` to maximize concurrent DRAM requests.
+    """
+    nt_i = int(nt)
+    tw_i = int(tile_words)
+    eff_max_tw = tw_i if max_tile_words is None else int(max_tile_words)
+    is_spk = _a8r_is_sm121(sm121)
+    if nt_i == 8 and (not is_spk or eff_max_tw <= 10):
+        npw = 2
+    else:
+        npw = 1
+    n_warps = nt_i // npw
+    k256_max_tw = 10 if is_spk else 16
+    k_step = 2 if (npw == 2 and tw_i <= k256_max_tw and (nkb == 0 or nkb % 2 == 0)) else 1
+    if k_step == 2:
+        stages = 3 if tw_i <= 10 else 2
+    else:
+        b_slab_bytes = 32 * nt_i * tw_i
+        if b_slab_bytes <= 4096:
+            stages = 4
+        elif b_slab_bytes <= 9216:
+            stages = 3
+        else:
+            stages = 2
+    return npw, n_warps, k_step, stages
+
+
+def a8r_coop_stages(nt: int, tile_words: int, sm121: bool | None = None) -> int:
+    """Ring depth of one cooperative contiguous-N CTA."""
+    return a8r_coop_config(nt, tile_words, sm121=sm121)[3]
+
+
+def a8r_coop_smem_layout(
+    nt: int,
+    tile_words: int,
+    nkb: int = 0,
+    sm121: bool | None = None,
+    max_tile_words: int | None = None,
+) -> tuple[int, int, int, int, int]:
     """``(a_off, asc_off, b_off, stages, total_bytes)`` for ``gemm_coop_kernel``."""
-    stages = a8r_coop_stages(nt, tile_words)
-    a_off = 128  # 0..127: CTA route_sm[8] + valid_sm[8]
-    asc_off = a_off + stages * (8 * A8R_STAGE_STRIDE)
-    b_off = ((asc_off + stages * 32 + 127) // 128) * 128
-    b_slab_bytes = 32 * int(nt) * int(tile_words)
+    npw, _, k_step, stages = a8r_coop_config(nt, tile_words, nkb, sm121, max_tile_words)
+    # 0..127: route_sm[8] + valid_sm[8] + has_any; 128..639: srow_sm (4w x 8g x 16B) when npw == 2.
+    a_off = 640 if npw == 2 else 128
+    a_stage_bytes = k_step * (8 * A8R_STAGE_STRIDE)
+    asc_stage_bytes = k_step * 64
+    asc_off = a_off + stages * a_stage_bytes
+    b_off = ((asc_off + stages * asc_stage_bytes + 127) // 128) * 128
+    b_slab_bytes = k_step * 32 * int(nt) * int(tile_words)
     total_bytes = ((b_off + stages * b_slab_bytes + 127) // 128) * 128
     return a_off, asc_off, b_off, stages, total_bytes
 
@@ -282,10 +337,10 @@ def a8r_gemm_smem_bytes(k: int, nt: int, b_sub: int, tile_words: int, stages: in
     return max(16, raw + tot + ring)
 
 
-def _pick_coop_nt(n16: int, target_nt: int, tile_words: int) -> int | None:
+def _pick_coop_nt(n16: int, target_nt: int, tile_words: int, sm121: bool | None = None) -> int | None:
     nt = target_nt
     while nt >= 2:
-        if n16 % nt == 0 and a8r_coop_smem_layout(nt, tile_words)[4] <= A8D_SMEM_LIMIT:
+        if n16 % nt == 0 and a8r_coop_smem_layout(nt, tile_words, sm121=sm121)[4] <= A8D_SMEM_LIMIT:
             return nt
         nt //= 2
     return None
@@ -310,23 +365,32 @@ def _pick_split_route(k: int, n16: int, target_nt: int, tile_words: int) -> tupl
         nt //= 2
 
 
-def _gemm_route(k: int, n16: int, rows: int, sm121: bool, tile_words: int) -> tuple[int, int]:
-    """``(nt, b_sub)`` of one GEMM for a rows bucket (``b_sub == 0`` = cooperative contiguous-N serial-K).
-
-    Prioritises 16-byte coalesced contiguous-N slab loads (N64/N128) and shared SMEM activations so non-64B-tile
-    codes (``fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2p5, fq3, fq3p5, fq4p5``) achieve full DRAM sector efficiency,
-    using split-K only when single-row decode has too few CTAs to saturate 188-SM RTX PRO 6000."""
+def _gemm_route(
+    k: int,
+    n16: int,
+    rows: int,
+    sm121: bool,
+    tile_words: int,
+    *,
+    aligned_n64: bool = False,
+) -> tuple[int, int]:
+    """``(nt, b_sub)`` of one GEMM for a rows bucket (``b_sub == 0`` = cooperative contiguous-N serial-K)."""
     splits = (k + 1023) // 1024
     if splits > 32:
         raise ValueError(f"routed INT8 decode supports K <= 32768, got K={k}")
     if sm121:
-        # GB10 (48 SMs, 64B DRAM sectors, #1064 measured route sweep):
-        # - For tile_words >= 32 (fq4/fq4p5/fq6), N64 (nt=4) is already >= 512 B (8+ exact 64B sectors)
-        #   and keeps stages=4 + higher occupancy than N128 (stages=3/2).
-        # - For rows <= 8 with small N16 <= 32 (q4 FC1), N64 gives 2x more CTAs for 48-SM balance.
-        # - Otherwise N128 (nt=8) aligns EVERY code (fq0p5..fq3p5) to exact 64B multiples with 8x A reuse.
-        target_nt = 4 if (tile_words >= 32 or (rows <= 8 and n16 <= 32)) else 8
-        coop_nt = _pick_coop_nt(n16, target_nt, tile_words)
+        # GB10 (48 SMs, 64B DRAM sectors):
+        # - For tile_words >= 32 (fq4/fq4p5/fq6), N64 (nt=4) is >= 512 B (8+ exact 64B sectors) with stages=4.
+        # - For rows <= 1 with tile_words == 4 (fq0p5 flat), N64 gives 2x CTAs + stages=4 (matches/beats base).
+        # - For rows <= 8 with small N16 <= 32 (qwen FC1), N64 gives 2x more CTAs for 48-SM balance.
+        # - Otherwise N128 (nt=8) aligns EVERY code (fq0p5..fq3p5) to exact 64B multiples.
+        use_n64 = (
+            tile_words >= 32
+            or (rows <= 8 and n16 <= 32)
+            or (rows <= 1 and tile_words == 4)
+        )
+        target_nt = 4 if use_n64 else 8
+        coop_nt = _pick_coop_nt(n16, target_nt, tile_words, sm121=True)
         if coop_nt is not None:
             return coop_nt, A8R_COOP_BSUB
         return _pick_split_route(k, n16, 2, tile_words)
@@ -335,7 +399,7 @@ def _gemm_route(k: int, n16: int, rows: int, sm121: bool, tile_words: int) -> tu
     if rows <= 1 and n16 <= 64:
         return _pick_split_route(k, n16, 2 if n16 % 2 == 0 else 1, tile_words)
     target_nt = 4 if rows <= 16 else 8
-    coop_nt = _pick_coop_nt(n16, target_nt, tile_words)
+    coop_nt = _pick_coop_nt(n16, target_nt, tile_words, sm121=False)
     if coop_nt is not None:
         return coop_nt, A8R_COOP_BSUB
     return _pick_split_route(k, n16, 1, tile_words)
@@ -348,6 +412,7 @@ def a8r_routes(
     max_rows: int = A8R_MAX_ROWS,
     sm121: bool = False,
     tile_words: int = 32,
+    aligned_n64: bool = False,
 ):
     """``((rows bucket, (fc1 nt, fc1 b_sub), (fc2 nt, fc2 b_sub)), ...)`` up to the bucket holding ``max_rows``,
     consecutive equal routes merged (the larger bucket bound kept). Routes never change the bits."""
@@ -357,8 +422,8 @@ def a8r_routes(
     for rows in A8R_BUCKETS:
         cfg = (
             rows,
-            _gemm_route(hidden, intermediate // 16, rows, sm121, tile_words),
-            _gemm_route(intermediate, hidden // 16, rows, sm121, tile_words),
+            _gemm_route(hidden, intermediate // 16, rows, sm121, tile_words, aligned_n64=aligned_n64),
+            _gemm_route(intermediate, hidden // 16, rows, sm121, tile_words, aligned_n64=aligned_n64),
         )
         if routes and routes[-1][1:] == cfg[1:]:
             routes[-1] = cfg
@@ -514,16 +579,35 @@ def _ld_dep_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def _cp_async_ca16_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, loc=None, ip=None):
+def _ld_dep_v2_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_v2_u32(addr: Int64, v0: Uint32, v1: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Int32(v1).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global [$0], [$1], 16, $2;",
-        "r,l,r",
+        "st.global.v2.u32 [$0], {$1, $2};",
+        "l,r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -533,22 +617,209 @@ def _cp_async_ca16_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *
 
 
 @dsl_user_op
-def _cp_async_ca4_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, loc=None, ip=None):
+def _cp_async_ca16(smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Int32(src_bytes).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
-        "r,l,r",
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "cp.async.ca.shared.global [$0], [$1], 16;",
+        "r,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _cp_async_ca8(smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip), Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "cp.async.ca.shared.global [$0], [$1], 8;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _create_l2_normal_policy(*, loc=None, ip=None) -> Uint64:
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_shared_v2_u32(addr: Int32, v0: Uint32, v1: Uint32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int32(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v2.u32 [$0], {$1, $2};",
+        "r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _a8r_rescale_factored(
+    t0: Float32,
+    t1: Float32,
+    t2: Float32,
+    t3: Float32,
+    acc0: Uint32,
+    acc1: Uint32,
+    acc2: Uint32,
+    acc3: Uint32,
+    s0_bits: Uint32,
+    sum_a0: Uint32,
+    s1_bits: Uint32,
+    sum_a1: Uint32,
+    centre2: int,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Exact ``t + float(2 * acc_q - centre2 * sum_a) * s`` for all four lane accumulators."""
+    neg_c2 = -int(centre2)
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [
+            Float32(t0).ir_value(loc=loc, ip=ip),
+            Float32(t1).ir_value(loc=loc, ip=ip),
+            Float32(t2).ir_value(loc=loc, ip=ip),
+            Float32(t3).ir_value(loc=loc, ip=ip),
+            Uint32(acc0).ir_value(loc=loc, ip=ip),
+            Uint32(acc1).ir_value(loc=loc, ip=ip),
+            Uint32(acc2).ir_value(loc=loc, ip=ip),
+            Uint32(acc3).ir_value(loc=loc, ip=ip),
+            Uint32(s0_bits).ir_value(loc=loc, ip=ip),
+            Uint32(sum_a0).ir_value(loc=loc, ip=ip),
+            Uint32(s1_bits).ir_value(loc=loc, ip=ip),
+            Uint32(sum_a1).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .s32 b0, b1, m0, m1, m2, m3; .reg .f32 f0, f1, f2, f3, s0, s1;\n"
+        "mov.b32 s0, $12;\n"
+        "mov.b32 s1, $14;\n"
+        f"mad.lo.s32 b0, $13, {neg_c2}, {A8_MAGIC_BITS};\n"
+        f"mad.lo.s32 b1, $15, {neg_c2}, {A8_MAGIC_BITS};\n"
+        "mad.lo.s32 m0, $8, 2, b0;\n"
+        "mad.lo.s32 m1, $9, 2, b1;\n"
+        "mad.lo.s32 m2, $10, 2, b0;\n"
+        "mad.lo.s32 m3, $11, 2, b1;\n"
+        "mov.b32 f0, m0; sub.rn.f32 f0, f0, 0f4B400000; fma.rn.f32 $0, f0, s0, $4;\n"
+        "mov.b32 f1, m1; sub.rn.f32 f1, f1, 0f4B400000; fma.rn.f32 $1, f1, s1, $5;\n"
+        "mov.b32 f2, m2; sub.rn.f32 f2, f2, 0f4B400000; fma.rn.f32 $2, f2, s0, $6;\n"
+        "mov.b32 f3, m3; sub.rn.f32 f3, f3, 0f4B400000; fma.rn.f32 $3, f3, s1, $7; }",
+        "=f,=f,=f,=f,f,f,f,f,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _a8r_rescale_factored_2(
+    ta0: Float32,
+    ta1: Float32,
+    ta2: Float32,
+    ta3: Float32,
+    tb0: Float32,
+    tb1: Float32,
+    tb2: Float32,
+    tb3: Float32,
+    aa0: Uint32,
+    aa1: Uint32,
+    aa2: Uint32,
+    aa3: Uint32,
+    ab0: Uint32,
+    ab1: Uint32,
+    ab2: Uint32,
+    ab3: Uint32,
+    s0_bits: Uint32,
+    sum_a0: Uint32,
+    s1_bits: Uint32,
+    sum_a1: Uint32,
+    centre2: int,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Fused factored rescale of two N16 tiles sharing ``(s0, sum_a0, s1, sum_a1)``."""
+    neg_c2 = -int(centre2)
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [
+            Float32(ta0).ir_value(loc=loc, ip=ip),
+            Float32(ta1).ir_value(loc=loc, ip=ip),
+            Float32(ta2).ir_value(loc=loc, ip=ip),
+            Float32(ta3).ir_value(loc=loc, ip=ip),
+            Float32(tb0).ir_value(loc=loc, ip=ip),
+            Float32(tb1).ir_value(loc=loc, ip=ip),
+            Float32(tb2).ir_value(loc=loc, ip=ip),
+            Float32(tb3).ir_value(loc=loc, ip=ip),
+            Uint32(aa0).ir_value(loc=loc, ip=ip),
+            Uint32(aa1).ir_value(loc=loc, ip=ip),
+            Uint32(aa2).ir_value(loc=loc, ip=ip),
+            Uint32(aa3).ir_value(loc=loc, ip=ip),
+            Uint32(ab0).ir_value(loc=loc, ip=ip),
+            Uint32(ab1).ir_value(loc=loc, ip=ip),
+            Uint32(ab2).ir_value(loc=loc, ip=ip),
+            Uint32(ab3).ir_value(loc=loc, ip=ip),
+            Uint32(s0_bits).ir_value(loc=loc, ip=ip),
+            Uint32(sum_a0).ir_value(loc=loc, ip=ip),
+            Uint32(s1_bits).ir_value(loc=loc, ip=ip),
+            Uint32(sum_a1).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .s32 b0, b1, m0, m1, m2, m3; .reg .f32 f0, f1, f2, f3, s0, s1;\n"
+        "mov.b32 s0, $24;\n"
+        "mov.b32 s1, $26;\n"
+        f"mad.lo.s32 b0, $25, {neg_c2}, {A8_MAGIC_BITS};\n"
+        f"mad.lo.s32 b1, $27, {neg_c2}, {A8_MAGIC_BITS};\n"
+        "mad.lo.s32 m0, $16, 2, b0; mad.lo.s32 m1, $17, 2, b1;\n"
+        "mad.lo.s32 m2, $18, 2, b0; mad.lo.s32 m3, $19, 2, b1;\n"
+        "mov.b32 f0, m0; sub.rn.f32 f0, f0, 0f4B400000; fma.rn.f32 $0, f0, s0, $8;\n"
+        "mov.b32 f1, m1; sub.rn.f32 f1, f1, 0f4B400000; fma.rn.f32 $1, f1, s1, $9;\n"
+        "mov.b32 f2, m2; sub.rn.f32 f2, f2, 0f4B400000; fma.rn.f32 $2, f2, s0, $10;\n"
+        "mov.b32 f3, m3; sub.rn.f32 f3, f3, 0f4B400000; fma.rn.f32 $3, f3, s1, $11;\n"
+        "mad.lo.s32 m0, $20, 2, b0; mad.lo.s32 m1, $21, 2, b1;\n"
+        "mad.lo.s32 m2, $22, 2, b0; mad.lo.s32 m3, $23, 2, b1;\n"
+        "mov.b32 f0, m0; sub.rn.f32 f0, f0, 0f4B400000; fma.rn.f32 $4, f0, s0, $12;\n"
+        "mov.b32 f1, m1; sub.rn.f32 f1, f1, 0f4B400000; fma.rn.f32 $5, f1, s1, $13;\n"
+        "mov.b32 f2, m2; sub.rn.f32 f2, f2, 0f4B400000; fma.rn.f32 $6, f2, s0, $14;\n"
+        "mov.b32 f3, m3; sub.rn.f32 f3, f3, 0f4B400000; fma.rn.f32 $7, f3, s1, $15; }",
+        "=f,=f,=f,=f,=f,=f,=f,=f,f,f,f,f,f,f,f,f,r,r,r,r,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8))
 
 
 @dsl_user_op
@@ -586,16 +857,18 @@ def _fp16_round4(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
 @cute.jit
 def _quant_block_quad(f0: Float32, f1: Float32, f2: Float32, f3: Float32):
     """One warp's K128 block (lane ``l`` holds naturals ``4l .. 4l+3``): bit-exact to dense part A's quantiser
-    math without ``div.rn`` software-call overhead. Returns the lane's INT8x4 word and ``fl(amax / 127)``."""
+    math without ``div.rn`` software-call overhead. Returns ``(word_s8x4, s_f32, sum_a_i32)``."""
     amax = _fmax_abs_f32(Float32(0.0), f0)
     amax = _fmax_abs_f32(amax, f1)
     amax = _fmax_abs_f32(amax, f2)
     amax = _fmax_abs_f32(amax, f3)
-    for si in cutlass.range_constexpr(5):
-        amax = _fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << si))
-    amax = _fmax_f32(amax, Float32(A8D_AMAX_FLOOR))
+    # amax is guaranteed non-NaN >= +0.0 (bit pattern in [0, 0x7f800000]): s32 max is bit-exact to fmax.
+    amax_bits = cute.arch.warp_redux_sync(_f32_bits(amax).to(Int32), "max")
+    amax = _fmax_f32(u32_as_f32(Uint32(amax_bits)), Float32(A8D_AMAX_FLOOR))
     inv = a8_inv127(amax)
-    return _quant4_s8(f0, f1, f2, f3, inv), _a8r_div_by_127(amax)
+    word = _quant4_s8(f0, f1, f2, f3, inv)
+    sum_a = cute.arch.warp_redux_sync(dp4a_s8_ones(word, Int32(0)), "add")
+    return word, _a8r_div_by_127(amax), sum_a
 
 
 @cute.jit
@@ -605,30 +878,356 @@ def _lane_block_word(lane: Int32) -> Int32:
     return ((lane & Int32(3)) * Int32(8) + (lane >> Int32(2))) * Int32(4)
 
 
+# --------------------------------------------------------------------------------------------- fast raw-q decoders
+def _use_factored_q(kind: str) -> bool:
+    """True when ``w = 2*q - centre2`` with ``0 <= q <= 127`` so IMMA consumes raw ``q`` directly."""
+    mul, _ = a8r_fragment(kind)
+    if mul != 2:
+        return False
+    qmax = (FITQ2_LOW_CODES[kind] if kind in FITQ2_LOW_CODES else FITQ2_CODES[kind]).centre2
+    return qmax <= 127
+
+
+def _a8r_sel4(i: Int32, values):
+    a, b, d, e = (Uint32(v) for v in values)
+    return cutlass.select_(i < Int32(2), cutlass.select_(i == Int32(0), a, b), cutlass.select_(i == Int32(2), d, e))
+
+
+@dsl_user_op
+def _a8r_asm_u32(n_out: int, ins, lines: list[str], *, loc=None, ip=None):
+    values = [(Int32(v) if isinstance(v, Int32) else Uint32(v)).ir_value(loc=loc, ip=ip) for v in ins]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * n_out),
+        values,
+        "\n".join(lines),
+        ",".join(["=&r"] * n_out + ["r"] * len(values)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(n_out))
+
+
+def _a8r_low_quad_lines(fam: str, x: str, k: str, s: str | None, out: str) -> list[str]:
+    if fam == "Q2":
+        return [
+            f"mul.lo.u32 A, {x}, {k};",
+            "shr.u32 t, A, 4;",
+            "and.b32 t, t, 0x0f0f0f0f;",
+            f"mad.lo.u32 {out}, t, 0xfffffff1, A;",
+        ]
+    if fam == "U4_V8":
+        return [f"mul.lo.u32 A, {x}, {k};", f"shr.u32 A, A, {s};", f"and.b32 {out}, A, 0x0f0f0f0f;"]
+    if fam == "V16_LIN":
+        return [f"mul.lo.u32 A, {x}, {k};", f"shr.u32 A, A, {s};", f"and.b32 {out}, A, 0x03030303;"]
+    if fam == "V16_TERN":
+        return [
+            f"mul.lo.u32 A, {x}, {k};",
+            "shr.u32 t, A, 1;",
+            "and.b32 t, t, 0x55555555;",
+            "sub.u32 S, A, t;",
+            f"shr.u32 S, S, {s};",
+            f"and.b32 {out}, S, 0x03030303;",
+        ]
+    raise ValueError(fam)
+
+
+def _a8r_low_vec64_info(spec):
+    """Compile-time check: can all 32 lanes of a non-k8 low code load both states via two aligned ``LDS.64``?
+    Returns ``(can_vec64, all_diff)`` dynamically from ``spec`` (one-source compliant)."""
+    if (
+        spec.mapping not in ("c", "split")
+        or spec.ks == 8
+        or spec.words % 2 != 0
+        or spec.family not in ("Q2", "U4_V8", "V16_LIN", "V16_TERN")
+    ):
+        return False, False
+    bits = spec.steps * spec.ks
+    all_diff = True
+    for lane in range(32):
+        g, c = lane >> 2, lane & 3
+        if spec.mapping == "c":
+            steps = (8 * g + c, 8 * g + 4 + c)
+        else:
+            steps = (4 * g + (c >> 1), 4 * g + 2 + (c >> 1)) if spec.v == 8 else (2 * g, 2 * g + 1)
+        ws = [((spec.ks * (t + 1) + bits - 32) % bits) >> 5 for t in steps]
+        d = (ws[1] - ws[0]) % spec.words
+        if d not in (0, 1):
+            return False, False
+        if d == 0:
+            all_diff = False
+    return True, all_diff
+
+
+def _a8r_low_ring_rt(spec, t: Int32):
+    bits = spec.steps * spec.ks
+    a = (Int32(spec.ks) * (t + Int32(1)) + Int32(bits - 32)) % Int32(bits)
+    return a >> Int32(5), a & Int32(31)
+
+
 def _lane_consts(lane: Int32, kind: str):
     """Lane-only decoder constants, hoisted out of the K loop."""
+    g, c = lane >> Int32(2), lane & Int32(3)
     if fitq2_low_kind(kind) is not None:
-        return fitq2_low_lane_consts(lane, kind)
+        spec = FITQ2_LOW_CODES[kind]
+        if spec.mapping == "xchg" and spec.family in ("V16_LIN", "V16_TERN"):
+            t0 = Int32(2) * g + (c & Int32(1))
+            w0, o0 = _a8r_low_ring_rt(spec, t0)
+            n0 = (w0 + Int32(1)) % Int32(spec.words)
+            k0 = _a8r_sel4(t0 & Int32(3), FITQ_K0)
+            return ("low_xchg", w0 * Int32(4), n0 * Int32(4), o0, k0, c * Int32(2), lane & Int32(1))
+        can_3lds, all_diff = _a8r_low_vec64_info(spec)
+        if can_3lds:
+            if spec.mapping == "c":
+                t0, t1 = Int32(8) * g + c, Int32(8) * g + Int32(4) + c
+            elif spec.v == 8:
+                t0, t1 = Int32(4) * g + (c >> Int32(1)), Int32(4) * g + Int32(2) + (c >> Int32(1))
+            else:
+                t0, t1 = Int32(2) * g, Int32(2) * g + Int32(1)
+            w0, o0 = _a8r_low_ring_rt(spec, t0)
+            w1, o1 = _a8r_low_ring_rt(spec, t1)
+            n0 = (w0 + Int32(1)) % Int32(spec.words)
+            n1 = (w1 + Int32(1)) % Int32(spec.words)
+            diff = None if all_diff else cutlass.select_(w1 != w0, Int32(1), Int32(0))
+            ph0, ph1 = t0 & Int32(3), t1 & Int32(3)
+            if spec.family == "Q2":
+                q = (c & Int32(1)) if spec.v == 8 else Int32(0)
+                k0 = cutlass.select_(q != Int32(0), _a8r_sel4(ph0, FITQ_K1), _a8r_sel4(ph0, FITQ_K0))
+                k1 = cutlass.select_(q != Int32(0), _a8r_sel4(ph1, FITQ_K1), _a8r_sel4(ph1, FITQ_K0))
+                s0 = None
+            else:
+                k0 = _a8r_sel4(ph0, FITQ_K0)
+                k1 = _a8r_sel4(ph1, FITQ_K0)
+                s0 = ((c & Int32(1)) * Int32(4)) if spec.family == "U4_V8" else (c * Int32(2))
+            return ("low_3lds", all_diff, w0 * Int32(4), n0 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, s0, diff)
+        return ("low_std", fitq2_low_lane_consts(lane, kind))
     if kind in FITQ2_K8_KINDS:
-        return fitq2_k8_lane_offsets(lane, kind), fitq2_k8_lane_consts(lane, kind)
-    return None
+        if kind in ("fq2", "fq3", "fq4"):
+            prev_g = (g - Int32(1)) & Int32(7)
+            k0 = _a8r_sel4(c, FITQ_K0)
+            sh = Int32(24) - c * Int32(8)
+            if kind == "fq2":
+                return ("k8_fq2", g * Int32(8), prev_g * Int32(8) + Int32(4), k0, _a8r_sel4(c, FITQ_K1), sh)
+            if kind == "fq3":
+                return (
+                    "k8_fq3", g * Int32(8), prev_g * Int32(8) + Int32(4),
+                    Int32(64) + g * Int32(4), k0, sh, Int32(3) - c, c + Int32(1),
+                )
+            fsh = (Int32(2) - c * Int32(2)) & Int32(31)
+            return ("k8_fq4", g * Int32(16), prev_g * Int32(16) + Int32(4), k0, _a8r_sel4(c, FITQ_K1), sh, fsh)
+        return ("k8", fitq2_k8_lane_offsets(lane, kind), fitq2_k8_lane_consts(lane, kind))
+    spec = FITQ2_CODES[kind]
+    if (
+        spec.ks in (6, 10)
+        and spec.coarse in (2, 3)
+        and spec.scale == 1
+        and ((spec.fine == 0 and spec.delta == 0) or (spec.fine == 2 and spec.delta == 4))
+    ):
+        W = spec.coarse_words
+        bits = 64 * spec.ks
+        t0 = Int32(8) * g + c
+        a0 = (Int32(spec.ks) * (t0 + Int32(1)) + Int32(bits - 32)) % Int32(bits)
+        a1 = (Int32(spec.ks) * (t0 + Int32(5)) + Int32(bits - 32)) % Int32(bits)
+        w0, o0 = a0 >> Int32(5), a0 & Int32(31)
+        w1, o1 = a1 >> Int32(5), a1 & Int32(31)
+        n0 = (w0 + Int32(1)) % Int32(W)
+        n1 = (w1 + Int32(1)) % Int32(W)
+        k0 = _a8r_sel4(c, FITQ_K0)
+        k1 = _a8r_sel4(c, FITQ_K1) if spec.coarse >= 3 else None
+        f_off = Int32(W * 4) + g * Int32(8) if spec.fine == 2 else None
+        fsh = (Int32(2) - c * Int32(2)) & Int32(31) if spec.fine == 2 else None
+        if spec.ks == 6:
+            diff = cutlass.select_(w1 != w0, Int32(1), Int32(0))
+            return ("hi_3lds_k6", w0 * Int32(4), n0 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, f_off, fsh, diff)
+        return ("hi_4lds_k10", w0 * Int32(4), n0 * Int32(4), w1 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, f_off, fsh)
+    return ("hi_std",)
 
 
-def _decode_s8(tile_base: Int32, lane: Int32, consts, kind: str):
-    """Exact INT8x4 option-C registers ``(h0, h1)`` of the shared tile at ``tile_base`` (all 32 lanes call)."""
-    if fitq2_low_kind(kind) is not None:
-        return fitq2_low_decode(tile_base, lane, consts, kind, "s8")
-    if kind == "fq4":
-        # Staged fq4 [C2g, C2g+1, F2g, F2g+1]: single 16-byte LDS.128 instead of two 8-byte LDS.64.
-        (c_off, _), kc = consts
+def _decode_weights(tile_base: Int32, lane: Int32, consts, kind: str):
+    """Exact option-C B registers ``(h0, h1)``: raw u8x4 ``q`` when ``_use_factored_q(kind)`` else s8x4."""
+    tag = consts[0]
+    if tag == "low_xchg":
+        _, w0_off, n0_off, o0, k0, s0, odd = consts
+        spec = FITQ2_LOW_CODES[kind]
+        c0 = ld_shared_u32(tile_base + w0_off)
+        c1 = ld_shared_u32(tile_base + n0_off)
+        s_lines = [
+            "{ .reg .b32 x0, A, t;",
+            "shf.l.clamp.b32 x0, $2, $1, $3;",
+            "mul.lo.u32 A, x0, $4;",
+        ]
+        if spec.family == "V16_TERN":
+            s_lines += ["shr.u32 t, A, 1;", "and.b32 t, t, 0x55555555;", "sub.u32 $0, A, t;"]
+        else:
+            s_lines += ["mov.b32 $0, A;"]
+        (s_self,) = _a8r_asm_u32(1, [c0, c1, o0, k0], s_lines + ["}"])
+        s_other = Uint32(cute.arch.shuffle_sync_bfly(Int32(s_self), offset=1))
+        return _a8r_asm_u32(
+            2,
+            [s_self, s_other, s0, odd],
+            [
+                "{ .reg .b32 u0, u1; .reg .pred p;",
+                "setp.ne.u32 p, $5, 0;",
+                "selp.b32 u0, $3, $2, p;",
+                "selp.b32 u1, $2, $3, p;",
+                "shr.u32 u0, u0, $4; and.b32 $0, u0, 0x03030303;",
+                "shr.u32 u1, u1, $4; and.b32 $1, u1, 0x03030303;",
+                "}",
+            ],
+        )
+    if tag == "low_3lds":
+        _, all_diff, w0_off, n0_off, n1_off, o0, o1, k0, k1, s0, diff = consts
+        spec = FITQ2_LOW_CODES[kind]
+        u0 = ld_shared_u32(tile_base + w0_off)
+        u1 = ld_shared_u32(tile_base + n0_off)
+        u2 = ld_shared_u32(tile_base + n1_off)
+        ins = [u0, u1, u2, o0, o1, k0, k1]
+        # $0,$1 = outputs; $2=u0,$3=u1,$4=u2,$5=o0,$6=o1,$7=k0,$8=k1
+        idx = 9
+        diff_op = None
+        if not all_diff:
+            ins.append(diff)
+            diff_op = f"${idx}"
+            idx += 1
+        s_op = None
+        if s0 is not None:
+            ins.append(s0)
+            s_op = f"${idx}"
+            idx += 1
+        lines = [
+            "{ .reg .b32 v0, x0, x1, A, S, t; .reg .pred pd;",
+            "shf.l.clamp.b32 x0, $3, $2, $5;",
+        ]
+        if all_diff:
+            lines.append("shf.l.clamp.b32 x1, $4, $3, $6;")
+        else:
+            lines += [
+                f"setp.ne.u32 pd, {diff_op}, 0;",
+                "selp.b32 v0, $3, $2, pd;",
+                "shf.l.clamp.b32 x1, $4, v0, $6;",
+            ]
+        lines += _a8r_low_quad_lines(spec.family, "x0", "$7", s_op, "$0")
+        lines += _a8r_low_quad_lines(spec.family, "x1", "$8", s_op, "$1")
+        return _a8r_asm_u32(2, ins, lines + ["}"])
+    if tag == "low_std":
+        return fitq2_low_decode(tile_base, lane, consts[1], kind, "codes")
+    if tag == "k8_fq2":
+        _, c_off, prev_off, k0, k1, sh = consts
+        c0, c1 = ld_shared_v2_u32(tile_base + c_off)
+        prev = ld_shared_u32(tile_base + prev_off)
+        return _a8r_asm_u32(
+            2,
+            [prev, c0, c1, k0, k1, sh],
+            [
+                "{ .reg .b32 x0, x1, A, B, t, r;",
+                "shf.r.wrap.b32 x0, $3, $2, $7;",
+                "shf.r.wrap.b32 x1, $4, $3, $7;",
+                "mul.lo.u32 A, x0, $5; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x0, $6; and.b32 B, B, 0x0f0f0f0f; add.u32 $0, r, B;",
+                "mul.lo.u32 A, x1, $5; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x1, $6; and.b32 B, B, 0x0f0f0f0f; add.u32 $1, r, B;",
+                "}",
+            ],
+        )
+    if tag == "k8_fq3":
+        _, c_off, prev_off, f_off, k0, sh, fsh0, fsh1 = consts
+        c0, c1 = ld_shared_v2_u32(tile_base + c_off)
+        prev = ld_shared_u32(tile_base + prev_off)
+        f0 = ld_shared_u32(tile_base + f_off)
+        return _a8r_asm_u32(
+            2,
+            [prev, c0, c1, f0, k0, sh, fsh0, fsh1],
+            [
+                "{ .reg .b32 x0, x1, A, t, f, r;",
+                "shf.r.wrap.b32 x0, $3, $2, $7;",
+                "shf.r.wrap.b32 x1, $4, $3, $7;",
+                "mul.lo.u32 A, x0, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "shl.b32 f, $5, $8; and.b32 f, f, 0x08080808; add.u32 $0, r, f;",
+                "mul.lo.u32 A, x1, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "shr.u32 f, $5, $9; and.b32 f, f, 0x08080808; add.u32 $1, r, f;",
+                "}",
+            ],
+        )
+    if tag == "k8_fq4":
+        _, c_off, prev_off, k0, k1, sh, fsh = consts
         c0, c1, f0, f1 = ld_shared_v4_u32(tile_base + c_off)
-        return fitq2_k8_to_s8x4x2(c0, c1, f0, f1, kc, kind)
-    if kind in FITQ2_K8_KINDS:
-        (c_off, f_off), kc = consts
+        prev = ld_shared_u32(tile_base + prev_off)
+        op = {"prev": "$2", "c0": "$3", "c1": "$4", "f0": "$5", "f1": "$6", "k0": "$7", "k1": "$8", "sh": "$9", "fsh": "$10"}
+        return _a8r_asm_u32(2, [prev, c0, c1, f0, f1, k0, k1, sh, fsh], _fitq2_split_lines("fitq_t4", "codes", op))
+    if tag == "k8":
+        (c_off, f_off), kc = consts[1], consts[2]
         c0, c1, f0, f1 = fitq2_k8_load_shared(tile_base, c_off, f_off, kind)
+        if _use_factored_q(kind):
+            return fitq2_k8_to_codes(c0, c1, f0, f1, kc, kind)
         return fitq2_k8_to_s8x4x2(c0, c1, f0, f1, kc, kind)
+    if tag in ("hi_3lds_k6", "hi_4lds_k10"):
+        spec = FITQ2_CODES[kind]
+        if tag == "hi_3lds_k6":
+            _, w0_off, n0_off, n1_off, o0, o1, k0, k1, f_off, fsh, diff = consts
+            u0 = ld_shared_u32(tile_base + w0_off)
+            u1 = ld_shared_u32(tile_base + n0_off)
+            u2 = ld_shared_u32(tile_base + n1_off)
+            ins = [u0, u1, u2, o0, o1, k0, diff]
+            # $2=u0,$3=u1,$4=u2,$5=o0,$6=o1,$7=k0,$8=diff
+            idx = 9
+            lines = [
+                "{ .reg .b32 v0, x0, x1, A, B, t, f, r; .reg .pred pd;",
+                "shf.l.clamp.b32 x0, $3, $2, $5;",
+                "setp.ne.u32 pd, $8, 0;",
+                "selp.b32 v0, $3, $2, pd;",
+                "shf.l.clamp.b32 x1, $4, v0, $6;",
+            ]
+            op_k0 = "$7"
+        else:
+            _, w0_off, n0_off, w1_off, n1_off, o0, o1, k0, k1, f_off, fsh = consts
+            u0 = ld_shared_u32(tile_base + w0_off)
+            u1 = ld_shared_u32(tile_base + n0_off)
+            v0 = ld_shared_u32(tile_base + w1_off)
+            v1 = ld_shared_u32(tile_base + n1_off)
+            ins = [u0, u1, v0, v1, o0, o1, k0]
+            # $2=u0,$3=u1,$4=v0,$5=v1,$6=o0,$7=o1,$8=k0
+            idx = 9
+            lines = [
+                "{ .reg .b32 x0, x1, A, B, t, f, r;",
+                "shf.l.clamp.b32 x0, $3, $2, $6;",
+                "shf.l.clamp.b32 x1, $5, $4, $7;",
+            ]
+            op_k0 = "$8"
+        if k1 is not None:
+            ins.append(k1)
+            op_k1 = f"${idx}"
+            idx += 1
+        if spec.fine == 2:
+            fw0, fw1 = ld_shared_v2_u32(tile_base + f_off)
+            ins += [fw0, fw1, fsh]
+            op_fw0, op_fw1, op_fsh = f"${idx}", f"${idx + 1}", f"${idx + 2}"
+        if spec.window < 32:
+            mask = (1 << spec.window) - 1
+            lines += [f"and.b32 x0, x0, {mask:#x};", f"and.b32 x1, x1, {mask:#x};"]
+        for s_idx, x_reg in enumerate(("x0", "x1")):
+            lines += [
+                f"mul.lo.u32 A, {x_reg}, {op_k0};",
+                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f;",
+                "mad.lo.u32 r, t, 0xfffffff1, A;",
+            ]
+            if spec.coarse >= 3:
+                lines += [f"mul.lo.u32 B, {x_reg}, {op_k1};", "and.b32 B, B, 0x0f0f0f0f;", "add.u32 r, r, B;"]
+            if spec.fine == 2:
+                fw_op = op_fw0 if s_idx == 0 else op_fw1
+                lines += [
+                    f"shf.l.wrap.b32 f, {fw_op}, {fw_op}, {op_fsh};",
+                    "and.b32 f, f, 0x0c0c0c0c;",
+                    f"add.u32 ${s_idx}, r, f;",
+                ]
+            else:
+                lines.append(f"mov.b32 ${s_idx}, r;")
+        return _a8r_asm_u32(2, ins, lines + ["}"])
     x0, x1, f0, f1 = fitq2_lane_states(tile_base, lane, kind, global_tile=False)
     r0, r1 = fitq2_lane_codes(x0, x1, f0, f1, lane, kind)
+    if _use_factored_q(kind):
+        return r0, r1
     return fitq2_codes_to_s8x4x2(r0, r1, kind)
 
 
@@ -701,19 +1300,19 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             if off + nbytes > sizes[buf]:
                 raise ValueError(f"routed INT8 decode scratch {name} does not fit {buf}")
         self.layout = {name: off for name, (_, off, _) in layout.items()}
+        self.sm121 = _a8r_is_sm121()
         if routes is None:
             ovr = _A8R_ROUTE_OVERRIDE.get()
             if ovr is not None:
                 routes = ovr
             else:
-                from .fitq_ws_a8 import _resolve_target_cc
-
                 routes = a8r_routes(
                     self.hidden_size,
                     self.intermediate_size,
                     max_rows=int(self.size_m),
-                    sm121=_resolve_target_cc() == (12, 1),
+                    sm121=self.sm121,
                     tile_words=max(self.tile_words),
+                    aligned_n64=all(w % 4 == 0 for w in self.tile_words),
                 )
         self.routes = tuple((int(r), tuple(f1), tuple(f2)) for r, f1, f2 in routes)
         if not self.routes or self.routes[-1][0] < int(self.size_m):
@@ -741,7 +1340,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             (
                 "fitq_a8_decode",
                 A8R_VERSION,
+                self.sm121,
                 self.kinds,
+                tuple(a8r_fragment(k) for k in self.kinds),
                 self.tile_words,
                 self.static_units,
                 self.routes,
@@ -805,10 +1406,20 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         unit = cta * Int32(4) + (tid >> Int32(5))
         nblk = Int32(self.nkb_h)
         if unit < eff_m * Int32(self.top_k) * nblk:
-            tb = unit // Int32(self.top_k)
-            k = unit - tb * Int32(self.top_k)
-            token = tb // nblk
-            blk = tb - token * nblk
+            if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0):
+                tk_sh = self.top_k.bit_length() - 1
+                tb = unit >> Int32(tk_sh)
+                k = unit & Int32(self.top_k - 1)
+            else:
+                tb = unit // Int32(self.top_k)
+                k = unit - tb * Int32(self.top_k)
+            if cutlass.const_expr((self.nkb_h & (self.nkb_h - 1)) == 0):
+                nb_sh = self.nkb_h.bit_length() - 1
+                token = tb >> Int32(nb_sh)
+                blk = tb & Int32(self.nkb_h - 1)
+            else:
+                token = tb // nblk
+                blk = tb - token * nblk
             route = token * Int32(self.top_k) + k
             ex_lane0 = Int32(-1)
             if lane == Int32(0):
@@ -832,7 +1443,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 sg4 = _lane_bit_sign_f32(lane, Int32(16))
                 q_base = get_ptr_as_int64(rotation_gate, Int64(0))
                 row = Int64(route) * Int64(self.hidden_size) + Int64(blk * Int32(128) + _lane_block_word(lane))
-                s_idx = (Int64(route) * Int64(self.nkb_h) + Int64(blk)) * Int64(4)
+                s_idx = (Int64(route) * Int64(self.nkb_h) + Int64(blk)) * Int64(8)
                 if cutlass.const_expr(self.is_gated):
                     gw0, gw1 = ld_global_nc_v2_u32(get_ptr_as_int64(gate_suh, s_off))
                     uw0, uw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
@@ -845,14 +1456,14 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     )
                     g0, g1, g2, g3 = _fp16_round4(gh0, gh1, gh2, gh3)
                     u0, u1, u2, u3 = _fp16_round4(uh0, uh1, uh2, uh3)
-                    wg, sgate = _quant_block_quad(g0, g1, g2, g3)
-                    wu, sup = _quant_block_quad(u0, u1, u2, u3)
+                    wg, sgate, sum_g = _quant_block_quad(g0, g1, g2, g3)
+                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3)
                     st_global_u32(q_base + Int64(self.layout["aq_gate"]) + row, wg)
                     st_global_u32(q_base + Int64(self.layout["aq_up"]) + row, wu)
                     if lane == Int32(0):
                         s_base = get_ptr_as_int64(rotation_up, Int64(0))
-                        st_global_f32(s_base + Int64(self.layout["asc_gate"]) + s_idx, sgate)
-                        st_global_f32(s_base + Int64(self.layout["asc_up"]) + s_idx, sup)
+                        _st_global_v2_u32(s_base + Int64(self.layout["asc_gate"]) + s_idx, _f32_bits(sgate), sum_g)
+                        _st_global_v2_u32(s_base + Int64(self.layout["asc_up"]) + s_idx, _f32_bits(sup), sum_u)
                 else:
                     uw0, uw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
                     uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
@@ -861,10 +1472,10 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                         uv0, uv1, uv2, uv3, sg0, sg1, sg2, sg3, sg4
                     )
                     u0, u1, u2, u3 = _fp16_round4(uh0, uh1, uh2, uh3)
-                    wu, sup = _quant_block_quad(u0, u1, u2, u3)
+                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3)
                     st_global_u32(q_base + Int64(self.layout["aq_up"]) + row, wu)
                     if lane == Int32(0):
-                        st_global_f32(q_base + Int64(self.layout["asc_up"]) + s_idx, sup)
+                        _st_global_v2_u32(q_base + Int64(self.layout["asc_up"]) + s_idx, _f32_bits(sup), sum_u)
 
     # ------------------------------------------------------------------ 3. activation + quantisation
     @cute.jit
@@ -990,8 +1601,13 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         unit = cta * Int32(2) + (tid >> Int32(5))
         nblk = Int32(self.nkb_i)
         if unit < eff_m * Int32(self.top_k) * nblk:
-            route = unit // nblk
-            blk = unit - route * nblk
+            if cutlass.const_expr((self.nkb_i & (self.nkb_i - 1)) == 0):
+                nb_sh = self.nkb_i.bit_length() - 1
+                route = unit >> Int32(nb_sh)
+                blk = unit & Int32(self.nkb_i - 1)
+            else:
+                route = unit // nblk
+                blk = unit - route * nblk
             ex_lane0 = Int32(-1)
             if lane == Int32(0):
                 ge = raw_topk_ids[route].to(Int32)
@@ -1024,13 +1640,17 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     up01, up23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, u_off))
                     o0, o1, o2, o3 = self._act_quad_ungated(up01, up23, svu01, svu23, sd01, sd23, lane)
                 f0, f1, f2, f3 = _fp16_round4(o0, o1, o2, o3)
-                word, s_blk = _quant_block_quad(f0, f1, f2, f3)
+                word, s_blk, sum_a = _quant_block_quad(f0, f1, f2, f3)
                 q_base = get_ptr_as_int64(activated, Int64(0)) + Int64(self.layout["aq_act"])
                 st_global_u32(q_base + Int64(route) * isz + Int64(blk * Int32(128) + _lane_block_word(lane)), word)
                 if lane == Int32(0):
                     s_buf = rotation_up if cutlass.const_expr(self.is_gated) else activated
                     s_base = get_ptr_as_int64(s_buf, Int64(0)) + Int64(self.layout["asc_act"])
-                    st_global_f32(s_base + (Int64(route) * Int64(self.nkb_i) + Int64(blk)) * Int64(4), s_blk)
+                    _st_global_v2_u32(
+                        s_base + (Int64(route) * Int64(self.nkb_i) + Int64(blk)) * Int64(8),
+                        _f32_bits(s_blk),
+                        sum_a,
+                    )
 
     # ------------------------------------------------------------------ 2/4. routed INT8 GEMM helpers
     def _gemm_geom(self, is_fc1: bool):
@@ -1062,7 +1682,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         b_total_chunks: cutlass.Constexpr[int],
         b_passes: cutlass.Constexpr[int],
         cta_threads: cutlass.Constexpr[int],
-        use_evict_first: Int32,
         b_l2_policy: Uint64,
         smem_base: Int32,
     ):
@@ -1071,25 +1690,19 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         for p in cutlass.range_constexpr(b_passes):
             if cutlass.const_expr((p + 1) * cta_threads <= b_total_chunks):
                 dst = b_stage + Int32(p * cta_threads * 16) + tid * Int32(16)
-                src = b_slab_addr + b_hoisted_offs[p]
-                if use_evict_first != Int32(0):
-                    _cp_async4_l2hint(dst, src, b_l2_policy)
-                else:
-                    cp_async4_shared_global(dst, src)
+                src = b_slab_addr + b_hoisted_offs[p].to(Int64)
+                _cp_async4_l2hint(dst, src, b_l2_policy)
             else:
                 rem = b_total_chunks - p * cta_threads
                 if tid < Int32(rem):
                     dst = b_stage + Int32(p * cta_threads * 16) + tid * Int32(16)
-                    src = b_slab_addr + b_hoisted_offs[p]
-                    if use_evict_first != Int32(0):
-                        _cp_async4_l2hint(dst, src, b_l2_policy)
-                    else:
-                        cp_async4_shared_global(dst, src)
+                    src = b_slab_addr + b_hoisted_offs[p].to(Int64)
+                    _cp_async4_l2hint(dst, src, b_l2_policy)
 
     @cute.jit
     def _issue_coop_a_slab(
         self,
-        kb: Int32,
+        kb_base: Int32,
         stage: Int32,
         tid: Int32,
         aq_base: Int64,
@@ -1103,37 +1716,265 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         smem_base: Int32,
         a_off: cutlass.Constexpr[int],
         asc_off: cutlass.Constexpr[int],
-        nt: cutlass.Constexpr[int],
+        k_step: cutlass.Constexpr[int],
     ):
-        """Stage 8-row INT8 A-slab (144 B/row) + 8 FP32 scales via ``cp.async.ca`` with zero-fill for padded rows."""
-        if tid < Int32(64):
-            r = tid >> Int32(3)
-            ch = tid & Int32(7)
-            a_dst = (
-                smem_base
-                + Int32(a_off)
-                + stage * Int32(8 * A8R_STAGE_STRIDE)
-                + r * Int32(A8R_STAGE_STRIDE)
-                + ch * Int32(16)
-            )
-            a_src = (
-                aq_base
-                + a_route.to(Int64) * Int64(k_size)
-                + kb.to(Int64) * Int64(128)
-                + (ch * Int32(16)).to(Int64)
-            )
-            _cp_async_ca16_zfill(a_dst, a_src, cutlass.select_(a_valid != Int32(0), Int32(16), Int32(0)))
-        if cutlass.const_expr(nt == 2):
-            if tid < Int32(8):
-                sc_dst = smem_base + Int32(asc_off) + stage * Int32(32) + tid * Int32(4)
-                sc_src = asc_base + (sc_route.to(Int64) * Int64(nkb) + kb.to(Int64)) * Int64(4)
-                _cp_async_ca4_zfill(sc_dst, sc_src, cutlass.select_(sc_valid != Int32(0), Int32(4), Int32(0)))
+        """Stage ``k_step`` (1 or 2) 8-row INT8 A-slabs (144 B/row) + (scale, sum_a) pairs; dead rows are elided
+        so padded rows generate zero global/L2/SMEM traffic."""
+        if cutlass.const_expr(k_step == 2):
+            # All 128 threads active (zero tid<64 branch): tid 0..63 -> kb_base, tid 64..127 -> kb_base + 1.
+            if a_valid != Int32(0):
+                half = tid >> Int32(6)
+                r = (tid >> Int32(3)) & Int32(7)
+                ch = tid & Int32(7)
+                a_dst = (
+                    smem_base
+                    + Int32(a_off)
+                    + stage * Int32(2 * 8 * A8R_STAGE_STRIDE)
+                    + (half * Int32(8) + r) * Int32(A8R_STAGE_STRIDE)
+                    + ch * Int32(16)
+                )
+                a_src = (
+                    aq_base
+                    + a_route.to(Int64) * Int64(k_size)
+                    + (kb_base + half).to(Int64) * Int64(128)
+                    + (ch * Int32(16)).to(Int64)
+                )
+                _cp_async_ca16(a_dst, a_src)
+            if tid < Int32(16):
+                if sc_valid != Int32(0):
+                    sc_half = tid >> Int32(3)
+                    sc_dst = smem_base + Int32(asc_off) + stage * Int32(128) + tid * Int32(8)
+                    sc_src = asc_base + (sc_route.to(Int64) * Int64(nkb) + (kb_base + sc_half).to(Int64)) * Int64(8)
+                    _cp_async_ca8(sc_dst, sc_src)
         else:
-            if tid >= Int32(64) and tid < Int32(72):
-                r = tid - Int32(64)
-                sc_dst = smem_base + Int32(asc_off) + stage * Int32(32) + r * Int32(4)
-                sc_src = asc_base + (sc_route.to(Int64) * Int64(nkb) + kb.to(Int64)) * Int64(4)
-                _cp_async_ca4_zfill(sc_dst, sc_src, cutlass.select_(sc_valid != Int32(0), Int32(4), Int32(0)))
+            if tid < Int32(64):
+                if a_valid != Int32(0):
+                    r = tid >> Int32(3)
+                    ch = tid & Int32(7)
+                    a_dst = (
+                        smem_base
+                        + Int32(a_off)
+                        + stage * Int32(8 * A8R_STAGE_STRIDE)
+                        + r * Int32(A8R_STAGE_STRIDE)
+                        + ch * Int32(16)
+                    )
+                    a_src = (
+                        aq_base
+                        + a_route.to(Int64) * Int64(k_size)
+                        + kb_base.to(Int64) * Int64(128)
+                        + (ch * Int32(16)).to(Int64)
+                    )
+                    _cp_async_ca16(a_dst, a_src)
+            if tid < Int32(8):
+                if sc_valid != Int32(0):
+                    sc_dst = smem_base + Int32(asc_off) + stage * Int32(64) + tid * Int32(8)
+                    sc_src = asc_base + (sc_route.to(Int64) * Int64(nkb) + kb_base.to(Int64)) * Int64(8)
+                    _cp_async_ca8(sc_dst, sc_src)
+
+    @cute.jit
+    def _coop_compute_k128(
+        self,
+        a_rd: Int32,
+        asc_rd: Int32,
+        b_warp_base: Int32,
+        split_a0: Float32,
+        split_a1: Float32,
+        split_a2: Float32,
+        split_a3: Float32,
+        split_b0: Float32,
+        split_b1: Float32,
+        split_b2: Float32,
+        split_b3: Float32,
+        npw: cutlass.Constexpr[int],
+        kind: cutlass.Constexpr[str],
+        tile_words: cutlass.Constexpr[int],
+        factored_q: cutlass.Constexpr[bool],
+        centre2: cutlass.Constexpr[int],
+        k16_slab_bytes: cutlass.Constexpr[int],
+        consts,
+        lane: Int32,
+    ):
+        init_acc = Uint32(0) if cutlass.const_expr(factored_q) else Uint32(A8_MAGIC_BITS)
+        if cutlass.const_expr(npw == 2):
+            b_a = b_warp_base
+            b_b = b_warp_base + Int32(4 * tile_words)
+            x0, x1, x2, x3 = ld_shared_v4_u32(a_rd)
+            w0_0, w0_1 = _decode_weights(b_a, lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_a + Int32(k16_slab_bytes), lane, consts, kind)
+            aa0, aa1, aa2, aa3 = imma_m16n8k32_s8(
+                init_acc, init_acc, init_acc, init_acc, w0_0, w0_1, w1_0, w1_1, x0, x1
+            )
+            w0_0, w0_1 = _decode_weights(b_a + Int32(2 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_a + Int32(3 * k16_slab_bytes), lane, consts, kind)
+            aa0, aa1, aa2, aa3 = imma_m16n8k32_s8(aa0, aa1, aa2, aa3, w0_0, w0_1, w1_0, w1_1, x2, x3)
+
+            w0_0, w0_1 = _decode_weights(b_b, lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_b + Int32(k16_slab_bytes), lane, consts, kind)
+            ab0, ab1, ab2, ab3 = imma_m16n8k32_s8(
+                init_acc, init_acc, init_acc, init_acc, w0_0, w0_1, w1_0, w1_1, x0, x1
+            )
+            w0_0, w0_1 = _decode_weights(b_b + Int32(2 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_b + Int32(3 * k16_slab_bytes), lane, consts, kind)
+            ab0, ab1, ab2, ab3 = imma_m16n8k32_s8(ab0, ab1, ab2, ab3, w0_0, w0_1, w1_0, w1_1, x2, x3)
+
+            x4, x5, x6, x7 = ld_shared_v4_u32(a_rd + Int32(16))
+            w0_0, w0_1 = _decode_weights(b_a + Int32(4 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_a + Int32(5 * k16_slab_bytes), lane, consts, kind)
+            aa0, aa1, aa2, aa3 = imma_m16n8k32_s8(aa0, aa1, aa2, aa3, w0_0, w0_1, w1_0, w1_1, x4, x5)
+            w0_0, w0_1 = _decode_weights(b_a + Int32(6 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_a + Int32(7 * k16_slab_bytes), lane, consts, kind)
+            aa0, aa1, aa2, aa3 = imma_m16n8k32_s8(aa0, aa1, aa2, aa3, w0_0, w0_1, w1_0, w1_1, x6, x7)
+
+            w0_0, w0_1 = _decode_weights(b_b + Int32(4 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_b + Int32(5 * k16_slab_bytes), lane, consts, kind)
+            ab0, ab1, ab2, ab3 = imma_m16n8k32_s8(ab0, ab1, ab2, ab3, w0_0, w0_1, w1_0, w1_1, x4, x5)
+            w0_0, w0_1 = _decode_weights(b_b + Int32(6 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_b + Int32(7 * k16_slab_bytes), lane, consts, kind)
+            ab0, ab1, ab2, ab3 = imma_m16n8k32_s8(ab0, ab1, ab2, ab3, w0_0, w0_1, w1_0, w1_1, x6, x7)
+
+            s0_bits, sum_a0, s1_bits, sum_a1 = ld_shared_v4_u32(asc_rd)
+            if cutlass.const_expr(factored_q):
+                split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = (
+                    _a8r_rescale_factored_2(
+                        split_a0, split_a1, split_a2, split_a3,
+                        split_b0, split_b1, split_b2, split_b3,
+                        aa0, aa1, aa2, aa3, ab0, ab1, ab2, ab3,
+                        s0_bits, sum_a0, s1_bits, sum_a1, centre2,
+                    )
+                )
+            else:
+                s0, s1 = u32_as_f32(s0_bits), u32_as_f32(s1_bits)
+                split_a0 = a8_rescale(split_a0, aa0, s0)
+                split_a1 = a8_rescale(split_a1, aa1, s1)
+                split_a2 = a8_rescale(split_a2, aa2, s0)
+                split_a3 = a8_rescale(split_a3, aa3, s1)
+                split_b0 = a8_rescale(split_b0, ab0, s0)
+                split_b1 = a8_rescale(split_b1, ab1, s1)
+                split_b2 = a8_rescale(split_b2, ab2, s0)
+                split_b3 = a8_rescale(split_b3, ab3, s1)
+            return split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3
+        else:
+            x0, x1, x2, x3 = ld_shared_v4_u32(a_rd)
+            w0_0, w0_1 = _decode_weights(b_warp_base, lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_warp_base + Int32(k16_slab_bytes), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
+                init_acc, init_acc, init_acc, init_acc, w0_0, w0_1, w1_0, w1_1, x0, x1
+            )
+            w0_0, w0_1 = _decode_weights(b_warp_base + Int32(2 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_warp_base + Int32(3 * k16_slab_bytes), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x2, x3)
+            x4, x5, x6, x7 = ld_shared_v4_u32(a_rd + Int32(16))
+            w0_0, w0_1 = _decode_weights(b_warp_base + Int32(4 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_warp_base + Int32(5 * k16_slab_bytes), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x4, x5)
+            w0_0, w0_1 = _decode_weights(b_warp_base + Int32(6 * k16_slab_bytes), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(b_warp_base + Int32(7 * k16_slab_bytes), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x6, x7)
+            s0_bits, sum_a0, s1_bits, sum_a1 = ld_shared_v4_u32(asc_rd)
+            if cutlass.const_expr(factored_q):
+                split_a0, split_a1, split_a2, split_a3 = _a8r_rescale_factored(
+                    split_a0, split_a1, split_a2, split_a3, acc0, acc1, acc2, acc3,
+                    s0_bits, sum_a0, s1_bits, sum_a1, centre2,
+                )
+            else:
+                s0, s1 = u32_as_f32(s0_bits), u32_as_f32(s1_bits)
+                split_a0 = a8_rescale(split_a0, acc0, s0)
+                split_a1 = a8_rescale(split_a1, acc1, s1)
+                split_a2 = a8_rescale(split_a2, acc2, s0)
+                split_a3 = a8_rescale(split_a3, acc3, s1)
+            return split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3
+
+    @cute.jit
+    def _coop_step_body(
+        self,
+        s_idx: Int32,
+        cur_stage: Int32,
+        next_stage: Int32,
+        split_a0: Float32,
+        split_a1: Float32,
+        split_a2: Float32,
+        split_a3: Float32,
+        split_b0: Float32,
+        split_b1: Float32,
+        split_b2: Float32,
+        split_b3: Float32,
+        eff_stages: cutlass.Constexpr[int],
+        n_steps: cutlass.Constexpr[int],
+        k_step: cutlass.Constexpr[int],
+        npw: cutlass.Constexpr[int],
+        nkb: cutlass.Constexpr[int],
+        k: cutlass.Constexpr[int],
+        kind: cutlass.Constexpr[str],
+        tile_words: cutlass.Constexpr[int],
+        factored_q: cutlass.Constexpr[bool],
+        centre2: cutlass.Constexpr[int],
+        a_off: cutlass.Constexpr[int],
+        asc_off: cutlass.Constexpr[int],
+        b_off: cutlass.Constexpr[int],
+        b_slab_bytes: cutlass.Constexpr[int],
+        k16_slab_bytes: cutlass.Constexpr[int],
+        b_total_chunks: cutlass.Constexpr[int],
+        b_passes: cutlass.Constexpr[int],
+        cta_threads: cutlass.Constexpr[int],
+        smem_base: Int32,
+        b_tile_base: Int64,
+        b_stage_stride_bytes: Int64,
+        b_hoisted_offs: cute.Tensor,
+        b_l2_policy: Uint64,
+        a_base: Int64,
+        s_base: Int64,
+        a_route: Int32,
+        a_valid: Int32,
+        sc_route: Int32,
+        sc_valid: Int32,
+        a_lane_off: Int32,
+        consts,
+        tid: Int32,
+        warp: Int32,
+        lane: Int32,
+        c: Int32,
+    ):
+        cute.arch.cp_async_wait_group(eff_stages - 2)
+        cute.arch.sync_threads()
+
+        next_s = s_idx + Int32(eff_stages - 1)
+        if next_s < Int32(n_steps):
+            self._issue_coop_b_slab(
+                next_stage, tid, b_tile_base + next_s.to(Int64) * b_stage_stride_bytes, b_hoisted_offs,
+                b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+                b_l2_policy, smem_base,
+            )
+            self._issue_coop_a_slab(
+                next_s * Int32(k_step), next_stage, tid, a_base, s_base,
+                a_route, a_valid, sc_route, sc_valid,
+                k, nkb, smem_base, a_off, asc_off, k_step,
+            )
+        cute.arch.cp_async_commit_group()
+
+        a_stage = smem_base + Int32(a_off) + cur_stage * Int32(k_step * 8 * A8R_STAGE_STRIDE) + a_lane_off
+        asc_stage = smem_base + Int32(asc_off) + cur_stage * Int32(k_step * 64) + c * Int32(16)
+        b_stage = (
+            smem_base
+            + Int32(b_off)
+            + cur_stage * Int32(b_slab_bytes)
+            + warp * Int32(npw * 4 * tile_words)
+        )
+        split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_compute_k128(
+            a_stage, asc_stage, b_stage,
+            split_a0, split_a1, split_a2, split_a3,
+            split_b0, split_b1, split_b2, split_b3,
+            npw, kind, tile_words, factored_q, centre2, k16_slab_bytes, consts, lane,
+        )
+        if cutlass.const_expr(k_step == 2):
+            split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_compute_k128(
+                a_stage + Int32(8 * A8R_STAGE_STRIDE),
+                asc_stage + Int32(64),
+                b_stage + Int32(8 * k16_slab_bytes),
+                split_a0, split_a1, split_a2, split_a3,
+                split_b0, split_b1, split_b2, split_b3,
+                npw, kind, tile_words, factored_q, centre2, k16_slab_bytes, consts, lane,
+            )
+        return split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3
 
     @cute.jit
     def _coop_tier_tile(
@@ -1155,30 +1996,76 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         a_valid: Int32,
         sc_route: Int32,
         sc_valid: Int32,
-        use_evict_first: Int32,
         b_l2_policy: Uint64,
         tid: Int32,
         warp: Int32,
         lane: Int32,
     ):
-        """Cooperative ``nt``-warp serial-K GEMM over ``nt`` contiguous N16 tiles (100% bit-exact K1024 order)."""
+        """Cooperative contiguous-N serial-K GEMM (100% bit-exact K1024 order; 4w x 2 N16 + K256 for N128)."""
         kind = self.kinds[tier]
         tile_words = self.tile_words[tier]
-        k, nkb, _, n16_proj, cols = self._gemm_geom(is_fc1)
-        a_off, asc_off, b_off, stages, _ = a8r_coop_smem_layout(nt, tile_words)
-        cta_threads = 32 * nt
+        factored_q = _use_factored_q(kind)
+        _, centre2 = a8r_fragment(kind)
+        k, nkb, splits, n16_proj, cols = self._gemm_geom(is_fc1)
+        max_tw = max(self.tile_words)
+        npw, n_warps, k_step, stages = a8r_coop_config(nt, tile_words, nkb, self.sm121, max_tw)
+        a_off, asc_off, b_off, _, _ = a8r_coop_smem_layout(nt, tile_words, nkb, self.sm121, max_tw)
+        n_steps = nkb // k_step
+        eff_stages = min(stages, n_steps + 1)
+        cta_threads = 32 * n_warps
         tile_bytes = 4 * tile_words
         k16_slab_bytes = nt * tile_bytes
-        b_slab_bytes = 8 * k16_slab_bytes
+        k16_rows = 8 * k_step
+        b_slab_bytes = k16_rows * k16_slab_bytes
         k16_chunks = k16_slab_bytes // 16
-        b_total_chunks = 8 * k16_chunks
+        b_total_chunks = k16_rows * k16_chunks
         b_passes = (b_total_chunks + cta_threads - 1) // cta_threads
 
-        # Static metadata & weight offsets before griddepcontrol_wait (PDL overlap).
         g = lane >> Int32(2)
         c = lane & Int32(3)
-        n16 = group * Int32(nt) + warp
+        n16 = group * Int32(nt) + warp * Int32(npw)
         col = n16 * Int32(16) + g * Int32(2)
+        out_col = col
+        if cutlass.const_expr(is_fc1 and self.is_gated):
+            out_col = proj * Int32(self.intermediate_size) + col
+
+        b_tile_base = self._tile_addr(
+            w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
+        )
+        b_k16_stride_bytes = Int32(n16_proj * tile_bytes)
+        b_stage_stride_bytes = Int64(k16_rows * n16_proj * tile_bytes)
+
+        # Hoist zero-division per-pass 32-bit offsets for the B-slab (saves 50% regs vs Int64).
+        b_hoisted_offs = cute.make_rmem_tensor((b_passes,), Int32)
+        for p in cutlass.range_constexpr(b_passes):
+            ch = tid + Int32(p * cta_threads)
+            if cutlass.const_expr((p + 1) * cta_threads <= b_total_chunks):
+                k16 = ch // Int32(k16_chunks)
+                col_ch = ch - k16 * Int32(k16_chunks)
+                b_hoisted_offs[p] = k16 * b_k16_stride_bytes + col_ch * Int32(16)
+            else:
+                pass_rem = b_total_chunks - p * cta_threads
+                if tid < Int32(pass_rem):
+                    k16 = ch // Int32(k16_chunks)
+                    col_ch = ch - k16 * Int32(k16_chunks)
+                    b_hoisted_offs[p] = k16 * b_k16_stride_bytes + col_ch * Int32(16)
+                else:
+                    b_hoisted_offs[p] = Int32(0)
+
+        consts = _lane_consts(lane, kind)
+
+        # Stage-0 cold weight fetch starts FIRST before any cold srow/unit load or griddepcontrol_wait.
+        self._issue_coop_b_slab(
+            Int32(0), tid, b_tile_base, b_hoisted_offs,
+            b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+            b_l2_policy, smem_base,
+        )
+
+        # Issue async srow + unit loads in parallel with stage-0 weight fetch & PDL wait (never consumed here!).
+        if cutlass.const_expr(self.static_units[tier] is None):
+            unit = ld_global_nc_f32(g_base - Int64(4))
+        else:
+            unit = Float32(self.static_units[tier])
         if cutlass.const_expr(is_fc1):
             rs_idx = (
                 (proj * gate_cnt + local) * Int32(self.intermediate_size) + col
@@ -1187,165 +2074,224 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             )
         else:
             rs_idx = local * Int32(self.hidden_size) + col
-        fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
-        if cutlass.const_expr(self.static_units[tier] is None):
-            unit = ld_global_nc_f32(g_base - Int64(4))
+        fa = Float32(0.0)
+        fb = Float32(0.0)
+        fab = Float32(0.0)
+        fbb = Float32(0.0)
+        if cutlass.const_expr(npw == 2):
+            if c == Int32(0):
+                fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
+                fab, fbb = load_srow_pair(g_base, rs_idx + Int32(16), self.fitq_srow_bytes)
         else:
-            unit = Float32(self.static_units[tier])
+            fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
 
-        b_tile_base = self._tile_addr(
-            w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
-        )
-        b_k16_stride_bytes = Int64(n16_proj) * Int64(tile_bytes)
-        b_k128_stride_bytes = Int64(8) * b_k16_stride_bytes
+        # Zero dead-row asc SMEM slots once in prologue (never touched by cp.async -> zero proxy hazard).
+        asc_total_slots = eff_stages * k_step * 8
+        if tid < Int32(asc_total_slots):
+            if ld_shared_i32(smem_base + Int32(32) + (tid & Int32(7)) * Int32(4)) == Int32(0):
+                _st_shared_v2_u32(smem_base + Int32(asc_off) + tid * Int32(8), Uint32(0), Uint32(0))
 
-        # Hoist zero-division per-pass Int64 offsets for the K128 x (nt*16) B-slab.
-        b_hoisted_offs = cute.make_rmem_tensor((b_passes,), Int64)
-        for p in cutlass.range_constexpr(b_passes):
-            ch = tid + Int32(p * cta_threads)
-            if cutlass.const_expr((p + 1) * cta_threads <= b_total_chunks):
-                k16 = ch // Int32(k16_chunks)
-                col_ch = ch - k16 * Int32(k16_chunks)
-                b_hoisted_offs[p] = k16.to(Int64) * b_k16_stride_bytes + (col_ch * Int32(16)).to(Int64)
-            else:
-                pass_rem = b_total_chunks - p * cta_threads
-                if tid < Int32(pass_rem):
-                    k16 = ch // Int32(k16_chunks)
-                    col_ch = ch - k16 * Int32(k16_chunks)
-                    b_hoisted_offs[p] = k16.to(Int64) * b_k16_stride_bytes + (col_ch * Int32(16)).to(Int64)
-                else:
-                    b_hoisted_offs[p] = Int64(0)
-
-        consts = _lane_consts(lane, kind)
-
-        # Stage-0 cold weight fetch starts BEFORE griddepcontrol_wait (overlaps with rot_quant / act_quant).
-        self._issue_coop_b_slab(
-            Int32(0), tid, b_tile_base, b_hoisted_offs,
-            b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-            use_evict_first, b_l2_policy, smem_base,
-        )
         cute.arch.griddepcontrol_wait()
         self._issue_coop_a_slab(
             Int32(0), Int32(0), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
-            k, nkb, smem_base, a_off, asc_off, nt,
+            k, nkb, smem_base, a_off, asc_off, k_step,
         )
         cute.arch.cp_async_commit_group()
 
-        pre = min(stages - 1, nkb)
+        pre = eff_stages - 1
         for s in cutlass.range_constexpr(1, pre):
             self._issue_coop_b_slab(
-                Int32(s), tid, b_tile_base + Int64(s) * b_k128_stride_bytes, b_hoisted_offs,
+                Int32(s), tid, b_tile_base + Int64(s) * b_stage_stride_bytes, b_hoisted_offs,
                 b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-                use_evict_first, b_l2_policy, smem_base,
+                b_l2_policy, smem_base,
             )
             self._issue_coop_a_slab(
-                Int32(s), Int32(s), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
-                k, nkb, smem_base, a_off, asc_off, nt,
+                Int32(s * k_step), Int32(s), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
+                k, nkb, smem_base, a_off, asc_off, k_step,
             )
             cute.arch.cp_async_commit_group()
 
+        if cutlass.const_expr(npw == 2):
+            # All prologue B/A prefetches are in flight in DRAM; stash srow*unit into 512B SMEM to free 4 regs.
+            if c == Int32(0):
+                st_shared_v4_u32(
+                    smem_base + Int32(128) + (warp * Int32(8) + g) * Int32(16),
+                    _f32_bits(_mul_rn_f32(fa, unit)),
+                    _f32_bits(_mul_rn_f32(fb, unit)),
+                    _f32_bits(_mul_rn_f32(fab, unit)),
+                    _f32_bits(_mul_rn_f32(fbb, unit)),
+                )
+
         a_lane_off = g * Int32(A8R_STAGE_STRIDE) + c * Int32(32)
-        grand0 = Float32(0.0)
-        grand1 = Float32(0.0)
-        grand2 = Float32(0.0)
-        grand3 = Float32(0.0)
-        split0 = Float32(0.0)
-        split1 = Float32(0.0)
-        split2 = Float32(0.0)
-        split3 = Float32(0.0)
-        magic = Uint32(A8_MAGIC_BITS)
-        cur_stage = Int32(0)
-        next_stage = Int32(stages - 1)
+        grand_a0 = Float32(0.0)
+        grand_a1 = Float32(0.0)
+        grand_a2 = Float32(0.0)
+        grand_a3 = Float32(0.0)
+        grand_b0 = Float32(0.0)
+        grand_b1 = Float32(0.0)
+        grand_b2 = Float32(0.0)
+        grand_b3 = Float32(0.0)
 
-        # Main K128 loop: 1 barrier per slab, mathematically race-free for every stages >= 2 and nkb >= 1.
-        for kb in cutlass.range(nkb, unroll=1):
-            rem_kb = Int32(nkb - 1) - kb
-            if rem_kb > Int32(stages - 2):
-                rem_kb = Int32(stages - 2)
-            _cp_async_wait_rem(rem_kb, stages - 2)
-            cute.arch.sync_threads()
-
-            next_kb = kb + Int32(stages - 1)
-            if next_kb < Int32(nkb):
-                self._issue_coop_b_slab(
-                    next_stage, tid, b_tile_base + next_kb.to(Int64) * b_k128_stride_bytes, b_hoisted_offs,
-                    b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-                    use_evict_first, b_l2_policy, smem_base,
+        steps_per_split = 8 // k_step
+        if cutlass.const_expr(splits == 1):
+            split_a0 = Float32(0.0)
+            split_a1 = Float32(0.0)
+            split_a2 = Float32(0.0)
+            split_a3 = Float32(0.0)
+            split_b0 = Float32(0.0)
+            split_b1 = Float32(0.0)
+            split_b2 = Float32(0.0)
+            split_b3 = Float32(0.0)
+            cur_stage = Int32(0)
+            next_stage = Int32(eff_stages - 1)
+            for s_idx in cutlass.range(n_steps, unroll=1):
+                cs = (s_idx & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else cur_stage
+                ns = ((s_idx + Int32(eff_stages - 1)) & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else next_stage
+                split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_step_body(
+                    s_idx, cs, ns,
+                    split_a0, split_a1, split_a2, split_a3,
+                    split_b0, split_b1, split_b2, split_b3,
+                    eff_stages, n_steps, k_step, npw, nkb, k, kind, tile_words, factored_q, centre2,
+                    a_off, asc_off, b_off, b_slab_bytes, k16_slab_bytes,
+                    b_total_chunks, b_passes, cta_threads,
+                    smem_base, b_tile_base, b_stage_stride_bytes, b_hoisted_offs, b_l2_policy,
+                    a_base, s_base, a_route, a_valid, sc_route, sc_valid, a_lane_off, consts, tid, warp, lane, c,
                 )
-                self._issue_coop_a_slab(
-                    next_kb, next_stage, tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
-                    k, nkb, smem_base, a_off, asc_off, nt,
+                if cutlass.const_expr(eff_stages not in (2, 4)):
+                    cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(eff_stages), cur_stage + Int32(1), Int32(0))
+                    next_stage = cutlass.select_(next_stage + Int32(1) < Int32(eff_stages), next_stage + Int32(1), Int32(0))
+            grand_a0 = add_rn_f32(Float32(0.0), split_a0)
+            grand_a1 = add_rn_f32(Float32(0.0), split_a1)
+            grand_a2 = add_rn_f32(Float32(0.0), split_a2)
+            grand_a3 = add_rn_f32(Float32(0.0), split_a3)
+            if cutlass.const_expr(npw == 2):
+                grand_b0 = add_rn_f32(Float32(0.0), split_b0)
+                grand_b1 = add_rn_f32(Float32(0.0), split_b1)
+                grand_b2 = add_rn_f32(Float32(0.0), split_b2)
+                grand_b3 = add_rn_f32(Float32(0.0), split_b3)
+        elif cutlass.const_expr(nkb % 8 == 0):
+            cur_stage = Int32(0)
+            next_stage = Int32(eff_stages - 1)
+            for sp in cutlass.range(splits, unroll=1):
+                split_a0 = Float32(0.0)
+                split_a1 = Float32(0.0)
+                split_a2 = Float32(0.0)
+                split_a3 = Float32(0.0)
+                split_b0 = Float32(0.0)
+                split_b1 = Float32(0.0)
+                split_b2 = Float32(0.0)
+                split_b3 = Float32(0.0)
+                s_base_idx = sp * Int32(steps_per_split)
+                for s_in in cutlass.range(steps_per_split, unroll=1):
+                    s_idx = s_base_idx + s_in
+                    cs = (s_idx & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else cur_stage
+                    ns = ((s_idx + Int32(eff_stages - 1)) & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else next_stage
+                    split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_step_body(
+                        s_idx, cs, ns,
+                        split_a0, split_a1, split_a2, split_a3,
+                        split_b0, split_b1, split_b2, split_b3,
+                        eff_stages, n_steps, k_step, npw, nkb, k, kind, tile_words, factored_q, centre2,
+                        a_off, asc_off, b_off, b_slab_bytes, k16_slab_bytes,
+                        b_total_chunks, b_passes, cta_threads,
+                        smem_base, b_tile_base, b_stage_stride_bytes, b_hoisted_offs, b_l2_policy,
+                        a_base, s_base, a_route, a_valid, sc_route, sc_valid, a_lane_off, consts, tid, warp, lane, c,
+                    )
+                    if cutlass.const_expr(eff_stages not in (2, 4)):
+                        cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(eff_stages), cur_stage + Int32(1), Int32(0))
+                        next_stage = cutlass.select_(next_stage + Int32(1) < Int32(eff_stages), next_stage + Int32(1), Int32(0))
+                grand_a0 = add_rn_f32(grand_a0, split_a0)
+                grand_a1 = add_rn_f32(grand_a1, split_a1)
+                grand_a2 = add_rn_f32(grand_a2, split_a2)
+                grand_a3 = add_rn_f32(grand_a3, split_a3)
+                if cutlass.const_expr(npw == 2):
+                    grand_b0 = add_rn_f32(grand_b0, split_b0)
+                    grand_b1 = add_rn_f32(grand_b1, split_b1)
+                    grand_b2 = add_rn_f32(grand_b2, split_b2)
+                    grand_b3 = add_rn_f32(grand_b3, split_b3)
+        else:
+            split_a0 = Float32(0.0)
+            split_a1 = Float32(0.0)
+            split_a2 = Float32(0.0)
+            split_a3 = Float32(0.0)
+            split_b0 = Float32(0.0)
+            split_b1 = Float32(0.0)
+            split_b2 = Float32(0.0)
+            split_b3 = Float32(0.0)
+            cur_stage = Int32(0)
+            next_stage = Int32(eff_stages - 1)
+            for s_idx in cutlass.range(n_steps, unroll=1):
+                cs = (s_idx & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else cur_stage
+                ns = ((s_idx + Int32(eff_stages - 1)) & Int32(eff_stages - 1)) if cutlass.const_expr(eff_stages in (2, 4)) else next_stage
+                split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_step_body(
+                    s_idx, cs, ns,
+                    split_a0, split_a1, split_a2, split_a3,
+                    split_b0, split_b1, split_b2, split_b3,
+                    eff_stages, n_steps, k_step, npw, nkb, k, kind, tile_words, factored_q, centre2,
+                    a_off, asc_off, b_off, b_slab_bytes, k16_slab_bytes,
+                    b_total_chunks, b_passes, cta_threads,
+                    smem_base, b_tile_base, b_stage_stride_bytes, b_hoisted_offs, b_l2_policy,
+                    a_base, s_base, a_route, a_valid, sc_route, sc_valid, a_lane_off, consts, tid, warp, lane, c,
                 )
-                cute.arch.cp_async_commit_group()
+                if (s_idx & Int32(steps_per_split - 1)) == Int32(steps_per_split - 1) or s_idx == Int32(n_steps - 1):
+                    grand_a0 = add_rn_f32(grand_a0, split_a0)
+                    grand_a1 = add_rn_f32(grand_a1, split_a1)
+                    grand_a2 = add_rn_f32(grand_a2, split_a2)
+                    grand_a3 = add_rn_f32(grand_a3, split_a3)
+                    split_a0 = Float32(0.0)
+                    split_a1 = Float32(0.0)
+                    split_a2 = Float32(0.0)
+                    split_a3 = Float32(0.0)
+                    if cutlass.const_expr(npw == 2):
+                        grand_b0 = add_rn_f32(grand_b0, split_b0)
+                        grand_b1 = add_rn_f32(grand_b1, split_b1)
+                        grand_b2 = add_rn_f32(grand_b2, split_b2)
+                        grand_b3 = add_rn_f32(grand_b3, split_b3)
+                        split_b0 = Float32(0.0)
+                        split_b1 = Float32(0.0)
+                        split_b2 = Float32(0.0)
+                        split_b3 = Float32(0.0)
+                if cutlass.const_expr(eff_stages not in (2, 4)):
+                    cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(eff_stages), cur_stage + Int32(1), Int32(0))
+                    next_stage = cutlass.select_(next_stage + Int32(1) < Int32(eff_stages), next_stage + Int32(1), Int32(0))
 
-            a_rd = smem_base + Int32(a_off) + cur_stage * Int32(8 * A8R_STAGE_STRIDE) + a_lane_off
-            x0, x1, x2, x3 = ld_shared_v4_u32(a_rd)
-            x4, x5, x6, x7 = ld_shared_v4_u32(a_rd + Int32(16))
-            xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-            s0, s1 = ld_shared_v2_f32_offset(
-                smem_base + Int32(asc_off) + cur_stage * Int32(32) + c * Int32(8), 0
-            )
-
-            b_warp_base = (
-                smem_base
-                + Int32(b_off)
-                + cur_stage * Int32(b_slab_bytes)
-                + warp * Int32(tile_bytes)
-            )
-            acc0, acc1, acc2, acc3 = magic, magic, magic, magic
-            for jj in cutlass.range_constexpr(4):
-                w0_0, w0_1 = _decode_s8(
-                    b_warp_base + Int32((2 * jj) * k16_slab_bytes), lane, consts, kind
-                )
-                w1_0, w1_1 = _decode_s8(
-                    b_warp_base + Int32((2 * jj + 1) * k16_slab_bytes), lane, consts, kind
-                )
-                acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
-                    acc0, acc1, acc2, acc3,
-                    w0_0, w0_1, w1_0, w1_1,
-                    xs[2 * jj], xs[2 * jj + 1],
-                )
-            split0 = a8_rescale(split0, acc0, s0)
-            split1 = a8_rescale(split1, acc1, s1)
-            split2 = a8_rescale(split2, acc2, s0)
-            split3 = a8_rescale(split3, acc3, s1)
-
-            if (kb & Int32(7)) == Int32(7) or kb == Int32(nkb - 1):
-                grand0 = add_rn_f32(grand0, split0)
-                grand1 = add_rn_f32(grand1, split1)
-                grand2 = add_rn_f32(grand2, split2)
-                grand3 = add_rn_f32(grand3, split3)
-                split0 = Float32(0.0)
-                split1 = Float32(0.0)
-                split2 = Float32(0.0)
-                split3 = Float32(0.0)
-            if cutlass.const_expr(stages in (2, 4)):
-                cur_stage = (cur_stage + Int32(1)) & Int32(stages - 1)
-                next_stage = (next_stage + Int32(1)) & Int32(stages - 1)
-            else:
-                cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(stages), cur_stage + Int32(1), Int32(0))
-                next_stage = cutlass.select_(next_stage + Int32(1) < Int32(stages), next_stage + Int32(1), Int32(0))
-
-        # Epilogue: identical FP32 -> FP16 store to tests/_reference/fitq2_routed_a8_decode.py.
-        fa_u = _mul_rn_f32(fa, unit)
-        fb_u = _mul_rn_f32(fb, unit)
-        out_col = col
-        if cutlass.const_expr(is_fc1 and self.is_gated):
-            out_col = proj * Int32(self.intermediate_size) + col
+        # Epilogue
         v0 = ld_shared_i32(smem_base + Int32(32) + (c * Int32(2)) * Int32(4))
         v1 = ld_shared_i32(smem_base + Int32(32) + (c * Int32(2) + Int32(1)) * Int32(4))
-        if v0 != Int32(0):
-            r0 = ld_shared_i32(smem_base + (c * Int32(2)) * Int32(4))
-            st_global_u32(
-                out_base + (Int64(r0) * Int64(cols) + Int64(out_col)) * Int64(2),
-                pack_f32x2_to_f16x2(_mul_rn_f32(grand0, fa_u), _mul_rn_f32(grand2, fb_u)),
-            )
-        if v1 != Int32(0):
-            r1 = ld_shared_i32(smem_base + (c * Int32(2) + Int32(1)) * Int32(4))
-            st_global_u32(
-                out_base + (Int64(r1) * Int64(cols) + Int64(out_col)) * Int64(2),
-                pack_f32x2_to_f16x2(_mul_rn_f32(grand1, fa_u), _mul_rn_f32(grand3, fb_u)),
-            )
+        if cutlass.const_expr(npw == 2):
+            sa0, sb0, sa1, sb1 = ld_shared_v4_u32(smem_base + Int32(128) + (warp * Int32(8) + g) * Int32(16))
+            fa_ua, fb_ua = u32_as_f32(sa0), u32_as_f32(sb0)
+            fa_ub, fb_ub = u32_as_f32(sa1), u32_as_f32(sb1)
+            if v0 != Int32(0):
+                r0 = ld_shared_i32(smem_base + (c * Int32(2)) * Int32(4))
+                o0 = out_base + (Int64(r0) * Int64(cols) + Int64(out_col)) * Int64(2)
+                st_global_u32(o0, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a0, fa_ua), _mul_rn_f32(grand_a2, fb_ua)))
+                st_global_u32(
+                    o0 + Int64(32),
+                    pack_f32x2_to_f16x2(_mul_rn_f32(grand_b0, fa_ub), _mul_rn_f32(grand_b2, fb_ub)),
+                )
+            if v1 != Int32(0):
+                r1 = ld_shared_i32(smem_base + (c * Int32(2) + Int32(1)) * Int32(4))
+                o1 = out_base + (Int64(r1) * Int64(cols) + Int64(out_col)) * Int64(2)
+                st_global_u32(o1, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_ua), _mul_rn_f32(grand_a3, fb_ua)))
+                st_global_u32(
+                    o1 + Int64(32),
+                    pack_f32x2_to_f16x2(_mul_rn_f32(grand_b1, fa_ub), _mul_rn_f32(grand_b3, fb_ub)),
+                )
+        else:
+            fa_u = _mul_rn_f32(fa, unit)
+            fb_u = _mul_rn_f32(fb, unit)
+            if v0 != Int32(0):
+                r0 = ld_shared_i32(smem_base + (c * Int32(2)) * Int32(4))
+                st_global_u32(
+                    out_base + (Int64(r0) * Int64(cols) + Int64(out_col)) * Int64(2),
+                    pack_f32x2_to_f16x2(_mul_rn_f32(grand_a0, fa_u), _mul_rn_f32(grand_a2, fb_u)),
+                )
+            if v1 != Int32(0):
+                r1 = ld_shared_i32(smem_base + (c * Int32(2) + Int32(1)) * Int32(4))
+                st_global_u32(
+                    out_base + (Int64(r1) * Int64(cols) + Int64(out_col)) * Int64(2),
+                    pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_u), _mul_rn_f32(grand_a3, fb_u)),
+                )
 
     @cute.kernel
     def gemm_coop_kernel(
@@ -1375,16 +2321,17 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         """Cooperative ``nt``-warp contiguous-N serial-K GEMM (grid ``(groups [x2 if gated FC1], live blocks)``)."""
         cute.arch.griddepcontrol_launch_dependents()
         eff_m = load_live_rows(active_m, live_rows_ptr) if cutlass.const_expr(self.live_rows) else active_m
-        _, _, _, n16_proj, _ = self._gemm_geom(is_fc1)
+        _, nkb, _, n16_proj, _ = self._gemm_geom(is_fc1)
         tid = Int32(cute.arch.thread_idx()[0])
         gx = Int32(cute.arch.block_idx()[0])
         rb = Int32(cute.arch.block_idx()[1])
         lane = tid & Int32(31)
         warp = tid >> Int32(5)
 
+        max_tw = max(self.tile_words)
         smem_bytes = max(
-            a8r_coop_smem_layout(nt, self.tile_words[0])[4],
-            a8r_coop_smem_layout(nt, self.tile_words[1])[4],
+            a8r_coop_smem_layout(nt, self.tile_words[0], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
+            a8r_coop_smem_layout(nt, self.tile_words[1], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
         )
         smem = _smem_allocator()
         storage = smem.allocate(self._smem_storage(smem_bytes // 4))
@@ -1435,6 +2382,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                                     get_ptr_as_int64(packed_route_indices, Int64(rb * Int32(8) + lane))
                                 )
                             is_v = (lane < Int32(8) and r_lane >= Int32(0) and r_lane < live_routes).to(Int32)
+                            has_any = cute.arch.warp_redux_sync(is_v, "add")
                             first = cutlass.select_(is_v != Int32(0), lane, Int32(31))
                             for si in cutlass.range_constexpr(3):
                                 other = cute.arch.shuffle_sync_bfly(first, offset=1 << si)
@@ -1444,29 +2392,35 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                             if lane < Int32(8):
                                 st_shared_i32(smem_base + lane * Int32(4), safe_route)
                                 st_shared_i32(smem_base + Int32(32) + lane * Int32(4), is_v)
+                            if lane == Int32(0):
+                                st_shared_i32(smem_base + Int32(64), has_any)
                         cute.arch.sync_threads()
 
-                        v_any = Int32(0)
-                        for ri in cutlass.range_constexpr(8):
-                            v_any = v_any | ld_shared_i32(smem_base + Int32(32 + 4 * ri))
-                        if v_any != Int32(0):
+                        if ld_shared_i32(smem_base + Int32(64)) != Int32(0):
                             a_route = Int32(0)
                             a_valid = Int32(0)
                             sc_route = Int32(0)
                             sc_valid = Int32(0)
-                            if tid < Int32(64):
-                                rr = tid >> Int32(3)
-                                a_route = ld_shared_i32(smem_base + rr * Int32(4))
-                                a_valid = ld_shared_i32(smem_base + Int32(32) + rr * Int32(4))
-                            if cutlass.const_expr(nt == 2):
+                            has_k256 = any(
+                                a8r_coop_config(nt, w, nkb, sm121=self.sm121, max_tile_words=max_tw)[2] == 2
+                                for w in self.tile_words
+                            )
+                            if cutlass.const_expr(has_k256):
+                                a_r = (tid >> Int32(3)) & Int32(7)
+                                a_route = ld_shared_i32(smem_base + a_r * Int32(4))
+                                a_valid = ld_shared_i32(smem_base + Int32(32) + a_r * Int32(4))
+                                if tid < Int32(16):
+                                    sc_r = tid & Int32(7)
+                                    sc_route = ld_shared_i32(smem_base + sc_r * Int32(4))
+                                    sc_valid = ld_shared_i32(smem_base + Int32(32) + sc_r * Int32(4))
+                            else:
+                                if tid < Int32(64):
+                                    a_r = tid >> Int32(3)
+                                    a_route = ld_shared_i32(smem_base + a_r * Int32(4))
+                                    a_valid = ld_shared_i32(smem_base + Int32(32) + a_r * Int32(4))
                                 if tid < Int32(8):
                                     sc_route = ld_shared_i32(smem_base + tid * Int32(4))
                                     sc_valid = ld_shared_i32(smem_base + Int32(32) + tid * Int32(4))
-                            else:
-                                if tid >= Int32(64) and tid < Int32(72):
-                                    rr = tid - Int32(64)
-                                    sc_route = ld_shared_i32(smem_base + rr * Int32(4))
-                                    sc_valid = ld_shared_i32(smem_base + Int32(32) + rr * Int32(4))
 
                             use_evict_first = Int32(1)
                             if rb + Int32(1) < actual_blocks:
@@ -1475,7 +2429,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                             if rb > Int32(0):
                                 if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
                                     use_evict_first = Int32(0)
-                            b_l2_policy = create_l2_evict_first_policy()
+                            b_l2_policy = cutlass.select_(
+                                use_evict_first != Int32(0),
+                                create_l2_evict_first_policy(),
+                                _create_l2_normal_policy(),
+                            )
 
                             a_base = get_ptr_as_int64(a_q, Int64(0))
                             s_base = get_ptr_as_int64(a_scale, Int64(0))
@@ -1505,7 +2463,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                                 self._coop_tier_tile(
                                     0, is_fc1, nt, smem_base, w_base, g_base, a_base, s_base, out_base,
                                     proj, local, gate_cnt, group, a_route, a_valid, sc_route, sc_valid,
-                                    use_evict_first, b_l2_policy, tid, warp, lane,
+                                    b_l2_policy, tid, warp, lane,
                                 )
                             else:
                                 if is_t0:
@@ -1513,14 +2471,14 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                                         0, is_fc1, nt, smem_base, get_ptr_as_int64(t0_w, Int64(0)),
                                         get_ptr_as_int64(t0_g, Int64(0)), a_base, s_base, out_base,
                                         proj, local, t0_bound0, group, a_route, a_valid, sc_route, sc_valid,
-                                        use_evict_first, b_l2_policy, tid, warp, lane,
+                                        b_l2_policy, tid, warp, lane,
                                     )
                                 else:
                                     self._coop_tier_tile(
                                         1, is_fc1, nt, smem_base, get_ptr_as_int64(t1_w, Int64(0)),
                                         get_ptr_as_int64(t1_g, Int64(0)), a_base, s_base, out_base,
                                         proj, local, t1_bound0, group, a_route, a_valid, sc_route, sc_valid,
-                                        use_evict_first, b_l2_policy, tid, warp, lane,
+                                        b_l2_policy, tid, warp, lane,
                                     )
 
     # ------------------------------------------------------------------ Mode B: Split-K GEMM (low-row latency)
@@ -1538,7 +2496,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         lane: Int32,
         nkb: cutlass.Constexpr,
         tile_words: cutlass.Constexpr,
-        use_evict_first: Int32,
         b_l2_policy: Uint64,
     ):
         """Stage one warp's 8 K16 tiles of block ``kb`` into ``slot`` (16B ``cp.async.cg`` + L2 hint when ``W % 4 == 0``)."""
@@ -1555,10 +2512,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                         src = self._tile_addr(
                             w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16, tile_words
                         ) + Int64(w) * Int64(16)
-                        if use_evict_first != Int32(0):
-                            _cp_async4_l2hint(dst, src, b_l2_policy)
-                        else:
-                            cp_async4_shared_global(dst, src)
+                        _cp_async4_l2hint(dst, src, b_l2_policy)
                     else:
                         if ch < Int32(n_ch):
                             t = ch // Int32(q)
@@ -1567,10 +2521,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                             src = self._tile_addr(
                                 w_base, is_fc1, proj, local, gate_cnt, kb * Int32(8) + t, n16, tile_words
                             ) + Int64(w) * Int64(16)
-                            if use_evict_first != Int32(0):
-                                _cp_async4_l2hint(dst, src, b_l2_policy)
-                            else:
-                                cp_async4_shared_global(dst, src)
+                            _cp_async4_l2hint(dst, src, b_l2_policy)
             else:
                 half = tile_words // 2
                 n_ch = 8 * half
@@ -1598,14 +2549,108 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         cute.arch.cp_async_commit_group()
 
     @cute.jit
-    def _rescale(self, total: cute.Tensor, acc0: Uint32, acc1: Uint32, acc2: Uint32, acc3: Uint32,
-                 s_row0: Int64, s_row1: Int64, kb: Int32):
-        s0 = _ld_dep_f32(s_row0 + Int64(kb) * Int64(4))
-        s1 = _ld_dep_f32(s_row1 + Int64(kb) * Int64(4))
-        total[0] = a8_rescale(total[0], acc0, s0)
-        total[1] = a8_rescale(total[1], acc1, s1)
-        total[2] = a8_rescale(total[2], acc2, s0)
-        total[3] = a8_rescale(total[3], acc3, s1)
+    def _rescale_loaded(
+        self,
+        total: cute.Tensor,
+        acc0: Uint32,
+        acc1: Uint32,
+        acc2: Uint32,
+        acc3: Uint32,
+        s0_bits: Uint32,
+        sum_a0: Uint32,
+        s1_bits: Uint32,
+        sum_a1: Uint32,
+        factored_q: cutlass.Constexpr[bool],
+        centre2: cutlass.Constexpr[int],
+    ):
+        if cutlass.const_expr(factored_q):
+            t0, t1, t2, t3 = _a8r_rescale_factored(
+                total[0], total[1], total[2], total[3], acc0, acc1, acc2, acc3,
+                s0_bits, sum_a0, s1_bits, sum_a1, centre2,
+            )
+            total[0], total[1], total[2], total[3] = t0, t1, t2, t3
+        else:
+            s0, s1 = u32_as_f32(s0_bits), u32_as_f32(s1_bits)
+            total[0] = a8_rescale(total[0], acc0, s0)
+            total[1] = a8_rescale(total[1], acc1, s1)
+            total[2] = a8_rescale(total[2], acc2, s0)
+            total[3] = a8_rescale(total[3], acc3, s1)
+
+    @cute.jit
+    def _split_k128_compute(
+        self,
+        slot: Int32,
+        kb: Int32,
+        b_idx: Int32,
+        a_row: Int64,
+        s_row0: Int64,
+        s_row1: Int64,
+        total: cute.Tensor,
+        smem_lane: Int32,
+        j: Int32,
+        split: Int32,
+        sub: Int32,
+        splits: cutlass.Constexpr[int],
+        b_sub: cutlass.Constexpr[int],
+        bps: cutlass.Constexpr[int],
+        rem: cutlass.Constexpr[int],
+        nkb: cutlass.Constexpr[int],
+        kind: cutlass.Constexpr[str],
+        tile_words: cutlass.Constexpr[int],
+        factored_q: cutlass.Constexpr[bool],
+        centre2: cutlass.Constexpr[int],
+        consts,
+        lane: Int32,
+    ):
+        if kb < Int32(nkb):
+            a_blk = a_row + Int64(kb) * Int64(128)
+            init_acc = Uint32(0) if cutlass.const_expr(factored_q) else Uint32(A8_MAGIC_BITS)
+            t_stride = 4 * tile_words
+            x0, x1, x2, x3 = _ld_dep_v4(a_blk)
+            x4, x5, x6, x7 = _ld_dep_v4(a_blk + Int64(16))
+            s0_bits = Uint32(0)
+            sum_a0 = Uint32(0)
+            s1_bits = Uint32(0)
+            sum_a1 = Uint32(0)
+            if cutlass.const_expr(b_sub == 1):
+                s0_bits, sum_a0 = _ld_dep_v2_u32(s_row0 + Int64(kb) * Int64(8))
+                s1_bits, sum_a1 = _ld_dep_v2_u32(s_row1 + Int64(kb) * Int64(8))
+            else:
+                if sub == Int32(0):
+                    s0_bits, sum_a0 = _ld_dep_v2_u32(s_row0 + Int64(kb) * Int64(8))
+                    s1_bits, sum_a1 = _ld_dep_v2_u32(s_row1 + Int64(kb) * Int64(8))
+            w0_0, w0_1 = _decode_weights(slot, lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(slot + Int32(t_stride), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
+                init_acc, init_acc, init_acc, init_acc, w0_0, w0_1, w1_0, w1_1, x0, x1
+            )
+            w0_0, w0_1 = _decode_weights(slot + Int32(2 * t_stride), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(slot + Int32(3 * t_stride), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
+                acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x2, x3
+            )
+            w0_0, w0_1 = _decode_weights(slot + Int32(4 * t_stride), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(slot + Int32(5 * t_stride), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
+                acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x4, x5
+            )
+            w0_0, w0_1 = _decode_weights(slot + Int32(6 * t_stride), lane, consts, kind)
+            w1_0, w1_1 = _decode_weights(slot + Int32(7 * t_stride), lane, consts, kind)
+            acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
+                acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, x6, x7
+            )
+            if cutlass.const_expr(b_sub == 1):
+                self._rescale_loaded(
+                    total, acc0, acc1, acc2, acc3, s0_bits, sum_a0, s1_bits, sum_a1, factored_q, centre2
+                )
+            else:
+                if sub == Int32(0):
+                    self._rescale_loaded(
+                        total, acc0, acc1, acc2, acc3, s0_bits, sum_a0, s1_bits, sum_a1, factored_q, centre2
+                    )
+                else:
+                    slot_idx = (j * Int32(splits) + split) * Int32(rem) + (sub - Int32(1)) * Int32(bps) + b_idx
+                    st_shared_v4_u32(smem_lane + slot_idx * Int32(512), acc0, acc1, acc2, acc3)
 
     @cute.jit
     def _split_tier_tile(
@@ -1626,14 +2671,15 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         group: Int32,
         route_lane: Int32,
         is_valid: Int32,
-        use_evict_first: Int32,
         b_l2_policy: Uint64,
         lane: Int32,
         warp: Int32,
     ):
-        """Split-K GEMM tile with interleaved K32 decode + IMMA (zero ``dec[8, 2]`` register bloat)."""
+        """Split-K GEMM tile with non-unrolled ring pipeline and factored centre."""
         kind = self.kinds[tier]
         tile_words = self.tile_words[tier]
+        factored_q = _use_factored_q(kind)
+        _, centre2 = a8r_fragment(kind)
         k, nkb, splits, _, cols = self._gemm_geom(is_fc1)
         bps = 8 // b_sub
         stages = min(A8R_STAGES, bps)
@@ -1653,71 +2699,99 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         ring = smem_base + Int32(ring_off) + warp * Int32(stages * blk_bytes)
         consts = _lane_consts(lane, kind)
 
-        col = n16 * Int32(16) + g * Int32(2)
-        if cutlass.const_expr(is_fc1):
-            rs_idx = (
-                (proj * gate_cnt + local) * Int32(self.intermediate_size) + col
-                if cutlass.const_expr(self.is_gated)
-                else local * Int32(self.intermediate_size) + col
-            )
-        else:
-            rs_idx = local * Int32(self.hidden_size) + col
-        fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
-        if cutlass.const_expr(self.static_units[tier] is None):
-            unit = ld_global_nc_f32(g_base - Int64(4))
-        else:
-            unit = Float32(self.static_units[tier])
-
         kb0 = split * Int32(8) + sub * Int32(bps)
         for b in cutlass.range_constexpr(stages):
             self._stage_block_split(
                 ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                kb0 + Int32(b), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
+                kb0 + Int32(b), n16, lane, nkb, tile_words, b_l2_policy,
             )
+        col = n16 * Int32(16) + g * Int32(2)
+        fa = Float32(0.0)
+        fb = Float32(0.0)
+        unit = Float32(0.0) if cutlass.const_expr(self.static_units[tier] is None) else Float32(self.static_units[tier])
+        if split == Int32(0) and sub == Int32(0):
+            if cutlass.const_expr(is_fc1):
+                rs_idx = (
+                    (proj * gate_cnt + local) * Int32(self.intermediate_size) + col
+                    if cutlass.const_expr(self.is_gated)
+                    else local * Int32(self.intermediate_size) + col
+                )
+            else:
+                rs_idx = local * Int32(self.hidden_size) + col
+            fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
+            if cutlass.const_expr(self.static_units[tier] is None):
+                unit = ld_global_nc_f32(g_base - Int64(4))
         cute.arch.griddepcontrol_wait()
         row_b = cute.arch.shuffle_sync(route_lane, g)
         row_0 = cute.arch.shuffle_sync(route_lane, c * Int32(2))
         row_1 = cute.arch.shuffle_sync(route_lane, c * Int32(2) + Int32(1))
         a_row = a_base + Int64(row_b) * Int64(k) + Int64(c * Int32(32))
-        s_row0 = s_base + Int64(row_0) * Int64(4 * nkb)
-        s_row1 = s_base + Int64(row_1) * Int64(4 * nkb)
+        s_row0 = s_base + Int64(row_0) * Int64(8 * nkb)
+        s_row1 = s_base + Int64(row_1) * Int64(8 * nkb)
         total = cute.make_rmem_tensor((4,), Float32)
         total.fill(Float32(0.0))
-        magic = Uint32(A8_MAGIC_BITS)
 
-        for b in cutlass.range_constexpr(bps):
-            kb = kb0 + Int32(b)
-            cute.arch.cp_async_wait_group(min(b + stages, bps) - b - 1)
-            cute.arch.sync_warp()
-            if kb < Int32(nkb):
-                slot = ring + Int32((b % stages) * blk_bytes)
-                a_blk = a_row + Int64(kb) * Int64(128)
-                x0, x1, x2, x3 = _ld_dep_v4(a_blk)
-                x4, x5, x6, x7 = _ld_dep_v4(a_blk + Int64(16))
-                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                acc0, acc1, acc2, acc3 = magic, magic, magic, magic
-                for jj in cutlass.range_constexpr(4):
-                    w0_0, w0_1 = _decode_s8(slot + Int32((2 * jj) * 4 * tile_words), lane, consts, kind)
-                    w1_0, w1_1 = _decode_s8(slot + Int32((2 * jj + 1) * 4 * tile_words), lane, consts, kind)
-                    acc0, acc1, acc2, acc3 = imma_m16n8k32_s8(
-                        acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, xs[2 * jj], xs[2 * jj + 1]
-                    )
-                if cutlass.const_expr(b_sub == 1):
-                    self._rescale(total, acc0, acc1, acc2, acc3, s_row0, s_row1, kb)
-                else:
-                    if sub == Int32(0):
-                        self._rescale(total, acc0, acc1, acc2, acc3, s_row0, s_row1, kb)
-                    else:
-                        slot_idx = (j * Int32(splits) + split) * Int32(rem) + (sub - Int32(1)) * Int32(bps) + Int32(b)
-                        st_shared_v4_u32(smem_lane + slot_idx * Int32(512), acc0, acc1, acc2, acc3)
-            cute.arch.sync_warp()
-            if cutlass.const_expr(b + stages < bps):
-                self._stage_block_split(
-                    ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                    kb0 + Int32(b + stages), n16, lane, nkb, tile_words, use_evict_first, b_l2_policy,
+        if cutlass.const_expr(bps <= A8R_STAGES):
+            for b in cutlass.range_constexpr(bps):
+                cute.arch.cp_async_wait_group(bps - 1 - b)
+                cute.arch.sync_warp()
+                self._split_k128_compute(
+                    ring + Int32(b * blk_bytes), kb0 + Int32(b), Int32(b),
+                    a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
+                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
                 )
+        elif cutlass.const_expr(bps <= 4):
+            # Unrolled 4-step pipeline (qwen r=1): all 3 initial blocks overlap PDL wait, 1 tail stage at b=0.
+            for b in cutlass.range_constexpr(bps):
+                cute.arch.cp_async_wait_group(min(b + stages, bps) - b - 1)
+                cute.arch.sync_warp()
+                self._split_k128_compute(
+                    ring + Int32((b % stages) * blk_bytes), kb0 + Int32(b), Int32(b),
+                    a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
+                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
+                )
+                if cutlass.const_expr(b + stages < bps):
+                    cute.arch.sync_warp()
+                    self._stage_block_split(
+                        ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
+                        kb0 + Int32(b + stages), n16, lane, nkb, tile_words, b_l2_policy,
+                    )
+        else:
+            cur_s = Int32(0)
+            for b in cutlass.range(bps, unroll=1):
+                cute.arch.cp_async_wait_group(stages - 1)
+                cute.arch.sync_warp()
+                self._split_k128_compute(
+                    ring + cur_s * Int32(blk_bytes), kb0 + b, b,
+                    a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
+                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
+                )
+                cute.arch.sync_warp()
+                next_b = b + Int32(stages)
+                if next_b < Int32(bps):
+                    self._stage_block_split(
+                        ring + cur_s * Int32(blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
+                        kb0 + next_b, n16, lane, nkb, tile_words, b_l2_policy,
+                    )
+                else:
+                    cute.arch.cp_async_commit_group()
+                cur_s = cutlass.select_(cur_s + Int32(1) < Int32(stages), cur_s + Int32(1), Int32(0))
 
         if cutlass.const_expr(b_sub > 1):
+            sc_s0 = cute.make_rmem_tensor((rem,), Uint32)
+            sc_a0 = cute.make_rmem_tensor((rem,), Uint32)
+            sc_s1 = cute.make_rmem_tensor((rem,), Uint32)
+            sc_a1 = cute.make_rmem_tensor((rem,), Uint32)
+            if sub == Int32(0):
+                for b_rem in cutlass.range_constexpr(rem):
+                    kb_rem = split * Int32(8) + Int32(bps + b_rem)
+                    if kb_rem < Int32(nkb):
+                        s0_b, sa0 = _ld_dep_v2_u32(s_row0 + Int64(kb_rem) * Int64(8))
+                        s1_b, sa1 = _ld_dep_v2_u32(s_row1 + Int64(kb_rem) * Int64(8))
+                        sc_s0[b_rem] = s0_b
+                        sc_a0[b_rem] = sa0
+                        sc_s1[b_rem] = s1_b
+                        sc_a1[b_rem] = sa1
             cute.arch.sync_threads()
             if sub == Int32(0):
                 for b_rem in cutlass.range_constexpr(rem):
@@ -1725,7 +2799,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     if kb_rem < Int32(nkb):
                         slot_idx = (j * Int32(splits) + split) * Int32(rem) + Int32(b_rem)
                         r0, r1, r2, r3 = ld_shared_v4_u32(smem_lane + slot_idx * Int32(512))
-                        self._rescale(total, r0, r1, r2, r3, s_row0, s_row1, kb_rem)
+                        self._rescale_loaded(
+                            total, r0, r1, r2, r3,
+                            sc_s0[b_rem], sc_a0[b_rem], sc_s1[b_rem], sc_a1[b_rem],
+                            factored_q, centre2,
+                        )
         if cutlass.const_expr(splits > 1):
             if sub == Int32(0) and split > Int32(0):
                 t_idx = j * Int32(splits - 1) + split - Int32(1)
@@ -1859,7 +2937,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                             if rb > Int32(0):
                                 if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
                                     use_evict_first = Int32(0)
-                            b_l2_policy = create_l2_evict_first_policy()
+                            b_l2_policy = cutlass.select_(
+                                use_evict_first != Int32(0),
+                                create_l2_evict_first_policy(),
+                                _create_l2_normal_policy(),
+                            )
 
                             a_base = get_ptr_as_int64(a_q, Int64(0))
                             s_base = get_ptr_as_int64(a_scale, Int64(0))
@@ -1888,7 +2970,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                                     gate_cnt = t1_bound0
                                 self._split_tier_tile(
                                     0, is_fc1, nt, b_sub, smem_base, w_base, g_base, a_base, s_base, out_base,
-                                    proj, local, gate_cnt, group, route_lane, is_valid, use_evict_first,
+                                    proj, local, gate_cnt, group, route_lane, is_valid,
                                     b_l2_policy, lane, warp,
                                 )
                             else:
@@ -1896,18 +2978,42 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                                     self._split_tier_tile(
                                         0, is_fc1, nt, b_sub, smem_base, get_ptr_as_int64(t0_w, Int64(0)),
                                         get_ptr_as_int64(t0_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t0_bound0, group, route_lane, is_valid, use_evict_first,
+                                        proj, local, t0_bound0, group, route_lane, is_valid,
                                         b_l2_policy, lane, warp,
                                     )
                                 else:
                                     self._split_tier_tile(
                                         1, is_fc1, nt, b_sub, smem_base, get_ptr_as_int64(t1_w, Int64(0)),
                                         get_ptr_as_int64(t1_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t1_bound0, group, route_lane, is_valid, use_evict_first,
+                                        proj, local, t1_bound0, group, route_lane, is_valid,
                                         b_l2_policy, lane, warp,
                                     )
 
     # ------------------------------------------------------------------ launch
+    def _coop_launch_shape(self, is_fc1: bool, nt: int) -> tuple[int, int]:
+        """``(cta_threads, min_blocks_per_mp)`` for ``gemm_coop_kernel`` targeting high residency with 0 spills."""
+        _, nkb, _, _, _ = self._gemm_geom(is_fc1)
+        max_tw = max(self.tile_words)
+        npw, n_warps, _, _ = a8r_coop_config(nt, max_tw, nkb, sm121=self.sm121, max_tile_words=max_tw)
+        cta_threads = 32 * n_warps
+        smem_bytes = max(
+            a8r_coop_smem_layout(nt, self.tile_words[0], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
+            a8r_coop_smem_layout(nt, self.tile_words[1], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
+        )
+        smem_cap = 99 * 1024 // smem_bytes
+        if nt == 8:
+            if npw == 2:
+                # 128 threads/CTA (4w x 2 N16): 5 CTAs/SM <= 96 regs, 4 CTAs/SM <= 128 regs -> zero spills.
+                mb = min(5 if max_tw <= 16 else 4, smem_cap)
+            else:
+                # 256 threads/CTA (8w x 1 N16, Spark DRAM-BW codes): 4 CTAs/SM <= 64 regs (tw<=14), else 3.
+                mb = 4 if (smem_cap >= 4 and max_tw <= 14) else min(3, smem_cap)
+        elif nt == 4:
+            mb = min(6, smem_cap)
+        else:
+            mb = 1
+        return cta_threads, max(1, mb)
+
     @cute.jit
     def _launch_one_gemm(
         self,
@@ -1924,11 +3030,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         proj_mult = 2 if (is_fc1 and self.is_gated) else 1
         grid_x = proj_mult * (n16_proj // nt)
         if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
+            cta_threads, min_blocks = self._coop_launch_shape(is_fc1, nt)
             self.gemm_coop_kernel(is_fc1, *args, active_m, nt, live_rows_ptr).launch(
                 grid=(grid_x, max_live_blocks, 1),
-                block=(32 * nt, 1, 1),
+                block=(cta_threads, 1, 1),
                 stream=stream,
-                min_blocks_per_mp=1,
+                min_blocks_per_mp=min_blocks,
                 use_pdl=True,
             )
         else:
