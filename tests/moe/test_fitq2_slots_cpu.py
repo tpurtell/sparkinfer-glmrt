@@ -1,0 +1,274 @@
+"""#1053 ticket (b): the FITQ 2.0 slot ABI contract on the CPU (no GPU, no compile).
+
+DESIGN-1053 section 1.4(i): k = 1..4 layers validate; corrupted copies fail with the entry named (slot >= k,
+local >= count, an ungated gate row not -1, a duplicate marker, a marker outside the menu, an absent slot with a
+nonzero count or code, a tile-order mismatch); class choice, menu bitmask, route budgets and the sentinel guard.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
+from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import A8R_COOP_BSUB, a8r_coop_stages
+
+M = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
+     "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046}
+MENU_H = a8s.a8s_class_menu("H")
+
+
+def _rows(k, fc1, fc2, gated=True, bits=9):
+    rows = []
+    for name, slots in (("gate", fc1), ("up", fc1), ("down", fc2)):
+        if name == "gate" and not gated:
+            rows.append([-1] * len(fc1))
+            continue
+        seen = [0] * k
+        row = []
+        for s in slots:
+            row.append((s << bits) | seen[s])
+            seen[s] += 1
+        rows.append(row)
+    return rows
+
+
+def _counts(k, fc1, fc2, gated=True):
+    return [((fc1.count(s) if gated else 0), fc1.count(s), fc2.count(s)) for s in range(k)]
+
+
+LAYERS = {
+    1: (("fq2",), (0,) * 8, (0,) * 8),
+    2: (("fq1p5", "fq4"), (0, 1, 0, 1, 0, 0, 1, 1), (1, 1, 0, 0, 0, 1, 0, 1)),
+    3: (("fq1p25", "fq1p75", "fq2"), (0, 1, 2, 0, 1, 2, 0, 0), (2, 2, 1, 0, 0, 1, 1, 0)),
+    4: (("fq0p5", "fq1p25", "fq2", "fq3"), (0, 1, 2, 3, 0, 1, 2, 3), (3, 2, 1, 0, 3, 2, 1, 0)),
+}
+
+
+def _check(codes, fc1, fc2, gated=True, rows=None, counts=None, menu=MENU_H):
+    k = len(codes)
+    fs.validate_slot_layer([M[c] for c in codes], counts or _counts(k, list(fc1), list(fc2), gated),
+                           rows or _rows(k, fc1, fc2, gated), menu=menu, gated=gated, descriptor_bits=9,
+                           experts=len(fc1))
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@pytest.mark.parametrize("gated", [True, False])
+def test_valid_layers_k1_to_k4(k, gated):
+    _check(*LAYERS[k], gated=gated)
+
+
+def test_corrupt_slot_beyond_k_is_named():
+    codes, fc1, fc2 = LAYERS[3]
+    rows = _rows(3, fc1, fc2)
+    rows[2][5] = (3 << 9) | 0
+    with pytest.raises(ValueError, match=r"down descriptor of expert 5 names slot 3 >= k=3"):
+        _check(codes, fc1, fc2, rows=rows)
+
+
+def test_corrupt_local_beyond_count_is_named():
+    codes, fc1, fc2 = LAYERS[3]
+    rows = _rows(3, fc1, fc2)
+    rows[1][2] = (2 << 9) | 7
+    with pytest.raises(ValueError, match=r"up descriptor of expert 2: local 7 >= slot 2 count"):
+        _check(codes, fc1, fc2, rows=rows)
+
+
+def test_corrupt_repeated_local_and_negative_entry():
+    codes, fc1, fc2 = LAYERS[2]
+    rows = _rows(2, fc1, fc2)
+    rows[0][2] = rows[0][0]
+    with pytest.raises(ValueError, match="repeats"):
+        _check(codes, fc1, fc2, rows=rows)
+    rows = _rows(2, fc1, fc2)
+    rows[2][4] = -1
+    with pytest.raises(ValueError, match="down descriptor of expert 4 is -1"):
+        _check(codes, fc1, fc2, rows=rows)
+
+
+def test_count_larger_than_the_descriptor_names():
+    codes, fc1, fc2 = LAYERS[2]
+    counts = _counts(2, list(fc1), list(fc2))
+    counts[0] = (counts[0][0], counts[0][1], counts[0][2] + 1)
+    with pytest.raises(ValueError, match="slot 0 down count"):
+        _check(codes, fc1, fc2, counts=counts)
+
+
+def test_ungated_gate_row_must_be_minus_one():
+    codes, fc1, fc2 = LAYERS[2]
+    rows = _rows(2, fc1, fc2, gated=False)
+    rows[0][3] = 0
+    with pytest.raises(ValueError, match="ungated gate row must be -1, expert 3"):
+        _check(codes, fc1, fc2, gated=False, rows=rows)
+    counts = _counts(2, list(fc1), list(fc2), gated=False)
+    counts[1] = (1, counts[1][1], counts[1][2])
+    with pytest.raises(ValueError, match="ungated slot 1 has gate count"):
+        _check(codes, fc1, fc2, gated=False, counts=counts)
+
+
+def test_duplicate_and_foreign_markers():
+    _, fc1, fc2 = LAYERS[2]
+    with pytest.raises(ValueError, match="duplicate code"):
+        _check(("fq2", "fq2"), fc1, fc2)
+    with pytest.raises(ValueError, match="not in the binary's menu"):
+        _check(("fq1p5", "fq4"), fc1, fc2, menu=a8s.a8s_class_menu("M"))
+    with pytest.raises(ValueError, match="fq5"):
+        _check(("fq2", "fq5"), fc1, fc2)
+    with pytest.raises(ValueError, match="absent code 0"):
+        fs.validate_slot_layer([0, 2020], _counts(2, list(fc1), list(fc2)), _rows(2, fc1, fc2), menu=MENU_H,
+                               gated=True, descriptor_bits=9, experts=8)
+
+
+def test_slot_count_and_empty_resident_slot():
+    fc1 = fc2 = (0, 1, 2, 3, 4) * 2
+    with pytest.raises(ValueError, match="1..4 codes, got 5"):
+        _check(("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5"), fc1, fc2)
+    codes, fc1, fc2 = LAYERS[2]
+    counts = _counts(2, list(fc1), list(fc2)) + [(0, 0, 0)]
+    with pytest.raises(ValueError, match="resident slot 2 has no expert"):
+        fs.validate_slot_layer([M["fq1p5"], M["fq4"], M["fq6"]], counts, _rows(2, fc1, fc2), menu=MENU_H,
+                               gated=True, descriptor_bits=9, experts=8)
+
+
+def test_absent_slots_must_be_code_zero_and_empty():
+    fs.validate_abi_slots((2020, 2030, 0, 0), ((1, 1, 1), (1, 1, 1), (0, 0, 0), (0, 0, 0)), 2)
+    with pytest.raises(ValueError, match="absent slot 2 must have code 0"):
+        fs.validate_abi_slots((2020, 2030, 4, 0), ((1, 1, 1), (1, 1, 1), (0, 0, 0), (0, 0, 0)), 2)
+    with pytest.raises(ValueError, match="absent slot 3 must have code 0 and zero counts"):
+        fs.validate_abi_slots((2020, 2030, 0, 0), ((1, 1, 1), (1, 1, 1), (0, 0, 0), (0, 1, 0)), 2)
+
+
+def test_class_choice_and_menu_mask():
+    assert a8s.a8s_class_for([M["fq1p25"], M["fq1p75"], M["fq2"]]) == "L"
+    assert a8s.a8s_class_for([M["fq1"], M["fq1p5"], M["fq2p5"]]) == "L"
+    assert a8s.a8s_class_for([M["fq0p5"], M["fq1p25"], M["fq2"], M["fq3"]]) == "M"
+    assert a8s.a8s_class_for([M["fq3p5"]]) == "M"
+    assert a8s.a8s_class_for([M["fq0p75"], M["fq2"], M["fq4"]]) == "H"
+    assert a8s.a8s_class_for([M["fq1p75"], M["fq3"], M["fq6"]]) == "H"
+    assert a8s.a8s_class_for([2, 3, 6]) == "H"        # stored widths of fq2/fq3/fq6
+    assert len(a8s.a8s_class_menu("L")) == 8 and len(a8s.a8s_class_menu("M")) == 10 and len(MENU_H) == 13
+    assert fs.fitq2_code_menu_mask(a8s.a8s_class_menu("L")) == 0xFF
+    assert fs.fitq2_code_menu_mask(MENU_H) == (0xFFF | (1 << 14))
+    with pytest.raises(ValueError, match="fq5"):
+        a8s.a8s_class_for([M["fq5"]])
+
+
+@pytest.mark.parametrize("sm121", [False, True])
+@pytest.mark.parametrize("geom", [(2048, 512, True), (4096, 2048, True), (768, 4096, False)], ids=["q4", "glmf", "nemo"])
+@pytest.mark.parametrize("cls", ["L", "M", "H"])
+def test_route_plans_fit_every_menu_code(cls, geom, sm121):
+    """Every route of a class binary fits its pinned CTAs for every menu code, rings trimmed only below their own
+    depth and never below 2; the class region is the largest trimmed layout."""
+    hidden, inter, gated = geom
+    kinds = a8s.A8S_CLASSES[cls]
+    for _, fc1, fc2 in a8s.a8s_routes(hidden, inter, cls, max_rows=64, sm121=sm121):
+        for is_fc1, (nt, b_sub) in ((True, fc1), (False, fc2)):
+            k, n16 = (hidden, inter // 16) if is_fc1 else (inter, hidden // 16)
+            plan = a8s.a8s_plan_route(cls, kinds, k=k, n16=n16, nt=nt, b_sub=b_sub, sm121=sm121, gated=gated,
+                                      is_fc1=is_fc1)
+            assert a8s.a8s_ctas(plan.threads, plan.smem, 1) >= plan.ctas, plan
+            for kind, stages in zip(kinds, plan.stages):
+                tw = a8s._tile_words(kind)
+                if b_sub == A8R_COOP_BSUB:
+                    assert 2 <= stages <= a8r_coop_stages(nt, tw)
+                    assert a8s.a8s_coop_layout(nt, tw, stages)[4] <= plan.smem
+                else:
+                    assert 1 <= stages <= 3
+                    assert a8s.a8s_split_bytes(k, nt, b_sub, tw, stages) <= plan.smem
+
+
+def test_route_ctas_follow_the_paired_programs_of_the_class():
+    """The pinned CTAs of a route are the best paired residency among the layers the class serves: never below any
+    of its own codes' paired launch bound."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import a8r_route_min_blocks_per_mp
+
+    for cls in ("L", "M", "H"):
+        for nt, b_sub in ((4, 0), (8, 0), (2, 2)):
+            got = a8s.a8s_route_ctas(cls, 2048, nt, b_sub, sm121=False, gated=True, is_fc1=True)
+            for kind in a8s._class_own_codes(cls):
+                assert got >= a8r_route_min_blocks_per_mp(2048, nt, b_sub, (a8s._tile_words(kind),))
+
+
+def test_sentinel_guard_cpu():
+    g = fs.slot_sentinel(torch.device("cpu"))
+    assert g.numel() * 4 == fs.SENTINEL_BYTES and g.data_ptr() % 128 == 0
+    assert g.view(torch.float32)[3].item() == 0.5 and int(g[:3].abs().sum()) == 0 and int(g[4:].abs().sum()) == 0
+    assert fs.slot_sentinel(torch.device("cpu")) is g
+
+
+def _fake_launch(order="input_major", gated=True, E=8, srow_bytes=2):
+    return fs.FitqSlotsCompileResult(
+        compiled=None, topk_sum=None, trellis_lut=None, kernel=None, size_m=8, hidden_size=128,
+        intermediate_size=128, top_k=2, total_experts=E, route_num_experts=E, trellis_codebook="fitq",
+        moe_block_size=8, max_m_blocks=4, sms=1, shared_memory_bytes=0, rotation_input_dtype="bf16",
+        route_ids_dtype=torch.int32, fitq_srow_bytes=srow_bytes, tile_order=order,
+        fitq2_routed_layout="option_c_input_major" if order == "input_major" else "option_c_n64_major",
+        activation="silu" if gated else "relu2", live_rows=False, slot_class="H", code_menu=MENU_H,
+        fitq_code_menu=fs.fitq2_code_menu_mask(MENU_H))
+
+
+def _cpu_tier(marker, g, d, order="input_major", hidden=128, inter=128, gated=True):
+    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+
+    plane = (hidden // 16) * (inter // 16) * trellis_tile_u32(marker)
+    planes = max((2 if gated else 1) * g, 1)
+    return SimpleNamespace(
+        trellis_codebook="fitq", tile_order=order, num_experts=max(g, 1),
+        w13=torch.zeros(planes * plane, dtype=torch.int32), w2=torch.zeros(max(d, 1) * plane, dtype=torch.int32),
+        w13_scale=torch.zeros(4, dtype=torch.uint8), w2_scale=torch.zeros(4, dtype=torch.uint8),
+        w13_global_scale=torch.ones((2 if gated else 1) * g * inter, dtype=torch.float16),
+        w2_global_scale=torch.ones(d * hidden, dtype=torch.float16))
+
+
+def _cpu_bind(codes, fc1, fc2, *, order="input_major", tier_order=None, w2_extra=0):
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
+
+    E, k = len(fc1), len(codes)
+    counts = _counts(k, list(fc1), list(fc2))
+    tiers = [_cpu_tier(M[c], counts[s][1], counts[s][2] + (w2_extra if s == 0 else 0), order=tier_order or order)
+             for s, c in enumerate(codes)]
+    rows = _rows(k, fc1, fc2)
+    desc = torch.tensor([v for r in rows for v in r], dtype=torch.int32)
+    rot = MixedTrellisRotations(intermediate=torch.ones(E, 3 * 128, dtype=torch.float16),
+                                gate_suh=torch.ones(E, 128, dtype=torch.float16),
+                                up_suh=torch.ones(E, 128, dtype=torch.float16),
+                                down_svh=torch.ones(E, 128, dtype=torch.float16))
+    return fs.bind_mixed_trellis_slots(tiers, [M[c] for c in codes], torch.arange(E, dtype=torch.int32), desc, rot,
+                                       _fake_launch(order, E=E), counts=counts)
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+def test_binder_binds_all_four_slots(k):
+    codes, fc1, fc2 = LAYERS[k]
+    b = _cpu_bind(codes, fc1, fc2)
+    assert b.k == k and len(b.tier_pointers) == 4 and b.total_experts == 8
+    assert b.codes[:k] == tuple(M[c] for c in codes) and b.codes[k:] == (0,) * (4 - k)
+    assert b.counts[k:] == ((0, 0, 0),) * (4 - k)
+
+
+def test_binder_refuses_tile_order_mismatch_and_wrong_w2():
+    codes, fc1, fc2 = LAYERS[2]
+    with pytest.raises(ValueError, match="tile_order 'n64_major'"):
+        _cpu_bind(codes, fc1, fc2, tier_order="n64_major")
+    with pytest.raises(ValueError, match="W2 holds"):
+        _cpu_bind(codes, fc1, fc2, w2_extra=1)
+
+
+def test_planner_entry_refusals_before_any_device_work():
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
+
+    common = dict(size_m=8, hidden_size=256, intermediate_size=256, top_k=2, max_m_blocks=8, sms=1,
+                  max_shared_mem=101376, force_tile_config=(64, 128, 64, 128), trellis_codebook="fitq",
+                  activations="a8", a8_decode=True)
+    with pytest.raises(ValueError, match="replaces tier0_bits"):
+        compile_mixed_trellis(tier_bits=[2020], tier0_bits=2020, route_num_experts=8, **common)
+    with pytest.raises(ValueError, match="route_num_experts"):
+        compile_mixed_trellis(tier_bits=[2020], **common)
+    with pytest.raises(ValueError, match="routed INT8 decode"):
+        fs.compile_fitq2_slots(tier_bits=[2020], route_num_experts=8, **dict(common, a8_decode=False))
+    with pytest.raises(ValueError, match="distinct"):
+        fs.compile_fitq2_slots(tier_bits=[2020, 2], route_num_experts=8, **common)
+    with pytest.raises(ValueError, match="not all in class L"):
+        fs.compile_fitq2_slots(tier_bits=[2020, 4], slot_class="L", route_num_experts=8, **common)
