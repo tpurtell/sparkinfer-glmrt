@@ -18,7 +18,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPACT = ("qwen4moe_gdn_projected_m64", "qwen4moe_gdn_projected_m128", "qwen4moe_gdn_projected_m4096",
-           "qwen4moe_attn_pack", "qwen4moe_attn_gate", "qwen4moe_shared_act", "qwen4moe_shared_gate")
+           "qwen4moe_attn_pack", "qwen4moe_attn_gate", "qwen4moe_shared_act", "qwen4moe_shared_gate",
+           "qwen4moe_mtp_norm")
 
 
 def test_compact_inventory_is_opt_in():
@@ -31,7 +32,7 @@ def test_compact_inventory_is_opt_in():
     assert {name: full[name][0] for name in COMPACT} == {
         "qwen4moe_gdn_projected_m64": 64, "qwen4moe_gdn_projected_m128": 128,
         "qwen4moe_gdn_projected_m4096": 4096, "qwen4moe_attn_pack": 4096, "qwen4moe_attn_gate": 4096,
-        "qwen4moe_shared_act": 4096, "qwen4moe_shared_gate": 4096}
+        "qwen4moe_shared_act": 4096, "qwen4moe_shared_gate": 4096, "qwen4moe_mtp_norm": 4096}
     with pytest.raises(ValueError, match="live_rows"):
         compile_qwen4moe_core("qwen4moe_gdn_projected_m4096", live_rows=True)
 
@@ -70,6 +71,14 @@ def test_compact_abi(tmp_path, arch):
     assert names("qwen4moe_shared_act") == ["x", "gate", "up", "w_gate", "hidden", "logit", "scratch"]
     assert r["qwen4moe_shared_act"]["scratch_bytes"] == {"scratch": 4096 * 2 * 512 * 2}
     assert names("qwen4moe_shared_gate") == ["logit", "down", "out"]
+    assert names("qwen4moe_mtp_norm") == ["hidden", "hidden_rows", "embed", "norm_hidden", "norm_embed",
+                                          "normed_hidden", "normed_embed", "inject"]
+    assert r["qwen4moe_mtp_norm"]["abi"]["pointers"][5:] == [
+        ["normed_hidden", "bfloat16", "[rows,4,2048]", "out"],
+        ["normed_embed", "bfloat16", "[rows,2048]", "out"],
+        ["inject", "bfloat16", "[rows,4]", "out"],
+    ]
+    assert not r["qwen4moe_mtp_norm"]["scratch_bytes"]
     for name in COMPACT:
         record = r[name]
         assert record["arch"] == arch and record["name"] == name
@@ -346,3 +355,37 @@ def test_live_twins_replay_in_a_captured_graph():
         for got, ref in zip(captured, want):
             assert _same(got[:n], ref[:n])
             assert torch.isnan(got[n:].float()).all()
+
+
+def test_mtp_norm_matches_feedback_inputs_and_masks_tail():
+    _gpu()
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+
+    fused, split = _programs("qwen4moe_mtp_feedback", "qwen4moe_mtp_norm")
+    masked, = _programs("qwen4moe_mtp_norm", live_rows=True)
+    gen = torch.Generator().manual_seed(1080)
+
+    def rand(*shape):
+        return (torch.randn(*shape, generator=gen) * 0.1).bfloat16().cuda()
+
+    n, h, cap = g.hc_count, g.hidden, 16
+    source, embed = rand(cap + 2, n, h), rand(cap, h)
+    wh, we, fc_h, fc_e = rand(n * h), rand(h), rand(h, h), rand(h, h)
+    indices = torch.arange(cap + 1, 1, -1, device="cuda", dtype=torch.int32)
+    for live in (1, 5, cap):
+        scratch = torch.empty(fused.scratch_bytes(live)["scratch"], dtype=torch.uint8, device="cuda")
+        inj = torch.empty((live, n), dtype=torch.bfloat16, device="cuda")
+        fused.launch(source, indices[:live], embed[:live], wh, we, fc_h, fc_e,
+                     torch.empty_like(source[:live]), torch.empty_like(embed[:live]), inj, scratch, scalars=(live,))
+        # Qwen4MtpNorm writes these two aligned BF16 planes into the fused program's scratch.
+        hidden_plane, embed_plane = scratch.view(torch.bfloat16).split([live * n * h, live * h])
+        for program, rows in ((split, live), (masked, cap)):
+            pick = indices[:rows].clone()
+            pick[live:].fill_(999_999)
+            outputs = [torch.full((rows, *shape), float("nan"), dtype=torch.bfloat16, device="cuda")
+                       for shape in ((n, h), (h,), (n,))]
+            extra = [torch.tensor([live], dtype=torch.int32, device="cuda")] if program is masked else []
+            program.launch(source, pick, embed[:rows], wh, we, *outputs, *extra, scalars=(rows,))
+            for out, expected in zip(outputs, (hidden_plane, embed_plane, inj)):
+                assert _same(out[:live].flatten(), expected.flatten())
+                assert torch.isnan(out[live:]).all()

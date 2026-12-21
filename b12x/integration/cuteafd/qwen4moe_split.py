@@ -50,7 +50,7 @@ from ._fp8_weights import projection
 from ._glm_kernels import _block_sum, _reduction_storage
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_attention_kernels import Qwen4GateMul
-from ._qwen4_kernels import VEC, Qwen4SharedGate, Qwen4SwiGLU, _load8, _row_threads
+from ._qwen4_kernels import VEC, Qwen4MtpNorm, Qwen4SharedGate, Qwen4SwiGLU, _load8, _row_threads
 from .qwen4_gdn import CHUNKED_MIN_ROWS, _Gdn, _align, _align_i64, _ptr, gdn_scratch_bytes
 
 __all__ = [
@@ -58,12 +58,13 @@ __all__ = [
     "compile_qwen4moe_attn_gate_aot",
     "compile_qwen4moe_attn_pack_aot",
     "compile_qwen4moe_gdn_projected_aot",
+    "compile_qwen4moe_mtp_norm_aot",
     "compile_qwen4moe_shared_act_aot",
     "compile_qwen4moe_shared_gate_aot",
 ]
 
 # Row-generic stages (one 4096-row program each, like ``qwen4moe_add``).
-COMPACT_STAGES = ("attn_pack", "attn_gate", "shared_act", "shared_gate")
+COMPACT_STAGES = ("attn_pack", "attn_gate", "shared_act", "shared_gate", "mtp_norm")
 
 
 def _check(g):
@@ -484,3 +485,40 @@ def compile_qwen4moe_shared_gate_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_ro
     return compile_program(_SharedGateLive(launch) if live_rows else launch, name="qwen4moe_shared_gate",
         operands=operands, scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, **({"live_rows": True} if live_rows else {})}, doc=__doc__)
+
+
+class _MtpNormLive:
+    def __init__(self, inner: Qwen4MtpNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, hidden_rows: cute.Pointer, embed: cute.Pointer,
+                 norm_hidden: cute.Pointer, norm_embed: cute.Pointer, normed_hidden: cute.Pointer,
+                 normed_embed: cute.Pointer, inject: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, hidden_rows, embed, norm_hidden, norm_embed, normed_hidden,
+                           normed_embed, inject, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_qwen4moe_mtp_norm_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_rows: bool = False):
+    """Gather and normalize exactly as mtp_feedback, leaving both FCs to the compact core.
+    The hidden FC consumes rows * streams contiguous H-wide rows. The embedding FC consumes
+    rows H-wide rows. The caller supplies the two output buffers and unit-injection vector.
+    """
+    _check(g)
+    h, n = g.hidden, g.hc_count
+    launch = Qwen4MtpNorm(h, n, g.norm_eps)
+    operands = with_live_rows((
+        Operand("hidden", torch.bfloat16, f"[source_rows,{n},{h}]"),
+        Operand("hidden_rows", torch.int32, "[rows]", align=4),
+        Operand("embed", torch.bfloat16, f"[rows,{h}]"),
+        Operand("norm_hidden", torch.bfloat16, f"[{n * h}]"),
+        Operand("norm_embed", torch.bfloat16, f"[{h}]"),
+        Operand("normed_hidden", torch.bfloat16, f"[rows,{n},{h}]", "out"),
+        Operand("normed_embed", torch.bfloat16, f"[rows,{h}]", "out"),
+        Operand("inject", torch.bfloat16, f"[rows,{n}]", "out", align=2),
+    ), live_rows)
+    return compile_program(_MtpNormLive(launch) if live_rows else launch, name="qwen4moe_mtp_norm",
+        operands=operands, scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "streams": n, "eps": g.norm_eps, **({"live_rows": True} if live_rows else {})},
+        doc=compile_qwen4moe_mtp_norm_aot.__doc__)
