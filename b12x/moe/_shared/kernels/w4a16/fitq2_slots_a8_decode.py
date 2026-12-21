@@ -94,10 +94,12 @@ A8S_CLASSES: dict[str, tuple[str, ...]] = {
 }
 A8S_CLASS_ORDER = ("L", "M", "H")
 # SM120 / SM121 occupancy model (64K registers in 4 sub-partitions, 256-register warp unit, 100 KiB per SM with a
-# 1 KiB reserve per CTA and 128 B granularity, 1536 threads per SM).
+# 1 KiB reserve per CTA and 128 B granularity, 1536 threads per SM). Every CuTe kernel cubin also carries 1 KiB of
+# static shared memory (cuobjdump -res-usage SHARED:1024, #1053 (d)): a CTA occupies its dynamic bytes + 2 KiB.
 _SM_SMEM = 102400
 _SM_THREADS = 1536
-_CTA_RESERVE = 1024
+_CTA_STATIC_SMEM = 1024
+_CTA_RESERVE = 1024 + _CTA_STATIC_SMEM
 
 
 def a8s_marker(kind: str) -> int:
@@ -182,7 +184,8 @@ def a8s_split_bytes(k: int, nt: int, b_sub: int, tile_words: int, stages: int) -
 
 
 def a8s_budget_bytes(ctas: int) -> int:
-    """Largest CTA shared footprint (128 B multiples, reserve excluded) at which ``ctas`` CTAs fit one SM."""
+    """Largest dynamic CTA shared footprint (reserve and static shared memory excluded) at which ``ctas`` CTAs fit
+    one SM."""
     return (_SM_SMEM // int(ctas)) // 128 * 128 - _CTA_RESERVE
 
 

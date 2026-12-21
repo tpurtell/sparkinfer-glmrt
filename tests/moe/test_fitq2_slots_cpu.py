@@ -155,6 +155,19 @@ def test_class_choice_and_menu_mask():
         a8s.a8s_class_for([M["fq5"]])
 
 
+def test_occupancy_model_counts_the_static_shared_kib():
+    """A CTA occupies its dynamic shared bytes + the 1 KiB per-block reserve + the 1 KiB of static shared memory
+    every CuTe cubin carries (cuobjdump SHARED:1024; #1053 (d) found a persistent kernel that fit 3 of the 4 CTAs it
+    launched by leaving it out). Budgets and the CTAs/SM model both count it."""
+    assert a8s._CTA_RESERVE == 1024 + a8s._CTA_STATIC_SMEM == 2048
+    for ctas in (2, 3, 4, 5, 6, 7):
+        budget = a8s.a8s_budget_bytes(ctas)
+        assert ctas * (budget + 2048) <= a8s._SM_SMEM
+        assert a8s.a8s_ctas(128, budget, 1) >= ctas
+    # The cooperative nt=4 fq2 body at its own depth (13056 B) fits 6 CTAs, not the 7 a 1 KiB-only model gives.
+    assert a8s.a8s_ctas(128, 13056, 1) == 6
+
+
 @pytest.mark.parametrize("sm121", [False, True])
 @pytest.mark.parametrize("geom", [(2048, 512, True), (4096, 2048, True), (768, 4096, False)], ids=["q4", "glmf", "nemo"])
 @pytest.mark.parametrize("cls", ["L", "M", "H"])
