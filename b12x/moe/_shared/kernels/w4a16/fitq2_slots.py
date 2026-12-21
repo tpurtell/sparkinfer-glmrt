@@ -401,6 +401,47 @@ def compile_fitq2_slots(
     return result
 
 
+# ----------------------------------------------------------------------------------------------- dispatch
+# Default-dispatch table (TJ Ask #336: the general slot kernel replaces the paired kernels by default only where it is
+# never slower). Each entry is a measured cell where the general kernel was confirmed slower than its base under the
+# #35802 floor (median per-round ratio above max(1.02, 1 + 2 x 1.024 us / T_base) with the 95% CI above 1) in the
+# main matched-round run AND in the placement-swapped confirm run: such layers keep the flat (one code) or paired
+# (two codes) program. Key: (arch, code kinds in ladder order, (hidden, intermediate), capacity). Every other cell
+# dispatches to the general kernel. Evidence: #1053 (b) retime on 5f5c209a (RTX #30979, Spark #31002).
+FITQ2_SLOTS_BASE_CELLS: dict[tuple[str, tuple[str, ...], tuple[int, int], int], str] = {
+    # Class H coop4 runs at the class's 5 CTAs/SM, which trims fq6's ring to 3 stages (22144 B needed, 19456 B
+    # budget); the flat fq6 program keeps its own depth. GLM Flash (4096 x 2048) fq6 is not slower at any row count.
+    ("sm_120", ("fq6",), (2048, 512), 8):
+        "q4 T6 one:fq6 vs flat, 8 rows uniform: main 1.0480 [1.0445, 1.0523], swapped 1.0460 [1.0441, 1.0508]",
+    ("sm_120", ("fq6",), (2048, 512), 16):
+        "q4 T6 one:fq6 vs flat, 16 rows zipf: main 1.0324 [1.0280, 1.0352], swapped 1.0281 [1.0254, 1.0297]",
+}
+
+
+def _dispatch_arch(arch) -> str:
+    """``sm_120`` / ``sm_121`` from an arch string (``sm_120a``, ``sm120``, ``sm_121``) or a capability tuple."""
+    if isinstance(arch, tuple):
+        return f"sm_{int(arch[0])}{int(arch[1])}"
+    digits = "".join(ch for ch in str(arch) if ch.isdigit())
+    if len(digits) != 3:
+        raise ValueError(f"fitq2_slots_dispatch: cannot read an SM arch from {arch!r}")
+    return f"sm_{digits}"
+
+
+def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, intermediate_size: int,
+                         capacity: int) -> str:
+    """Default kernel of one routed INT8 decode layer: ``"general"`` (the slot class binary), or ``"flat"`` /
+    ``"paired"`` (the existing one- / two-code program) where :data:`FITQ2_SLOTS_BASE_CELLS` holds a confirmed
+    slower cell for this arch, code set, geometry and capacity."""
+    kinds = sorted({canonical_slot_marker(m, "fitq2_slots_dispatch") for m in markers}, key=FITQ2_CODE_LADDER.index)
+    if not 1 <= len(kinds) <= SLOT_COUNT:
+        raise ValueError(f"fitq2_slots_dispatch: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
+    key = (_dispatch_arch(arch), tuple(kinds), (int(hidden_size), int(intermediate_size)), int(capacity))
+    if key in FITQ2_SLOTS_BASE_CELLS:
+        return "flat" if len(kinds) == 1 else "paired"
+    return "general"
+
+
 def make_slot_buffers(launch: FitqSlotsCompileResult, *, device: torch.device, sms: int):
     """The routed INT8 decode's fixed buffers (``make_mixed_trellis_buffers``'s A16 decode set)."""
     from .mixed_trellis import _make_mixed_trellis_buffers
