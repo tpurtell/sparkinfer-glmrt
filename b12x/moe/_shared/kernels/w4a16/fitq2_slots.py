@@ -162,6 +162,9 @@ class FitqSlotsCompileResult:
     fused_input_rotation: bool = False
     # Pinned launch bound and shared bytes per GEMM route, trace order: (is_fc1, nt, b_sub, threads, ctas, smem).
     route_launches: tuple[tuple[int, ...], ...] = field(default=())
+    # Workspace specs of this compiled program by (route_num_experts, sms, workspace_sms) (slot_buffer_spec). One dict
+    # shared by the result and its compile-cache replace() copies, so it holds one entry per workspace geometry.
+    buffer_specs: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def _validate_slot_plan(**kw) -> None:
@@ -651,17 +654,16 @@ def bind_mixed_trellis_slots(
 SLOT_BUFFER_FIELDS = ("rotation_gate", "rotation_up", "fc1", "activated", "fc2", "packed_route_indices",
                       "block_expert_ids", "packed_route_count", "expert_offsets", "expert_counts", "fc1_scratch",
                       "fc2_scratch", "workspace")
-_BUFFER_SPECS: dict = {}
 
 
 def slot_buffer_spec(launch, route_num_experts: int, sms: int) -> tuple[tuple[str, torch.dtype, int, str], ...]:
     """``(name, dtype, numel, alias group)`` of every workspace buffer the compiled launch reads or writes, at its
     compiled capacity: the buffers :func:`make_slot_buffers` allocates, built on the meta device. Buffers that are one
-    tensor there share an alias group (they may overlap); all others must not."""
-    key = (id(launch), int(route_num_experts), int(sms))
-    hit = _BUFFER_SPECS.get(key)
-    if hit is not None and hit[0] is launch:
-        return hit[1]
+    tensor there share an alias group (they may overlap); all others must not. Cached on the launch (review #3998)."""
+    cache = getattr(launch, "buffer_specs", None)
+    key = (int(route_num_experts), int(sms), getattr(launch, "workspace_sms", None))
+    if cache is not None and key in cache:
+        return cache[key]
     from .mixed_trellis import _make_mixed_trellis_buffers
 
     ref = _make_mixed_trellis_buffers(launch, device=torch.device("meta"), sms=int(sms),
@@ -669,7 +671,8 @@ def slot_buffer_spec(launch, route_num_experts: int, sms: int) -> tuple[tuple[st
     groups: dict[int, str] = {}
     spec = tuple((name, getattr(ref, name).dtype, int(getattr(ref, name).numel()),
                   groups.setdefault(id(getattr(ref, name)), name)) for name in SLOT_BUFFER_FIELDS)
-    _BUFFER_SPECS[key] = (launch, spec)
+    if cache is not None:
+        cache[key] = spec
     return spec
 
 
