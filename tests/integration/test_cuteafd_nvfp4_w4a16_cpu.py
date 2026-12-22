@@ -495,7 +495,7 @@ with exportable_compilation(), warnings.catch_warnings(record=True) as caught_wa
         assert prog.geometry["output_dtype"] == output
         assert prog.geometry["tile_shape"] == (16, 8)
         assert prog.geometry["tiled_shapes"] == ((32, 128), (64, 128))
-        assert prog.geometry["tiled_min_rows"] == 17
+        assert prog.geometry["tiled_min_rows"] == 16
         assert prog.geometry["grid_order"] == "m_major_n_minor"
         assert prog.geometry["max_n"] == NVFP4_W4A16_MAX_N
         assert prog.geometry["exact_row_cap"] == 2**31 - 1
@@ -538,19 +538,60 @@ with exportable_compilation(), warnings.catch_warnings(record=True) as caught_wa
             assert reg <= 255, f"{{arch}} {{stem}} {{fn_name}}: REG={{reg}} exceeds 255"
         low_m_regs = [r for _, r, _, _, _ in rows if r <= 56]
         assert len(low_m_regs) == 1, f"{{arch}} {{stem}}: expected 1 low-M 16x8 kernel with REG<=56, got {{rows}}"
+        mid_m_regs = [r for _, r, _, _, _ in rows if 56 < r <= 212]
+        assert len(mid_m_regs) == 1, f"{{arch}} {{stem}}: expected 1 mid-M 32x128 kernel with REG<=212, got {{rows}}"
 
         # Verify dynamic SMEM sizes in host launch code: 1536 B (0x600), 32 KiB (0x8000), 64 KiB (0x10000).
         host_asm = subprocess.check_output(["objdump", "-d", str(obj_path)], text=True)
         for imm in ("0x600", "0x8000", "0x10000"):
-            assert imm in host_asm, f"{{arch}} {{stem}}: missing dynamic SMEM immediate {{imm}}"
+            assert re.search(rf"\b{{re.escape(imm)}}\b", host_asm), (
+                f"{{arch}} {{stem}}: missing dynamic SMEM immediate {{imm}}"
+            )
 
-        # SASS audit: native SM12x E2M1/E4M3/HMMA/LDGSTS instructions and zero STL/LDL spills.
+        # SASS audit: native SM12x E2M1/E4M3/HMMA/LDGSTS instructions, zero STL/LDL spills,
+        # and every staged K-loop LDS.128 strictly bracketed by BAR.SYNC before the stage refill LDGSTS.
         sass = subprocess.check_output(["cuobjdump", "-sass", str(cubin_path)], text=True)
         assert "HMMA.16816.F32.BF16" in sass, f"{{arch}} {{stem}}: missing BF16 HMMA"
         assert "F2FP.BF16.E2M1" in sass, f"{{arch}} {{stem}}: missing native SM12x E2M1 widen"
         assert "F2FP.BF16.E4M3" in sass, f"{{arch}} {{stem}}: missing native SM12x E4M3 widen"
         assert "LDGSTS" in sass, f"{{arch}} {{stem}}: missing cp.async LDGSTS in tiled kernels"
         assert not re.search(r"\b(STL|LDL)\b", sass), f"{{arch}} {{stem}}: found local spill in SASS"
+
+        tiled_funcs = [f for f in sass.split("Function : ")[1:] if "Nvfp4W4A16Tiled" in f.splitlines()[0]]
+        assert len(tiled_funcs) == 2, f"{{arch}} {{stem}}: expected 2 tiled kernels in SASS"
+        for tf in tiled_funcs:
+            tf_name = tf.splitlines()[0].strip()
+            events = []
+            for ln in tf.splitlines():
+                for tok in ("BAR.SYNC", "LDGSTS", "LDS.128", "LDGDEPBAR", "DEPBAR"):
+                    if tok in ln:
+                        events.append(tok)
+                        break
+            comp = []
+            for ev in events:
+                if comp and comp[-1][0] == ev:
+                    comp[-1] = (ev, comp[-1][1] + 1)
+                else:
+                    comp.append((ev, 1))
+            lds_total = len(re.findall(r"\bLDS\.128\b", tf))
+            expected_seq = (
+                [
+                    ("LDGSTS", 4), ("LDGDEPBAR", 1), ("LDGSTS", 4), ("LDGDEPBAR", 1),
+                    ("DEPBAR", 1), ("BAR.SYNC", 1), ("LDS.128", 8), ("BAR.SYNC", 1), ("LDGSTS", 4), ("LDGDEPBAR", 1),
+                    ("DEPBAR", 2), ("BAR.SYNC", 1), ("LDS.128", 8), ("BAR.SYNC", 1), ("LDGSTS", 4), ("LDGDEPBAR", 1),
+                    ("BAR.SYNC", 2), ("LDS.128", 24), ("BAR.SYNC", 2), ("LDS.128", 24),
+                ]
+                if lds_total == 64
+                else [
+                    ("LDGSTS", 8), ("LDGDEPBAR", 1), ("LDGSTS", 8), ("LDGDEPBAR", 1),
+                    ("DEPBAR", 1), ("BAR.SYNC", 1), ("LDS.128", 16), ("BAR.SYNC", 1), ("LDGSTS", 8), ("LDGDEPBAR", 1),
+                    ("DEPBAR", 2), ("BAR.SYNC", 1), ("LDS.128", 16), ("BAR.SYNC", 1), ("LDGSTS", 8), ("LDGDEPBAR", 1),
+                    ("BAR.SYNC", 2), ("LDS.128", 48), ("BAR.SYNC", 2), ("LDS.128", 48),
+                ]
+            )
+            assert comp == expected_seq, (
+                f"{{arch}} {{stem}} {{tf_name}}: unexpected SMEM barrier/load sequence: {{comp}}"
+            )
 
         print(f"OK {{arch}} {{stem}}: " + ", ".join(f"k{{i}}(REG={{r}},STK={{st}},LOC={{lo}},SHM={{sh}})" for i, (_, r, st, sh, lo) in enumerate(rows)))
 
