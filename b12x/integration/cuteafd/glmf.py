@@ -1971,9 +1971,6 @@ def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: 
                                     live_rows: bool = False, compensated_wk: bool = False) -> AotProgram:
     """DSA index query, per-token keys and completed pool keys.
 
-    NextN sets ``compensated_wk`` to compensate the packed key, head-weight
-    and gate projection. The target keeps its compact-cache arithmetic.
-
     ``x`` bf16 [rows,H], ``q_resid`` bf16 [rows,Q] (mla producer), ``slots``
     i64 [rows] (the rows' MLA record slots, also their token-key rows),
     ``pool_slots`` i64 [rows] (index-cache slot of the pool a row completes,
@@ -2008,7 +2005,8 @@ def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: 
         program_launch, name="glmf_index_producer", operands=operands, scalars=(Scalar("rows"),),
         key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "index_heads": i, "max_rows": max_rows, "kpool": g.index_kpool,
-                  "eps": g.index_norm_eps, **({"live_rows": True} if live_rows else {})},
+                  "eps": g.index_norm_eps, **({"live_rows": True} if live_rows else {}),
+                  **({"compensated_wk": True} if compensated_wk else {})},
         scratch={"scratch": lambda rows: index_producer_scratch_bytes(g, rows)},
         doc=compile_glmf_index_producer_aot.__doc__,
     )
