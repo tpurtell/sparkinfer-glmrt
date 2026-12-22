@@ -850,6 +850,17 @@ class _FitqA8DecodeIngressPointers:
                                cute.make_tensor(scratch, layout), rows, cta_limit, stream)
 
 
+class _FitqA8DecodeIngressPointersLive(_FitqA8DecodeIngressPointers):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, suh: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_ingress(cute.make_tensor(x, layout), cute.make_tensor(suh, layout),
+                               cute.make_tensor(scratch, layout), rows, cta_limit, stream,
+                               live_rows_ptr=live_rows_ptr)
+
+
 class _FitqA8DecodePrequantPointers:
     def __init__(self, g, counter_owner):
         from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
@@ -864,6 +875,17 @@ class _FitqA8DecodePrequantPointers:
         layout = cute.make_layout(1, stride=1)
         self.core.call_prequant(cute.make_tensor(payload, layout), cute.make_tensor(scratch, layout),
                                 cute.make_tensor(output, layout), rows, cta_limit, stream)
+
+
+class _FitqA8DecodePrequantPointersLive(_FitqA8DecodePrequantPointers):
+    @cute.jit
+    def __call__(self, payload: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_prequant(cute.make_tensor(payload, layout), cute.make_tensor(scratch, layout),
+                                cute.make_tensor(output, layout), rows, cta_limit, stream,
+                                live_rows_ptr=live_rows_ptr)
 
 
 def _a8_decode_geometry(name, input_features, output_features, *, bits, codebook, sharded_side, max_rows,
@@ -882,13 +904,16 @@ def _a8_decode_geometry(name, input_features, output_features, *, bits, codebook
     )
 
 
-def compile_trellis_input_a8_decode_aot(*, input_features, output_features, codebook="fitq_plain8", max_rows=64):
+def compile_trellis_input_a8_decode_aot(*, input_features, output_features, codebook="fitq_plain8", max_rows=64,
+                                        live_rows: bool = False):
     """Shared input step of the INT8 decode: ``H128(F32(x) * F32(suh))`` quantised per ``(row, K128)``, one launch.
 
     Writes the scratch that ``compile_trellis_linear_a8_decode_prequant_aot`` reads, the bytes that ``trellis_input``
     and the quantiser of ``compile_trellis_linear_a8_decode_aot`` leave. It serves every matrix with the same
     ``input_features``, ``max_rows`` and ``suh``. ``output_features`` and ``codebook`` name the one matrix whose
-    arrival counters it resets: that matrix's program is the ``counter_owner`` one.
+    arrival counters it resets: that matrix's program is the ``counter_owner`` one. ``live_rows=True`` appends
+    ``live_rows_ptr``: the bucket ``rows`` picks the launch grid, ``*live_rows_ptr`` bounds the active rows read and
+    quantised, and counters are still zeroed on every launch.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
 
@@ -897,17 +922,19 @@ def compile_trellis_input_a8_decode_aot(*, input_features, output_features, code
                             sharded_side=1, max_rows=max_rows, input_dtype="bf16")
     k, n = g["input_features"], g["output_features"]
     scratch_bytes = a8d_scratch_bytes(max_rows, k, n)
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{k}]"),
         Operand("suh", torch.float16, f"[{k}]"),
         Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "out"),
-    )
+    ), live_rows)
+    pointers = _FitqA8DecodeIngressPointersLive(g) if live_rows else _FitqA8DecodeIngressPointers(g)
     return compile_program(
-        _FitqA8DecodeIngressPointers(g), name=name,
+        pointers, name=name,
         operands=operands, scalars=tuple(Scalar(s) for s in FUSED_SCALARS),
-        key=(k, n, codebook, max_rows, "fitq_input_a8_decode"), version=1,
+        key=(k, n, codebook, max_rows, "fitq_input_a8_decode") + (("live_rows",) if live_rows else ()), version=1,
         geometry={"input_features": k, "output_features": n, "codebook": codebook, "max_rows": max_rows,
-                  "activation_precision": "int8_k128", "exact_row_cap": max_rows},
+                  "activation_precision": "int8_k128", "exact_row_cap": max_rows,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: scratch_bytes},
         doc=compile_trellis_input_a8_decode_aot.__doc__,
     )
@@ -915,13 +942,16 @@ def compile_trellis_input_a8_decode_aot(*, input_features, output_features, code
 
 def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_features, bits=8,
                                                   codebook="fitq_plain8", sharded_side=1, max_rows=64,
-                                                  input_dtype="bf16", counter_owner=False):
+                                                  input_dtype="bf16", counter_owner=False,
+                                                  live_rows: bool = False):
     """The GEMM of ``compile_trellis_linear_a8_decode_aot`` on the scratch of ``compile_trellis_input_a8_decode_aot``.
 
     Same bits as that program on the same input, at every row count. Launch it with the input step's ``rows``.
     ``counter_owner=False``: any number of launches after one input step of this ``input_features`` and ``max_rows``.
     ``counter_owner=True``: the matrix the input step was compiled for, with the measured routes; one launch after
-    each input step, because its cross-CTA route leaves the arrival counters used.
+    each input step, because its cross-CTA route leaves the arrival counters used. ``live_rows=True`` appends
+    ``live_rows_ptr``: the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed and stored,
+    and padded rows are untouched.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_input_bytes, a8d_scratch_bytes
 
@@ -932,17 +962,21 @@ def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_feat
     payload_bytes = fitq_payload_bytes(k, n, codebook)
     # Only the counter owner reaches past the activations, whose size the input step's own N doesn't change.
     scratch_bytes = a8d_scratch_bytes(max_rows, k, n) if counter_owner else a8d_input_bytes(max_rows, k)
-    operands = (
+    operands = with_live_rows((
         Operand("payload", torch.uint8, f"[{payload_bytes}]"),
         Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
         Operand("output", torch.float32, f"[rows,{n}]", "out"),
-    )
+    ), live_rows)
+    pointers = (_FitqA8DecodePrequantPointersLive(g, counter_owner) if live_rows
+                else _FitqA8DecodePrequantPointers(g, counter_owner))
     return compile_program(
-        _FitqA8DecodePrequantPointers(g, counter_owner), name=name,
+        pointers, name=name,
         operands=operands, scalars=tuple(Scalar(s) for s in FUSED_SCALARS),
-        key=_linear_key(g, codebook) + ("fitq_a8_decode_prequant", counter_owner), version=1,
+        key=_linear_key(g, codebook) + ("fitq_a8_decode_prequant", counter_owner) + (("live_rows",) if live_rows else ()),
+        version=1,
         geometry={**g, "activation_precision": "int8_k128", "prequant_input": True, "counter_owner": counter_owner,
-                  "exact_row_cap": max_rows, "decode_route_thresholds": []},
+                  "exact_row_cap": max_rows, "decode_route_thresholds": [],
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: scratch_bytes},
         doc=compile_trellis_linear_a8_decode_prequant_aot.__doc__,
     )
@@ -956,15 +990,24 @@ class _FitqA8DecodeStackedPointers2:
 
     @cute.jit
     def launch(self, payloads, scratch: cute.Pointer, output: cute.Pointer, rows: cutlass.Int32,
-               cta_limit: cutlass.Int32, stream: cuda.CUstream):
+               cta_limit: cutlass.Int32, stream: cuda.CUstream,
+               live_rows_ptr: cute.Pointer | None = None):
         layout = cute.make_layout(1, stride=1)
         self.core.call_prequant(cute.make_tensor(payloads[0], layout), cute.make_tensor(scratch, layout),
-                                cute.make_tensor(output, layout), rows, cta_limit, stream, payloads[1:])
+                                cute.make_tensor(output, layout), rows, cta_limit, stream, payloads[1:],
+                                live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, payload_0: cute.Pointer, payload_1: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
                  rows: cutlass.Int32, cta_limit: cutlass.Int32, stream: cuda.CUstream):
         self.launch((payload_0, payload_1), scratch, output, rows, cta_limit, stream)
+
+
+class _FitqA8DecodeStackedPointers2Live(_FitqA8DecodeStackedPointers2):
+    @cute.jit
+    def __call__(self, payload_0: cute.Pointer, payload_1: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: cutlass.Int32, cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        self.launch((payload_0, payload_1), scratch, output, rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FitqA8DecodeStackedPointers4(_FitqA8DecodeStackedPointers2):
@@ -975,21 +1018,33 @@ class _FitqA8DecodeStackedPointers4(_FitqA8DecodeStackedPointers2):
         self.launch((payload_0, payload_1, payload_2, payload_3), scratch, output, rows, cta_limit, stream)
 
 
+class _FitqA8DecodeStackedPointers4Live(_FitqA8DecodeStackedPointers2):
+    @cute.jit
+    def __call__(self, payload_0: cute.Pointer, payload_1: cute.Pointer, payload_2: cute.Pointer,
+                 payload_3: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: cutlass.Int32, cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        self.launch((payload_0, payload_1, payload_2, payload_3), scratch, output, rows, cta_limit, stream,
+                    live_rows_ptr=live_rows_ptr)
+
+
 def compile_trellis_linear_a8_decode_stacked_aot(*, input_features, output_widths, codebook="fitq_plain8", max_rows=64,
-                                                 counter_owner=False, routes=None):
+                                                 counter_owner=False, routes=None, live_rows: bool = False):
     """``compile_trellis_linear_a8_decode_prequant_aot`` of 2 or 4 matrices that read one input, in one launch.
 
     ``payload_i`` is matrix ``i``'s own payload, the bytes its single program reads: nothing is stored twice. ``output``
     holds the matrices' F32 rows side by side, ``[rows, sum(output_widths)]``, each with the bits of its single
     program. The matrices share the codebook and the input step's ``suh``; every width is a multiple of 128.
     ``counter_owner=True`` needs an input step compiled for ``sum(output_widths)`` right before each launch.
-    ``routes`` replaces the measured routes (sweeps and tests); routes never change the bits.
+    ``routes`` replaces the measured routes (sweeps and tests); routes never change the bits. ``live_rows=True``
+    appends ``live_rows_ptr``: the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed and
+    stored, and padded rows are untouched.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_input_bytes, a8d_scratch_bytes
 
     name = "trellis_linear_fitq_a8_decode_stacked"
     widths = tuple(int(w) for w in output_widths)
-    launches = {2: _FitqA8DecodeStackedPointers2, 4: _FitqA8DecodeStackedPointers4}
+    launches = ({2: _FitqA8DecodeStackedPointers2Live, 4: _FitqA8DecodeStackedPointers4Live} if live_rows
+                else {2: _FitqA8DecodeStackedPointers2, 4: _FitqA8DecodeStackedPointers4})
     if len(widths) not in launches:
         raise ValueError(f"{name} stacks 2 or 4 matrices, got {len(widths)}")
     g = _a8_decode_geometry(name, input_features, sum(widths), bits=FITQ_BITS.get(codebook), codebook=codebook,
@@ -997,16 +1052,18 @@ def compile_trellis_linear_a8_decode_stacked_aot(*, input_features, output_width
     k, n = g["input_features"], g["output_features"]
     launch = launches[len(widths)](g, widths, counter_owner, routes)
     scratch_bytes = a8d_scratch_bytes(max_rows, k, n) if counter_owner else a8d_input_bytes(max_rows, k)
-    operands = (
+    operands = with_live_rows((
         *(Operand(f"payload_{i}", torch.uint8, f"[{fitq_payload_bytes(k, w, codebook)}]") for i, w in enumerate(widths)),
         Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
         Operand("output", torch.float32, f"[rows,{n}]", "out"),
-    )
+    ), live_rows)
     return compile_program(
         launch, name=name, operands=operands, scalars=tuple(Scalar(s) for s in FUSED_SCALARS),
-        key=_linear_key(g, codebook) + ("fitq_a8_decode_stacked", widths, counter_owner, routes), version=1,
+        key=_linear_key(g, codebook) + ("fitq_a8_decode_stacked", widths, counter_owner, routes)
+        + (("live_rows",) if live_rows else ()), version=1,
         geometry={**g, "output_widths": list(widths), "activation_precision": "int8_k128", "prequant_input": True,
-                  "counter_owner": counter_owner, "exact_row_cap": max_rows, "decode_route_thresholds": []},
+                  "counter_owner": counter_owner, "exact_row_cap": max_rows, "decode_route_thresholds": [],
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: scratch_bytes},
         doc=compile_trellis_linear_a8_decode_stacked_aot.__doc__,
     )
