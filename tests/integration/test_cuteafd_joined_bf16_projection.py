@@ -5,8 +5,9 @@ reads whole tiles of ``x`` whatever stands behind the live rows. ``split_k`` sum
 error is that of the single programs. One kernel serves 1 to 128 rows, so a row's bits do not depend on
 the batch; wider batches run the single programs.
 
-Reads past the end: every operand ends at an unmapped page, so a read or write behind it faults. Memcheck does not
-report TMA reads before Compute Sanitizer 2026.2. A fault ends the CUDA context, hence processes of their own.
+Reads past the end: every operand ends at an unmapped page, so a read or write behind it faults. Memcheck of Compute
+Sanitizer 2026.1 and 2026.2 did not report such TMA reads of this kernel. A fault ends the CUDA context, hence
+processes of their own.
 """
 
 from __future__ import annotations
@@ -116,7 +117,7 @@ GUARDED = [(*shape, "ordered_k16") for shape in CHAIN] + [(5632, (20, 60), ("bf1
 
 
 def _guarded(size):
-    """``size`` device bytes that end at an unmapped page."""
+    """``size`` device bytes that end at an unmapped page, up to 15 bytes before it: operands are 16-byte aligned."""
     import cuda.bindings.driver as d
 
     def ok(result):
@@ -128,14 +129,14 @@ def _guarded(size):
     prop.location.type = d.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
     prop.location.id = torch.cuda.current_device()
     page = ok(d.cuMemGetAllocationGranularity(prop, d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
-    held = -(-size // page) * page
+    held = -(-size // page) * page  # a page is a multiple of 16 bytes
     base = ok(d.cuMemAddressReserve(held + page, 0, 0, 0))
     ok(d.cuMemMap(base, held, 0, ok(d.cuMemCreate(held, prop, 0)), 0))
     access = d.CUmemAccessDesc()
     access.location = prop.location
     access.flags = d.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
     ok(d.cuMemSetAccess(base, held, [access], 1))
-    address = int(base) + held - size
+    address = int(base) + held - -(-size // 16) * 16
     return SimpleNamespace(data_ptr=lambda: address, size=size)
 
 
