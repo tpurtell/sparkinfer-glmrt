@@ -120,7 +120,7 @@ class _JoinedKernel(Bf16PrefillKernel):
         load.consumer_wait(state, load.consumer_try_wait(state))
         cute.copy(copy_a, source_a[None, None, 0, state.index], target_a[None, None, 0])
         cute.copy(copy_b, source_b[None, None, 0, state.index], target_b[None, None, 0])
-        for _ in cutlass.range(self.k_tiles - 1, unroll=1):
+        for _ in cutlass.range(self.k_tiles - 1, unroll=min(self.k_unroll, self.k_tiles - 1)):
             for block in cutlass.range_constexpr(blocks):
                 after = (block + 1) % blocks
                 if after == 0:
