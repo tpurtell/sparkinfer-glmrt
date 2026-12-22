@@ -1916,11 +1916,20 @@ def index_producer_scratch_bytes(g: GLMFGeometry, rows: int) -> int:
 
 
 class _IndexProducer:
-    def __init__(self, g: GLMFGeometry, max_rows: int = 64):
+    def __init__(self, g: GLMFGeometry, max_rows: int = 64, *, compensated_wk: bool = False):
         self.g = g
         i = g.index_heads
         self.wq = glm_projection(i * 128, g.q_lora_rank, wide=int(max_rows) > CHUNKED_MIN_ROWS)
-        self.wk = glm_projection(256 + i, g.hidden)
+        if compensated_wk:
+            # A BF16 wk midpoint can flip a pooled E4M3 key after normalization
+            # and cancellation. Keep the K16 carry across every NextN row tile.
+            from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection, decode_tma_tiles
+
+            n = 256 + i
+            self.wk = TmaBf16Projection(n, g.hidden, tiles_by_rows=decode_tma_tiles(n, g.hidden),
+                                        compensated=True)
+        else:
+            self.wk = glm_projection(256 + i, g.hidden)
         self.post = GlmfIndexPost(heads=i, eps=g.index_norm_eps, weight_scale=float(i) ** -0.5 * 128.0 ** -0.5)
         self.pool = GlmfPoolKeys(kpool=g.index_kpool, page_rows=g.page_rows)
 
@@ -1959,8 +1968,11 @@ class _IndexProducerLive:
 
 
 def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int,
-                                    live_rows: bool = False) -> AotProgram:
+                                    live_rows: bool = False, compensated_wk: bool = False) -> AotProgram:
     """DSA index query, per-token keys and completed pool keys.
+
+    NextN sets ``compensated_wk`` to compensate the packed key, head-weight
+    and gate projection. The target keeps its compact-cache arithmetic.
 
     ``x`` bf16 [rows,H], ``q_resid`` bf16 [rows,Q] (mla producer), ``slots``
     i64 [rows] (the rows' MLA record slots, also their token-key rows),
@@ -1973,7 +1985,7 @@ def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: 
     inout, ``q_fp8`` fp8 [rows,I,128] out, ``head_weights`` f32 [rows,I] out.
     """
     max_rows = _check_rows(max_rows)
-    launch = _IndexProducer(g, max_rows)
+    launch = _IndexProducer(g, max_rows, compensated_wk=compensated_wk)
     h, q, i = g.hidden, g.q_lora_rank, g.index_heads
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
