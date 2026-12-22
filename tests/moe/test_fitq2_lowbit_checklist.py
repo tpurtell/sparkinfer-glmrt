@@ -51,6 +51,24 @@ def test_checklist_ws_a16_engine_rows_bitwise(shape, bits):
     _check(4096, 64, "static", shape, bits, seed_salt=41, rows_list=ENGINE_ROWS)
 
 
+# The FITQ 2.0 pairs next to each other in the shipped mixes, plus one with fq6 (static unit).
+ROTATION_PAIRS = PAIRS + [(20075, 20125), (20125, 20175), (20175, 10325), (2020, 2030), (2030, 4), (10235, 10345),
+                          (4, 1035), (20175, 1046)]
+
+
+@pytest.mark.parametrize("bits", ROTATION_PAIRS, ids=lambda b: f"{b[0]}+{b[1]}")
+@pytest.mark.parametrize("shape,capacity,limit", [(QWEN, 2048, None), (GLMF, 2048, 10.0), (GLMF, 4096, 10.0)],
+                         ids=["q4-m2048", "glmf-m2048", "glmf-m4096"])
+def test_checklist_ws_a16_rotation_rule_bitwise(shape, capacity, limit, bits):
+    """The top-8 capacities where the paired programs' FC1 rotation follows the flat rule on SM120 (#1099): Qwen4
+    2048 rotates in the FC1 tiles, GLM Flash TP1 in the separate launch."""
+    rows = [1, capacity // 2 + 1, capacity] + ([2752] if capacity > 2752 else [])
+    launch = _check(capacity, 64, "dynamic", shape, bits, seed_salt=47, rows_list=rows, top_k=8, swiglu_limit=limit,
+                    assign=tuple(t * 4 for t in (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)))
+    sm120 = torch.cuda.get_device_capability() == (12, 0)
+    assert launch.ws_prerotate == (sm120 and shape is GLMF)
+
+
 @pytest.mark.parametrize("bits", PAIRS, ids=PAIR_IDS)
 def test_checklist_ws_a8_engine_rows(bits):
     launches, bound, buffers, (x, weights, ids), _ = q._a8_pair(4096, 64, True, QWEN, bits, units=_units(bits))

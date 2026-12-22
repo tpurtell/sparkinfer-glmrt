@@ -904,10 +904,10 @@ def resolve_k4_mul1_ws_policy(
             int(capacity) >= 1024 and int(block) == 64
             and (int(hidden_size), int(intermediate_size), int(top_k)) == (2048, 512, 8)
         )
-        # Overlapping flat programs share one rotation launch. At 128 MiB
-        # rotate inside the two Qwen FC1 tiles to avoid the round trip.
+        # Flat and paired programs share one rule (#1099). At 128 MiB rotate
+        # inside the two Qwen FC1 tiles to avoid the round trip.
         # GLM Flash TP1 reuses each rotated row across eight tiles instead.
-        if tier0_bits == tier1_bits and int(block) == 64:
+        if int(block) == 64:
             if q_long:
                 in_tile_rot = prerot_bytes >= 128 * 1024 * 1024
             elif (hidden_size, intermediate_size, top_k) == (4096, 2048, 8):
