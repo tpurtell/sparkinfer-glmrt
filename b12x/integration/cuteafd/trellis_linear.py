@@ -798,6 +798,9 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
     section 4); weights are the decoded codes as INT8 (``q``, or ``q ^ 0x80`` for fq5, fq5p5, fq6 and plain8) with
     the factored-centre epilogue. Never replaces exact A16 automatically. Bits depend on the shape only, never on the
     row count (decode and verify safe); ``live_rows=True`` appends ``live_rows_ptr`` as the A16 live programs do.
+
+    The engine runs ``compile_trellis_input_a8_decode_aot`` and ``compile_trellis_linear_a8_decode_prequant_aot``; this
+    program, checked against the NumPy reference, is what their tests compare with.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_MAX_ROWS, a8d_scratch_bytes
 
@@ -831,4 +834,114 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
                   "decode_route_thresholds": [], **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: a8d_scratch_bytes(max_rows, k, n)},
         doc=compile_trellis_linear_a8_decode_aot.__doc__,
+    )
+
+
+class _FitqA8DecodeIngressPointers:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
+        self.core = Fitq2A8Decode(g["input_features"], g["output_features"], g["codebook"], max_rows=g["max_rows"])
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, suh: cute.Pointer, scratch: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_ingress(cute.make_tensor(x, layout), cute.make_tensor(suh, layout),
+                               cute.make_tensor(scratch, layout), rows, cta_limit, stream)
+
+
+class _FitqA8DecodePrequantPointers:
+    def __init__(self, g, counter_owner):
+        from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
+        self.core = Fitq2A8Decode(
+            g["input_features"], g["output_features"], g["codebook"], sharded_side=g["sharded_side"],
+            max_rows=g["max_rows"], counters=counter_owner,
+        )
+
+    @cute.jit
+    def __call__(self, payload: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_prequant(cute.make_tensor(payload, layout), cute.make_tensor(scratch, layout),
+                                cute.make_tensor(output, layout), rows, cta_limit, stream)
+
+
+def _a8_decode_geometry(name, input_features, output_features, *, bits, codebook, sharded_side, max_rows,
+                        input_dtype):
+    from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_MAX_ROWS
+
+    if codebook not in FITQ_BITS:
+        raise ValueError(f"{name} requires a FITQ codebook, got {codebook!r}")
+    if input_dtype != "bf16":
+        raise ValueError(f"{name} requires input_dtype='bf16'")
+    if max_rows > A8D_MAX_ROWS:
+        raise ValueError(f"{name} supports max_rows <= {A8D_MAX_ROWS}")
+    return geometry(
+        input_features, output_features, bits=bits, codebook=codebook, sharded_side=sharded_side,
+        rotation_count=1, max_rows=max_rows, groups=1, input_dtype=input_dtype,
+    )
+
+
+def compile_trellis_input_a8_decode_aot(*, input_features, output_features, codebook="fitq_plain8", max_rows=64):
+    """Shared input step of the INT8 decode: ``H128(F32(x) * F32(suh))`` quantised per ``(row, K128)``, one launch.
+
+    Writes the scratch that ``compile_trellis_linear_a8_decode_prequant_aot`` reads, the bytes that ``trellis_input``
+    and the quantiser of ``compile_trellis_linear_a8_decode_aot`` leave. It serves every matrix with the same
+    ``input_features``, ``max_rows`` and ``suh``. ``output_features`` and ``codebook`` name the one matrix whose
+    arrival counters it resets: that matrix's program is the ``counter_owner`` one.
+    """
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+
+    name = "trellis_input_fitq_a8_decode"
+    g = _a8_decode_geometry(name, input_features, output_features, bits=FITQ_BITS.get(codebook), codebook=codebook,
+                            sharded_side=1, max_rows=max_rows, input_dtype="bf16")
+    k, n = g["input_features"], g["output_features"]
+    scratch_bytes = a8d_scratch_bytes(max_rows, k, n)
+    operands = (
+        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        Operand("suh", torch.float16, f"[{k}]"),
+        Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "out"),
+    )
+    return compile_program(
+        _FitqA8DecodeIngressPointers(g), name=name,
+        operands=operands, scalars=tuple(Scalar(s) for s in FUSED_SCALARS),
+        key=(k, n, codebook, max_rows, "fitq_input_a8_decode"), version=1,
+        geometry={"input_features": k, "output_features": n, "codebook": codebook, "max_rows": max_rows,
+                  "activation_precision": "int8_k128", "exact_row_cap": max_rows},
+        scratch={"scratch": lambda rows: scratch_bytes},
+        doc=compile_trellis_input_a8_decode_aot.__doc__,
+    )
+
+
+def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_features, bits=8,
+                                                  codebook="fitq_plain8", sharded_side=1, max_rows=64,
+                                                  input_dtype="bf16", counter_owner=False):
+    """The GEMM of ``compile_trellis_linear_a8_decode_aot`` on the scratch of ``compile_trellis_input_a8_decode_aot``.
+
+    Same bits as that program on the same input, at every row count. Launch it with the input step's ``rows``.
+    ``counter_owner=False``: any number of launches after one input step of this ``input_features`` and ``max_rows``.
+    ``counter_owner=True``: the matrix the input step was compiled for, with the measured routes; one launch after
+    each input step, because its cross-CTA route leaves the arrival counters used.
+    """
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+
+    name = "trellis_linear_fitq_a8_decode_prequant"
+    g = _a8_decode_geometry(name, input_features, output_features, bits=bits, codebook=codebook,
+                            sharded_side=sharded_side, max_rows=max_rows, input_dtype=input_dtype)
+    k, n = g["input_features"], g["output_features"]
+    payload_bytes = fitq_payload_bytes(k, n, codebook)
+    scratch_bytes = a8d_scratch_bytes(max_rows, k, n)
+    operands = (
+        Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+        Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
+        Operand("output", torch.float32, f"[rows,{n}]", "out"),
+    )
+    return compile_program(
+        _FitqA8DecodePrequantPointers(g, counter_owner), name=name,
+        operands=operands, scalars=tuple(Scalar(s) for s in FUSED_SCALARS),
+        key=_linear_key(g, codebook) + ("fitq_a8_decode_prequant", counter_owner), version=1,
+        geometry={**g, "activation_precision": "int8_k128", "prequant_input": True, "counter_owner": counter_owner,
+                  "exact_row_cap": max_rows, "decode_route_thresholds": []},
+        scratch={"scratch": lambda rows: scratch_bytes},
+        doc=compile_trellis_linear_a8_decode_prequant_aot.__doc__,
     )

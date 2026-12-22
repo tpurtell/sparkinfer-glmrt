@@ -31,6 +31,8 @@ Kernels and routes (one route per decode bucket; routes never change the bits, s
   ``s`` and the 32 chain values of ``S`` per token. No pass waits for a whole token: the GEMM CTAs add the chains in
   the butterfly order (one thread per token, into shared memory) before their epilogue. The ingress applies
   ``trellis_input``'s rotation in registers, so its scratch is byte-identical to the quantizer's on the rotated rows.
+  One ingress serves every matrix of the same K, input signs and row capacity (their activation regions coincide),
+  except for the arrival counters: see ``counters`` of :class:`Fitq2A8Decode`.
 - ``gemm`` (N16 routes) puts the weights on the IMMA A side (``m16`` = one output tile, 16 outputs) and the tokens on
   the B side (``n8``): rows <= 8 issue one ``m16n8k32`` per K32 (half the A16 MMA count) and every 8 more rows one
   more. A lane's FITQ 2.0 step words are its A registers with no shuffle: ``a0`` / ``a1`` = tile ``2j`` half 0 /
@@ -55,7 +57,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -491,8 +493,11 @@ def a8d_planar_decode(tile_ptr: Int64, lane: Int32, kind: str):
 class Fitq2A8Decode:
     """INT8 IMMA decode (rows 1..64) of one dense FITQ 2.0 projection: ``quantize`` then ``gemm``."""
 
-    def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS, routes=None, pipeline: bool = True, min_blocks: int | None = None,
-                 dyn_pipe: bool | None = None, s_ahead: int | None = None):
+    def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS,
+                 routes=None, pipeline: bool = True, min_blocks: int | None = None,
+                 dyn_pipe: bool | None = None, s_ahead: int | None = None, counters: bool = True):
+        """``counters`` False: no route uses the scratch's arrival counters, so the GEMM can follow an activation stage
+        of another matrix (:meth:`route_counts`), any number of times."""
         self.kind = a8d_kind(codebook)
         # N16 routes: one block's loads ahead of its math (unrolled), or A16's per-block loop; launch bound.
         self.pipeline_ok = bool(pipeline)
@@ -543,6 +548,11 @@ class Fitq2A8Decode:
             # Planar codes have no shared-memory route: its N16 bucket (one warp per split group, the usual spw).
             n16_spw = (self.splits + A8D_MAX_WARPS - 1) // A8D_MAX_WARPS
             routes = tuple((r[0], r[1], 1, n16_spw, A8D_QUANT) if r[4] == A8D_SMEM else r for r in routes)
+        if not counters:
+            # The cross-CTA route needs arrival counters at zero, and their offset follows N: an activation stage
+            # resets those of its own matrix, for one GEMM. Any other GEMM on its scratch takes the N16 route.
+            n16 = a8d_routes(self.k, self.n, sm121=self.sm121, kind=self.kind, smem_tb=A8D_BUCKETS[-1])
+            routes = tuple(n16[A8D_BUCKETS.index(r[0])] if self.route_counts(r) else r for r in routes)
         self.routes = tuple(r for i, r in enumerate(routes) if i == 0 or routes[i - 1][0] < self.max_rows)
         self.has_smem = any(r[4] == A8D_SMEM for r in self.routes)
         for route in self.routes:
@@ -718,17 +728,12 @@ class Fitq2A8Decode:
                 i += Int32(cute.arch.grid_dim()[0]) * Int32(self.stage_threads)
 
     @cute.kernel
-    def ingress(self, inputs: cute.Tensor, suh: cute.Tensor, block_scales: cute.Tensor, scratch: cute.Tensor,
-                rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+    def ingress(self, inputs: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32,
+                live_rows_ptr: cute.Pointer | None = None):
         """INT8 decode ingress (replaces ``trellis_input`` + the quantizer): normalized BF16 ``X[rows, K]`` to the INT8
-        scratch, block scales 1 (the ``trellis_input`` ABI). The GEMM then launches with ``quantize=False``."""
+        scratch, block scales 1 (``trellis_input``'s). The GEMM then launches with ``quantize=False``."""
         cute.arch.griddepcontrol_launch_dependents()
         self._zero_counters(scratch)
-        if Int32(cute.arch.block_idx()[0]) == Int32(0):
-            j = Int32(cute.arch.thread_idx()[0])
-            while j < Int32(self.nkb):
-                block_scales[j] = Float16(1.0)
-                j += Int32(self.stage_threads)
         rows = _kernel_rows(rows, live_rows_ptr)
         self._stage(inputs.iterator.toint(), suh.iterator.toint(), Int64(0), scratch, rows, True)
 
@@ -1046,7 +1051,7 @@ class Fitq2A8Decode:
         total.fill(Float32(0.0))
 
     @cute.kernel
-    def gemm(self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor, payload: cute.Tensor,
+    def gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
              output: cute.Tensor, rows: Int32, rotation_id: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr,
              spw: cutlass.Constexpr, fused: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
         rows = _kernel_rows(rows, live_rows_ptr)
@@ -1085,7 +1090,7 @@ class Fitq2A8Decode:
         aq_ptr = sc_base + Int64(self.aq_off) + (c * Int32(32)).to(Int64)
         asc_ptr = sc_base + Int64(self.asc_off)
         ch_ptr = sc_base + Int64(self.s_off)
-        scales_ptr = scales.iterator.toint()
+        scales_ptr = scales.iterator.toint() if cutlass.const_expr(fused) else Int64(0)
         x_ptr = inputs[rotation_id] if cutlass.const_expr(fused) else Int64(0)
         if cutlass.const_expr(fused):
             a8d_fill_div_tables(tab + Int32(self.nkb * tb_n * 64), tid, 32 * warps)
@@ -1517,12 +1522,16 @@ class Fitq2A8Decode:
                     task += step
 
     # ------------------------------------------------------------------ launch
+    def route_counts(self, route) -> bool:
+        """Whether a route uses the scratch's arrival counters (cross-CTA shared memory)."""
+        return route[4] == A8D_SMEM and route[3] != self.splits
+
     def route_warps(self, route) -> int:
         _, _, b_sub, spw, mode = route
         return 4 if mode == A8D_SMEM else (self.splits + spw - 1) // spw * b_sub
 
     @cute.jit
-    def _launch_route(self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor, payload: cute.Tensor,
+    def _launch_route(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
                       output: cute.Tensor, rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                       route: cutlass.Constexpr, quantize: cutlass.Constexpr,
                       live_rows_ptr: cute.Pointer | None = None):
@@ -1530,7 +1539,7 @@ class Fitq2A8Decode:
         if cutlass.const_expr(quantize and mode != A8D_FUSED):
             self.launch_quantize(inputs, scales, scratch, rows, rotation_id, cta_limit, stream, live_rows_ptr)
         if cutlass.const_expr(mode == A8D_SMEM):
-            serial = spw == self.splits
+            serial = not self.route_counts(route)
             self.gemm_s(scratch, payload, output, rows, tb_n, serial, live_rows_ptr).launch(
                 grid=(min(Int32(self.n // 64 * (1 if serial else self.splits)), cta_limit), 1, 1), block=(128, 1, 1),
                 stream=stream, use_pdl=True)
@@ -1541,12 +1550,12 @@ class Fitq2A8Decode:
                 stream=stream, use_pdl=True, **({"min_blocks_per_mp": self.min_blocks} if self.min_blocks else {}))
 
     @cute.jit
-    def launch_gemm(self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor, payload: cute.Tensor,
+    def launch_gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
                     output: cute.Tensor, rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                     live_rows_ptr: cute.Pointer | None = None, index: cutlass.Constexpr = 0,
                     quantize: cutlass.Constexpr = True):
-        """The bucket of ``rows`` (exact rows, or the live program's bucket rows): its quantizer (unfused routes,
-        unless ``quantize`` is False: GEMM-only probes) and its GEMM."""
+        """The bucket of ``rows`` (exact rows, or the live program's bucket rows): its quantizer (unfused routes) and
+        its GEMM. ``quantize`` False: the GEMM alone, which reads neither ``inputs`` nor ``scales`` (both None)."""
         if cutlass.const_expr(index == len(self.routes) - 1):
             self._launch_route(inputs, scales, scratch, payload, output, rows, rotation_id, cta_limit, stream,
                                self.routes[index], quantize, live_rows_ptr)
@@ -1559,12 +1568,11 @@ class Fitq2A8Decode:
                                  live_rows_ptr, index + 1, quantize)
 
     @cute.jit
-    def launch_ingress(self, x: cute.Tensor, suh: cute.Tensor, block_scales: cute.Tensor, scratch: cute.Tensor,
-                       rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
-                       live_rows_ptr: cute.Pointer | None = None):
+    def launch_ingress(self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32, cta_limit: Int32,
+                       stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         """The INT8 ingress (``st_tpc`` (token, chain) tasks per CTA, grid-stride); its GEMM follows with
         ``quantize=False`` (unfused routes) and overlaps it through programmatic dependent launch."""
-        self.ingress(x, suh, block_scales, scratch, rows, live_rows_ptr).launch(
+        self.ingress(x, suh, scratch, rows, live_rows_ptr).launch(
             grid=(self._stage_ctas(rows, cta_limit), 1, 1), block=(self.stage_threads, 1, 1), stream=stream)
 
     @cute.jit
@@ -1578,6 +1586,19 @@ class Fitq2A8Decode:
     @cute.jit
     def _stage_ctas(self, rows: Int32, cta_limit: Int32) -> Int32:
         return min((rows * Int32(self.st_chains) + Int32(self.st_tpc - 1)) // Int32(self.st_tpc), cta_limit)
+
+    @cute.jit
+    def call_ingress(self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32, cta_limit: Int32,
+                     stream: cuda.CUstream):
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            self.launch_ingress(x, suh, scratch, rows, cta_limit, stream)
+
+    @cute.jit
+    def call_prequant(self, payload: cute.Tensor, scratch: cute.Tensor, output: cute.Tensor, rows: Int32,
+                      cta_limit: Int32, stream: cuda.CUstream):
+        """The GEMM on the scratch an ingress of the same K, row capacity and ``rows`` wrote."""
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            self.launch_gemm(None, None, scratch, payload, output, rows, Int32(0), cta_limit, stream, None, 0, False)
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor,

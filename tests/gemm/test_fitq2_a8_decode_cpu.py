@@ -133,3 +133,49 @@ def test_a8_decode_route_shared_memory_covers_split_slots(codebook):
                 assert a8d_route_smem_bytes(core.splits, tb_n, b_sub, mode=mode, spw=spw) >= (raw + slots) * tb_n * 512
                 if not (core.split_code or core.plain8):
                     assert spw == (1 if b_sub > 1 else -(-core.splits // A8D_MAX_WARPS))
+
+
+# Qwen4's INT8 decode matrices, one per route-table row.
+SHARED_INPUT_SHAPES = ((2048, 8192), (2048, 4096), (2048, 512), (4096, 2048), (512, 2048))
+
+
+def _ptx(tmp_path, launch, pointers: int, minor: int) -> str:
+    """The PTX of a raw-pointer launch ``(pointers..., rows, cta_limit, stream)`` for one arch, compiled offline."""
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+    from cutlass.cute.runtime import make_ptr
+
+    args = [make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(pointers)]
+    cute.compile(launch, *args, cutlass.Int32(1), cutlass.Int32(1), cuda.CUstream(0),
+                 options=f"--keep-ptx --dump-dir={tmp_path} --gpu-arch=sm_12{minor}a")
+    files = sorted(tmp_path.glob("*.ptx"))
+    assert files, "expected --keep-ptx to write PTX"
+    text = "\n".join(f.read_text() for f in files)
+    for f in files:
+        f.unlink()
+    return text
+
+
+@pytest.mark.parametrize("minor", (0, 1))
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k5"))
+def test_a8_decode_only_the_counter_owner_uses_counters(codebook, minor, tmp_path, monkeypatch):
+    """The compiled code, not the route table: the arrival counters are the kernel's only atomics, and no program with
+    ``counter_owner=False`` has one, at any bucket. The counter owners are the control."""
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear import _sm120_decode
+    from b12x.integration.cuteafd import trellis_linear as api
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(_sm120_decode, "resolve_target_cc", lambda: (12, minor))
+
+    def atomics(k: int, n: int, owner: bool) -> bool:
+        g = api.geometry(k, n, bits=api.FITQ_BITS[codebook], codebook=codebook, rotation_count=1, max_rows=64,
+                         input_dtype="bf16")
+        ptx = _ptx(tmp_path, api._FitqA8DecodePrequantPointers(g, owner), 3, minor)
+        assert ".entry" in ptx
+        return "atom." in ptx
+
+    assert not [shape for shape in SHARED_INPUT_SHAPES if atomics(*shape, False)]
+    # RTX: every dense code at N 8192. GB10: K4096. fq5's planar form has no shared-memory route.
+    assert atomics(*((2048, 8192) if minor == 0 else (4096, 2048)), True) == (codebook != "fitq_q3k5")
