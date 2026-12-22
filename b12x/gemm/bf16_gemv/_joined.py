@@ -14,6 +14,10 @@ pointers: a CTA owns columns of one of the two.
 Decode and verify rows, up to ``MAX_DECODE_ROWS``, always run one kernel with one
 tile: neither the kernel nor a row's bits depend on the batch. Only wider prefill
 batches run the separate launches.
+
+``JoinedBf16Projection`` reads ``x`` in whole tiles of 32 rows there: the caller's
+``x`` holds at least the live rows rounded up to 32. The contents behind the live
+rows do not matter. ``JoinedSkinnyBf16Projection`` reads the live rows only.
 """
 
 from __future__ import annotations
@@ -37,7 +41,8 @@ MAX_DECODE_ROWS = 128  # the largest decode / verify budget
 
 
 class _JoinedKernel(Bf16PrefillKernel):
-    """``Bf16PrefillKernel``'s tile with the N tiles of two weights side by side. Reads whole tiles of ``x``."""
+    """``Bf16PrefillKernel``'s tile with the N tiles of two weights side by side. ``x`` holds at least the rows rounded up to
+    ``tile_m``: whole tiles are read."""
 
     def __init__(self, widths, k: int, out_dtypes, *, ahead: int = 3, tile_k: int = 128, **tiles):
         self.ahead = int(ahead)  # K16 fragments loaded before their MMA: hides the shared-memory latency
@@ -179,8 +184,9 @@ CHAIN_TILE = (2, 2, 32, 32, 6)
 class JoinedBf16Projection:
     """``(x, w0, w1, out0, out1, rows, stream)``: dense ``[rows, N]`` outputs, BF16 or FP32 each.
 
-    Up to ``MAX_DECODE_ROWS`` rows, ``x`` is read in whole tiles of ``tile_rows`` rows, whatever stands behind the
-    live ones. Wider batches (prefill) run two separate ``TmaBf16Projection`` launches, which read ``rows``."""
+    Up to ``MAX_DECODE_ROWS`` rows, ``x`` must hold at least ``rows`` rounded up to ``tile_rows`` (32): whole tiles are
+    read, whatever stands behind the live rows. Wider batches (prefill) run two separate ``TmaBf16Projection``
+    launches, which read ``rows``."""
 
     def __init__(self, widths, k: int, *, out_dtypes=(BFloat16, BFloat16), tile: tuple = CHAIN_TILE):
         self.widths, self.k = tuple(int(n) for n in widths), int(k)

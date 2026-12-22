@@ -150,6 +150,7 @@ def _copy(target, source, size):
 def _guarded_launch(case, rows, missing):
     """``missing`` rows fewer in ``x`` than the program may read."""
     joined, x, w, run_joined, _ = case
+    assert joined.geometry["x_tile_rows"] == {"ordered_k16": 32, "split_k": 1}[joined.geometry["reduction"]]
     want = run_joined(rows)
     source = x[:_x_rows(joined, rows) - missing].clone()
     source[rows:] = float("nan")

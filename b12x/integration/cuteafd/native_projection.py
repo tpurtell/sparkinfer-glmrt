@@ -144,8 +144,9 @@ def compile_bf16_joined_projection_aot(*, input_features: int, output_features: 
 
     ``ordered_k16``: the bits of two ``compile_bf16_projection_aot`` programs at every row count. ``split_k``: K
     split over threads, other bits than the chain. Up to ``decode_rows`` rows one kernel with one tile runs, and a
-    row's bits do not depend on the batch; above, the two separate programs. ``x`` must hold ``rows`` rounded up to
-    ``x_tile_rows`` in that range (1 for ``split_k``), whatever stands behind the live rows."""
+    row's bits do not depend on the batch; above, the two separate programs. In that range ``x`` must hold at
+    least ``rows`` rounded up to ``x_tile_rows``, whatever stands behind the live rows: 32 for ``ordered_k16``, which
+    reads whole tiles, 1 for ``split_k``."""
     from b12x.gemm.bf16_gemv._joined import JoinedBf16Projection, JoinedSkinnyBf16Projection, MAX_DECODE_ROWS
 
     k, widths = int(input_features), tuple(int(n) for n in output_features)
@@ -159,8 +160,9 @@ def compile_bf16_joined_projection_aot(*, input_features: int, output_features: 
         detail = dict(threads=launch.threads)
     else:
         raise ValueError("reduction is ordered_k16 or split_k")
+    x_rows = "rows" if launch.tile_rows == 1 else f"ceil(rows/{launch.tile_rows})*{launch.tile_rows}"
     return compile_program(launch, name="bf16_joined_projection", operands=(
-        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        Operand("x", torch.bfloat16, f"[{x_rows},{k}]", note=f"above {MAX_DECODE_ROWS} rows: [rows,{k}]"),
         *(Operand(f"w{i}", torch.bfloat16, f"[{n},{k}]") for i, n in enumerate(widths)),
         *(Operand(f"out{i}", dtype, f"[rows,{n}]", "out") for i, (n, (dtype, _)) in enumerate(zip(widths, dtypes)))),
         scalars=(Scalar("rows"),), key=launch.key(),
