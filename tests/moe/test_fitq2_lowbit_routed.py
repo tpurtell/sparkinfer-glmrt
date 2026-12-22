@@ -47,14 +47,15 @@ def _units(bits):
     return tuple(None if b in STATIC_UNIT else fitq_q_default_unit(base.CODES[b]) for b in bits)
 
 
-def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, assign=None):
+def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, assign=None, top_k=2,
+           swiglu_limit=None):
     """Compile one paired layer at ``capacity``, run it at several live row counts and compare bitwise with the
     oracle (row 0 equal across row counts). As ``test_fitq_q_routed_experts._check``, with the tier widths taken
     from the native tile words and fq4's static unit."""
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
-    experts, top_k = 4, 2
+    experts = len(assign[0]) if assign else 4
     tiers, mapping, descriptor, rotations, gate, up, down, counts = base._tiered_fixture(
         hidden, intermediate, tile_config, "silu", device, seed=1_052_000 + capacity + block_m + seed_salt,
         bits=bits, assign=assign)
@@ -67,7 +68,7 @@ def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, ass
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile_config,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=block_m,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", direct_topk_routes=False,
-        warp_specialized=ws is not None, ws_dynamic_tiles=ws == "dynamic")
+        warp_specialized=ws is not None, ws_dynamic_tiles=ws == "dynamic", swiglu_limit=swiglu_limit)
     assert launch.fitq_q_codes == tuple(None if b in STATIC_UNIT else base.CODES[b] for b in bits)
     for projections, tier_ids in zip((gate, up, down), assign or (base.GATE_TIERS, base.UP_TIERS, base.DOWN_TIERS)):
         for proj, tier in zip(projections, tier_ids):
@@ -89,7 +90,7 @@ def _check(capacity, block_m, ws, shape, bits, *, seed_salt, rows_list=None, ass
         torch.cuda.synchronize(device)
         expected = base.reference_fitq_routed_moe(
             x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
-            activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=tile_config[0])
+            activation="silu", swiglu_limit=swiglu_limit, output_dtype=torch.bfloat16, tile_k=tile_config[0])
         assert_bitwise_equal(actual, expected, f"fitq low {bits} m{capacity} b{block_m} ws={ws} rows{rows}")
         if first is None:
             first = actual[0].clone()
