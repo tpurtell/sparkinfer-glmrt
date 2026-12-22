@@ -7,7 +7,8 @@ experts' input 1536, 36), ``index`` (key 128 + weights 8, 12) and ``index_q`` (q
   control  ``today`` again, timed as its own arm
   today    one ``compile_bf16_projection_aot`` launch per matrix, in the engine's order
   joined   one launch, same bits (``index_q``: today's kernel with the joined kernel's pipeline)
-  split    gdp only: ``SkinnyBf16Gemv`` over both matrices, K split over threads. Other rounding
+  whole16  moe only: ``joined``, reading 16 rows of the input at 1 to 16 rows
+  split    gdp and index: one launch, K split over threads. Other rounding
 
 ``--bits`` compares every layer's outputs byte for byte, with NaN behind the live rows; a wrong weight must be caught. It
 also reports the FP32 error of ``today`` and ``split`` against FP64. ``--time``: every weight set of a group once per
@@ -35,7 +36,6 @@ GROUPS = {  # layers, ((tensor, rows of card 0, output), ...)
     "index_q": (12, ((A + "indexer.wq_b", 1024, "bf16"),)),
 }
 DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32}
-SPLIT_TILES = ((8, 1, 8, 352), (64, 4, 8, 352))
 Q_TILES = ((16, 1, 2, 16, 16, 12, 128), (64, 2, 2, 32, 16, 8, 128))
 STEP_US = {4: 21340.0, 64: 41780.0}  # traced step on two RTX (#1124)
 CALC_US = {4: {"gdp": 446, "moe": 236, "index": 137, "index_q": 40}, 64: {"gdp": 670, "moe": 640, "index": 161, "index_q": 40}}
@@ -44,7 +44,7 @@ CALC_US = {4: {"gdp": 446, "moe": 236, "index": 137, "index_q": 40}, 64: {"gdp":
 def programs():
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
     from b12x.integration.cuteafd.native_projection import compile_bf16_joined_projection_aot, compile_bf16_projection_aot
-    from b12x.gemm.bf16_gemv._skinny import RowTiledSkinnyBf16Gemv, TmaBf16Projection
+    from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
 
     def plain(launch, name, n, key):
         return compile_program(launch, name=name, scalars=(Scalar("rows"),), key=key, operands=(
@@ -58,9 +58,14 @@ def programs():
             result["today", n, o] = compile_bf16_projection_aot(input_features=K, output_features=n, output=o)
         if len(parts) == 2:
             result["joined", name] = compile_bf16_joined_projection_aot(input_features=K, output_features=widths, outputs=outputs)
+        if name == "moe":
+            result["whole16", name] = compile_bf16_joined_projection_aot(input_features=K, output_features=widths,
+                                                                         outputs=outputs, whole_tile=True)
+        elif len(parts) == 2:
+            result["split", name] = compile_bf16_joined_projection_aot(input_features=K, output_features=widths,
+                                                                       outputs=outputs, reduction="split_k")
     q = TmaBf16Projection(1024, K, tiles_by_rows=Q_TILES, cross_stage_pipe=True)
     result["joined", "index_q"] = plain(q, "bench1131_q", 1024, q.key())
-    result["split", "gdp"] = plain(RowTiledSkinnyBf16Gemv(80, K, SPLIT_TILES), "bench1131_split", 80, SPLIT_TILES)
     print(f"{len(result)} programs ready in {time.time() - start:.0f} s", flush=True)
     return result
 
@@ -93,27 +98,22 @@ class Group:
         self.name, self.parts, self.p = name, GROUPS[name][1], progs
         self.widths = [n for _, n, _ in self.parts]
         self.sets = [[w.cuda() for w in sets] for _ in range(copies) for sets in layers]
-        self.wide = [torch.cat(sets) for sets in self.sets] if name == "gdp" else None
         gen = torch.Generator(device="cuda").manual_seed(1131)
         x = torch.randn((CAP, K), generator=gen, device="cuda") * torch.exp(torch.randn((CAP, 1), generator=gen, device="cuda"))
         x[:, :64] *= 30.0
         self.x = x.bfloat16()
         self.outs = [torch.zeros(CAP * n + GUARD, dtype=DTYPE[o], device="cuda") for _, n, o in self.parts]
-        self.out = torch.zeros(CAP * sum(self.widths) + GUARD, dtype=torch.bfloat16, device="cuda")
 
     def today(self, i, rows):
         for w, out, (_, n, o) in zip(self.sets[i], self.outs, self.parts):
             self.p["today", n, o].launch(self.x, w, out, scalars=(rows,))
 
-    def joined(self, i, rows):
-        self.p["joined", self.name].launch(self.x, *self.sets[i], *self.outs, scalars=(rows,))
-
-    def split(self, i, rows):
-        self.p["split", "gdp"].launch(self.x, self.wide[i], self.out, scalars=(rows,))
+    def one(self, arm):
+        return lambda i, rows: self.p[arm, self.name].launch(self.x, *self.sets[i], *self.outs, scalars=(rows,))
 
     def arms(self):
-        arms = {"control": self.today, "today": self.today, "joined": self.joined}
-        return arms | ({"split": self.split} if self.wide else {})
+        return {"control": self.today, "today": self.today} | {
+            arm: self.one(arm) for arm in ("joined", "whole16", "split") if (arm, self.name) in self.p}
 
 
 def raw(t):
@@ -122,40 +122,54 @@ def raw(t):
 
 def bits(g: Group, rows_list, emit):
     failed = caught = 0
+    arms = g.arms()
+
     def run(arm, i, rows):
-        for out in (*g.outs, g.out):
+        for out in g.outs:
             out.fill_(float("nan"))
         arm(i, rows)
         torch.cuda.synchronize()
         return [out.clone() for out in g.outs]
-    errors = {"today": 0.0, "split": 0.0}
+
+    def clean(outs, rows):  # finite where live, untouched behind
+        return all(bool(torch.isfinite(a[:rows * n]).all() and torch.isnan(a[rows * n:]).all()) for a, n in zip(outs, g.widths))
+
+    errors, first = {"today": 0.0, "split": 0.0}, None
     for i in range(len(g.sets)):
         for rows in rows_list:
-            want, got = run(g.today, i, rows), run(g.joined, i, rows)
-            good = all(torch.equal(raw(a), raw(b)) for a, b in zip(want, got))
-            good &= all(bool(torch.isfinite(a[:rows * n]).all() and torch.isnan(a[rows * n:]).all()) for a, n in zip(got, g.widths))
-            if g.wide and rows <= 64:
-                run(g.split, i, rows)
-                out = g.out[:rows * 80].view(rows, 80).clone()
-                good &= bool(torch.isfinite(out).all() and torch.isnan(g.out[rows * 80:]).all())
+            want = run(arms["today"], i, rows)
+            good = clean(want, rows)
+            for arm in ("joined", "whole16"):
+                if arm in arms:
+                    if arm == "whole16":  # what stands behind the live rows may not matter
+                        keep = g.x[rows:16].clone()
+                        g.x[rows:16] = float("nan")
+                    got = run(arms[arm], i, rows)
+                    if arm == "whole16":
+                        g.x[rows:16] = keep
+                    good &= clean(got, rows) and all(torch.equal(raw(a), raw(b)) for a, b in zip(want, got))
+            if "split" in arms:
+                got = run(arms["split"], i, rows)
+                good &= clean(got, rows)
                 if rows == rows_list[0]:
-                    first = out[0].clone()
-                good &= torch.equal(raw(first), raw(out[0]))  # row 0 may not depend on the batch
+                    first = [a[:n].clone() for a, n in zip(got, g.widths)]
+                if rows <= 128:  # row 0 may not depend on the batch
+                    good &= all(torch.equal(raw(f), raw(a[:n])) for f, a, n in zip(first, got, g.widths))
+                else:  # today's kernels
+                    good &= all(torch.equal(raw(a), raw(b)) for a, b in zip(want, got))
                 if rows == 64:
-                    exact = g.x[:64].double() @ g.wide[i].double().T
-                    norm = exact.abs().mean()
-                    today = torch.cat([a[:64 * n].view(64, n) for a, n in zip(want, g.widths)], 1)
-                    for arm, value in (("today", today), ("split", out)):
-                        errors[arm] = max(errors[arm], float((value.double() - exact).pow(2).mean().sqrt() / norm))
+                    exact = g.x[:64].double() @ torch.cat(g.sets[i]).double().T
+                    for arm, outs in (("today", want), ("split", got)):
+                        value = torch.cat([a[:64 * n].view(64, n) for a, n in zip(outs, g.widths)], 1).double()
+                        errors[arm] = max(errors[arm], float((value - exact).pow(2).mean().sqrt() / exact.abs().mean()))
             failed += not good
             if not good:
                 print(f"FAILED {g.name} set {i} rows {rows}", flush=True)
             if i == 0:
-                other = run(g.joined, 1, rows)
-                caught += not torch.equal(raw(want[-1]), raw(other[-1]))
+                caught += not torch.equal(raw(want[-1]), raw(run(arms["joined"], 1, rows)[-1]))
     failed += caught != len(rows_list)
     emit(kind="bits", group=g.name, layers=len(g.sets), rows=list(rows_list), failed=failed, wrong_weight_caught=caught,
-         **({"rms_error_bf16_out": errors} if g.wide else {}))
+         **({"rms_error_bf16_out": errors} if "split" in arms else {}))
     return failed
 
 
@@ -239,10 +253,12 @@ def main() -> int:
         del g
         torch.cuda.empty_cache()
     for rows, step in STEP_US.items() if set(names) == set(GROUPS) and args.time else ():
-        for arm in ("joined", "split"):
-            saved = {n: GROUPS[n][0] * (table[n, rows]["today"] - table[n, rows].get(arm, table[n, rows]["joined"])) for n in names}
+        # index_q keeps today's kernel
+        for plan in ({"gdp": "joined", "moe": "joined", "index": "joined"}, {"gdp": "split", "moe": "joined", "index": "split"},
+                     {"gdp": "split", "moe": "whole16", "index": "split"}):
+            saved = {n: GROUPS[n][0] * (table[n, rows]["today"] - table[n, rows][arm]) for n, arm in plan.items()}
             total, calc = sum(saved.values()), sum(CALC_US[rows].values())
-            emit(kind="step", rows=rows, arm=arm, saved_us={n: round(v, 1) for n, v in saved.items()}, total_us=round(total, 1),
+            emit(kind="step", rows=rows, arms=plan, saved_us={n: round(v, 1) for n, v in saved.items()}, total_us=round(total, 1),
                  share=round(total / step, 4), calculated_us=calc, of_calculated=round(total / calc, 3))
     emit(kind="done", failed=failed)
     return int(bool(failed))
