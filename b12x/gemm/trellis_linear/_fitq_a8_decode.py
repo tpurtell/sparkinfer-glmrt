@@ -189,6 +189,11 @@ def a8d_scratch_bytes(max_rows: int, k: int, n: int) -> int:
     return a8d_scratch_layout(max_rows, k, n)[5]
 
 
+def a8d_input_bytes(max_rows: int, k: int) -> int:
+    """The scratch's activation part, all that a GEMM without arrival counters reads. It doesn't depend on N."""
+    return a8d_scratch_layout(max_rows, k, 0)[3]
+
+
 def a8d_route_smem_bytes(splits: int, tb_n: int, b_sub: int, nkb: int = 0, *, mode: str = "q", spw: int = 1) -> int:
     """Shared memory of a GEMM CTA. N16 routes: raw INT32 block-sum slots of sub-warps 1.. (``b_sub > 1``) plus the
     FP32 split totals of splits 1.., ``tb_n * 512`` bytes each (16-byte minimum); fused routes add the block factor
@@ -1526,6 +1531,13 @@ class Fitq2A8Decode:
         """Whether a route uses the scratch's arrival counters (cross-CTA shared memory)."""
         return route[4] == A8D_SMEM and route[3] != self.splits
 
+    def route_quantizes(self, route, quantize: bool) -> bool:
+        """Whether a route's GEMM quantizes its own activations; such a GEMM can't start from a filled scratch."""
+        if route[4] == A8D_FUSED and not quantize:
+            raise ValueError(f"INT8 decode: the fused {route[0]}-row route quantizes its own input and can't read an "
+                             "input step's scratch")
+        return route[4] == A8D_FUSED
+
     def route_warps(self, route) -> int:
         _, _, b_sub, spw, mode = route
         return 4 if mode == A8D_SMEM else (self.splits + spw - 1) // spw * b_sub
@@ -1536,7 +1548,8 @@ class Fitq2A8Decode:
                       route: cutlass.Constexpr, quantize: cutlass.Constexpr,
                       live_rows_ptr: cute.Pointer | None = None):
         _, tb_n, b_sub, spw, mode = route
-        if cutlass.const_expr(quantize and mode != A8D_FUSED):
+        fused = self.route_quantizes(route, quantize)
+        if cutlass.const_expr(quantize and not fused):
             self.launch_quantize(inputs, scales, scratch, rows, rotation_id, cta_limit, stream, live_rows_ptr)
         if cutlass.const_expr(mode == A8D_SMEM):
             serial = not self.route_counts(route)
@@ -1545,7 +1558,7 @@ class Fitq2A8Decode:
                 stream=stream, use_pdl=True)
         else:
             self.gemm(inputs, scales, scratch, payload, output, rows, rotation_id, tb_n, b_sub, spw,
-                      mode == A8D_FUSED, live_rows_ptr).launch(
+                      fused, live_rows_ptr).launch(
                 grid=(min(Int32(self.n // 16), cta_limit), 1, 1), block=(32 * self.route_warps(route), 1, 1),
                 stream=stream, use_pdl=True, **({"min_blocks_per_mp": self.min_blocks} if self.min_blocks else {}))
 

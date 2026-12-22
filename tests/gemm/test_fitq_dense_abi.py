@@ -17,7 +17,8 @@ def test_dense_fitq_compile_keys():
     scope = {"FITQ_BITS": {"fitq_plain8"}}
     exec(compile(ast.Module([helper], type_ignores=[]), "<key>", "exec"), scope)
     paths = {"": (), "_fused": (), "_a8": ("fitq_a8",), "_h128_a8": ("fitq_h128_a8",),
-             "_a8_prequant": ("fitq_a8_prequant",), "_a8_decode": ("fitq_a8_decode",)}
+             "_a8_prequant": ("fitq_a8_prequant",), "_a8_decode": ("fitq_a8_decode",),
+             "_a8_decode_prequant": ("fitq_a8_decode_prequant", False)}
     for path, suffix in paths.items():
         fn = functions[f"compile_trellis_linear{path}_aot"]
         key, = [kw.value for call in ast.walk(fn) if isinstance(call, ast.Call)
@@ -26,7 +27,7 @@ def test_dense_fitq_compile_keys():
             g = {"bits": 8, "codebook": codebook}
             expected = tuple(g.values()) + (("fitq_abi", 1) if codebook == "fitq_plain8" else ()) + suffix
             actual = eval(compile(ast.Expression(key), "<compile key>", "eval"), scope,
-                          {"g": g, "codebook": codebook, "live_rows": False})
+                          {"g": g, "codebook": codebook, "live_rows": False, "counter_owner": False})
             assert actual == expected
             assert "fitq_abi" not in g
 

@@ -420,7 +420,7 @@ SHARED_INPUTS = (
     (2048, 8192, (512, 512)),             # shared gate, up: no owner in the group
     (4096, 2048, (2048,)),                # out_proj, o_proj
     (512, 2048, (2048,)),                 # shared down
-    (8192, 5632, (5632, 512)),
+    (8192, 512, (512, 5632)),             # an input step compiled for the narrower matrix
     (22528, 256, (256,)),
 )
 
@@ -451,7 +451,7 @@ def test_a8_decode_shared_input_bitwise(codebook: str, k: int):
     """One input step, then every matrix that reads the input: the bits of today's ``trellis_input``, quantizer and
     GEMM per matrix, at rows 1..64 in the engine's launch order. The one scratch starts each pass as garbage (counters
     too) or as the last group left it; no host sync separates the launches of a group. A GEMM that is not the counter
-    owner leaves every byte of the scratch alone."""
+    owner leaves every byte of the scratch alone. The scratch has the input step's size, also for a wider GEMM."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_input_a8_decode_aot
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
@@ -475,7 +475,10 @@ def test_a8_decode_shared_input_bitwise(codebook: str, k: int):
     rotated = torch.empty((64, k), dtype=torch.bfloat16, device="cuda")
     pointer = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
     ones = torch.empty(k // 128, dtype=torch.float16, device="cuda")
-    scratch = torch.empty(a8d_scratch_bytes(64, k, max(owner, *matrices)), dtype=torch.uint8, device="cuda")
+    scratch_bytes = a8d_scratch_bytes(64, k, owner)
+    guarded = torch.empty(scratch_bytes + (1 << 20), dtype=torch.uint8, device="cuda")
+    scratch, guard = guarded[:scratch_bytes], guarded[scratch_bytes:]
+    guard.fill_(0xA5)
     want = {n: torch.empty((64, n), device="cuda") for n in matrices}
     got = [[torch.empty((64, n), device="cuda") for n in widths] for _, widths in groups]
     for rows in range(1, 65):
@@ -500,6 +503,7 @@ def test_a8_decode_shared_input_bitwise(codebook: str, k: int):
                 before = scratch.clone()
                 m.prequant.launch(m.payload, scratch, want[n], scalars=(rows, limit))
                 assert torch.equal(scratch, before), (rows, n)
+    assert bool((guard == 0xA5).all())
 
 
 @pytest.mark.parametrize("n", (4096, 512, 640))
