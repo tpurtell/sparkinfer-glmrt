@@ -1,7 +1,5 @@
 """FITQ 2.0 decode primitives in the 2.0 in-tile value order (#1030 design section 3, option C).
 
-Additive: nothing here changes the MC-order primitives of :mod:`._fitq` or the kernels that use them.
-
 Storage (FITQ 2.0): a matrix ``[N, K]`` is ``streams`` U32 ``[K/16, N/16, W]``; tile ``(ti, tj)`` covers inputs
 ``16*ti..+15`` and outputs ``16*tj..+15``. Value ``p`` of a tile is output ``p >> 4``, input ``p & 15``, so step
 ``t`` (values ``4t..4t+3``) is output ``t >> 2``, inputs ``4(t & 3)..+3``. Words are planar for every code: the coarse
@@ -22,11 +20,11 @@ so one multiplier pair and one coarse shift serve both.
 
 Fragments are exact integers: ``2q - 2*centre`` (fq6: ``q - 120``; plain8: ``u - 128``) in BF16, with the row factor
 ``fp32(s_row[n]) * unit / 2`` (fq6: ``* unit``; plain8: ``s_row[n]``). INT8 holds the same where it fits a byte;
-fq5 and fq5p5 hold ``q - floor(centre)`` and need the half-unit term per block, as today's MC kernels do.
+fq5 and fq5p5 hold ``q - floor(centre)`` and need the half-unit term per block.
 
 plain8 is staged by the loader in lane order: byte ``8l + 4h + v`` of a tile is output ``16tj + 8h + g``, input
-``16ti + 4c + v`` (one 8-byte load per lane). Its n order is MC's (n-half ``h`` column ``j`` is output ``8h + j``), so
-the plain8 kernels keep MC's epilogues. CPU oracle: ``tests/_reference/fitq2_trellis.py``.
+``16ti + 4c + v`` (one 8-byte load per lane). It uses contiguous n-halves (n-half ``h`` column ``j`` is output ``8h + j``), so
+the plain8 kernels store output pairs. CPU oracle: ``tests/_reference/fitq2_trellis.py``.
 """
 from __future__ import annotations
 
@@ -304,7 +302,7 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
 
 
 # ------------------------------------------------------------------------------------------------- dense kernels
-# The dense kernels (#1037) read FITQ 2.0 tiles in place of MC tiles. Their program keys stay the codebook ids
+# The dense kernels (#1037) read FITQ 2.0 tiles. Their program keys stay the codebook ids
 # (``fitq_t4`` = fq4, ``fitq_q4k6`` = fq6, ``fitq_plain8`` = plain8, the planar ``fitq_q3k4p5`` / ``fitq_q3k5`` /
 # ``fitq_q3k5p5`` = fq4p5 / fq5 / fq5p5); tile sizes and the outer tile order are unchanged.
 #
@@ -314,7 +312,7 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
 # permutation (the inverse of :data:`FITQ2_A16_K_PERM`), and a quantizer of natural input stores natural bytes.
 # Epilogues: MMA n-half ``h`` column ``j`` is physical output ``2j + h``, so a lane's accumulators ``(half, v)`` of
 # an n16 tile are outputs ``4c + 2v + h`` (:func:`fitq2_epilogue_quad` order: ``h0v0, h1v0, h0v1, h1v1``). plain8's
-# re-tile keeps MC's n order (column ``j`` of half ``h`` is output ``8h + j``) and its kernels MC's epilogues.
+# re-tile keeps contiguous n-halves (column ``j`` of half ``h`` is output ``8h + j``) and uses paired stores.
 #
 # Staged words. fq4 is staged by the loader per lane group ``g`` as ``C[2g], C[2g+1], F[2g], F[2g+1]`` (a whole-word
 # reorder, no format change), so a lane's four words are one aligned 16 bytes. fq6 is staged by the
@@ -487,7 +485,7 @@ def fitq2_split_decode(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, c
     """The lane's two fq4/fq6 steps (2.0 order) from its four staged words, one shuffle for ``C[2g-1]`` (all lanes
     must call). ``target``: ``"f16"`` / ``"bf16"`` / ``"bf16_i2f"`` give four 16-bit pairs ``(half 0 b0, half 0 b1,
     half 1 b0, half 1 b1)``; ``"s8"`` gives the two INT8x4 B registers ``(half 0, half 1)``; ``"codes"`` gives the
-    two packed u8x4 raw ``q`` code words. Exact integers as the MC primitives (fq4 ``2q - 57``, fq6 ``q - 120``)."""
+    two packed u8x4 raw ``q`` code words. Exact integers (fq4 ``2q - 57``, fq6 ``q - 120``)."""
     if codebook not in (_FITQ2_T4, _FITQ2_Q4K6):
         raise ValueError(f"{codebook!r} is not a split FITQ code")
     prev_lane, k0, k1, sck, sh, fsh = consts

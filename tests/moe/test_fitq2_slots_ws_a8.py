@@ -262,7 +262,7 @@ def build_layer(shape, codes, fc1, fc2, *, gated=True, order="input_major", srow
     return layer, (gate, up, down)
 
 
-def ws_options(shape, capacity, *, gated=True, order="input_major", srow_bytes=4, out=None, bcast=True, shared=None,
+def ws_options(shape, capacity, *, gated=True, order="input_major", out=None, bcast=True, shared=None,
                experts=EXPERTS, top_k=TOP_K):
     """The engine's WS INT8 prefill options (bench (f) ``planner_options(..., "a8p", ...)``) at this geometry."""
     from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
@@ -280,7 +280,7 @@ def ws_options(shape, capacity, *, gated=True, order="input_major", srow_bytes=4
                 max_m_blocks=(slots + 63) // 64, sms=sms, workspace_sms=sms,
                 max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=force,
                 trellis_codebook="fitq", moe_block_size=64, rotation_input_dtype="bf16",
-                full_rotation_output_dtype=out or ("bf16" if spark else "fp32"), fitq_srow_bytes=srow_bytes,
+                full_rotation_output_dtype=out or ("bf16" if spark else "fp32"),
                 tile_order=order, activation="silu" if gated else "relu2", warp_specialized=True,
                 ws_dynamic_tiles=True, activations="a8", a8_schedule="fused", broadcast_suh=bcast,
                 ws_shared_fc1_rotation=(spark if shared is None else shared) and gated and bcast)
@@ -748,23 +748,6 @@ def test_ws8s_same_bits_on_every_class_holding_the_codes(set_name):
         if want is None:
             want = got
         assert_same_bits(got, want, f"{set_name} on class {cls}")
-
-
-def test_ws8s_fp16_row_scales():
-    """FP16 fitq_srow tables (fitq_srow_bytes=2): single rows and the paired program where the family matches."""
-    codes, fc1, fc2 = make_layer("P:fq2+fq3", "split")
-    x, ids, w = inputs(QWEN[0], 1_053_800)
-    layer, _ = build_layer(QWEN, codes, fc1, fc2, srow_dtype=torch.float16)
-    launch, buffers = launch_for(ws8s_class_for(layer.codes), CAP, QWEN, srow_bytes=2)
-    b = bind(layer, launch)
-    got = run(x, w, ids, b, buffers)
-    for r, one in single_rows(x, ids, w, b, buffers, range(0, CAP, 101)).items():
-        assert_same_bits(one, got[r:r + 1], f"fp16 srow row {r}")
-    p_launch, p_kernel, p_bind, p_buffers = _paired(layer, CAP, QWEN, srow_bytes=2, **layer_kw(layer))
-    want = run_bound_mixed_trellis(x, w, ids, p_bind, p_buffers).clone()
-    torch.cuda.synchronize()
-    if _same_family(launch, p_kernel):
-        assert_same_bits(got, want, "fp16 srow vs paired")
 
 
 def test_ws8s_planner_entries():

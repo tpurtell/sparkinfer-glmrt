@@ -178,15 +178,15 @@ def test_fitq_q_ws_a16_large_prefill_bitwise_matches_oracle(capacity, bits):
 
 def test_fitq_q_bound_row_scales_layout():
     device = torch.device("cuda", torch.cuda.current_device())
-    srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float16, device=device)
+    srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float32, device=device)
     unit = fitq_q_default_unit("fitq_fq3")
     table = fitq_q_bound_row_scales(srow, unit)
-    assert table.dtype == torch.float16 and table.is_contiguous() and table.data_ptr() % 16 == 0
+    assert table.dtype == torch.float32 and table.is_contiguous() and table.data_ptr() % 16 == 0
     assert torch.equal(table, srow)
-    header = table.as_strided((8,), (1,), table.storage_offset() - 8)
+    header = table.as_strided((4,), (1,), table.storage_offset() - 4)
     assert float(header.view(torch.float32)[3]) == float(np.float32(unit) * np.float32(0.5))
     assert np.float32(unit).view(np.uint32) == ref2.CODES["fq3"].unit_bits
-    with pytest.raises(ValueError, match="FP16"):
+    with pytest.raises(ValueError, match="FP32"):
         fitq_q_bound_row_scales(srow.bfloat16(), unit)
 
 
@@ -332,7 +332,7 @@ def _a8_metrics(got, want):
 
 
 def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, units=None, seed=0, experts=4, top_k=2,
-             assign=None, m128=None, srow_dtype=torch.float16, compare_in_tile=False):
+             assign=None, m128=None, srow_dtype=torch.float32, compare_in_tile=False):
     """A16 and INT8 launches of one fixture, bound, with buffers and inputs. ``m128`` forces the SM120 M128
     INT8 kernels on or off (None: the kernel's own static choice). ``prerotate="shared"`` gives every
     expert one gate/up SUH and the INT8 kernel one input row per token (the Spark export)."""
@@ -359,7 +359,6 @@ def _a8_pair(capacity, block_m, ws_dynamic, shape, bits, *, prerotate=None, unit
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
         force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        fitq_srow_bytes=tiers[0].w13_global_scale.element_size(),
         direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic)
     with sm120_m128_a8_override(None if m128 is None else {"m128_fc1": m128, "m128_fc2": m128}):
         launches = (compile_mixed_trellis(**common, activations="a16"),
@@ -412,7 +411,7 @@ def test_fitq_q_ws_a8_accuracy_and_graph_replay(capacity, block_m, ws_dynamic, p
     (itself bitwise equal to the oracle), at several live row counts of one compiled capacity, with
     canonical marker units, and stable under CUDA graph replay with no allocation."""
     units = tuple(fitq_q_default_unit(base.CODES[b]) for b in bits)
-    _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float16)
+    _check_a8_replay(capacity, block_m, ws_dynamic, prerotate, shape, bits, units, torch.float32)
 
 
 @pytest.mark.parametrize("bits", [(10325, 10235), (10235, 4), (4, 1035), (10345, 1035),
@@ -495,14 +494,14 @@ def test_fitq_q_empty_tier_table_keeps_its_unit_header():
     with the unit in front of it: kernels read both tiers' units before any tile."""
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import _row_scale_table_address
 
-    empty = fitq_q_bound_row_scales(torch.empty(0, dtype=torch.float16), 0.25)
+    empty = fitq_q_bound_row_scales(torch.empty(0, dtype=torch.float32), 0.25)
     assert empty.numel() == 0
     address = _row_scale_table_address(empty)
     assert address != 0 and address % 16 == 0
     assert address == empty.untyped_storage().data_ptr() + 16
-    full = fitq_q_bound_row_scales(torch.ones(16, dtype=torch.float16), 0.25)
+    full = fitq_q_bound_row_scales(torch.ones(16, dtype=torch.float32), 0.25)
     assert _row_scale_table_address(full) == full.data_ptr()
-    plain = torch.empty(0, dtype=torch.float16)
+    plain = torch.empty(0, dtype=torch.float32)
     assert _row_scale_table_address(plain) == plain.data_ptr()
 
 
@@ -1519,7 +1518,7 @@ def test_fitq2_ws_a8_bitwise_cpu_emulation_s10_and_fp16_gate(monkeypatch):
             force_tile_config=tile, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
             moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
             warp_specialized=True, ws_dynamic_tiles=True, activations="a8", a8_schedule="fused",
-            broadcast_suh=bcast_suh, ws_shared_fc1_rotation=shared_rot, fitq_srow_bytes=4,
+            broadcast_suh=bcast_suh, ws_shared_fc1_rotation=shared_rot,
         )
         built_kernels.clear()
         with sm120_m128_a8_override(m128_cfg):
@@ -1663,7 +1662,7 @@ def test_fitq2_fq5_ws_a8_bitwise_cpu_emulation(bits, bcast_suh, assign, monkeypa
         force_tile_config=tile, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         warp_specialized=True, ws_dynamic_tiles=True, activations="a8", a8_schedule="fused",
-        broadcast_suh=bcast_suh, fitq_srow_bytes=4,
+        broadcast_suh=bcast_suh,
     )
     assert built, f"{bits}: no INT8 prefill kernel was built"
     kern = built[-1]

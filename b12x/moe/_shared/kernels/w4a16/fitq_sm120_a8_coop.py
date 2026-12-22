@@ -778,8 +778,8 @@ class CoopSM120A8Mixin:
                     )
                 drs_base = cutlass.select_(
                     dt_e == Int32(1),
-                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
-                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                    get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
+                    get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
                 )
                 sc_col = w_n * Int32(32) + Int32(4) * q
                 down_pairs = []

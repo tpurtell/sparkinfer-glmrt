@@ -227,7 +227,7 @@ def test_low_pair_ws_a8_prefill(bits, monkeypatch):
     from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
 
     selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
-    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
+    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float32)
     assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
 
 
@@ -239,7 +239,7 @@ def test_low_pair_ws_a8_prefill_block32(bits, ws_dynamic, monkeypatch):
     from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
 
     selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
-    q._check_a8_replay(256, 32, ws_dynamic, None, QWEN, bits, _units(bits), torch.float16)
+    q._check_a8_replay(256, 32, ws_dynamic, None, QWEN, bits, _units(bits), torch.float32)
     assert ("FitqMixedTrellisSM120LowWSA8Kernel" in selected) == q._is_sm120(), selected
 
 
@@ -261,7 +261,7 @@ def test_low_fq6_pair_ws_a8_prefill(bits, monkeypatch):
     from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
 
     selected = _record_init(monkeypatch, FitqMixedTrellisWSA8Kernel)
-    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
+    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float32)
     want = "FitqMixedTrellisSM120LowWSA8Kernel" if q._is_sm120() else "FitqMixedTrellisWSA8Kernel"
     assert selected and set(selected) == {want}, selected
 
@@ -284,7 +284,7 @@ def test_low_low_pair_ws_a8_prefill(bits, monkeypatch):
     from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
 
     selected = _record_init(monkeypatch, FitqMixedTrellisSM120LowWSA8Kernel)
-    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float16)
+    q._check_a8_replay(256, 64, True, None, QWEN, bits, _units(bits), torch.float32)
     assert selected == [], selected
 
 
@@ -394,7 +394,7 @@ def test_low_pair_ws_a8_bitwise_cpu_emulation(bits, monkeypatch):
         max_m_blocks=(slots + block - 1) // block, sms=sms, max_shared_mem=smem, force_tile_config=tile,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=block,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", warp_specialized=True,
-        ws_dynamic_tiles=True, activations="a8", a8_schedule="fused", fitq_srow_bytes=4)
+        ws_dynamic_tiles=True, activations="a8", a8_schedule="fused")
     assert built, "no INT8 prefill kernel was built"
     gate_mode = "fp16" if getattr(built[-1], "ws_fp16_gate", False) else "s10"
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,

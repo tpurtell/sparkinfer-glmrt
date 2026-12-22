@@ -1301,7 +1301,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             )
         else:
             rs_idx = local * Int32(self.hidden_size) + col
-        fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
+        fa, fb = load_srow_pair(g_base, rs_idx)
         if cutlass.const_expr(self.static_units[tier] is None):
             unit = ld_global_nc_f32(g_base - Int64(4))
         else:
@@ -1902,7 +1902,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             )
         else:
             rs_idx = local * Int32(self.hidden_size) + col
-        fa, fb = load_srow_pair(g_base, rs_idx, self.fitq_srow_bytes)
+        fa, fb = load_srow_pair(g_base, rs_idx)
         if cutlass.const_expr(self.static_units[tier] is None):
             unit = ld_global_nc_f32(g_base - Int64(4))
         else:

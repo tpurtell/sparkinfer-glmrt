@@ -216,7 +216,7 @@ def test_bench_backend_serves_a16_decode():
 def test_a16_planner_refusals_before_any_device_work(change, match):
     kw = dict(size_m=16, hidden_size=2048, intermediate_size=512, top_k=8, route_num_experts=16, max_m_blocks=32,
               sms=188, max_shared_mem=101376, force_tile_config=(64, 256, 64, 256), tier_bits=(2020,),
-              trellis_codebook="fitq", activations="a16", a8_decode=False, fitq_srow_bytes=4)
+              trellis_codebook="fitq", activations="a16", a8_decode=False)
     kw.update(change)
     with pytest.raises((ValueError, TypeError), match=match):
         fs.compile_fitq2_slots(**kw)

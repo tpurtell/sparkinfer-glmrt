@@ -29,20 +29,9 @@ POINTERS = ("rotated_inputs", "payload", "input_block_scales", "partial", "outpu
 SCALARS = ("rows", "rotation_id", "cta_limit")
 
 
-def _srow_geometry(codebook, fitq_srow_bytes):
-    # Keep legacy geometry/cache keys unchanged. FP32 specializes every consuming program.
-    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
-        raise ValueError("fitq_srow_bytes must be 2 or 4")
-    if fitq_srow_bytes == 2:
-        return {}
-    if codebook not in FITQ_BITS:
-        raise ValueError("fitq_srow_bytes=4 requires a FITQ codebook")
-    return {"fitq_srow_bytes": fitq_srow_bytes}
-
-
 def geometry(input_features, output_features, *, bits=4, codebook="e4m3",
              sharded_side=1, rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
-             compact_head_shard=False, fitq_srow_bytes=2):
+             compact_head_shard=False):
     values = (input_features, output_features, rotation_count, max_rows)
     if any(type(v) is not int or not 0 < v <= 2**31-1 for v in values):
         raise ValueError("trellis geometry must contain positive int32 dimensions")
@@ -66,7 +55,6 @@ def geometry(input_features, output_features, *, bits=4, codebook="e4m3",
         raise ValueError("trellis partials exceed signed int64 addressing")
     return dict(abi_version=ABI_VERSION, input_features=input_features,
                 output_features=output_features, bits=bits, codebook=codebook,
-                **_srow_geometry(codebook, fitq_srow_bytes),
                 sharded_side=sharded_side, rotation_count=rotation_count,
                 max_rows=max_rows, split_k_blocks=8, splits=splits, input_dtype=input_dtype,
                 ctas_per_sm=CTAS_PER_SM, **({"groups": groups} if groups != 1 else {}),
@@ -176,11 +164,11 @@ class _GroupedPointersLive:
 def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                                codebook="e4m3", sharded_side=1,
                                rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
-                               compact_head_shard=False, live_rows: bool = False, fitq_srow_bytes=2):
+                               compact_head_shard=False, live_rows: bool = False):
     g = geometry(input_features, output_features, bits=bits, codebook=codebook,
                  sharded_side=sharded_side, rotation_count=rotation_count,
                  max_rows=max_rows, groups=groups, input_dtype=input_dtype,
-                 compact_head_shard=compact_head_shard, fitq_srow_bytes=fitq_srow_bytes)
+                 compact_head_shard=compact_head_shard)
     if live_rows:
         from b12x.gemm.trellis_linear._native import live_rows_unsupported
         reason = live_rows_unsupported(g)
@@ -188,7 +176,7 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
             raise ValueError(f"trellis_linear live_rows: {reason}")
     k, n, s = g["input_features"], g["output_features"], g["splits"]
     # FITQ payloads carry the native per-output row scales after the tiles.
-    payload_bytes = (fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = (fitq_payload_bytes(k, n, codebook)
                      if codebook in FITQ_BITS else k*n*bits//8)
     if groups == 1:
         operands = with_live_rows((
@@ -270,7 +258,7 @@ FUSED_SCALARS = ("rows", "cta_limit")
 
 def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
                    sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16",
-                   prerotated=False, fitq_srow_bytes=2):
+                   prerotated=False):
     from b12x.gemm.trellis_linear._fused_k8 import FUSED_DECODE_MAX_ROWS, fused_scratch_bytes
 
     values = (input_features, output_features, max_rows)
@@ -304,7 +292,6 @@ def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
         input_dtype=input_dtype,
         output_dtype=output_dtype,
         ctas_per_sm=CTAS_PER_SM,
-        **_srow_geometry(codebook, fitq_srow_bytes),
         **({"prerotated_input": True} if prerotated else {}),
     )
 
@@ -450,11 +437,11 @@ class _FusedRawPointersLive:
 def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                                      codebook="mul1", sharded_side=1, max_rows=64,
                                      input_dtype="bf16", output_dtype="bf16",
-                                     live_rows: bool = False, prerotated: bool = False, fitq_srow_bytes=2):
+                                     live_rows: bool = False, prerotated: bool = False):
     """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program.
 
     ``fitq_plain8`` payloads append the native per-output row scales after the
-    tiles (``K*N + fitq_srow_bytes*N`` bytes); the egress applies them before the output H128.
+    tiles (``K*N + 4*N`` bytes); the egress applies them before the output H128.
     ``prerotated=True`` takes the BF16 rows ``trellis_input`` stored in place of ``x`` and ``suh``
     and launches no ingress: matrices with one input and equal signs share one rotation. The decode and egress
     are those of the fused program, and ``scratch`` holds the partials alone. ``fitq_plain8`` reads those rows in the
@@ -466,11 +453,10 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, max_rows=max_rows,
         input_dtype=input_dtype, output_dtype=output_dtype, prerotated=prerotated,
-        fitq_srow_bytes=fitq_srow_bytes,
     )
     k, n = g["input_features"], g["output_features"]
     scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n, prerotated=prerotated)
-    payload_bytes = (fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = (fitq_payload_bytes(k, n, codebook)
                      if codebook in FITQ_BITS else k*n*bits//8)
     if prerotated:
         out_dt = torch.bfloat16 if output_dtype == "bf16" else torch.float32
@@ -522,7 +508,6 @@ class _FitqA8Pointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
-            fitq_srow_bytes=g.get("fitq_srow_bytes", 2),
         )
 
     @cute.jit
@@ -545,7 +530,7 @@ class _FitqA8Pointers:
 def compile_trellis_linear_a8_aot(*, input_features, output_features, bits=8,
                                   codebook="fitq_plain8", sharded_side=1,
                                   rotation_count=4, max_rows=4096,
-                                  input_dtype="bf16", fitq_srow_bytes=2):
+                                  input_dtype="bf16"):
     """Explicit opt-in INT8 IMMA (A8) prefill program for FITQ dense projections.
 
     Separate ABI from ``compile_trellis_linear_aot``: never replaces exact A16
@@ -563,10 +548,9 @@ def compile_trellis_linear_a8_aot(*, input_features, output_features, bits=8,
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, rotation_count=rotation_count,
         max_rows=max_rows, groups=1, input_dtype=input_dtype,
-        fitq_srow_bytes=fitq_srow_bytes,
     )
     k, n = g["input_features"], g["output_features"]
-    payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = fitq_payload_bytes(k, n, codebook)
     scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, k)
     operands = (
         Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
@@ -595,7 +579,6 @@ class _FitqH128A8Pointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
-            fitq_srow_bytes=g.get("fitq_srow_bytes", 2),
         )
 
     @cute.jit
@@ -623,7 +606,6 @@ class _FitqH128IngressA8Pointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
-            fitq_srow_bytes=g.get("fitq_srow_bytes", 2),
         )
 
     @cute.jit
@@ -648,7 +630,6 @@ class _FitqA8PrequantPointers:
             g["codebook"],
             sharded_side=g["sharded_side"],
             max_rows=g["max_rows"],
-            fitq_srow_bytes=g.get("fitq_srow_bytes", 2),
         )
 
     @cute.jit
@@ -666,7 +647,7 @@ class _FitqA8PrequantPointers:
 
 def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=8,
                                        codebook="fitq_plain8", sharded_side=1,
-                                       max_rows=4096, input_dtype="bf16", fitq_srow_bytes=2):
+                                       max_rows=4096, input_dtype="bf16"):
     """Explicit opt-in fused H128 + INT8 IMMA (A8) prefill program for FITQ dense projections.
 
     Fuses ``H128(F32(x) * F32(suh))`` directly into natural-order INT8 quantization (FITQ 2.0) +
@@ -683,10 +664,9 @@ def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, rotation_count=1,
         max_rows=max_rows, groups=1, input_dtype=input_dtype,
-        fitq_srow_bytes=fitq_srow_bytes,
     )
     k, n = g["input_features"], g["output_features"]
-    payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = fitq_payload_bytes(k, n, codebook)
     scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, k)
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{k}]"),
@@ -735,7 +715,7 @@ def compile_trellis_input_a8_aot(*, features, codebook="fitq_plain8", max_rows=4
 
 def compile_trellis_linear_a8_prequant_aot(*, input_features, output_features, bits=8,
                                            codebook="fitq_plain8", sharded_side=1,
-                                           max_rows=4096, input_dtype="bf16", fitq_srow_bytes=2):
+                                           max_rows=4096, input_dtype="bf16"):
     """Opt-in A8 IMMA GEMM consuming pre-quantized scratch from ``compile_trellis_input_a8_aot``."""
     from b12x.gemm.trellis_linear._fitq_a8 import fitq_a8_scratch_bytes
 
@@ -747,10 +727,9 @@ def compile_trellis_linear_a8_prequant_aot(*, input_features, output_features, b
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, rotation_count=1,
         max_rows=max_rows, groups=1, input_dtype=input_dtype,
-        fitq_srow_bytes=fitq_srow_bytes,
     )
     k, n = g["input_features"], g["output_features"]
-    payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = fitq_payload_bytes(k, n, codebook)
     scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, k)
     operands = (
         Operand("payload", torch.uint8, f"[{payload_bytes}]"),
@@ -773,7 +752,7 @@ class _FitqA8DecodePointers:
         from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
         self.core = Fitq2A8Decode(
             g["input_features"], g["output_features"], g["codebook"], sharded_side=g["sharded_side"],
-            max_rows=g["max_rows"], fitq_srow_bytes=g.get("fitq_srow_bytes", 2),
+            max_rows=g["max_rows"],
         )
         self.rotations = g["rotation_count"]
 
@@ -806,7 +785,7 @@ class _FitqA8DecodePointersLive(_FitqA8DecodePointers):
 def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bits=8,
                                          codebook="fitq_plain8", sharded_side=1,
                                          rotation_count=4, max_rows=64, input_dtype="bf16",
-                                         live_rows: bool = False, fitq_srow_bytes=2):
+                                         live_rows: bool = False):
     """Explicit opt-in INT8 IMMA (A8) token decode for dense FITQ 2.0 projections, rows 1..64 (#1057).
 
     The A16 decode ABI with ``scratch`` in place of ``partial``: rotated BF16 inputs in the A16 producer order and
@@ -827,10 +806,9 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
         input_features, output_features, bits=bits, codebook=codebook,
         sharded_side=sharded_side, rotation_count=rotation_count,
         max_rows=max_rows, groups=1, input_dtype=input_dtype,
-        fitq_srow_bytes=fitq_srow_bytes,
     )
     k, n = g["input_features"], g["output_features"]
-    payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
+    payload_bytes = fitq_payload_bytes(k, n, codebook)
     scratch_bytes_cap = a8d_scratch_bytes(max_rows, k, n)
     operands = with_live_rows((
         Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),

@@ -129,7 +129,6 @@ class FitqPrefill128x64:
         self.n = native.n
         self.bits = native.bits
         self.fitq = native.fitq
-        self.fitq_srow_bytes = native.fitq_srow_bytes
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.input_units = native.input_units
@@ -311,13 +310,13 @@ class FitqPrefill128x64:
                     grand_total[n8, v] = add_rn_f32(grand_total[n8, v], split_total[n8, v])
         # Option C: n-half h column j is output 2j + h, so the lane's outputs of n16 tile n_local are
         # 16 * n_local + 4c .. +3, stored as (h0 v0, h1 v0, h0 v1, h1 v1) with one 16-byte store per row (plain8:
-        # MC's n order and pairs).
+        # contiguous n-halves and pairs).
         col_q = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(_fitq_lane_cols(self.fitq))
         srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
         sc = cute.make_rmem_tensor((2, 4), Float32)
         for n_local in cutlass.range_constexpr(2):
             sc[n_local, 0], sc[n_local, 1], sc[n_local, 2], sc[n_local, 3] = _fitq_scale_quad(
-                srow_ptr, col_q + Int32(16 * n_local), self.fitq_srow_bytes, self.output_unit_bits,
+                srow_ptr, col_q + Int32(16 * n_local), self.output_unit_bits,
                 self.fitq == FITQ_PLAIN8,
             )
         for m_sub in cutlass.range_constexpr(2):
@@ -411,7 +410,6 @@ class FitqPrefillSplitKTail:
         self.bits = native.bits
         self.fitq = native.fitq
         self.splits = native.splits
-        self.fitq_srow_bytes = native.fitq_srow_bytes
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.wide = wide
@@ -514,7 +512,7 @@ class FitqPrefillSplitKTail:
         row_grp = tid >> Int32(5)
         col = nb64 * Int32(64) + col_pair * Int32(2)
         srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+        rs0, rs1 = load_srow_pair(srow_ptr, col)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
         sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
@@ -557,7 +555,6 @@ class FitqPrefill128x96Full:
         self.fitq = native.fitq
         self.splits = native.splits
         self.input_units = native.input_units
-        self.fitq_srow_bytes = native.fitq_srow_bytes
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.n96 = (self.n + 95) // 96
@@ -839,7 +836,7 @@ class FitqPrefill128x96Full:
         row_base = m0 + (cw_out >> Int32(2)) * Int32(64) + (lane_out >> Int32(2))
         _fitq96_epilogue(
             total, out_lo, payload_t.iterator.toint() + Int64(self.row_scale_offset), output_ptr,
-            row_base, col0, cw_out, lane_out, rows, self.n, self.splits, self.fitq_srow_bytes,
+            row_base, col0, cw_out, lane_out, rows, self.n, self.splits,
             self.output_unit_bits, self.fitq == FITQ_PLAIN8,
         )
         return step_k128

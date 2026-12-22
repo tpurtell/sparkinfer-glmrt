@@ -1708,7 +1708,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                         warp_row,
                         w_n,
                         lane,
-                        row_scales_addr + Int64(c_idx) * Int64(tile_n * self.fitq_srow_bytes),
+                        row_scales_addr + Int64(c_idx) * Int64(tile_n * 4),
                     )
                     if c_idx + Int32(1) < n_chunk:
                         _cp_async_wait_rem(rem_after, pref - 1)
@@ -2267,7 +2267,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                        row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(4)
                                         b_k16_stride_0, b_tile_base_0 = self._b_tile_address(
                                             True, tile_u32_0, cta_n_blocks, proj, local_expert,
                                             local_n_tile, tier0_gate_experts,
@@ -2278,7 +2278,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                        row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(4)
                                         b_k16_stride_0, b_tile_base_0 = self._b_tile_address(
                                             False, tile_u32_0, cta_n_blocks, None, local_expert,
                                             output_n_tile, None,
@@ -2317,7 +2317,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                             + Int64(local_expert) * Int64(self.intermediate_size)
                                             + Int64(local_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                        row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(4)
                                         b_k16_stride_1, b_tile_base_1 = self._b_tile_address(
                                             True, tile_u32_1, cta_n_blocks, proj, local_expert,
                                             local_n_tile, tier1_gate_experts,
@@ -2328,7 +2328,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                             Int64(local_expert) * Int64(self.hidden_size)
                                             + Int64(output_n_tile) * Int64(tile_n)
                                         )
-                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                        row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(4)
                                         b_k16_stride_1, b_tile_base_1 = self._b_tile_address(
                                             False, tile_u32_1, cta_n_blocks, None, local_expert,
                                             output_n_tile, None,
@@ -2596,7 +2596,7 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
                                             False, tile_u32, cta_n_blocks, None, local_expert,
                                             output_n_tile, None,
                                         )
-                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                    row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(4)
                                     b_tensor_base = get_ptr_as_int64(t_b, Int64(0))
                                     b_slab_step_bytes = Int64(8) * b_k16_stride * Int64(4)
                                     fb_n64_k_tiles = (

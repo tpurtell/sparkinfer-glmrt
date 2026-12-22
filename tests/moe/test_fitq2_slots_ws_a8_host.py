@@ -198,7 +198,7 @@ for hidden, inter in ((2048, 512), (4096, 1024 if spark else 2048)):
         launch = host.compile_fitq2_slots_ws_a8(
             size_m=1024, hidden_size=hidden, intermediate_size=inter, top_k=8, route_num_experts=256,
             max_m_blocks=160, sms=int(target.multi_processor_count), workspace_sms=int(target.multi_processor_count),
-            max_shared_mem=smem, force_tile_config=(64, 256, 64, 256), slot_class=cls, fitq_srow_bytes=4,
+            max_shared_mem=smem, force_tile_config=(64, 256, 64, 256), slot_class=cls,
             moe_block_size=64, full_rotation_output_dtype="bf16" if spark else "fp32", ws_dynamic_tiles=True,
             a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
         k = launch.kernel
@@ -261,7 +261,7 @@ paths = {
 for path, extra in paths.items():
     kw = dict(hidden_size=2048, intermediate_size=512, top_k=8, route_num_experts=256, max_m_blocks=160, sms=sms,
               workspace_sms=sms, max_shared_mem=int(target.shared_memory_per_block_optin), trellis_codebook="fitq",
-              force_tile_config=(64, 256, 64, 256), tier_bits=(2020, 2030), fitq_srow_bytes=4, **extra)
+              force_tile_config=(64, 256, 64, 256), tier_bits=(2020, 2030), **extra)
     for entry in (fs.compile_fitq2_slots, mt.compile_mixed_trellis):
         for block in (None, 8, 16, 32, 64):
             fs._CACHE.clear()
@@ -308,7 +308,7 @@ def _bind_one_layer(broadcast, *, up_rows, gate_rows, E=8, H=128):
     from tests.moe.test_fitq2_slots_cpu import _cpu_tier
 
     values = dict(hidden_size=H, intermediate_size=H, top_k=2, total_experts=E, route_num_experts=E,
-                  trellis_codebook="fitq", fitq_srow_bytes=2, tile_order="input_major", activation="silu",
+                  trellis_codebook="fitq", tile_order="input_major", activation="silu",
                   slot_class="L", code_menu=host.ws8s_class_menu("L"), broadcast_suh=broadcast, broadcast_svh=False,
                   fitq_ws_a8_accum_bits=32, fitq_ws_a8_shared_rotation=False)
     launch = host.FitqSlotsWsA8CompileResult(**{

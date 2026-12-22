@@ -3,7 +3,7 @@
 Covers BF16 standalone projections (``N >= 512``, ``groups == 1``, non-compact-head)
 across all three codebooks (``mcg``, ``mul1``, and FITQ 2.0 ``fitq_t4`` / ``fitq_q4k6`` /
 ``fitq_plain8``, read in the 2.0 tile order of :mod:`._fitq2`: option-C lanes, each lane's outputs
-``4c .. 4c+3`` of an N16 tile stored as one quad; plain8's re-tile keeps MC's n order and epilogues) and all three
+``4c .. 4c+3`` of an N16 tile stored as one quad; plain8's re-tile keeps contiguous n-halves and epilogues) and all three
 compact bit-widths (``K4``, ``K6``, ``K8``) for both
 exact and ``*d_live_rows`` decode (``rows = 1..64``).
 
@@ -332,18 +332,17 @@ class Sm120Decode:
         self.input_units = int(g["sharded_side"]) == 2
         self.tile_bytes = 32 * self.bits
         self.k16_byte_stride = 8 * self.tile_bytes
-        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq] if self.fitq is not None else 0
         self.needs_u1 = not (self.bits == 4 and self.fitq is None)
         # FITQ 2.0 split codes: a lane's tile words are (c0, c1) from ``_load_tile_words`` plus the fine pair
         # (f0, f1) from ``_load_fine_words`` (FITQ only; MCG/MUL1 keep their (u0, u1) words).
         self.fitq_split = self.fitq in (FITQ_T4, FITQ_Q4K6)
-        # FITQ 2.0 quad epilogue (fq4 / fq6): the lane's outputs 4c .. 4c+3. plain8's loader re-tile keeps MC's
-        # n order (byte 8l + 4h + v is output 8h + g), so plain8 keeps MC's epilogues and split reduces.
+        # FITQ 2.0 quad epilogue (fq4 / fq6): the lane's outputs 4c .. 4c+3. plain8's loader re-tile keeps contiguous
+        # n-halves (byte 8l + 4h + v is output 8h + g), so plain8 uses paired epilogues and split reduces.
         self.fitq_quad = self.fitq_split
         # FITQ 2.0 fq6 tiles: lane pairs share their four words (one 8-byte load each, even lanes the coarse pair,
-        # odd lanes the fine pair, swapped by two shuffles at decode), so the word buffers keep MC's size.
+        # odd lanes the fine pair, swapped by two shuffles at decode), so the word buffers hold two words per lane.
         self.fitq_fine_buf = False
         # fq4 (loader word order [C2g, C2g+1, F2g, F2g+1] per lane group): one 16-byte load per lane gives all four
         # words, no exchange; four registers per buffered tile.
@@ -496,7 +495,7 @@ class Sm120Decode:
         prev_lane = (lane + Int32(31)) & Int32(31)
         shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
         if cutlass.const_expr(self.fitq_split):
-            # FITQ 2.0 consts (prev_lane, k0, k1, sck, sh, fsh) in the MC slots: k0_0 = k0, k1_0 = k1,
+            # FITQ 2.0 consts (prev_lane, k0, k1, sck, sh, fsh) in the shared slots: k0_0 = k0, k1_0 = k1,
             # k0_1 = sck (fq6 only), sh0 = sh (see ``_fitq2_consts``).
             prev_lane, k0_0, k1_0, sck, sh0, fsh = fitq2_lane_consts(lane, self.fitq)
             k0_1 = sck if cutlass.const_expr(self.fitq == FITQ_Q4K6) else Uint32(0)
@@ -592,7 +591,7 @@ class Sm120Decode:
             srow_ptr = payload_ptr + Int64(self.row_scale_offset)
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             for n in cutlass.range_constexpr(2):
-                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
+                rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)))
                 sc[n, 0], sc[n, 1] = (
                     (rs0, rs1)
                     if cutlass.const_expr(self.fitq == FITQ_PLAIN8)
@@ -603,7 +602,7 @@ class Sm120Decode:
     @cute.jit
     def _scale_quad(self, payload_ptr: Int64, col: Int32):
         """FITQ output factors of physical outputs ``col .. col+3``: ``fp32(srow) * unit`` (plain8: ``fp32(srow)``)."""
-        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col, self.fitq_srow_bytes)
+        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col)
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
             return rs
         unit = u32_as_f32(Uint32(self.output_unit_bits))
@@ -648,7 +647,7 @@ class Sm120Decode:
                         s0 = add_rn_f32(s0, v0)
                         s1 = add_rn_f32(s1, v1)
                     if cutlass.const_expr(self.fitq is not None):
-                        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+                        rs0, rs1 = load_srow_pair(srow_ptr, col)
                         if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
                             rs0, rs1 = rs0 * unit, rs1 * unit
                         s0, s1 = s0 * rs0, s1 * rs1
@@ -690,7 +689,7 @@ class Sm120Decode:
                         s0 = add_rn_f32(s0, v0)
                         s1 = add_rn_f32(s1, v1)
                     if cutlass.const_expr(self.fitq is not None):
-                        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+                        rs0, rs1 = load_srow_pair(srow_ptr, col)
                         if cutlass.const_expr(self.fitq != FITQ_PLAIN8):
                             rs0, rs1 = rs0 * unit, rs1 * unit
                         s0, s1 = s0 * rs0, s1 * rs1
@@ -1997,7 +1996,7 @@ class Sm120Decode:
                 t3 = add_rn_f32(t3, u32_as_f32(v3))
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
-                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col)
                 if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                     st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
                 else:
@@ -2036,7 +2035,7 @@ class Sm120Decode:
                 t3 = add_rn_f32(t3, u32_as_f32(v3))
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
-                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col)
                 if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                     st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
                 else:

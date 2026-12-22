@@ -4,7 +4,7 @@ One warp decodes every tile of a ``[N=32, K=64]`` golden matrix (from global and
 for bit, against the CPU oracle (tests/_reference/fitq2_trellis.py): the lane's code words, its four BF16 B pairs and
 its two INT8 B registers. It then runs the option-C MMAs: bf16 ``m16n8k16`` with the lane's 8-byte activation loads
 and INT8 ``m16n8k32`` on the raw step words, and stores the accumulators through the epilogue quad (physical outputs
-``4c..4c+3``; plain8, whose re-tile keeps MC's n order, ``2c, 2c+1`` and ``+ 8``). Integer activations keep both MMAs
+``4c..4c+3``; plain8, whose re-tile keeps contiguous n-halves, ``2c, 2c+1`` and ``+ 8``). Integer activations keep both MMAs
 exact, so they too compare bitwise.
 """
 import base64
@@ -130,7 +130,7 @@ def _kernel(kind: str, smem: bool):
                         i1 = list(imma_m16n8k32_s8(*i1, *regs, s8_prev[1], s8[1]))
                     s8_prev = s8
                 if cutlass.const_expr(plain8):
-                    # plain8 re-tile (MC n order): n-half h column j is output 16 tj + 8h + j.
+                    # plain8 re-tile (contiguous n-halves): n-half h column j is output 16 tj + 8h + j.
                     col = Int32(16 * tj) + (lane & Int32(3)) * Int32(2)
                     for nh, (hm, im) in enumerate(((h0, i0), (h1, i1))):
                         for e in cutlass.range_constexpr(2):

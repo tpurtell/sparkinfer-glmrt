@@ -89,7 +89,6 @@ def _base_ungated_fitq_moe_kwargs(**overrides) -> dict:
         trellis_bits=10325,
         trellis_codebook="fitq",
         mixed_fitq_row_scales=True,
-        fitq_srow_bytes=2,
         intermediate_rotation=True,
         full_rotation=True,
         rotation_input_dtype="bf16",
@@ -131,8 +130,7 @@ def test_clamped_relu2_activation_contract() -> None:
 
 def test_ungated_clamped_relu2_and_fitq_constructor_and_cache_keys(monkeypatch) -> None:
     _mock_cuda_props(monkeypatch, cc=(12, 0))
-    moe_clamped_16_fp16 = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs(fitq_srow_bytes=2))
-    moe_clamped_16_fp32 = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs(fitq_srow_bytes=4))
+    moe_clamped_16 = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs())
     moe_clamped_8 = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs(swiglu_limit=8.0))
     moe_relu2 = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs(activation="relu2"))
     moe_bcast = W4A16FusedMoeKernel(**_base_ungated_fitq_moe_kwargs(broadcast_suh=True))
@@ -145,21 +143,18 @@ def test_ungated_clamped_relu2_and_fitq_constructor_and_cache_keys(monkeypatch) 
         )
     )
 
-    assert moe_clamped_16_fp16.activation == CLAMPED_RELU2
-    assert moe_clamped_16_fp16.activation_is_gated is False
-    assert moe_clamped_16_fp16.activation_is_clamped_relu2 is True
-    assert moe_clamped_16_fp16.swiglu_limit == 16.0
-    assert moe_clamped_16_fp16.fc1_cols == 7168
-    assert moe_clamped_16_fp16.fc1.fc1_is_gated is False
-    assert moe_clamped_16_fp16.fc1.epilogue_relu2 is False
-    assert moe_clamped_16_fp16.fc1.fitq_code == "fitq_q3k2p5"
-    assert moe_clamped_16_fp16.fitq_srow_bytes == 2
-    assert moe_clamped_16_fp32.fitq_srow_bytes == 4
-    assert moe_clamped_16_fp16.__cache_key__ != moe_clamped_16_fp32.__cache_key__
-    assert moe_clamped_16_fp16.__cache_key__ != moe_clamped_8.__cache_key__
-    assert moe_clamped_16_fp16.__cache_key__ != moe_relu2.__cache_key__
-    assert moe_clamped_16_fp16.__cache_key__ != moe_bcast.__cache_key__
-    assert moe_clamped_16_fp16.__cache_key__ != moe_a8.__cache_key__
+    assert moe_clamped_16.activation == CLAMPED_RELU2
+    assert moe_clamped_16.activation_is_gated is False
+    assert moe_clamped_16.activation_is_clamped_relu2 is True
+    assert moe_clamped_16.swiglu_limit == 16.0
+    assert moe_clamped_16.fc1_cols == 7168
+    assert moe_clamped_16.fc1.fc1_is_gated is False
+    assert moe_clamped_16.fc1.epilogue_relu2 is False
+    assert moe_clamped_16.fc1.fitq_code == "fitq_q3k2p5"
+    assert moe_clamped_16.__cache_key__ != moe_clamped_8.__cache_key__
+    assert moe_clamped_16.__cache_key__ != moe_relu2.__cache_key__
+    assert moe_clamped_16.__cache_key__ != moe_bcast.__cache_key__
+    assert moe_clamped_16.__cache_key__ != moe_a8.__cache_key__
     assert moe_mul1.activation_is_clamped_relu2 is True
 
     # Fail-closed checks
@@ -223,14 +218,13 @@ def test_build_projection_tiered_maps_ungated() -> None:
 
 
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)], ids=["sm120", "sm121"])
-@pytest.mark.parametrize("srow_bytes", [2, 4], ids=["fp16_srow", "fp32_srow"])
 @pytest.mark.parametrize(
     ("hidden", "inter"),
     [(1536, 7168), (768, 4096)],
     ids=["flash", "nano"],
 )
 def test_ws_a16_whole_pair_2p5_3p5_constructs_on_sm120_and_sm121(
-    monkeypatch, cc: tuple[int, int], srow_bytes: int, hidden: int, inter: int
+    monkeypatch, cc: tuple[int, int], hidden: int, inter: int
 ) -> None:
     _mock_cuda_props(monkeypatch, cc=cc)
     common = _base_ungated_fitq_moe_kwargs(
@@ -239,7 +233,6 @@ def test_ws_a16_whole_pair_2p5_3p5_constructs_on_sm120_and_sm121(
         intermediate_size=inter,
         moe_block_size=64,
         max_m_blocks=512,
-        fitq_srow_bytes=srow_bytes,
     )
     driver = W4A16FusedMoeKernel(**{**common, "num_experts": 512, "trellis_bits": 10325})
     t0 = W4A16FusedMoeKernel(**{**common, "num_experts": 256, "trellis_bits": 10325})
@@ -257,7 +250,6 @@ def test_ws_a16_whole_pair_2p5_3p5_constructs_on_sm120_and_sm121(
     assert ws.ws_fused_fc1_act is False
     assert ws.ws_bits == (10325, 10235)
     assert ws.ws_codes == ("fitq_q3k2p5", "fitq_q2k3p5")
-    assert ws.fitq_srow_bytes == srow_bytes
     assert ws.shared_words * 4 <= 101376
 
 
@@ -279,7 +271,7 @@ def test_ws_a16_whole_pair_2p5_3p5_constructs_on_sm120_and_sm121(
         ((4, 1046), 256, True, "a8"),
     ],
 )
-def test_fitq2_ungated_aot_dispatch_fp16_and_fp32_srow_distinct_cache_keys(
+def test_fitq2_ungated_aot_dispatch(
     monkeypatch,
     target: str,
     bits: tuple[int, int],
@@ -288,60 +280,51 @@ def test_fitq2_ungated_aot_dispatch_fp16_and_fp32_srow_distinct_cache_keys(
     activations: str,
 ) -> None:
     dispatch, mt, _ = _aot_dispatcher(monkeypatch)
-    keys = []
-    for srow_bytes in (2, 4):
-        kernel, _ = dispatch(
-            aot_target.TARGETS[target],
-            size_m=capacity,
-            hidden_size=1536,
-            intermediate_size=7168,
-            top_k=10,
-            tier0_bits=bits[0],
-            tier1_bits=bits[1],
-            activation=CLAMPED_RELU2,
-            warp_specialized=ws,
-            ws_dynamic_tiles=ws,
-            moe_block_size=64 if ws else 8,
-            activations=activations,
-            broadcast_suh=(activations == "a8"),
-            fitq_srow_bytes=srow_bytes,
-        )
-        (plan,) = mt._CACHE.values()
-        assert plan.fitq_srow_bytes == kernel.fitq_srow_bytes == srow_bytes
-        assert plan.tier_keys == bits
-        assert plan.activation == CLAMPED_RELU2
-        assert kernel.driver.activation_is_gated is False
-        assert kernel.driver.activation_is_clamped_relu2 is True
-        if activations == "a8":
-            assert plan.fitq_ws_a8_fused_reduce is True
-            assert kernel._layout_fc1["gate_hi_off"] == kernel._layout_fc1["gate_lo_off"]
-            assert not kernel.ws_m128_fc1 and not kernel.ws_m128_fc2
-            if target == "sm120" and (bits[0] == bits[1] or bits == (2020, 2030)):
-                assert type(kernel) is FitqMixedTrellisSM120WSA8Kernel
-            else:
-                assert type(kernel) is FitqMixedTrellisWSA8Kernel
-        elif ws:
-            assert type(kernel) is W4A16MixedTrellisWSKernel
+    kernel, _ = dispatch(
+        aot_target.TARGETS[target],
+        size_m=capacity,
+        hidden_size=1536,
+        intermediate_size=7168,
+        top_k=10,
+        tier0_bits=bits[0],
+        tier1_bits=bits[1],
+        activation=CLAMPED_RELU2,
+        warp_specialized=ws,
+        ws_dynamic_tiles=ws,
+        moe_block_size=64 if ws else 8,
+        activations=activations,
+        broadcast_suh=(activations == "a8"),
+    )
+    (plan,) = mt._CACHE.values()
+    assert plan.tier_keys == bits
+    assert plan.activation == CLAMPED_RELU2
+    assert kernel.driver.activation_is_gated is False
+    assert kernel.driver.activation_is_clamped_relu2 is True
+    if activations == "a8":
+        assert plan.fitq_ws_a8_fused_reduce is True
+        assert kernel._layout_fc1["gate_hi_off"] == kernel._layout_fc1["gate_lo_off"]
+        assert not kernel.ws_m128_fc1 and not kernel.ws_m128_fc2
+        if target == "sm120" and (bits[0] == bits[1] or bits == (2020, 2030)):
+            assert type(kernel) is FitqMixedTrellisSM120WSA8Kernel
         else:
-            assert type(kernel) is mt.W4A16MixedTrellisKernel
-        keys.append(kernel.__cache_key__)
-    assert keys[0] != keys[1]
-
-    # Verify FP16 and FP32 row-scale headers preserve the 16-byte aligned half-unit at byte -4.
-    for dtype in (torch.float16, torch.float32):
-        raw = torch.linspace(0.25123456, 3.74876543, 256, dtype=dtype)
-        table = fitq_row_scale_table([raw], device=torch.device("cpu"), dtype=dtype)
-        for rows in (table, table[:0]):
-            bound = fitq_q_bound_row_scales(rows, 0.125)
-            assert bound.dtype == dtype and torch.equal(bound, rows)
-            assert bound.storage_offset() * bound.element_size() == 16
-            assert bound.as_strided((bound.storage_offset(),), (1,), 0).view(torch.float32)[3] == 0.0625
+            assert type(kernel) is FitqMixedTrellisWSA8Kernel
+    elif ws:
+        assert type(kernel) is W4A16MixedTrellisWSKernel
+    else:
+        assert type(kernel) is mt.W4A16MixedTrellisKernel
+    dtype = torch.float32
+    raw = torch.linspace(0.25123456, 3.74876543, 256, dtype=dtype)
+    table = fitq_row_scale_table([raw], device=torch.device("cpu"), dtype=dtype)
+    for rows in (table, table[:0]):
+        bound = fitq_q_bound_row_scales(rows, 0.125)
+        assert bound.dtype == dtype and torch.equal(bound, rows)
+        assert bound.storage_offset() * bound.element_size() == 16
+        assert bound.as_strided((bound.storage_offset(),), (1,), 0).view(torch.float32)[3] == 0.0625
 
 
 @pytest.mark.parametrize("bits", [(10325, 10235), (10325, 10325), (10235, 10235)], ids=["2p5+3p5", "2p5_flat", "3p5_flat"])
 @pytest.mark.parametrize("broadcast_suh", [False, True], ids=["per_exp_suh", "bcast_suh"])
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)], ids=["sm120", "sm121"])
-@pytest.mark.parametrize("srow_bytes", [2, 4], ids=["fp16_srow", "fp32_srow"])
 @pytest.mark.parametrize(
     ("hidden", "inter"),
     [(1536, 7168), (768, 4096)],
@@ -352,7 +335,6 @@ def test_ungated_native_ws_a8_layout_and_scratch_sm120_and_sm121(
     bits: tuple[int, int],
     broadcast_suh: bool,
     cc: tuple[int, int],
-    srow_bytes: int,
     hidden: int,
     inter: int,
 ) -> None:
@@ -386,7 +368,6 @@ def test_ungated_native_ws_a8_layout_and_scratch_sm120_and_sm121(
         max_m_blocks=1024,
         broadcast_suh=broadcast_suh,
         activation_output_a8=True,
-        fitq_srow_bytes=srow_bytes,
     )
     driver = W4A16FusedMoeKernel(**{**common, "num_experts": 512, "trellis_bits": bits[0]})
     t0 = W4A16FusedMoeKernel(**{**common, "num_experts": 256, "trellis_bits": bits[0]})
@@ -409,7 +390,6 @@ def test_ungated_native_ws_a8_layout_and_scratch_sm120_and_sm121(
         assert a8.ws_store_matrix is False
     assert a8.ws_m128_fc1 is False
     assert a8.ws_m128_fc2 is False
-    assert a8.fitq_srow_bytes == srow_bytes
     assert a8._layout_fc1["gate_hi_off"] == a8._layout_fc1["gate_lo_off"]
     assert a8.shared_words * 4 <= 101376
 
@@ -463,19 +443,6 @@ def test_ungated_unsupported_modes_and_retired_markers_fail_closed(monkeypatch) 
         compile_mixed_trellis(**{**base_compile, "activations": "a16", "fc2_dtype": "bf16"})
     with pytest.raises(ValueError, match="positive and finite"):
         compile_mixed_trellis(**{**base_compile, "activations": "a16", "swiglu_limit": 0.0})
-    with pytest.raises(ValueError, match="fitq_srow_bytes"):
-        compile_mixed_trellis(**{**base_compile, "activations": "a16", "fitq_srow_bytes": 1})
-    with pytest.raises(ValueError, match="fitq_srow_bytes=4 requires a FITQ"):
-        compile_mixed_trellis(
-            **{
-                **base_compile,
-                "trellis_codebook": "mul1",
-                "tier0_bits": 4,
-                "tier1_bits": 5,
-                "activations": "a16",
-                "fitq_srow_bytes": 4,
-            }
-        )
     # Reject bare widths and retired markers under FITQ 2.0.
     for retired in ((2, 3), (1032, 1033), (1022, 1023), (4, 6)):
         with pytest.raises(ValueError, match="FITQ 2.0 marker"):
@@ -538,7 +505,6 @@ def _make_cpu_bind_fixture(
     gated: bool,
     codebook: str,
     tier_keys: tuple[int, int],
-    srow_bytes: int,
     up_tiers: tuple[int, ...],
     down_tiers: tuple[int, ...],
     physical_fc2: tuple[int, int],
@@ -549,7 +515,7 @@ def _make_cpu_bind_fixture(
 ):
     device = torch.device("cpu")
     is_fitq = codebook == FITQ
-    srow_dtype = torch.float16 if (is_fitq and srow_bytes == 2) else torch.float32
+    srow_dtype = torch.float32
     gate_tiers = up_tiers if gated else None
     num_experts = len(up_tiers)
     up_counts = (sum(t == 0 for t in up_tiers), sum(t == 1 for t in up_tiers))
@@ -624,7 +590,6 @@ def _make_cpu_bind_fixture(
         tier1_bits=key_to_bits[tier_keys[1]],
         tier_keys=tier_keys,
         trellis_codebook=codebook,
-        fitq_srow_bytes=srow_bytes,
         fitq_q_codes=q_codes if is_fitq else (None, None),
         hidden_size=hidden,
         intermediate_size=inter,
@@ -642,23 +607,17 @@ def _make_cpu_bind_fixture(
 
 @pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
 @pytest.mark.parametrize(
-    ("codebook", "tier_keys", "srow_bytes", "fitq_ws_a8"),
+    ("codebook", "tier_keys", "fitq_ws_a8"),
     [
-        (FITQ, (10325, 10235), 2, False),
-        (FITQ, (10325, 10235), 4, False),
-        (FITQ, (10325, 10235), 2, True),
-        (FITQ, (10325, 10235), 4, True),
-        (FITQ, (4, 1046), 2, False),
-        (FITQ, (4, 1046), 4, False),
-        (MUL1, (4, 5), 2, False),
-        (MCG, (4, 5), 2, False),
+        (FITQ, (10325, 10235), False),
+        (FITQ, (10325, 10235), True),
+        (FITQ, (4, 1046), False),
+        (MUL1, (4, 5), False),
+        (MCG, (4, 5), False),
     ],
     ids=[
-        "fitq_q_a16_fp16",
         "fitq_q_a16_fp32",
-        "fitq_q_a8_fp16",
         "fitq_q_a8_fp32",
-        "fitq_t4_q4k6_fp16",
         "fitq_t4_q4k6_fp32",
         "mul1",
         "mcg",
@@ -669,7 +628,6 @@ def test_bind_mixed_trellis_fc2_counts_physical_experts_and_down_bounds(
     gated: bool,
     codebook: str,
     tier_keys: tuple[int, int],
-    srow_bytes: int,
     fitq_ws_a8: bool,
 ) -> None:
     """binding.fc2_counts uses physical W2 expert counts (never w2_global_scale.numel()
@@ -688,7 +646,6 @@ def test_bind_mixed_trellis_fc2_counts_physical_experts_and_down_bounds(
             gated=gated,
             codebook=codebook,
             tier_keys=tier_keys,
-            srow_bytes=srow_bytes,
             up_tiers=(0, 1, 0, 1),
             down_tiers=down_tiers,
             physical_fc2=physical_fc2,
@@ -714,7 +671,6 @@ def test_bind_mixed_trellis_fc2_counts_physical_experts_and_down_bounds(
                     gated=gated,
                     codebook=codebook,
                     tier_keys=tier_keys,
-                    srow_bytes=srow_bytes,
                     up_tiers=(0, 1, 0, 1),
                     down_tiers=down_tiers,
                     physical_fc2=physical_fc2,
@@ -749,7 +705,6 @@ def test_bind_mixed_trellis_fc2_counts_physical_experts_and_down_bounds(
         gated=gated,
         codebook=codebook,
         tier_keys=tier_keys,
-        srow_bytes=srow_bytes,
         up_tiers=(0, 1, 0, 1),
         down_tiers=(0, 0, 1, 1),
         physical_fc2=(2, 2),
@@ -784,7 +739,7 @@ def test_bind_mixed_trellis_fc2_counts_physical_experts_and_down_bounds(
                 **vars(tiers[0]),
                 "w2_global_scale": fitq_row_scale_table(
                     [], device=torch.device("cpu"),
-                    dtype=torch.float16 if srow_bytes == 2 else torch.float32,
+                    dtype=torch.float32,
                 ),
             }
         )

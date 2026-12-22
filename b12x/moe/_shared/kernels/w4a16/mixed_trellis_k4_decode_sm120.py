@@ -2348,7 +2348,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         warp_row,
                         w_n,
                         lane,
-                        row_scales_addr + Int64(c_idx) * Int64(tile_n * self.fitq_srow_bytes),
+                        row_scales_addr + Int64(c_idx) * Int64(tile_n * 4),
                     )
                     if c_idx + Int32(1) < n_chunk:
                         _cp_async_wait_rem(rem_after, pref - 1)
@@ -3097,7 +3097,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 + Int64(local_expert) * Int64(self.intermediate_size)
                                                 + Int64(local_n_tile) * Int64(fc1_tile_n)
                                             )
-                                            row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                            row_scales_addr = get_ptr_as_int64(t0_w13_global, Int64(0)) + rs_idx * Int64(4)
                                         else:
                                             global_scale_f32 = t0_w13_global[local_expert].to(cutlass.Float32)
                                         if cutlass.const_expr(self.compact_weights):
@@ -3135,7 +3135,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 Int64(local_expert) * Int64(self.hidden_size)
                                                 + Int64(output_n_tile) * Int64(fc2_tile_n)
                                             )
-                                            row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                            row_scales_addr = get_ptr_as_int64(t0_w2_global, Int64(0)) + rs_idx * Int64(4)
                                         else:
                                             global_scale_f32 = t0_w2_global[local_expert].to(cutlass.Float32)
                                         n16 = self.hidden_size // 16
@@ -3269,7 +3269,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 + Int64(local_expert) * Int64(self.intermediate_size)
                                                 + Int64(local_n_tile) * Int64(fc1_tile_n)
                                             )
-                                            row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                            row_scales_addr = get_ptr_as_int64(t1_w13_global, Int64(0)) + rs_idx * Int64(4)
                                         else:
                                             global_scale_f32 = t1_w13_global[local_expert].to(cutlass.Float32)
                                         if cutlass.const_expr(self.compact_weights):
@@ -3307,7 +3307,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 Int64(local_expert) * Int64(self.hidden_size)
                                                 + Int64(output_n_tile) * Int64(fc2_tile_n)
                                             )
-                                            row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                            row_scales_addr = get_ptr_as_int64(t1_w2_global, Int64(0)) + rs_idx * Int64(4)
                                         else:
                                             global_scale_f32 = t1_w2_global[local_expert].to(cutlass.Float32)
                                         n16 = self.hidden_size // 16
@@ -3771,7 +3771,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                                 Int64(local_expert) * Int64(self.hidden_size)
                                                 + Int64(output_n_tile) * Int64(tile_n)
                                             )
-                                        row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(self.fitq_srow_bytes)
+                                        row_scales_addr = get_ptr_as_int64(t_g, Int64(0)) + rs_idx * Int64(4)
                                     else:
                                         global_scale_f32 = t_g[local_expert].to(cutlass.Float32)
 

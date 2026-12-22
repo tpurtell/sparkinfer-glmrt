@@ -1,6 +1,6 @@
-"""MC-FITQ reaches the W4A16 kernels only through the mixed Trellis driver (CPU guards).
+"""FITQ 2.0 reaches the W4A16 kernels only through the mixed Trellis driver (CPU guards).
 
-The mixed driver binds each FITQ tier's per-column FP16 fitq_srow tables to the
+The mixed driver binds each FITQ tier's per-column FP32 fitq_srow tables to the
 global-scale slots. The direct fused APIs keep the scalar per-expert global
 scale, so their compile, run and launch paths must refuse FITQ outright.
 """
@@ -209,8 +209,8 @@ def test_fitq_ws_a8_closed_form_scale_bound_and_accum_shift():
 
     # Block-coupled tightening vs naive global max: block 0 has large srow & small svh, block 1 vice versa.
     hidden = 256
-    srow0 = torch.ones((2, hidden), dtype=torch.float16)
-    srow1 = torch.ones((2, hidden), dtype=torch.float16)
+    srow0 = torch.ones((2, hidden), dtype=torch.float32)
+    srow1 = torch.ones((2, hidden), dtype=torch.float32)
     svh = torch.ones((4, hidden), dtype=torch.float16)
     srow0[:, :128] = 100.0
     srow0[:, 128:] = 0.5
@@ -723,32 +723,19 @@ def _aot_dispatcher(monkeypatch):
     return _dispatch, mt, sm90_target
 
 
-@pytest.mark.parametrize("codebook,width", [
-    ("fitq", 2.0), ("fitq", 4.0), ("fitq", True), ("fitq", 3),
-    ("mcg", 4), ("mul1", 4), ("sqg_e4m3", 4), ("sqg_fp16", 4),
-])
-def test_fitq_srow_width_rejected_before_cache(monkeypatch, codebook, width):
-    from b12x._lib import aot_target
-
-    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
-    with pytest.raises(ValueError, match="fitq_srow_bytes"):
-        dispatch(aot_target.TARGETS["sm120"], trellis_codebook=codebook, fitq_srow_bytes=width)
-    assert not mt._CACHE
-
-
 def test_fitq_q4k6_is_the_k6_tile_with_its_own_decode(monkeypatch):
     from b12x._lib import aot_target
     from b12x.gemm.trellis_linear import _fitq
     from b12x.moe._shared import trellis_codebooks as tc
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
 
-    assert tc.FITQ_CODES[1046] == "fitq_q4k6" == ref.q4k6_golden()["code"]
+    assert tc.FITQ_CODES[1046] == "fitq_q4k6"
     assert tc.trellis_tile_u32(1046) == tc.trellis_tile_u32(6) == 48
     assert _fitq.fitq_tile_bytes("fitq_q4k6") == 192
     for codebook in ("mcg", "mul1"):
         with pytest.raises(ValueError):
             tc.validate_codebook_bits(codebook, 1046)
-    unit = struct.unpack("<f", struct.pack("<I", ref.UNIT_BITS["fitq_q4k6"]))[0]
+    unit = struct.unpack("<f", struct.pack("<I", ref.CODES["fq6"].unit_bits))[0]
     new = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 1046}, trellis_codebook="fitq",
                                    mixed_fitq_row_scales=True)
     for b in (new.fc1, new.fc2):
@@ -790,15 +777,16 @@ def test_retired_fitq_tile_sizes_are_rejected(code):
 
 
 def test_fitq2_default_units():
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
     from b12x.moe._shared.trellis_codebooks import FITQ_Q_WIDTHS
 
     from tests._reference import fitq2_lowbit as lowref
 
+    names = {**ref.DENSE_CODE, "fitq_q3k2p5": "fq2p5", "fitq_q2k3p5": "fq3p5"}
     for code in FITQ_Q_WIDTHS.values():
         value = mixed_trellis_mod.fitq_q_default_unit(code)
-        low = code.removeprefix("fitq_")
-        want = lowref.CODES[low].unit_bits if low in lowref.CODES else ref.UNIT_BITS[code]
+        native = names.get(code, code.removeprefix("fitq_"))
+        want = (lowref.CODES if native in lowref.CODES else ref.CODES)[native].unit_bits
         assert struct.unpack("<I", struct.pack("<f", value))[0] == want
 
 
@@ -807,7 +795,7 @@ def test_fitq_q_tables_and_tile_geometry():
     their centres. The bound tier supplies the unit at runtime."""
     from b12x.gemm.trellis_linear import _fitq
     from b12x.moe._shared import trellis_codebooks as tc
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
 
     assert tc.FITQ_Q_WIDTHS == {
         **{key: code for key, (code, _) in Q_CODES.items()},
@@ -817,11 +805,11 @@ def test_fitq_q_tables_and_tile_geometry():
         20150: "fitq_fq1p5", 20175: "fitq_fq1p75",
     }
     for key, (code, qmax) in Q_CODES.items():
-        k = ref.BITS[code]
+        k = ref.CODES[code.removeprefix("fitq_")].words // 8
         assert tc.FITQ_CODES[key] == code and _fitq.is_fitq_q(code)
         assert tc.trellis_tile_u32(key) == 8 * k and tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 32 * k
         assert _fitq.FITQ_Q_SPECS[code][0] == key and _fitq.FITQ_Q_SPECS[code][2] == k
-        assert _fitq.FITQ_Q_SPECS[code][4] == 2 * ref.CENTRE[code] == qmax
+        assert _fitq.FITQ_Q_SPECS[code][4] == ref.CODES[code.removeprefix("fitq_")].centre2 == qmax
         assert code not in _fitq.FITQ_OUTPUT_UNIT_BITS
         tc.validate_codebook_bits(tc.FITQ, key)
         gemm = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": key}, trellis_codebook="fitq",
@@ -833,17 +821,12 @@ def test_fitq_q_tables_and_tile_geometry():
             tc.validate_codebook_bits(codebook, 2020)
 
 
-def _q_decode_by_words(words, value, delta, planar):
+def _q_decode_by_words(words, value, delta):
     """The layout's word-level decode (docs/exl3-fitq-layout.md 3.2 / 3.5), independent of the oracle's bit stream."""
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
 
     m32 = 0xFFFFFFFF
-    if planar:
-        coarse = words[:16]
-    elif delta:
-        coarse = [words[3 * (j >> 1) + 2 * (j & 1)] for j in range(16)]
-    else:
-        coarse = list(words)
+    coarse = words[:16]
     q = []
     for t in range(64):
         j, i = t >> 2, t & 3
@@ -851,18 +834,19 @@ def _q_decode_by_words(words, value, delta, planar):
         a, b = (x * ref.K0[i]) & m32, (x * ref.K1[i]) & m32
         c = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + ((b & 0x0F0F0F0F) if value == 3 else 0)
         if delta:
-            c += delta * ((words[16 + (t >> 3) if planar else 3 * (t >> 3) + 1] >> (t & 7)) & 0x01010101)
+            c += delta * ((words[16 + (t >> 3)] >> (t & 7)) & 0x01010101)
         q += [(c >> (8 * v)) & 255 for v in range(4)]
     return q
 
 
 @pytest.mark.parametrize("key", sorted(Q_CODES))
 def test_fitq_q_oracle_matches_the_word_level_decode(key):
-    from tests._reference import fitq_trellis as ref
+    from tests._reference import fitq2_trellis as ref
 
     code = Q_CODES[key][0]
-    _, q3, delta = ref.FQ_CODES[code]
-    value, k = 3 if q3 else 2, ref.BITS[code]
+    code = code.removeprefix("fitq_")
+    spec = ref.CODES[code]
+    value, delta, k = spec.coarse, spec.delta, spec.words // 8
     rng = np.random.default_rng(key)
     words = rng.integers(0, 1 << 32, size=(5, 8 * k), dtype=np.uint64)
     words[0] = 0
@@ -871,7 +855,7 @@ def test_fitq_q_oracle_matches_the_word_level_decode(key):
     decoded = ref.decode_codes(data, code)
     for tile in range(5):
         assert decoded[tile].tolist() == _q_decode_by_words(
-            [int(w) for w in words[tile]], value, delta, key == 2030)
+            [int(w) for w in words[tile]], value, delta)
     assert int(decoded.max()) <= Q_CODES[key][1]
 
 
@@ -1265,7 +1249,7 @@ def test_fitq_q_unit_factor_must_survive_fp32_halving():
         fitq_q_unit_factor,
     )
 
-    rows = torch.ones(4, dtype=torch.float16)
+    rows = torch.ones(4, dtype=torch.float32)
     tiny = 2.0 ** -149
     for call in (lambda: fitq_q_unit_factor(tiny), lambda: fitq_q_bound_row_scales(rows, tiny),
                  lambda: _fitq_q_code_max_mag("fitq_fq3", tiny),
@@ -1554,30 +1538,25 @@ def test_fitq_fp32_plan_and_header(monkeypatch, target, capacity):
     from tests.moe.test_fitq_routed_experts import FitqProjection
 
     dispatch, mt, _ = _aot_dispatcher(monkeypatch)
-    keys = []
-    for dtype in (torch.float16, torch.float32):
-        proj = FitqProjection(256, 256, 10325, 1006, torch.device("cpu"), srow_dtype=dtype)
-        table = mt.fitq_row_scale_table([proj.srow], device=proj.srow.device)
-        if dtype == torch.float32:
-            assert not torch.equal(table, table.half().float())
-        for rows in (table, table[:0]):
-            bound = mt.fitq_q_bound_row_scales(rows, 0.125)
-            assert bound.dtype == dtype and torch.equal(bound, rows)
-            assert bound.storage_offset() * bound.element_size() == 16
-            assert bound.as_strided((bound.storage_offset(),), (1,), 0).view(torch.float32)[3] == 0.0625
-        kernel, _ = dispatch(
-            aot_target.TARGETS[target], tier0_bits=10325, tier1_bits=10235, size_m=capacity,
-            warp_specialized=capacity == 256, moe_block_size=64 if capacity == 256 else 8,
-            fitq_srow_bytes=table.element_size(),
-        )
-        plan, = mt._CACHE.values()
-        assert plan.fitq_srow_bytes == kernel.fitq_srow_bytes == table.element_size()
-        assert all(gemm.fitq_srow_bytes == table.element_size()
-                   for tier in (kernel.tier0, kernel.tier1) for gemm in (tier.fc1, tier.fc2))
-        keys.append(kernel.__cache_key__)
-    assert keys[0] != keys[1]
-    with pytest.raises(ValueError, match="fitq_srow_bytes"):
-        dispatch(aot_target.TARGETS[target], fitq_srow_bytes=1)
+    dtype = torch.float32
+    proj = FitqProjection(256, 256, 10325, 1006, torch.device("cpu"), srow_dtype=dtype)
+    table = mt.fitq_row_scale_table([proj.srow], device=proj.srow.device)
+    assert not torch.equal(table, table.half().float())
+    for rows in (table, table[:0]):
+        bound = mt.fitq_q_bound_row_scales(rows, 0.125)
+        assert bound.dtype == dtype and torch.equal(bound, rows)
+        assert bound.storage_offset() * bound.element_size() == 16
+        assert bound.as_strided((bound.storage_offset(),), (1,), 0).view(torch.float32)[3] == 0.0625
+    kernel, _ = dispatch(
+        aot_target.TARGETS[target], tier0_bits=10325, tier1_bits=10235, size_m=capacity,
+        warp_specialized=capacity == 256, moe_block_size=64 if capacity == 256 else 8,
+    )
+    assert kernel is not None
+    with pytest.raises(ValueError, match="FP32"):
+        mt.fitq_row_scale_table([table.half()], device=table.device)
+    with pytest.raises(ValueError, match="FP32"):
+        mt.fitq_q_bound_row_scales(table.half(), 0.125)
+
 
 @pytest.mark.parametrize("target", ["sm120", "sm121"])
 @pytest.mark.parametrize("bits,words", [((10325, 10235), (20, 28)), ((10235, 4), (28, 32)),
@@ -1589,7 +1568,7 @@ def test_fitq2_mixed_a8_widths(monkeypatch, target, bits, words):
     kernel, _ = dispatch(aot_target.TARGETS[target], size_m=256, moe_block_size=64,
                          tier0_bits=bits[0], tier1_bits=bits[1], warp_specialized=True,
                          broadcast_suh=True, ws_shared_fc1_rotation=target == "sm121",
-                         activations="a8", ws_dynamic_tiles=True, fitq_srow_bytes=4)
+                         activations="a8", ws_dynamic_tiles=True)
     plan, = mt._CACHE.values()
     assert plan.fitq_ws_a8_fused_reduce and plan.tier_keys == bits
     assert kernel.ws_tile_words == words and kernel.ws_needs_row_sum == (1035 in bits)
@@ -2062,8 +2041,8 @@ def test_fitq2_n64_major_refuses_non_multiple_of_64_and_invalid_paths(monkeypatc
             )
     # Build lightweight CPU tier namespaces to exercise bind_mixed_trellis tile_order validation.
     dummy_s = torch.zeros(4, dtype=torch.uint8)
-    srow_13 = torch.ones((2, 128), dtype=torch.float16).reshape(-1)
-    srow_2 = torch.ones((1, 128), dtype=torch.float16).reshape(-1)
+    srow_13 = torch.ones((2, 128), dtype=torch.float32).reshape(-1)
+    srow_2 = torch.ones((1, 128), dtype=torch.float32).reshape(-1)
     prep_in = SimpleNamespace(
         num_experts=1, trellis_codebook="fitq", trellis_bits=4, tile_order="input_major",
         w13=w13_ok.reshape(-1), w2=w2_ok.reshape(-1),
@@ -2162,7 +2141,7 @@ def test_fitq2_n64_major_refuses_non_multiple_of_64_and_invalid_paths(monkeypatc
         activation="silu", trellis_codebook="fitq", tier0_bits=4, tier1_bits=1046,
         tile_order="n64_major", descriptor_bits=9, paired_boundary=None,
         compact_weights=False, broadcast_suh=False, broadcast_svh=False,
-        fitq_srow_bytes=2, fitq_ws_a8_fused_reduce=False,
+        fitq_ws_a8_fused_reduce=False,
     )
     fake_map = torch.zeros(2, dtype=torch.int32)
     fake_desc = torch.zeros((3, 2), dtype=torch.int32)

@@ -55,7 +55,7 @@ def _launch(props, *, capacity, hidden, intermediate, tile, activations, row_add
     if activations == "a8":
         options.update(a8_schedule="fused")
         if shared:
-            # The four fused A8 FC1 rotation modes; "shared" is the MC-FITQ shipping one.
+            # The four fused A8 FC1 rotation modes; "shared" is the FITQ 2.0 shipping one.
             options.update({
                 "shared": dict(broadcast_suh=True, ws_shared_fc1_rotation=True),
                 "bcast": dict(broadcast_suh=True, ws_prerotate=True),
@@ -149,7 +149,7 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
     sms = int(props.multi_processor_count)
     a16_rotations = rotations
     if a8 and mode in ("shared", "bcast"):
-        # MC-FITQ checkpoints rotate every expert's gate and up input with one SUH.
+        # FITQ 2.0 checkpoints rotate every expert's gate and up input with one SUH.
         suh = rotations.gate_suh[:1].contiguous()
         rotations = MixedTrellisRotations(intermediate=rotations.intermediate, gate_suh=suh, up_suh=suh,
                                           down_svh=rotations.down_svh)

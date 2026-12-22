@@ -245,8 +245,8 @@ _LAUNCH: dict = {}
 
 
 def launch_for(slot_class, capacity, shape, *, order="input_major", live_rows=True, gated=True, experts=EXPERTS,
-               top_k=TOP_K, srow_bytes=4):
-    key = (slot_class, capacity, shape[:2], order, live_rows, gated, experts, top_k, srow_bytes)
+               top_k=TOP_K):
+    key = (slot_class, capacity, shape[:2], order, live_rows, gated, experts, top_k)
     if key not in _LAUNCH:
         device = torch.device("cuda", torch.cuda.current_device())
         props = torch.cuda.get_device_properties(device)
@@ -257,7 +257,7 @@ def launch_for(slot_class, capacity, shape, *, order="input_major", live_rows=Tr
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
                   trellis_codebook="fitq", moe_block_size=8, rotation_input_dtype="bf16",
                   full_rotation_output_dtype="bf16", direct_topk_routes=False, activations="a8", a8_decode=True,
-                  live_rows=live_rows, tile_order=order, fitq_srow_bytes=srow_bytes,
+                  live_rows=live_rows, tile_order=order,
                   activation="silu" if gated else CLAMPED_RELU2, swiglu_limit=None if gated else 16.0)
         launch = compile_fitq2_slots(slot_class=slot_class, **kw)
         assert launch.slot_class == slot_class and launch.tile_order == order
@@ -461,17 +461,6 @@ def test_slots_ungated_nemochonk_bitwise(set_name, order):
                      gated=False, caps=(1, 16, 64))
 
 
-def test_slots_fp16_row_scales_bitwise():
-    """FP16 fitq_srow tables (fitq_srow_bytes=2) as well as the FP32 ones CuteAFD binds."""
-    codes, fc1, fc2 = make_layer("T5", "split")
-    x, ids, w = inputs(QWEN[0], 1_053_700)
-    layer, oracle = build_layer(QWEN, codes, fc1, fc2, srow_dtype=torch.float16)
-    launch, buffers = launch_for("M", 64, QWEN, live_rows=False, srow_bytes=2)
-    got = run_bound_mixed_trellis_slots(x, w, ids, bind(layer, launch), buffers).clone()
-    torch.cuda.synchronize()
-    assert_bitwise_equal(got, reference_a8_routed_moe(x, ids, w, *oracle), "fp16 srow")
-
-
 def test_slots_compile_mixed_trellis_tier_bits_entry():
     """``compile_mixed_trellis(tier_bits=[...])`` is the slot planner: smallest class of the codes."""
     device = torch.device("cuda", torch.cuda.current_device())
@@ -480,7 +469,7 @@ def test_slots_compile_mixed_trellis_tier_bits_entry():
     common = dict(size_m=16, hidden_size=QWEN[0], intermediate_size=QWEN[1], route_num_experts=EXPERTS, top_k=TOP_K,
                   max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
-                  trellis_codebook="fitq", moe_block_size=8, activations="a8", a8_decode=True, fitq_srow_bytes=4)
+                  trellis_codebook="fitq", moe_block_size=8, activations="a8", a8_decode=True)
     for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
                        (("fq1p75", "fq3", "fq6"), "H"), (("fq2p5",), "L")):
         launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)

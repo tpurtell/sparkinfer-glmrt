@@ -1801,8 +1801,8 @@ class CoopSM120M128A8Mixin:
                         )
                     gate_rs = cutlass.select_(
                         gt_g == Int32(1),
-                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
-                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(4),
+                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_g) * inter_i64 + Int64(nt_g) * Int64(tile_n)) * Int64(4),
                     )
                     self._ws_m128_store_gate_smem(
                         lay, facc, tid_cg >> Int32(5), tid_cg & Int32(31), base,
@@ -1848,8 +1848,8 @@ class CoopSM120M128A8Mixin:
                             )
                         gate_rs_e = cutlass.select_(
                             gt_e == Int32(1),
-                            get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
-                            get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                            get_ptr_as_int64(t1_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
+                            get_ptr_as_int64(t0_w13_global, Int64(0)) + (Int64(gl_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
                         )
                     if cutlass.const_expr(self.ws_q):
                         uscale = self._m128_q_unit(ut_e, t0_w13_global, t1_w13_global)
@@ -1863,8 +1863,8 @@ class CoopSM120M128A8Mixin:
                     t1_gplane = Int64(cute.size(t1_w13_global)) // Int64(2)
                     up_rs = cutlass.select_(
                         ut_e == Int32(1),
-                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (t1_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
-                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (t0_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t1_w13_global, Int64(0)) + (t1_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
+                        get_ptr_as_int64(t0_w13_global, Int64(0)) + (t0_gplane + Int64(ul_e) * inter_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
                     )
                     self._ws_m128_act_store_smem(
                         lay, facc, tid_ce, tid_ce >> Int32(5), tid_ce & Int32(31), base, hdr, nt_e, comb_e,
@@ -2770,8 +2770,8 @@ class CoopSM120M128A8Mixin:
                         )
                     drs_base = cutlass.select_(
                         dt_e == Int32(1),
-                        get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
-                        get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(self.fitq_srow_bytes),
+                        get_ptr_as_int64(t1_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
+                        get_ptr_as_int64(t0_global, Int64(0)) + (Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)) * Int64(4),
                     )
                     sc_col = w_n * Int32(32) + Int32(4) * q
                     dsc = cute.make_rmem_tensor((2, 4), Float32)

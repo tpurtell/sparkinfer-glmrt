@@ -124,7 +124,7 @@ def test_a8_decode_route_shared_memory_covers_split_slots(codebook):
         n = 1024
         for modes in ((None, None, None), (0, 1, True), (0, 1, False), (0, 99, None)):
             routes = a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2])
-            core = Fitq2A8Decode(k, n, codebook, max_rows=64, fitq_srow_bytes=4, routes=routes)
+            core = Fitq2A8Decode(k, n, codebook, max_rows=64, routes=routes)
             for _, tb_n, b_sub, spw, mode in core.routes:
                 if mode == "s":
                     continue

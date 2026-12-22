@@ -161,7 +161,6 @@ class MixedTrellisCompileResult:
     direct_topk_routes: bool
     broadcast_suh: bool
     broadcast_svh: bool
-    fitq_srow_bytes: int = field(default=2, kw_only=True)
     tile_order: str = field(default=FITQ2_TILE_ORDER_INPUT_MAJOR, kw_only=True)
     # Option-C routed manifest layout tag ("option_c_input_major" / "option_c_n64_major")
     # for FITQ 2.0 exports; None for EXL3 (MCG/MUL1/SQG).
@@ -537,7 +536,6 @@ class W4A16MixedTrellisKernel(FitqRowScaleMixin):
         self.compact_weights = bool(compact_weights)
         self.paired_boundary = paired_boundary
         self._token_major_rotation = bool(token_major_rotation)
-        self.fitq_srow_bytes = driver.fitq_srow_bytes if driver.trellis_codebook == FITQ else 2
         if tile_order is not None or fitq_n64_major is not None:
             requested_order = normalize_fitq2_tile_order(
                 tile_order, fitq_n64_major=fitq_n64_major
@@ -2919,7 +2917,6 @@ def compile_mixed_trellis(
     tier0_bits: int = 3,
     tier1_bits: int = 4,
     trellis_codebook: str | int = MCG,
-    fitq_srow_bytes: int = 2,
     tile_order: str | None = None,
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
@@ -2973,7 +2970,7 @@ def compile_mixed_trellis(
             size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
             route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
             force_tile_config=force_tile_config, tier_bits=tier_bits, trellis_codebook=trellis_codebook,
-            fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order, fitq_n64_major=fitq_n64_major,
+            tile_order=tile_order, fitq_n64_major=fitq_n64_major,
             swiglu_limit=swiglu_limit, activation=activation, moe_block_size=moe_block_size,
             rotation_input_dtype=rotation_input_dtype, full_rotation_output_dtype=full_rotation_output_dtype,
             route_ids_dtype=route_ids_dtype, workspace_sms=workspace_sms, activations=activations,
@@ -3152,8 +3149,6 @@ def compile_mixed_trellis(
         int(value) for value in force_tile_config
     )
     _raw_bits = (int(tier0_bits), int(tier1_bits))
-    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
-        raise ValueError("fitq_srow_bytes must be 2 or 4")
     _norm_cb = normalize_mixed_codebook(trellis_codebook)
     if tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR:
         if _norm_cb != FITQ:
@@ -3165,8 +3160,6 @@ def compile_mixed_trellis(
                 "FITQ 2.0 tile_order='n64_major' requires hidden_size and intermediate_size "
                 f"divisible by 64 (never pads), got H={hidden_size}, I={intermediate_size}"
             )
-    if _norm_cb != FITQ and fitq_srow_bytes != 2:
-        raise ValueError("fitq_srow_bytes=4 requires a FITQ codebook")
     _sm121_ungated_decode_eligible = (
         not is_gated
         and activation == "relu2"
@@ -3379,7 +3372,6 @@ def compile_mixed_trellis(
             trellis_bits=fitq_keys.get(int(bits), bits),
             trellis_codebook=trellis_codebook,
             mixed_fitq_row_scales=trellis_codebook == FITQ,
-            fitq_srow_bytes=fitq_srow_bytes,
             tile_order=tile_order,
             intermediate_rotation=True,
             full_rotation=True,
@@ -4327,7 +4319,6 @@ def compile_mixed_trellis(
         tier0_bits=int(tier0_bits),
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
-        fitq_srow_bytes=kernel.fitq_srow_bytes,
         tile_order=tile_order,
         fitq2_routed_layout=fitq2_routed_layout_tag(trellis_codebook, tile_order),
         fc1_tile_k=fc1_tile_k,
@@ -5302,7 +5293,7 @@ def combine_trellis_rotations(
 
 
 def fitq_row_scale_table(
-    row_scales: Sequence[torch.Tensor], *, device: torch.device, dtype: torch.dtype | None = None,
+    row_scales: Sequence[torch.Tensor], *, device: torch.device, dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """One tier's FITQ row-scale table: its ``fitq_srow`` vectors, concatenated.
 
@@ -5313,10 +5304,8 @@ def fitq_row_scale_table(
     the FP16 store, ahead of the output Hadamard. An empty tier binds an empty
     table.
     """
-    if dtype is None:
-        dtype = row_scales[0].dtype if row_scales else torch.float16
-    if dtype not in (torch.float16, torch.float32) or any(s.dtype != dtype for s in row_scales):
-        raise ValueError("fitq_srow must be uniformly FP16 or FP32")
+    if dtype != torch.float32 or any(s.dtype != dtype for s in row_scales):
+        raise ValueError("fitq_srow must be FP32")
     if not row_scales:
         return torch.empty(0, dtype=dtype, device=device)
     return torch.cat([s.reshape(-1).to(device) for s in row_scales]).contiguous()
@@ -5343,8 +5332,8 @@ def fitq_q_bound_row_scales(row_scales: torch.Tensor, unit: float) -> torch.Tens
     artifact (``codes.json``): no kernel or cache key holds it. The returned
     tensor is a view 16 bytes into its own allocation.
     """
-    if row_scales.dtype not in (torch.float16, torch.float32):
-        raise ValueError("fitq_srow must be uniformly FP16 or FP32")
+    if row_scales.dtype != torch.float32:
+        raise ValueError("fitq_srow must be FP32")
     half_unit = fitq_q_unit_factor(unit)
     count = row_scales.numel()
     # Preserve an addressable, aligned payload pointer even for a header-only tier.
@@ -5370,7 +5359,7 @@ def _row_scale_table_address(table: torch.Tensor) -> int:
 
 
 def fitq_q_default_unit(code: str) -> float:
-    """Canonical MC unit of the checkpoint marker, before the FP32 half-unit header."""
+    """Canonical FITQ 2.0 unit of the checkpoint marker, before the FP32 half-unit header."""
     bits = {
         "fitq_fq2": 0x3E004030, "fitq_fq3": 0x3E18A01C,
         "fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
@@ -5489,7 +5478,6 @@ def _validate_mixed_trellis_tier_storage(
     up_experts: int | None = None,
     compact_payload: tuple[int, int, int] | None = None,
     fitq: bool = False,
-    fitq_srow_bytes: int = 2,
 ) -> int:
     """Fail closed before binding expert-sized storage as raw CuTe pointers.
 
@@ -5597,13 +5585,13 @@ def _validate_mixed_trellis_tier_storage(
         (
             "w13_global_scale",
             tier.w13_global_scale,
-            torch.float16 if fitq and fitq_srow_bytes == 2 else torch.float32,
+            torch.float32,
             (gate_experts + up_experts) * int(intermediate_size) if fitq else expected_experts,
         ),
         (
             "w2_global_scale",
             tier.w2_global_scale,
-            torch.float16 if fitq and fitq_srow_bytes == 2 else torch.float32,
+            torch.float32,
             fc2_experts * int(hidden_size) if fitq else fc2_experts,
         ),
     )
@@ -5805,7 +5793,6 @@ def bind_mixed_trellis(
                 compact_payload=None if compact_payloads is None else (
                     *compact_payloads[tier_id], compact_counts[tier_id][2]),
                 fitq=launch.trellis_codebook == FITQ,
-                fitq_srow_bytes=launch.fitq_srow_bytes,
             )
         )
     fc2_counts = (fc2_counts_list[0], fc2_counts_list[1])

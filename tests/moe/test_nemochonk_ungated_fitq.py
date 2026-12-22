@@ -5,7 +5,7 @@ Validates on BOTH SM120 (RTX PRO 6000 / RTX 5090) and SM121 (GB10 Spark):
    against NemoChonk's exact PyTorch formula ``relu(bf16(L * tanh(bf16(x) / L)))^2``.
 2. Independent PyTorch exact & dense F64 oracles for ungated ``clamped_relu2``
    (default limit=16.0 and non-default limit=8.0) and ungated ``relu2`` at BOTH
-   ``fitq_srow_bytes=2`` (FP16) and ``fitq_srow_bytes=4`` (FP32, non-FP16-representable):
+   FP32 row scales with values outside FP16 precision.
    - FITQ 2.0 2.5+3.5 (``[10325, 10235]``) mixed-width per-projection routing,
      uniform ``(10325, 10325)`` / ``(10235, 10235)``, FITQ 2.0 ``(2020, 2030)``,
      ``(2030, 4)``, ``(4, 4)``, ``(4, 1046)``, plus MUL1 ``clamped_relu2``.
@@ -217,7 +217,7 @@ def _make_ungated_fitq_fixture(
     down_tiers: tuple[int, ...] | None = None,
     broadcast_suh: bool = False,
     down_srow_scale: float = 1.0,
-    srow_dtype: torch.dtype = torch.float16,
+    srow_dtype: torch.dtype = torch.float32,
     empty_w2_header_only: bool = False,
 ):
     if up_tiers is None:
@@ -338,40 +338,34 @@ def _assert_a8_oracle(got: torch.Tensor, ref_f64: torch.Tensor, *, label: str) -
 
 # ---------------------------------------------------------------------------
 # 2. A16 Decode & WS A16 Prefill (SM120 + SM121): bitwise-exact vs oracle
-#    at BOTH FP16 (2B) and FP32 (4B) fitq_srow + strict m=1,16,64 invariance
+#    at FP32 fitq_srow + strict m=1,16,64 invariance
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("bits", "activation", "limit", "broadcast_suh", "srow_dtype"),
     [
-        ((10325, 10235), CLAMPED_RELU2, None, False, torch.float16),
         ((10325, 10235), CLAMPED_RELU2, None, False, torch.float32),
         ((10325, 10235), CLAMPED_RELU2, 8.0, False, torch.float32),
         ((10325, 10235), CLAMPED_RELU2, None, True, torch.float32),
         ((10325, 10235), "relu2", None, False, torch.float32),
         ((10325, 10325), CLAMPED_RELU2, None, False, torch.float32),
         ((10235, 10235), CLAMPED_RELU2, None, False, torch.float32),
-        ((2020, 2030), CLAMPED_RELU2, None, False, torch.float16),
         ((2020, 2030), CLAMPED_RELU2, None, False, torch.float32),
         ((2030, 4), CLAMPED_RELU2, None, False, torch.float32),
         ((4, 4), CLAMPED_RELU2, None, False, torch.float32),
-        ((4, 1046), CLAMPED_RELU2, None, False, torch.float16),
         ((4, 1046), CLAMPED_RELU2, None, False, torch.float32),
     ],
     ids=[
-        "2p5+3p5-clamped16-fp16",
         "2p5+3p5-clamped16-fp32",
         "2p5+3p5-clamped8-fp32",
         "2p5+3p5-clamped16-bcast-fp32",
         "2p5+3p5-relu2-fp32",
         "2p5-flat-clamped16-fp32",
         "3p5-flat-clamped16-fp32",
-        "fq2+fq3-clamped16-fp16",
         "fq2+fq3-clamped16-fp32",
         "fq3+t4-clamped16-fp32",
         "t4-flat-clamped16-fp32",
-        "t4+q4k6-clamped16-fp16",
         "t4+q4k6-clamped16-fp32",
     ],
 )
@@ -412,7 +406,6 @@ def test_ungated_fitq_a16_decode_bitwise_exact(
         tier0_bits=bits[0],
         tier1_bits=bits[1],
         trellis_codebook=FITQ,
-        fitq_srow_bytes=srow_dtype.itemsize,
         activation=activation,
         swiglu_limit=limit,
         moe_block_size=block_m,
@@ -455,8 +448,7 @@ def test_ungated_fitq_a16_decode_bitwise_exact(
 @pytest.mark.parametrize(
     ("bits", "activation", "limit", "ws_prerotate", "srow_dtype", "cap"),
     [
-        ((10325, 10235), CLAMPED_RELU2, None, False, torch.float16, 256),
-        ((10325, 10235), CLAMPED_RELU2, None, True, torch.float16, 256),
+        ((10325, 10235), CLAMPED_RELU2, None, True, torch.float32, 256),
         ((10325, 10235), CLAMPED_RELU2, None, False, torch.float32, 256),
         ((10325, 10235), CLAMPED_RELU2, None, True, torch.float32, 1024),
         ((10325, 10235), CLAMPED_RELU2, 8.0, False, torch.float32, 256),
@@ -465,8 +457,7 @@ def test_ungated_fitq_a16_decode_bitwise_exact(
         ((4, 1046), CLAMPED_RELU2, None, False, torch.float32, 256),
     ],
     ids=[
-        "2p5+3p5-clamped16-intile-fp16-m256",
-        "2p5+3p5-clamped16-prerot-fp16-m256",
+        "2p5+3p5-clamped16-prerot-fp32-m256",
         "2p5+3p5-clamped16-intile-fp32-m256",
         "2p5+3p5-clamped16-prerot-fp32-m1024",
         "2p5+3p5-clamped8-intile-fp32-m256",
@@ -512,7 +503,6 @@ def test_ungated_fitq_ws_a16_prefill_bitwise_exact(
         tier0_bits=bits[0],
         tier1_bits=bits[1],
         trellis_codebook=FITQ,
-        fitq_srow_bytes=srow_dtype.itemsize,
         activation=activation,
         swiglu_limit=limit,
         moe_block_size=block_m,
@@ -558,18 +548,17 @@ def test_ungated_fitq_ws_a16_prefill_bitwise_exact(
 
 
 # ---------------------------------------------------------------------------
-# 3. Fused FITQ 2.0 WS A8 Prefill (SM120 + SM121, mixed & flat, FP16 + FP32)
+# 3. Fused FITQ 2.0 WS A8 Prefill (SM120 + SM121, mixed & flat, FP32)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("bits", "activation", "limit", "broadcast_suh", "tile_n", "srow_dtype", "cap"),
     [
-        ((10325, 10235), CLAMPED_RELU2, None, False, 256, torch.float16, 256),
-        ((10325, 10235), CLAMPED_RELU2, None, True, 256, torch.float16, 256),
+        ((10325, 10235), CLAMPED_RELU2, None, True, 256, torch.float32, 256),
         ((10325, 10235), CLAMPED_RELU2, None, False, 256, torch.float32, 256),
         ((10325, 10235), CLAMPED_RELU2, None, True, 256, torch.float32, 1024),
-        ((10325, 10325), CLAMPED_RELU2, None, False, 256, torch.float16, 256),
+        ((10325, 10325), CLAMPED_RELU2, None, False, 256, torch.float32, 256),
         ((10325, 10325), CLAMPED_RELU2, None, True, 256, torch.float32, 256),
         ((10325, 10325), CLAMPED_RELU2, 8.0, True, 128, torch.float32, 256),
         ((10235, 10235), CLAMPED_RELU2, None, False, 256, torch.float32, 256),
@@ -580,11 +569,10 @@ def test_ungated_fitq_ws_a16_prefill_bitwise_exact(
         ((4, 1046), CLAMPED_RELU2, None, False, 256, torch.float32, 256),
     ],
     ids=[
-        "2p5+3p5-perexp-fp16-m256",
-        "2p5+3p5-bcast-fp16-m256",
+        "2p5+3p5-bcast-fp32-m256",
         "2p5+3p5-perexp-fp32-m256",
         "2p5+3p5-bcast-fp32-m1024",
-        "2p5-flat-perexp-fp16-m256",
+        "2p5-flat-perexp-fp32-m256",
         "2p5-flat-bcast-fp32-m256",
         "2p5-flat-limit8-n128-fp32",
         "3p5-flat-perexp-fp32-m256",
@@ -634,7 +622,6 @@ def test_ungated_fitq_ws_a8_prefill_oracle(
         tier0_bits=bits[0],
         tier1_bits=bits[1],
         trellis_codebook=FITQ,
-        fitq_srow_bytes=srow_dtype.itemsize,
         activation=activation,
         swiglu_limit=limit,
         moe_block_size=block_m,
@@ -677,7 +664,7 @@ def test_ungated_fitq_ws_a8_prefill_oracle(
 
 # ---------------------------------------------------------------------------
 # 4. Real NemoChonk Flash (1536, 7168, E=512, k=10) &
-#    Nano (768, 4096, E=512, k=10), FP16 & FP32 srow,
+#    Nano (768, 4096, E=512, k=10), FP32 srow,
 #    m=1/16/64 decode invariance, and CUDA graph zero-allocation replay
 # ---------------------------------------------------------------------------
 
@@ -699,7 +686,7 @@ def test_ungated_fitq_ws_a8_prefill_oracle(
         ("ws_a8_flat_2p5", 256, 64, (10325, 10325)),
     ],
 )
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32], ids=["fp16_srow", "fp32_srow"])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_nemochonk_real_geometry_and_cuda_graph(
     name: str,
     hidden: int,
@@ -710,11 +697,6 @@ def test_nemochonk_real_geometry_and_cuda_graph(
     bits: tuple[int, int],
     srow_dtype: torch.dtype,
 ) -> None:
-    # Keep total GPU runtime lean while covering BOTH FP16 and FP32 on every mode for Flash,
-    # and FP32 (NemoChonk Format 3) + decode/ws_a16 FP16 on Nano.
-    if name == "nano" and srow_dtype == torch.float16 and mode.startswith("ws_a8"):
-        pytest.skip("Nano WS A8 covered at FP32 srow; Flash covers both FP16 and FP32")
-
     is_a8 = mode.startswith("ws_a8")
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -763,7 +745,6 @@ def test_nemochonk_real_geometry_and_cuda_graph(
         tier0_bits=bits[0],
         tier1_bits=bits[1],
         trellis_codebook=FITQ,
-        fitq_srow_bytes=srow_dtype.itemsize,
         activation=CLAMPED_RELU2,
         moe_block_size=block_m,
         rotation_input_dtype="bf16",
@@ -846,11 +827,11 @@ def test_nemochonk_real_geometry_and_cuda_graph(
 
 
 # ---------------------------------------------------------------------------
-# 5. Empty-tier (header-only) at FP16 & FP32 srow + MUL1 clamped_relu2
+# 5. Empty-tier (header-only) at FP32 srow + MUL1 clamped_relu2
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32], ids=["fp16_srow", "fp32_srow"])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: torch.dtype) -> None:
     """Verify header-only empty tier (up_experts=(4, 0) and (0, 4)) across A16/WS/A8 + MUL1."""
     device = torch.device("cuda", torch.cuda.current_device())
@@ -892,7 +873,6 @@ def test_ungated_fitq_empty_tier_header_only_and_mul1_clamped_relu2(srow_dtype: 
                 tier0_bits=10325,
                 tier1_bits=10235,
                 trellis_codebook=FITQ,
-                fitq_srow_bytes=srow_dtype.itemsize,
                 activation=CLAMPED_RELU2,
                 moe_block_size=bm,
                 rotation_input_dtype="bf16",
@@ -1111,7 +1091,7 @@ def _make_gated_fitq_uneven_fixture(
 
 
 @pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32], ids=["fp16_srow", "fp32_srow"])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
     gated: bool, srow_dtype: torch.dtype
 ) -> None:
@@ -1127,8 +1107,7 @@ def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
 
     rng = torch.Generator(device="cpu").manual_seed(993_980 + int(gated) * 17 + srow_dtype.itemsize)
     # Unclamped gated SiLU(g)*u scales as amp^2: with H=I=512 and srow in [0.25, 4.0],
-    # amp=0.25 places FC2 right on the FP16 ceiling 65504 (max|fc2|=62887 under MC tile
-    # order vs 77772 > 65504 under FITQ 2.0 row-major order, overflowing the A16 FP16 store).
+    # amp=0.25 overflows the FP16 store (max|fc2|=77772 > 65504).
     # amp=0.15 keeps large gated activations (~28k max|fc2|) safely inside finite FP16 while
     # ungated CLAMPED_RELU2 (clamped at 7^2=49) stays at amp=0.25.
     amp = 0.15 if gated else 0.25
@@ -1196,7 +1175,6 @@ def test_fitq_uneven_and_empty_down_tiers_gated_and_ungated(
                 tier0_bits=bits[0],
                 tier1_bits=bits[1],
                 trellis_codebook=FITQ,
-                fitq_srow_bytes=srow_dtype.itemsize,
                 activation=act,
                 moe_block_size=bm,
                 rotation_input_dtype="bf16",

@@ -60,8 +60,8 @@ def test_fused_k8_of_rotated_rows_matches_fused_k8(k, n, output_dtype):
     shared_live = compile_trellis_linear_fused_aot(**options, prerotated=True, live_rows=True)
     rotate = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16", fitq2_order=True)
     natural = compile_trellis_input_aot(features=k, max_rows=cap, output_dtype="bf16")
-    payload = torch.tensor(rng.integers(0, 256, k * n + 2 * n, dtype=np.uint8), device="cuda")
-    payload[k * n:] = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16, device="cuda").view(torch.uint8)
+    payload = torch.tensor(rng.integers(0, 256, k * n + 4 * n, dtype=np.uint8), device="cuda")
+    payload[k * n:] = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float32, device="cuda").view(torch.uint8)
     svh = _signs(rng, n)
     out_dtype = torch.float32 if output_dtype == "f32" else torch.bfloat16
     blocks = torch.empty(k // 128, dtype=torch.float16, device="cuda")

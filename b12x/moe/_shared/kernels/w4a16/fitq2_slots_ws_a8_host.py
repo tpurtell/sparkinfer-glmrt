@@ -127,7 +127,6 @@ class FitqSlotsWsA8CompileResult:
     shared_memory_bytes: int
     rotation_input_dtype: str
     route_ids_dtype: torch.dtype
-    fitq_srow_bytes: int
     tile_order: str
     fitq2_routed_layout: str
     activation: str
@@ -214,7 +213,6 @@ def compile_fitq2_slots_ws_a8(
     tier_bits: Sequence[int] | None = None,
     slot_class: str | None = None,
     trellis_codebook: str | int = FITQ,
-    fitq_srow_bytes: int = 2,
     tile_order: str | None = None,
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
@@ -269,8 +267,6 @@ def compile_fitq2_slots_ws_a8(
         raise ValueError(f"unsupported ws_accum_bits {ws_accum_bits!r}")
     if rotation_input_dtype != "bf16" or full_rotation_output_dtype not in ("fp32", "bf16"):
         raise ValueError("WS INT8 prefill slots take bf16 input and an fp32 or bf16 output")
-    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
-        raise ValueError("fitq_srow_bytes must be 2 or 4")
     tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
     if tile_order != "input_major" and (int(hidden_size) % 64 or int(intermediate_size) % 64):
         raise ValueError("FITQ 2.0 tile_order='n64_major' requires hidden and intermediate sizes divisible by 64")
@@ -302,7 +298,7 @@ def compile_fitq2_slots_ws_a8(
             fc2_moe_block_size=moe_block_size, fc2_schedule_route_block_factor=1, element_dtype="fp16",
             fc2_dtype="fp16", weight_layout="trellis_t256", scale_format="e4m3_k32", w13_layout="trellis_t256_proj",
             trellis_bits=int(marker), trellis_codebook=FITQ, mixed_fitq_row_scales=True,
-            fitq_srow_bytes=fitq_srow_bytes, tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
+            tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
             workspace_sms=workspace_sms, rotation_input_dtype=rotation_input_dtype, broadcast_suh=broadcast_suh,
             direct_topk_routes=False, schedule_whole_tiles=True, fused_input_rotation=False,
             activation_output_a8=True,
@@ -414,7 +410,7 @@ def compile_fitq2_slots_ws_a8(
         kernel=kernel, size_m=int(size_m), hidden_size=int(hidden_size), intermediate_size=int(intermediate_size),
         top_k=int(top_k), trellis_codebook=FITQ, moe_block_size=int(moe_block_size), max_m_blocks=int(max_m_blocks),
         shared_memory_bytes=int(kernel.shared_words * 4), rotation_input_dtype=str(rotation_input_dtype),
-        route_ids_dtype=route_ids_dtype, fitq_srow_bytes=int(fitq_srow_bytes), tile_order=tile_order,
+        route_ids_dtype=route_ids_dtype, tile_order=tile_order,
         fitq2_routed_layout=fitq2_routed_layout_tag(FITQ, tile_order), activation=activation,
         slot_class=slot_class, code_menu=tuple(menu), fitq_code_menu=ws8s_code_menu_mask(menu),
         slot_kernel=slot_kernel, blocks_per_sm=int(kernel.blocks_per_sm),
@@ -641,7 +637,7 @@ def bind_fitq2_slots_ws_a8(
         fc2 = _validate_mixed_trellis_tier_storage(
             name=f"slot{s}", tier=tier, expected_experts=max(gate, up, 1), bits=int(code),
             hidden_size=launch.hidden_size, intermediate_size=launch.intermediate_size, device=device,
-            gate_experts=gate, up_experts=up, fitq=True, fitq_srow_bytes=launch.fitq_srow_bytes,
+            gate_experts=gate, up_experts=up, fitq=True,
         )
         if fc2 != down:
             raise ValueError(f"slot ABI: slot {s} W2 holds {fc2} down experts, counts say {down}")

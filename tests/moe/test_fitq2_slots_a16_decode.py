@@ -81,8 +81,8 @@ _LAUNCH: dict = {}
 
 
 def launch_for(kernel, slot_class, capacity, shape, *, order="input_major", gated=True, experts=EXPERTS,
-               top_k=TOP_K, srow_bytes=4):
-    key = (kernel, slot_class, capacity, shape[:2], order, gated, experts, top_k, srow_bytes)
+               top_k=TOP_K):
+    key = (kernel, slot_class, capacity, shape[:2], order, gated, experts, top_k)
     if key not in _LAUNCH:
         device = torch.device("cuda", torch.cuda.current_device())
         props = torch.cuda.get_device_properties(device)
@@ -94,7 +94,7 @@ def launch_for(kernel, slot_class, capacity, shape, *, order="input_major", gate
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
                   trellis_codebook="fitq", moe_block_size=8, rotation_input_dtype="bf16",
                   full_rotation_output_dtype=_out_dtype(), direct_topk_routes=False, activations="a16",
-                  a8_decode=False, tile_order=order, fitq_srow_bytes=srow_bytes,
+                  a8_decode=False, tile_order=order,
                   activation="silu" if gated else CLAMPED_RELU2, swiglu_limit=None if gated else 16.0)
         launch = compile_fitq2_slots(slot_class=slot_class, slot_kernel=kernel, **kw)
         assert (launch.slot_kernel, launch.slot_class, launch.tile_order) == (kernel, slot_class, order)
@@ -293,19 +293,6 @@ def test_a16_slots_ungated_nemochonk_bitwise(set_name, order):
         assert_bitwise_equal(got, want[:cap], f"nemo {set_name} {order} cap={cap}")
 
 
-def test_a16_slots_fp16_row_scales_bitwise():
-    codes, fc1, fc2 = make_layer("T1", "split")
-    layer, orc = build_layer(QWEN, codes, fc1, fc2, srow_dtype=torch.float16)
-    x, ids, w = inputs(QWEN[0], 1_053_700, rows=16)
-    want = oracle(x, ids, w, *orc)
-    for kernel in (("c6", "generic") if _sm120() else ("generic",)):
-        sk, cls = plan(codes, 16, kernel=kernel)
-        launch, buffers = launch_for(sk, cls, 16, QWEN, srow_bytes=2)
-        got = run(launch, buffers, bind(layer, launch), x, ids, w, 16).clone()
-        torch.cuda.synchronize()
-        assert_bitwise_equal(got, want, f"fp16 row scales {kernel}")
-
-
 def test_a16_slots_compile_mixed_trellis_tier_bits_entry():
     """``compile_mixed_trellis(tier_bits=[...])`` (A16 defaults) is the slot planner: C6 on SM120 where every code has
     a C6 body, the generic kernel otherwise; the smallest class of the codes."""
@@ -315,7 +302,7 @@ def test_a16_slots_compile_mixed_trellis_tier_bits_entry():
     common = dict(size_m=16, hidden_size=QWEN[0], intermediate_size=QWEN[1], route_num_experts=EXPERTS, top_k=TOP_K,
                   max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
-                  trellis_codebook="fitq", moe_block_size=8, fitq_srow_bytes=4,
+                  trellis_codebook="fitq", moe_block_size=8,
                   full_rotation_output_dtype=_out_dtype())
     c6 = _sm120()
     for codes, want in ((("fq1p25", "fq1p75", "fq2"), ("c6", "L") if c6 else ("generic", "L")),
@@ -414,4 +401,4 @@ def test_a16_slots_c6_refuses_the_multi_kernel_fallback():
                             top_k=TOP_K, max_m_blocks=(slots + 7) // 8, sms=4, workspace_sms=4,
                             max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
                             trellis_codebook="fitq", moe_block_size=8, activations="a16", a8_decode=False,
-                            fitq_srow_bytes=4, slot_class="L", slot_kernel="c6")
+                            slot_class="L", slot_kernel="c6")

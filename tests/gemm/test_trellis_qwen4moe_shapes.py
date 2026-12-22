@@ -109,7 +109,7 @@ def test_fitq_accuracy_rows_and_ctas(name, k, n, codebook):
     rng = np.random.default_rng(611 + k + n)
     chunk, q = ref.dense_tiles(rng, k * 128 // 256, codebook)
     raw = np.tile(np.frombuffer(chunk, dtype=np.uint8), n // 128)
-    srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+    srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float32)
     tail = np.frombuffer(srow.numpy().tobytes(), dtype=np.uint8)
     payload = torch.tensor(np.concatenate([raw, tail]), dtype=torch.uint8, device="cuda")
     fragments = ref.dense_matrix(q, codebook, k, 128, 1).double()

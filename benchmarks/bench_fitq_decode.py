@@ -465,7 +465,7 @@ def _make_dense_payload(k: int, n: int, bits: int, is_fitq: bool, seed: int) -> 
     rng = np.random.default_rng(seed)
     raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
     if is_fitq:
-        srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+        srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float32)
         tail = np.frombuffer(srow.numpy().tobytes(), dtype=np.uint8)
         raw = np.concatenate([raw, tail])
     return torch.tensor(raw, dtype=torch.uint8, device="cuda")
@@ -552,7 +552,7 @@ def bench_dense_surface(
             res = time_interleaved_graphs(graphs, flusher, repeats=repeats)
             f_us = res["fitq"]["median_us"]
             m_us = res["mul1"]["median_us"]
-            total_bytes = weight_bytes + m * k * 2 + m * n * 4 + (2 * n)
+            total_bytes = weight_bytes + m * k * 2 + m * n * 4 + (4 * n)
             f_gbs = total_bytes / (f_us * 1e3)
             pct = 100.0 * f_gbs / dram_gbs
             ratio_mul1 = f_us / m_us
@@ -657,7 +657,7 @@ def bench_fused_k8_surface(
             f_us = res["fitq"]["median_us"]
             m_us = res["mul1"]["median_us"]
             out_elem_bytes = 2 if odt == "bf16" else 4
-            total_bytes = weight_bytes + m * k * 2 + m * n * out_elem_bytes + 2 * n
+            total_bytes = weight_bytes + m * k * 2 + m * n * out_elem_bytes + 4 * n
             f_gbs = total_bytes / (f_us * 1e3)
             pct = 100.0 * f_gbs / dram_gbs
             ratio_mul1 = f_us / m_us
@@ -735,8 +735,8 @@ def _build_moe_fixture(
             tile_config=tile_config,
         )
         if codebook == "fitq":
-            srow_fc1 = [torch.empty(inter, dtype=torch.float16, device=device).uniform_(0.5, 2.0) for _ in range(2 * count)]
-            srow_fc2 = [torch.empty(hidden, dtype=torch.float16, device=device).uniform_(0.5, 2.0) for _ in range(count)]
+            srow_fc1 = [torch.empty(inter, dtype=torch.float32, device=device).uniform_(0.5, 2.0) for _ in range(2 * count)]
+            srow_fc2 = [torch.empty(hidden, dtype=torch.float32, device=device).uniform_(0.5, 2.0) for _ in range(count)]
             prepared = replace(
                 prepared,
                 trellis=replace(prepared.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),

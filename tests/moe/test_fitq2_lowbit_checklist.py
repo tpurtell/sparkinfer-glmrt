@@ -217,8 +217,8 @@ def _general_fixture(layer, shape, seed):
             down_svh=rotations.down_svh[rows].contiguous(), tile_config=tile)
         t13, t2 = general_bench.tight_payload(prepared.w13, prepared.w2, 2, len(f1), len(f2))
         tiers.append(replace(prepared, w13=t13, w2=t2, num_experts=max(len(f1), 1), w13_global_scale=fitq_row_scale_table(
-            [gate[e].srow for e in f1] + [up[e].srow for e in f1], device=device, dtype=torch.float16),
-            w2_global_scale=fitq_row_scale_table([down[e].srow for e in f2], device=device, dtype=torch.float16)))
+            [gate[e].srow for e in f1] + [up[e].srow for e in f1], device=device, dtype=torch.float32),
+            w2_global_scale=fitq_row_scale_table([down[e].srow for e in f2], device=device, dtype=torch.float32)))
     slot = general_bench.SlotLayer(
         layer, tuple(bits), tuple(tiers), layer.counts(),
         torch.tensor(layer.slot_descriptor(), dtype=torch.int32, device=device),

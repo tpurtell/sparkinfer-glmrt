@@ -839,7 +839,7 @@ def _cuteafd_partial_rows(codebook: str, bits: int, k: int, rows: int) -> int:
 def _decode_col_unit(
     raw: torch.Tensor, codebook: str, bits: int, k: int, n: int, side: int, nb: int,
 ) -> torch.Tensor:
-    tiles_raw = raw[:-2 * n] if codebook in _CUTEAFD_FITQ_BITS else raw
+    tiles_raw = raw[:-4 * n] if codebook in _CUTEAFD_FITQ_BITS else raw
     if side == 1:
         unit = tiles_raw.reshape(n // 128, -1)[nb]
     else:
@@ -849,7 +849,7 @@ def _decode_col_unit(
         from tests._reference import fitq2_trellis as f2
 
         tiles = f2.dense_engine_tiles(f2.dense_payload_codes(data, codebook), codebook)
-        row_scales = raw[-2 * n :].cpu().view(torch.float16)[nb * 128 : (nb + 1) * 128]
+        row_scales = raw[-4 * n :].cpu().view(torch.float32)[nb * 128 : (nb + 1) * 128]
         scale = f2.engine_scale(row_scales, f2.DENSE_CODE[codebook]).double()
         return (f2.unit_matrix(tiles, "gate", k).double() * scale).to(raw.device)
     return torch.from_numpy(reference(codebook).decode_unit(data, bits, "gate", k)).to(
@@ -1004,12 +1004,12 @@ def test_cuteafd_partial_bytes_guard_band(label, k, n, side, bits, codebook):
         # FITQ 2.0 A16 consumers read activations in the producer's order; the oracle uses natural x.
         xk = x.index_select(-1, a16_perm_index(k).to(device))
     inputs = torch.tensor([(xk if fitq else x).data_ptr()], device=device, dtype=torch.int64)
-    from tests._reference.fitq_trellis import TILE_WORDS
+    from tests._reference.fitq2_trellis import dense_tile_words
 
-    payload_bytes = k * n // 256 * 4 * TILE_WORDS[codebook] + 2 * n if fitq else k * n * bits // 8
+    payload_bytes = k * n // 256 * 4 * dense_tile_words(codebook) + 4 * n if fitq else k * n * bits // 8
     payload = torch.randint(0, 256, (payload_bytes,), device=device, dtype=torch.uint8, generator=gen)
     if fitq:
-        payload[-2 * n :].view(torch.float16).uniform_(0.2, 1.0, generator=gen)
+        payload[-4 * n :].view(torch.float32).uniform_(0.2, 1.0, generator=gen)
     scales = torch.rand((k // 128,), device=device, dtype=torch.float16, generator=gen) + 0.25
 
     scale_k = scales.double().repeat_interleave(128)[:, None]

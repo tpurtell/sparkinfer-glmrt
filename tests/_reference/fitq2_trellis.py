@@ -8,11 +8,8 @@ FITQ 2.0 stores one matrix ``[N, K]`` (outputs, inputs) as ``streams`` U32
 stores its words planar: the coarse ring ``C[0 .. 2*kS-1]`` then the fine words
 ``F[...]`` (fq4 and fq6 included). ``plain8`` is an untiled U8 ``[N, K]`` matrix.
 
-Code math, units and centres: MC-FITQ contract #1005 sections 3 and 4, which
-match FITQ 2.0's (https://github.com/Morrowmake/fitq, Apache-2.0). Only the
-value order and the fq4/fq6 word order differ from :mod:`fitq_trellis`. As
-there, the trellis state is read bit by bit from the circular stream, not with
-the word shifts the kernels use.
+Code math, units and centres follow FITQ 2.0 (https://github.com/Morrowmake/fitq, Apache-2.0).
+The oracle reads the circular trellis state bit by bit independently of the kernels.
 
 Engine lane mapping (#1030 design section 3, option C): lane ``l`` with
 ``g = l >> 2`` and ``c = l & 3`` decodes steps ``8g + c`` and ``8g + 4 + c``:
@@ -183,12 +180,12 @@ def lane_steps(lane: int) -> tuple[int, int]:
 
 
 LANE_STEPS = torch.tensor([lane_steps(lane) for lane in range(32)])
-# plain8's loader re-tile keeps MC's n order: n-half h of lane l is output 8h + g (step 32h + l), inputs 4c .. 4c+3.
+# plain8's loader re-tile keeps contiguous n-halves: n-half h of lane l is output 8h + g (step 32h + l), inputs 4c .. 4c+3.
 PLAIN8_LANE_STEPS = torch.tensor([(lane, 32 + lane) for lane in range(32)])
 
 
 def code_lane_steps(code: str) -> torch.Tensor:
-    """``[32, 2]`` steps of each lane's two n-halves: option C, or MC's n order for plain8."""
+    """``[32, 2]`` steps of each lane's two n-halves: option C, or contiguous n-halves for plain8."""
     return PLAIN8_LANE_STEPS if code == PLAIN8 else LANE_STEPS
 
 
@@ -241,7 +238,7 @@ def lane_fragments(q: torch.Tensor, code: str) -> dict[str, torch.Tensor]:
 
 def plain8_lane_tiles(u, shape) -> torch.Tensor:
     """The loader's plain8 re-tile ``[K/16, N/16, 256]`` U8 in lane order: byte ``8l + 4h + v`` of tile
-    ``(ti, tj)`` is ``u[16tj + 8h + g, 16ti + 4c + v]`` (MC's n order, the A16 producer's k order)."""
+    ``(ti, tj)`` is ``u[16tj + 8h + g, 16ti + 4c + v]`` (contiguous n-halves, the A16 producer's k order)."""
     n, k = shape
     q = plain8_tiles(u, shape).reshape(k // 16, n // 16, 64, 4)
     return q[:, :, PLAIN8_LANE_STEPS.flatten(), :].reshape(k // 16, n // 16, 256)
@@ -325,8 +322,7 @@ def dense_engine_tiles(q: torch.Tensor, codebook: str) -> torch.Tensor:
 
 
 def unit_matrix(tiles: torch.Tensor, projection: str, hidden: int) -> torch.Tensor:
-    """Per-tile ``[16 inputs, 16 outputs]`` values of one 128-wide native shard to ``[k, n]`` (the outer tile order,
-    unchanged from MC)."""
+    """Per-tile ``[16 inputs, 16 outputs]`` values of one 128-wide native shard to ``[k, n]``."""
     if projection in ("gate", "up"):
         return tiles.reshape(hidden // 16, 8, 16, 16).permute(0, 2, 1, 3).reshape(hidden, 128)
     if projection == "down":

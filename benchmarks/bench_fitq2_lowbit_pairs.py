@@ -67,7 +67,7 @@ def _tier(model, bits, experts, tile, seed, device):
     gen = torch.Generator(device=device).manual_seed(seed)
 
     def scales(shape):
-        return (0.875 + 0.25 * torch.rand(shape, generator=gen, device=device)).to(torch.float16)
+        return (0.875 + 0.25 * torch.rand(shape, generator=gen, device=device)).to(torch.float32)
 
     prepared = prepare_trellis256_moe_weights(
         hidden_size=m["hidden"], intermediate_size=m["inter"], num_experts=experts, activation="silu",

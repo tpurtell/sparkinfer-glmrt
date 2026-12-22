@@ -198,12 +198,12 @@ def test_sentinel_guard_cpu():
     assert fs.slot_sentinel(torch.device("cpu")) is g
 
 
-def _fake_launch(order="input_major", gated=True, E=8, srow_bytes=2):
+def _fake_launch(order="input_major", gated=True, E=8):
     return fs.FitqSlotsCompileResult(
         compiled=None, topk_sum=None, trellis_lut=None, kernel=None, size_m=8, hidden_size=128,
         intermediate_size=128, top_k=2, total_experts=E, route_num_experts=E, trellis_codebook="fitq",
         moe_block_size=8, max_m_blocks=4, sms=1, shared_memory_bytes=0, rotation_input_dtype="bf16",
-        route_ids_dtype=torch.int32, fitq_srow_bytes=srow_bytes, tile_order=order,
+        route_ids_dtype=torch.int32, tile_order=order,
         fitq2_routed_layout="option_c_input_major" if order == "input_major" else "option_c_n64_major",
         activation="silu" if gated else "relu2", live_rows=False, slot_class="H", code_menu=MENU_H,
         fitq_code_menu=fs.fitq2_code_menu_mask(MENU_H))
@@ -218,8 +218,8 @@ def _cpu_tier(marker, g, d, order="input_major", hidden=128, inter=128, gated=Tr
         trellis_codebook="fitq", tile_order=order, num_experts=max(g, 1),
         w13=torch.zeros(planes * plane, dtype=torch.int32), w2=torch.zeros(max(d, 1) * plane, dtype=torch.int32),
         w13_scale=torch.zeros(4, dtype=torch.uint8), w2_scale=torch.zeros(4, dtype=torch.uint8),
-        w13_global_scale=torch.ones((2 if gated else 1) * g * inter, dtype=torch.float16),
-        w2_global_scale=torch.ones(d * hidden, dtype=torch.float16))
+        w13_global_scale=torch.ones((2 if gated else 1) * g * inter, dtype=torch.float32),
+        w2_global_scale=torch.ones(d * hidden, dtype=torch.float32))
 
 
 def _cpu_bind(codes, fc1, fc2, *, order="input_major", tier_order=None, w2_extra=0, markers=None):

@@ -13,7 +13,6 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
 from b12x._lib.intrinsics import ld_global_nc_u32, u32_as_f32
-from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq import FITQ_BITS, dense_unit_bits, FITQ_PLANAR, FITQ_Q4K6, fitq_tile_bytes, is_fitq
 from ._fitq_decode import FitqDecode
@@ -24,17 +23,14 @@ from ._native import (
 
 
 @cute.jit
-def fitq_row_scale(row_scales: Int64, col: Int32, unit_bits: cutlass.Constexpr,
-                   width: cutlass.Constexpr) -> Float32:
+def fitq_row_scale(row_scales: Int64, col: Int32, unit_bits: cutlass.Constexpr) -> Float32:
     """FP32 factor of output feature ``col``: ``fp32(srow[col]) * unit``.
 
     ``row_scales`` addresses the native scale vector after the payload tiles. The
     unfused ``scale_rows`` and the fused K8 egress share it bit for bit.
     """
-    if cutlass.const_expr(width == 4):
-        scale = u32_as_f32(ld_global_nc_u32(row_scales + col.to(Int64) * Int64(4)))
-        return scale * u32_as_f32(cutlass.Uint32(unit_bits))
-    return _side_value(row_scales, col) * u32_as_f32(cutlass.Uint32(unit_bits))
+    scale = u32_as_f32(ld_global_nc_u32(row_scales + col.to(Int64) * Int64(4)))
+    return scale * u32_as_f32(cutlass.Uint32(unit_bits))
 
 
 def native_trellis_linear(g):
@@ -484,7 +480,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
                       rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                       live_rows_ptr: cute.Pointer | None = None):
         """plain8 rows > 64: the route ``_decode_k8`` takes there (``multiply_wide(4, 4)`` + ``reduce_gemini``), and
-        only that one, so the other ``_decode_k8`` kernels (MC epilogues) are never compiled for FITQ."""
+        only that one, so the other ``_decode_k8`` kernels (paired stores) are never compiled for FITQ."""
         r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
         tiles = Int32(self.n // 128 * self.splits)
         self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
@@ -553,7 +549,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
 
     @cute.jit
     def _row_scale(self, payload_ptr: Int64, col: Int32) -> Float32:
-        return fitq_row_scale(payload_ptr + Int64(self.row_scale_offset), col, self.output_unit_bits, self.fitq_srow_bytes)
+        return fitq_row_scale(payload_ptr + Int64(self.row_scale_offset), col, self.output_unit_bits)
 
     @cute.kernel
     def scale_rows(self, payload: cute.Tensor, output: cute.Tensor, rows: Int32,

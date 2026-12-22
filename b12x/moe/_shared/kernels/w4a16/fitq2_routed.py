@@ -27,7 +27,7 @@ MMA n-half 1), inputs ``4c..4c+3``. Both steps share phase ``c`` (one multiplier
 - A16 (FP16 ``m16n8k16``): producers permute each 16-wide chunk of rotated activations into
   ``FITQ2_A16_K_PERM = (0,1,4,5,8,9,12,13, 2,3,6,7,10,11,14,15)`` so consumers keep ``ldmatrix``
   unchanged (:func:`fitq2_a16_permute_quad_f16x2`, :func:`fitq2_a16_permute_oct_f16x2`).
-- A8 (INT8 ``m16n8k32``): activations stay in natural k-order (legacy MC pre-permutation dropped).
+- A8 (INT8 ``m16n8k32``): activations stay in natural k-order.
 - Epilogue: when weights are MMA B, lane ``(g, c)`` holds physical outputs ``4c..4c+3`` across the
   two n-halves; when weights are MMA A (swap-AB M8), lane ``(g, c)`` holds physical outputs
   ``2g, 2g+1`` for route rows ``2c, 2c+1``.

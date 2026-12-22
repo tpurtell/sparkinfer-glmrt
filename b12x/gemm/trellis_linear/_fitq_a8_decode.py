@@ -491,8 +491,7 @@ def a8d_planar_decode(tile_ptr: Int64, lane: Int32, kind: str):
 class Fitq2A8Decode:
     """INT8 IMMA decode (rows 1..64) of one dense FITQ 2.0 projection: ``quantize`` then ``gemm``."""
 
-    def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS,
-                 fitq_srow_bytes: int = 2, routes=None, pipeline: bool = True, min_blocks: int | None = None,
+    def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS, routes=None, pipeline: bool = True, min_blocks: int | None = None,
                  dyn_pipe: bool | None = None, s_ahead: int | None = None):
         self.kind = a8d_kind(codebook)
         # N16 routes: one block's loads ahead of its math (unrolled), or A16's per-block loop; launch bound.
@@ -515,8 +514,6 @@ class Fitq2A8Decode:
             raise ValueError("INT8 decode needs sharded side 1 or 2 and N % 128 == 0")
         if not 0 < max_rows <= A8D_MAX_ROWS:
             raise ValueError(f"INT8 decode supports max_rows 1..{A8D_MAX_ROWS}")
-        if fitq_srow_bytes not in (2, 4):
-            raise ValueError("fitq_srow_bytes must be 2 or 4")
         self.k, self.n = int(k), int(n)
         self.input_units = sharded_side == 2
         self.max_rows = int(max_rows)
@@ -528,7 +525,6 @@ class Fitq2A8Decode:
         self.tile_bytes = a8d_tile_bytes(self.kind)
         self.k16_byte_stride = 8 * self.tile_bytes
         self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
-        self.srow_bytes = fitq_srow_bytes
         self.centre = a8d_centre(self.kind)
         self.unit_bits = a8d_unit_bits(self.kind)
         self.split_code = self.kind in ("fq4", "fq6")
@@ -782,11 +778,11 @@ class Fitq2A8Decode:
     @cute.jit
     def _srow_pair(self, srow_ptr: Int64, col0: Int32, g: Int32):
         """Row factors of the lane's MMA rows ``g`` / ``g + 8``: outputs ``2g``, ``2g + 1`` (fq codes), ``g``,
-        ``g + 8`` (plain8: the loader re-tile keeps MC's n order)."""
+        ``g + 8`` (plain8: the loader re-tile keeps contiguous n-halves)."""
         if cutlass.const_expr(self.plain8):
-            return (load_srow_one(srow_ptr, col0 + g, self.srow_bytes),
-                    load_srow_one(srow_ptr, col0 + g + Int32(8), self.srow_bytes))
-        return load_srow_pair(srow_ptr, col0 + g * Int32(2), self.srow_bytes)
+            return (load_srow_one(srow_ptr, col0 + g),
+                    load_srow_one(srow_ptr, col0 + g + Int32(8)))
+        return load_srow_pair(srow_ptr, col0 + g * Int32(2))
 
     @cute.jit
     def _st_out(self, addr: Int64, v0: Float32, v1: Float32):
@@ -1353,7 +1349,7 @@ class Fitq2A8Decode:
                 negc = Float32(-self.centre)
                 for e in cutlass.range_constexpr(4):
                     sums[e] = fma_rn_f32(negc, sv, sums[e])
-            f = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), n0, self.srow_bytes)
+            f = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), n0)
             o = cute.make_rmem_tensor((4,), Float32)
             for e in cutlass.range_constexpr(4):
                 fe = f[e]

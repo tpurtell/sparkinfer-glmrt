@@ -77,13 +77,13 @@ def test_all_zero_words_decode_to_zero_codes(code):
     assert not ref.decode_codes(np.zeros((3, ref.CODES[code].words), np.uint32), code).any()
 
 
-def test_planar_fq4_fq6_differ_from_the_mc_interleave():
-    """The 2.0 words are planar: reading an MC-interleaved tile as planar changes the codes."""
-    for code, per in (("fq4", 1), ("fq6", 2)):
+def test_planar_fq4_fq6_differ_from_staged_words():
+    """The kernel staging permutation must be undone before decoding as planar words."""
+    for code, order in ref.STAGED_ORDER.items():
         words = _raw(GOLDEN[code], "streams_u32_b64", "<u4").reshape(-1, ref.CODES[code].words)[3]
-        coarse, fine = words[:16], words[16:]
-        mc = np.concatenate([np.concatenate([coarse[j:j + 1], fine[per * j:per * j + per]]) for j in range(16)])
-        assert not torch.equal(ref.decode_codes(mc, code), ref.decode_codes(words, code))
+        staged = words[order]
+        assert not torch.equal(ref.decode_codes(staged, code), ref.decode_codes(words, code))
+        assert np.array_equal(staged[np.argsort(order)], words)
 
 
 def test_lane_steps_cover_the_tile_once():
@@ -107,13 +107,13 @@ def test_a16_permutation_matches_the_fragment():
 
 
 def _out(code: str, g: int, half: int) -> int:
-    """Physical output of column g of n-half ``half``: option C ``2g + half``; plain8 (MC n order) ``8 half + g``."""
+    """Physical output of column g of n-half ``half``: option C ``2g + half``; plain8 (contiguous n-halves) ``8 half + g``."""
     return 8 * half + g if code == ref.PLAIN8 else 2 * g + half
 
 
 def _fragment_matrix(tiles: torch.Tensor, code: str) -> torch.Tensor:
     """Lane registers -> logical B[n_half][k] per tile, by the PTX m16n8k16 B layout (b0: k = 2c, 2c+1; b1: k = 2c+8,
-    2c+9; n = g), mapped back through the option-C relabeling (plain8: MC's n order)."""
+    2c+9; n = g), mapped back through the option-C relabeling (plain8: contiguous n-halves)."""
     out = torch.empty((*tiles.shape[:-3], 16, 16), dtype=torch.int64)
     for lane in range(32):
         g, c = lane >> 2, lane & 3

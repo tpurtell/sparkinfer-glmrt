@@ -41,11 +41,9 @@ def _tiles(rng, count: int, code: str):
 class _Case:
     """One random weight payload and ``inputs`` independent activation sets (each with its reference)."""
 
-    def __init__(self, rng, code: str, k: int, n: int, side: int, srow_bytes: int, rows: int = 64, inputs: int = 2):
+    def __init__(self, rng, code: str, k: int, n: int, side: int, rows: int = 64, inputs: int = 2):
         raw, q = _tiles(rng, k * n // 256, code)
         srow = rng.uniform(0.25, 4.0, n).astype(np.float32)
-        if srow_bytes == 2:
-            srow = srow.astype(np.float16)
         srow32 = srow.astype(np.float32)
         tail = np.frombuffer(srow.tobytes(), dtype=np.uint8)
         self.payload = torch.tensor(np.concatenate([np.frombuffer(raw, dtype=np.uint8), tail]), device="cuda")
@@ -128,24 +126,24 @@ def test_a8_decode_words_exact(codebook: str):
 
 @pytest.mark.parametrize("codebook", DENSE)
 @pytest.mark.parametrize(
-    "k,n,side,srow_bytes",
+    "k,n,side",
     [
-        (1152, 256, 1, 4),   # partial last K1024 split (one block)
-        (2048, 1536, 1, 2),
-        (4096, 2048, 1, 4),  # q4.o_proj
-        (6144, 2048, 2, 4),  # input-sharded unit layout
-        (8192, 512, 1, 4),
+        (1152, 256, 1),   # partial last K1024 split (one block)
+        (2048, 1536, 1),
+        (4096, 2048, 1),  # q4.o_proj
+        (6144, 2048, 2),  # input-sharded unit layout
+        (8192, 512, 1),
     ],
 )
-def test_a8_decode_bitwise(codebook: str, k: int, n: int, side: int, srow_bytes: int):
+def test_a8_decode_bitwise(codebook: str, k: int, n: int, side: int):
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_decode_aot
 
     rng = np.random.default_rng(k + n + side)
-    case = _Case(rng, ref.DENSE_CODE[codebook], k, n, side, srow_bytes)
+    case = _Case(rng, ref.DENSE_CODE[codebook], k, n, side)
     prog = compile_trellis_linear_a8_decode_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, sharded_side=side,
-        rotation_count=2, max_rows=64, fitq_srow_bytes=srow_bytes)
+        rotation_count=2, max_rows=64)
     scales = case.block_scales.cuda()
     scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
     out = torch.empty((64, n), dtype=torch.float32, device="cuda")
@@ -178,10 +176,10 @@ def test_a8_decode_live_rows(codebook: str):
 
     k, n = 4096, 1024
     rng = np.random.default_rng(1057)
-    case = _Case(rng, ref.DENSE_CODE[codebook], k, n, 1, 4)
+    case = _Case(rng, ref.DENSE_CODE[codebook], k, n, 1)
     prog = compile_trellis_linear_a8_decode_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, sharded_side=1,
-        rotation_count=2, max_rows=64, live_rows=True, fitq_srow_bytes=4)
+        rotation_count=2, max_rows=64, live_rows=True)
     inputs = case.inputs
     scales = case.block_scales.cuda()
     scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
@@ -248,8 +246,8 @@ def test_a8_decode_other_codes_bitwise(code: str):
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
 
     k, n = 2048, 1024
-    case = _Case(np.random.default_rng(2), code, k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, code, fitq_srow_bytes=4)
+    case = _Case(np.random.default_rng(2), code, k, n, 1)
+    core = Fitq2A8Decode(k, n, code)
     _run_rows(_core_program(core, case.payload.numel(), f"test_fitq_a8_decode_{code}"), case, k, n,
               (1, 5, 8, 9, 16, 31, 33, 48, 64))
 
@@ -263,8 +261,8 @@ def test_a8_decode_routes_same_bits(codebook: str, targets, modes):
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
 
     k, n = 3072, 1024
-    case = _Case(np.random.default_rng(5), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4,
+    case = _Case(np.random.default_rng(5), ref.DENSE_CODE[codebook], k, n, 1)
+    core = Fitq2A8Decode(k, n, codebook,
                          routes=a8d_routes(k, n, targets=targets, fused_tb=modes[0], smem_tb=modes[1],
                                            smem_serial=modes[2]))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_routes"), case, k, n,
@@ -279,8 +277,8 @@ def test_a8_decode_large_k_bitwise(codebook: str, k: int):
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
 
     n = 256
-    case = _Case(np.random.default_rng(k), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4)
+    case = _Case(np.random.default_rng(k), ref.DENSE_CODE[codebook], k, n, 1)
+    core = Fitq2A8Decode(k, n, codebook)
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_large_k"), case, k, n,
               (1, 9, 17, 33, 49, 64))
 
@@ -294,8 +292,8 @@ def test_a8_decode_large_k_routes(codebook: str, k: int, modes):
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
 
     n = 256
-    case = _Case(np.random.default_rng(k + 7), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4,
+    case = _Case(np.random.default_rng(k + 7), ref.DENSE_CODE[codebook], k, n, 1)
+    core = Fitq2A8Decode(k, n, codebook,
                          routes=a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2]))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_large_k_routes"), case, k, n,
               (1, 8, 9, 16, 17, 33, 64))
@@ -309,9 +307,9 @@ def test_a8_decode_n16_several_splits_per_warp(codebook: str):
     from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_BUCKETS, A8D_QUANT, Fitq2A8Decode
 
     k, n = 3072, 1024
-    case = _Case(np.random.default_rng(31), ref.DENSE_CODE[codebook], k, n, 1, 4)
+    case = _Case(np.random.default_rng(31), ref.DENSE_CODE[codebook], k, n, 1)
     routes = tuple((rows, (rows + 7) // 8, 1, 3, A8D_QUANT) for rows in A8D_BUCKETS)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, routes=routes)
+    core = Fitq2A8Decode(k, n, codebook, routes=routes)
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_spw"), case, k, n,
               (1, 8, 9, 16, 17, 33, 49, 64))
 
@@ -328,8 +326,8 @@ def test_a8_decode_latency_knobs_same_bits(codebook: str, k: int, modes, knobs):
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes
 
     n = 256
-    case = _Case(np.random.default_rng(k + 11), ref.DENSE_CODE[codebook], k, n, 1, 4)
-    core = Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, dyn_pipe=knobs[0], s_ahead=knobs[1],
+    case = _Case(np.random.default_rng(k + 11), ref.DENSE_CODE[codebook], k, n, 1)
+    core = Fitq2A8Decode(k, n, codebook, dyn_pipe=knobs[0], s_ahead=knobs[1],
                          routes=a8d_routes(k, n, fused_tb=modes[0], smem_tb=modes[1], smem_serial=modes[2]))
     _run_rows(_core_program(core, case.payload.numel(), "test_fitq_a8_decode_knobs"), case, k, n,
               (1, 8, 9, 16, 17, 33, 64))
@@ -382,7 +380,7 @@ def test_a8_decode_ingress_matches_transform_quantizer(k: int):
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
     n = 256
-    core = Fitq2A8Decode(k, n, "fitq_t4", fitq_srow_bytes=4, routes=a8d_routes(k, n, fused_tb=0, smem_tb=99))
+    core = Fitq2A8Decode(k, n, "fitq_t4", routes=a8d_routes(k, n, fused_tb=0, smem_tb=99))
     tin = compile_trellis_input_aot(features=k, max_rows=64, output_dtype="bf16", fitq2_order=True)
     quant = _stage_program(core, "test_fitq_a8_decode_stage_q", False)
     ingr = _stage_program(core, "test_fitq_a8_decode_stage_i", True)

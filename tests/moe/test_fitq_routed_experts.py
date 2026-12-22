@@ -76,7 +76,7 @@ class FitqProjection:
     """One FITQ 2.0 projection (planar U32 [C][F], row-major tiles) plus its CPU decode."""
 
     def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device, magnitude: bool = False,
-                 srow_dtype=torch.float16):
+                 srow_dtype=torch.float32):
         rng = np.random.default_rng(seed)
         code2 = FITQ2_NAMES[bits]
         ref = _ref(code2)
@@ -215,13 +215,13 @@ GATE_TIERS, UP_TIERS, DOWN_TIERS = (0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 1, 0)
 UNIFORM_TIERS = ((0, 0, 0, 0),) * 3
 
 
-def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 1046), srow_dtype=torch.float16):
+def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 1046), srow_dtype=torch.float32):
     """Four experts over two tiers, two slots each (see :func:`_tiered_fixture`)."""
     return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits, srow_dtype=srow_dtype)[:7]
 
 
 def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 1046), assign=None,
-                    magnitude=False, srow_dtype=torch.float16):
+                    magnitude=False, srow_dtype=torch.float32):
     """Four experts over two tiers; gate, up and down of one
     expert may sit in different tiers. ``assign`` = (gate, up, down) tier ids per expert; a tier no
     projection uses holds one unreferenced slot (one dummy W13 plane and one dummy W2 expert).
@@ -362,7 +362,7 @@ def _header_only_tier(binding, empty):
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
                                   assign=None, magnitude=False, units=None, header_only=False,
-                                  srow_dtype=torch.float16, swiglu_limit=None):
+                                  srow_dtype=torch.float32, swiglu_limit=None):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
@@ -380,7 +380,6 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=direct, warp_specialized=ws is not None,
         ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode,
-        fitq_srow_bytes=tiers[0].w13_global_scale.element_size(),
         swiglu_limit=swiglu_limit)
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
@@ -409,13 +408,13 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
 
 def test_fitq_row_scale_table_is_the_raw_srow_planes():
     device = torch.device("cuda", torch.cuda.current_device())
-    srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float16)
+    srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float32)
     table = fitq_row_scale_table([srow, srow[:2]], device=device)
-    assert table.dtype == torch.float16 and table.device == device
+    assert table.dtype == torch.float32 and table.device == device
     assert torch.equal(table.cpu(), torch.cat([srow, srow[:2]]))
     assert fitq_row_scale_table([], device=device).numel() == 0
-    with pytest.raises(ValueError, match="FP16"):
-        fitq_row_scale_table([srow, srow.float()], device=device)
+    with pytest.raises(ValueError, match="FP32"):
+        fitq_row_scale_table([srow, srow.half()], device=device)
 
 
 _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_experts=2,
@@ -896,7 +895,7 @@ def test_fitq_ws_a8_scratch_contract_and_weight_certification_guards():
 def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64(k6):
     """Adversarial zero-overflow certification tests on GPU:
     - Coherent worst-case constructive signs (zero int32 wrap vs A16 oracle),
-    - Wide srow (0.1..4.0), uniform srow=1000.0, max FP16 srow=65504.0,
+    - Wide srow (0.1..4.0), uniform srow=1000.0, srow=65504.0,
     - Extreme q_shift < -126 two-factor normal power-of-2 split & restore,
     - Subnormal a_sc * |wt| > 0 (e_bits==0 lifted to 1, NOT dropped to zero),
     - Per-expert 1000x dynamic range outlier on s32 (overflow-free) and s64 (full parity + graph replay)."""
@@ -939,7 +938,7 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64(k6):
         torch.cuda.synchronize(device)
         return ref_o, got_o, b_cand
 
-    # 1. Wide srow (0.1..4.0) & uniform srow=1000.0 & max FP16 srow=65504.0 (zero int32 wrap, exact accuracy).
+    # 1. Wide srow (0.1..4.0) & uniform srow=1000.0 & srow=65504.0 (zero int32 wrap, exact accuracy).
     #    For uniform srow >= 1000, A16's FP16 fc2 intermediate would overflow 65504, so use FC2 linearity:
     #    reference = A16(srow=1.0) * srow_scale (exact in FP64).
     t0_u = replace(tiers[0], w2_global_scale=torch.ones_like(tiers[0].w2_global_scale))
@@ -957,8 +956,8 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64(k6):
         ("max_fp16_65504", 65504.0),
     ):
         if srow_scale is None:
-            s0 = torch.linspace(0.1, 4.0, tiers[0].w2_global_scale.numel(), device=device, dtype=torch.float16)
-            s1 = torch.linspace(0.1, 4.0, tiers[1].w2_global_scale.numel(), device=device, dtype=torch.float16)
+            s0 = torch.linspace(0.1, 4.0, tiers[0].w2_global_scale.numel(), device=device, dtype=torch.float32)
+            s1 = torch.linspace(0.1, 4.0, tiers[1].w2_global_scale.numel(), device=device, dtype=torch.float32)
             t0 = replace(tiers[0], w2_global_scale=s0)
             t1 = replace(tiers[1], w2_global_scale=s1)
             ref_o, got_o, b_s32 = _run_pair(t0, t1, rotations, x_std, wts_pos, ids_all, launch_s32, buf_s32)
@@ -1418,7 +1417,7 @@ def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static(k6):
 
 @pytest.mark.parametrize("bits", [(4, 1046), (2020, 2030)])
 @pytest.mark.parametrize("broadcast_suh", [False, True])
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_suh, srow_dtype):
     """SM120 M=128 shared weight decode is bitwise identical to Base M=64 across 1..5-block runs,
     partial tails, empty experts, heterogeneous tiers, live row counts, and frozen CUDA graphs."""
@@ -1494,7 +1493,7 @@ def test_fitq_sm120_m128_a8_odd_even_pairing_and_bitwise_base(bits, broadcast_su
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=64,
         rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8", fitq_srow_bytes=srow_dtype.itemsize,
+        broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8",
     )
     launch_m128 = compile_mixed_trellis(**common)
     with sm120_m128_a8_override({"m128_fc1": False, "m128_fc2": False}):
@@ -1611,7 +1610,7 @@ def test_fitq_sm120_m128_a8_bigpool_int64_addressing(k6):
 
 @pytest.mark.parametrize("marker", [10325, 10235, 10345, 1035, 4, 2030])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_flat_a16_native_routes(marker, capacity, block, ws, srow_dtype):
     units = None if marker == 4 else (fitq2_unit(marker),) * 2
     _check_bitwise_against_oracle(
@@ -1681,10 +1680,9 @@ _A16_PAIRS = [pair for gap in (1, 2) for pair in zip(_A16_WIDTHS, _A16_WIDTHS[ga
 
 
 @pytest.mark.parametrize("bits,assign,srow_dtype", [
-    *((pair, None, torch.float16) for pair in _A16_PAIRS),
-    *(((2030, 4), assign, dtype)
-      for assign in (UNIFORM_TIERS, ((1,) * 4,) * 3, (GATE_TIERS, GATE_TIERS, DOWN_TIERS))
-      for dtype in (torch.float16, torch.float32)),
+    *((pair, None, torch.float32) for pair in _A16_PAIRS),
+    *(((2030, 4), assign, torch.float32)
+      for assign in (UNIFORM_TIERS, ((1,) * 4,) * 3, (GATE_TIERS, GATE_TIERS, DOWN_TIERS))),
 ])
 @pytest.mark.parametrize("capacity,block,ws", [(16, 8, None), (256, 64, "dynamic")])
 def test_paired_a16_native_routes(bits, assign, srow_dtype, capacity, block, ws):
@@ -1695,9 +1693,9 @@ def test_paired_a16_native_routes(bits, assign, srow_dtype, capacity, block, ws)
     )
 
 
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fitq2_fq23_ws_a16_scales(srow_dtype):
-    """The native fq2/fq3 WS path uses both scale widths at production geometry."""
+    """The native fq2/fq3 WS path uses FP32 scales at production geometry."""
     _check_bitwise_against_oracle(
         1024, 64, False, "dynamic", (2048, 512, (64, 256, 64, 256)), (2020, 2030),
         srow_dtype=srow_dtype,

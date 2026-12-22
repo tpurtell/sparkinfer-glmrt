@@ -1953,7 +1953,7 @@ def prepare_trellis256_moe_weights(
     fc2_tile_n = int(fc2_tile_n)
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
-    # ``codebook="fitq"`` wraps MC-FITQ routed-expert tiles (no checkpoint
+    # ``codebook="fitq"`` wraps FITQ 2.0 routed-expert tiles (no checkpoint
     # marker). FITQ uses marker IDs as width keys.
     # ``codebook="mul1"`` (or ``mul1=`` marker) also admits EXL3 half-rate K=2.5
     # (KA=2, MASK=0xAAAA, width key 25, 40 int16 = 20 u32 per tile).

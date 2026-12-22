@@ -31,7 +31,7 @@ def produce(x: torch.Tensor) -> torch.Tensor:
 class _FitqWeight:
     """One random FITQ 2.0 operand: staged tiles, row scales, and the oracle's fragment matrix ``[k, n]``."""
 
-    def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str, srow_dtype=torch.float16):
+    def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str, srow_dtype=torch.float32):
         raw, q = ref.dense_tiles(rng, k * n // 256, codebook)
         self.raw = np.frombuffer(raw, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
@@ -111,7 +111,7 @@ def test_a8_s8_decoders_exact_reference(codebook: str):
         (8192, 4096, 1, 192, 188 * 4),
     ],
 )
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: int, rows: int, cta_limit: int, srow_dtype):
     """When BF16 inputs already lie on the per-(row, K128) int8 grid, A8 IMMA matches FP64 oracle to FP32 precision.
 
@@ -132,7 +132,6 @@ def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: 
 
     prog = compile_trellis_linear_a8_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
-        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, rotation_count=2, max_rows=512, input_dtype="bf16",
     )
     scratch = torch.empty(prog.scratch["scratch"](512), dtype=torch.uint8, device="cuda")
@@ -214,7 +213,7 @@ def _had128_cpu_double(x: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("k,n,side", [(1024, 1536, 1), (1024, 512, 2)])
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k: int, n: int, side: int, srow_dtype):
     """Fused H128+A8 and split ingress+prequant (raw natural ``x``) match bit-identically, meet accuracy bounds, and
     graph-replay."""
@@ -232,7 +231,6 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
 
     fused = compile_trellis_linear_h128_a8_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
-        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
     ingress = compile_trellis_input_a8_aot(
@@ -240,7 +238,6 @@ def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k
     )
     preq = compile_trellis_linear_a8_prequant_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook,
-        fitq_srow_bytes=w.srow.element_size(),
         sharded_side=side, max_rows=max_rows, input_dtype="bf16",
     )
 

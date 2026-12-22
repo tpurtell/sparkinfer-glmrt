@@ -36,7 +36,7 @@ def produce(x, out=None):
 class Weight:
     """One random FITQ 2.0 operand: staged tiles, row scales, and the oracle's rotated weight."""
 
-    def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float16):
+    def __init__(self, rng, k, n, side, codebook, srow_dtype=torch.float32):
         raw, q = ref.dense_tiles(rng, k * n // 256, codebook)
         self.raw = np.frombuffer(raw, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=srow_dtype)
@@ -54,7 +54,7 @@ class Case:
     the rotated buffers the program reads."""
 
     def __init__(self, codebook, k=1152, n=256, side=1, rows=512, input_dtype="bf16",
-                 live_rows=False, block_scales=True, srow_dtype=torch.float16):
+                 live_rows=False, block_scales=True, srow_dtype=torch.float32):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         rng = np.random.default_rng(444)
         self.k, self.n, self.live = k, n, live_rows
@@ -72,7 +72,7 @@ class Case:
         self.program = compile_trellis_linear_aot(
             input_features=k, output_features=n, sharded_side=side, bits=ref.DENSE_BITS[codebook],
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
-            live_rows=live_rows, fitq_srow_bytes=self.w.srow.element_size())
+            live_rows=live_rows)
 
     def reference(self, x):
         weight = self.w.exact() * self.scales.cpu().double().repeat_interleave(128)[:, None]
@@ -149,7 +149,7 @@ def _decode_probe(codebook, dtype):
 @pytest.mark.parametrize("dtype", ["f16", "bf16", "bf16_i2f", "s8"])
 def test_decoded_fragments_bitwise_equal_reference(codebook, dtype):
     if codebook == "fitq_plain8" and dtype in ("bf16_i2f", "s8"):
-        pytest.skip("plain8 keeps its MC lane primitives (lane-order staging)")
+        pytest.skip("plain8 uses lane-order staging")
     q, regs = _decode_probe(codebook, dtype)
     code = ref.DENSE_CODE[codebook]
     want = ref.lane_fragments(q, code)
@@ -470,7 +470,7 @@ def _route_rows(geometry, max_rows):
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("live_rows", [False, True])
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows, srow_dtype):
     """Each program route (narrow, wide, prefill; grouped; live) against the oracle's weights."""
     from b12x.gemm.trellis_linear._native import live_rows_unsupported
@@ -480,8 +480,7 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
     k, n, bits = 1152, 256, ref.DENSE_BITS[codebook]
     max_rows = 128 if live_rows else 256
     common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
-                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16",
-                  fitq_srow_bytes=4 if srow_dtype == torch.float32 else 2)
+                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16")
     g = geometry(**{key: value for key, value in common.items()})
     if live_rows and live_rows_unsupported(g) is not None:
         with pytest.raises(ValueError):

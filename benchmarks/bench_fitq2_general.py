@@ -357,7 +357,7 @@ def planner_options(model: str, path: str, capacity: int, arch: str) -> dict:
                workspace_sms=sms, max_shared_mem=101376, direct_topk_routes=direct, force_tile_config=force,
                trellis_codebook="fitq", swiglu_limit=m.swiglu, moe_block_size=block, rotation_input_dtype="bf16",
                full_rotation_output_dtype="bf16" if spark else "fp32", route_ids_dtype=torch.int32,
-               fitq_srow_bytes=4, activation="silu" if m.gated else "relu2")
+               activation="silu" if m.gated else "relu2")
     if prefill:
         opt.update(warp_specialized=True,
                    ws_dynamic_tiles=not spark or (model.startswith("glmf") and capacity in (2048, 2752)))

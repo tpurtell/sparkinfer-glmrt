@@ -1,5 +1,5 @@
-"""CPU guards for FITQ 2.0 ``fitq_plain8`` on the fused K8 program and the GLM Flash K8 routes (MC epilogues: the
-plain8 re-tile keeps MC's n order)."""
+"""CPU guards for FITQ 2.0 ``fitq_plain8`` on the fused K8 program and the GLM Flash K8 routes (paired stores: the
+plain8 re-tile keeps contiguous n-halves)."""
 from __future__ import annotations
 
 import os
@@ -99,7 +99,7 @@ for index, (k, n, side, odt, live, args) in enumerate((
     names = [o.name for o in fitq.operands]
     assert names == [o.name for o in mcg.operands], names
     payload = {{o.name: o for o in fitq.operands}}["payload"]
-    assert payload.shape == f"[{{k * n + 2 * n}}]", payload.shape
+    assert payload.shape == f"[{{k * n + 4 * n}}]", payload.shape
     assert {{o.name: o for o in mcg.operands}}["payload"].shape == f"[{{k * n}}]"
     assert fitq.geometry["codebook"] == "fitq_plain8" and fitq.geometry["decode_route_thresholds"] == []
     assert fitq.geometry.get("live_rows", False) == live
@@ -148,8 +148,7 @@ with exportable_compilation():
         (tl.compile_trellis_linear_a8_prequant_aot, 10355, "fitq_q3k5p5", 256),
     ):
         program = build(input_features=k, output_features=n, bits=bits, codebook=codebook,
-                        input_dtype="bf16", fitq_srow_bytes=4, max_rows=rows)
-        assert program.geometry["fitq_srow_bytes"] == 4
+                        input_dtype="bf16", max_rows=rows)
         payload = next(o for o in program.operands if o.name == "payload")
         tile_bytes = {{10345: 144, 1035: 160, 10355: 176}}.get(bits, 32 * bits)
         assert payload.shape == f"[{{k * n // 256 * tile_bytes + 4 * n}}]"

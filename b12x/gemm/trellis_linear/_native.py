@@ -1263,9 +1263,8 @@ class NativeTrellisLinear:
         self.mul1 = g["codebook"] == "mul1"
         # Decode selector of the FITQ-capable routes: the fitq id, else the mul1 flag.
         self.fitq = g["codebook"] if is_fitq(g["codebook"]) else None
-        # FITQ 2.0 quad epilogues (fq4 / fq6, option C); plain8's loader re-tile keeps MC's n order and epilogues.
+        # FITQ 2.0 quad epilogues (fq4 / fq6, option C); plain8's loader re-tile keeps contiguous n-halves and epilogues.
         self.fitq_quad = self.fitq is not None and self.fitq != FITQ_PLAIN8
-        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.codec = self.fitq or self.mul1
         self.input_bf16 = g.get("input_dtype", "f16") == "bf16"
         self.decode_rows = decode_rows(g)

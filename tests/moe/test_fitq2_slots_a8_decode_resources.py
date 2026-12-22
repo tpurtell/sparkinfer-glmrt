@@ -64,7 +64,7 @@ for geom, cls, order in CASES:
         max_m_blocks=(n + 7) // 8, sms=target.multi_processor_count,
         max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=(64, 256, 64, 256),
         trellis_codebook="fitq", moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
-        activations="a8", a8_decode=True, live_rows=True, tile_order=order, fitq_srow_bytes=4, activation=act,
+        activations="a8", a8_decode=True, live_rows=True, tile_order=order, activation=act,
         swiglu_limit=None if act == "silu" else 16.0, slot_class=cls)
     assert launch.slot_class == cls and launch.tile_order == order
     funcs = []

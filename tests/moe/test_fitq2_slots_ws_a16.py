@@ -84,8 +84,8 @@ _LAUNCH: dict = {}
 
 
 def launch_for(slot_class, capacity, shape, *, order="input_major", gated=True, experts=EXPERTS, top_k=TOP_K,
-               srow_bytes=4, dynamic=True):
-    key = (slot_class, capacity, shape[:2], order, gated, experts, top_k, srow_bytes, dynamic)
+               dynamic=True):
+    key = (slot_class, capacity, shape[:2], order, gated, experts, top_k, dynamic)
     if key not in _LAUNCH:
         device = torch.device("cuda", torch.cuda.current_device())
         props = torch.cuda.get_device_properties(device)
@@ -97,7 +97,7 @@ def launch_for(slot_class, capacity, shape, *, order="input_major", gated=True, 
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
                   trellis_codebook="fitq", moe_block_size=BLOCK, rotation_input_dtype="bf16",
                   full_rotation_output_dtype="fp32" if _sm120() else "bf16", tile_order=order,
-                  fitq_srow_bytes=srow_bytes, activation="silu" if gated else CLAMPED_RELU2,
+                  activation="silu" if gated else CLAMPED_RELU2,
                   swiglu_limit=None if gated else 16.0, ws_dynamic_tiles=dynamic)
         launch = compile_fitq2_slots_ws_a16(slot_class=slot_class, **kw)
         assert launch.slot_class == slot_class and launch.tile_order == order and launch.path == "a16_prefill"
@@ -318,17 +318,6 @@ def test_ws16s_ungated_nemochonk_bitwise(set_name, order):
                rows_list=(1, 333, ROWS), single=(0, 511, 1023))
 
 
-def test_ws16s_fp16_row_scales_bitwise():
-    """FP16 fitq_srow tables (fitq_srow_bytes=2) as well as the FP32 ones CuteAFD binds."""
-    codes, fc1, fc2 = make_layer("T5", "split")
-    x, ids, w = inputs(QWEN[0], 1_053_700)
-    layer, oracle_args = build_layer(QWEN, codes, fc1, fc2, srow_dtype=torch.float16)
-    launch, buffers = launch_for("M", ROWS, QWEN, srow_bytes=2)
-    got = run(launch, buffers, bind(layer, launch), x, ids, w, ROWS).clone()
-    torch.cuda.synchronize()
-    assert_bitwise_equal(got, oracle(x, ids, w, *oracle_args), "fp16 srow")
-
-
 def test_ws16s_compile_mixed_trellis_tier_bits_entry():
     """``compile_mixed_trellis(tier_bits=[...], warp_specialized=True)`` (activations a16) is the WS A16 slot planner:
     the smallest class of the codes."""
@@ -338,8 +327,7 @@ def test_ws16s_compile_mixed_trellis_tier_bits_entry():
     common = dict(size_m=ROWS, hidden_size=QWEN[0], intermediate_size=QWEN[1], route_num_experts=EXPERTS, top_k=TOP_K,
                   max_m_blocks=(slots + BLOCK - 1) // BLOCK, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
-                  trellis_codebook="fitq", moe_block_size=BLOCK, warp_specialized=True, ws_dynamic_tiles=True,
-                  fitq_srow_bytes=4)
+                  trellis_codebook="fitq", moe_block_size=BLOCK, warp_specialized=True, ws_dynamic_tiles=True)
     for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
                        (("fq1p75", "fq3", "fq6"), "H"), (("fq4", "fq5"), "H"), (("fq2p5",), "L")):
         launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)

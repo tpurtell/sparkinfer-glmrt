@@ -42,7 +42,7 @@ def _bits(tensor):
 class Chain:
     """One FITQ operand with its unfused three-program chain and fused programs."""
 
-    def __init__(self, k, n, side, max_rows=64, seed=465, srow_dtype=torch.float16):
+    def __init__(self, k, n, side, max_rows=64, seed=465, srow_dtype=torch.float32):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
@@ -63,7 +63,7 @@ class Chain:
                                              fitq2_order=True)
         self.core = compile_trellis_linear_aot(
             input_features=k, output_features=n, bits=8, codebook=CODEBOOK, sharded_side=side,
-            fitq_srow_bytes=self.w.srow.element_size(), rotation_count=1, max_rows=max_rows, input_dtype="bf16")
+            rotation_count=1, max_rows=max_rows, input_dtype="bf16")
         self.egress = {}
 
     def unfused(self, rows, output_dtype):
@@ -97,7 +97,7 @@ class Fused:
         self.output_dtype, self.live = output_dtype, live_rows
         self.program = compile_trellis_linear_fused_aot(
             input_features=c.k, output_features=c.n, bits=8, codebook=CODEBOOK, sharded_side=c.side,
-            fitq_srow_bytes=c.w.srow.element_size(), max_rows=c.max_rows, input_dtype="bf16",
+            max_rows=c.max_rows, input_dtype="bf16",
             output_dtype=output_dtype, live_rows=live_rows)
         self.scratch = torch.empty(fused_scratch_bytes(c.max_rows, c.k, c.n), device="cuda", dtype=torch.uint8)
         self.out = torch.empty((c.max_rows, c.n), device="cuda",
@@ -187,7 +187,7 @@ def _hadamard64(x):
 
 
 @pytest.mark.parametrize("k,n,side", ((4096, 1536, 1), (6144, 4096, 2), (1152, 256, 2)))
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_fused_reads_oracle_weights(k, n, side, srow_dtype):
     """Raw F32 against the oracle on the program's own rotated inputs; F32 against the composed W."""
     c = Chain(k, n, side, srow_dtype=srow_dtype)
@@ -235,7 +235,7 @@ def test_fused_ingress_writes_the_a16_producer_order(k, n, side):
 
 
 @pytest.mark.parametrize("k,n,side", GLMF_K8)
-@pytest.mark.parametrize("srow_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("srow_dtype", [torch.float32])
 def test_glmf_k8_core_reads_oracle_weight_rows_bitwise(k, n, side, srow_dtype):
     """``GlmfK8Decode`` (rotation_count 1, every R <= 64 route): one-hot producer-ordered rows read the oracle's weight
     rows back as one FP32 product ``fragment * fl32(srow)``; random rows match the oracle to 1e-5."""
@@ -248,7 +248,7 @@ def test_glmf_k8_core_reads_oracle_weight_rows_bitwise(k, n, side, srow_dtype):
                   input_dtype="bf16")
     assert is_glmf_k8_mcg(geometry(k, n, **common))
     w = Weight(rng, k, n, side, CODEBOOK, srow_dtype)
-    program = compile_trellis_linear_aot(input_features=k, output_features=n, fitq_srow_bytes=w.srow.element_size(),
+    program = compile_trellis_linear_aot(input_features=k, output_features=n,
                                          **common)
     xk = torch.empty((rows_cap, k), device="cuda", dtype=torch.bfloat16)
     inputs = torch.tensor([xk.data_ptr()], dtype=torch.int64, device="cuda")

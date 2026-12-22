@@ -66,16 +66,14 @@ def fitq_tile_bytes(codebook: str) -> int:
     return 32 * FITQ_BITS[codebook]
 
 
-def fitq_payload_bytes(input_features: int, output_features: int, codebook: str, *, fitq_srow_bytes: int = 2) -> int:
+def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
     """Tile bytes plus the trailing native row scales."""
-    if type(fitq_srow_bytes) is not int or fitq_srow_bytes not in (2, 4):
-        raise ValueError("fitq_srow_bytes must be 2 or 4")
     if input_features <= 0 or output_features <= 0 or (input_features % 16) != 0 or (output_features % 16) != 0:
         raise ValueError(
             f"FITQ payload dimensions must be positive multiples of 16, got ({input_features}, {output_features})"
         )
     tiles = (input_features // 16) * (output_features // 16)
-    return tiles * fitq_tile_bytes(codebook) + fitq_srow_bytes * output_features
+    return tiles * fitq_tile_bytes(codebook) + 4 * output_features
 
 
 def _half_const(value: int) -> int:

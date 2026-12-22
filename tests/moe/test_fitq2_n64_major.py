@@ -3,7 +3,7 @@
 Proves that ``tile_order="n64_major"`` matches ``tile_order="input_major"`` **bitwise**
 (``torch.equal``) with zero extra resident weight memory across every routed FITQ 2.0
 code on SM121/SM120 (``fq2``, ``fq2p5``, ``fq3``, ``fq3p5``, ``fq4``, ``fq4p5``, ``fq5``,
-``fq6``), gated (``silu``) and ungated (``clamped_relu2``), FP16 and FP32 ``s_row``,
+``fq6``), gated (``silu``) and ungated (``clamped_relu2``), FP32 ``s_row``,
 decode (cooperative, K4 persistent/non-persistent, SM120 decode), WS A16 (+ AF), and
 WS A8 (+ shared FC1 rotation + row-addressed segments), plus frozen CUDA graph replay
 with zero replay allocations.
@@ -53,12 +53,11 @@ def _build_gated_pair(
     tile: tuple[int, int, int, int],
     device: torch.device,
     seed: int,
-    srow_bytes: int = 2,
     bcast_suh: bool = False,
     asymmetric: bool = False,
 ):
     """Build matched ``input_major`` and ``n64_major`` gated FITQ 2.0 tier fixtures from identical raw weights."""
-    srow_dtype = torch.float32 if srow_bytes == 4 else torch.float16
+    srow_dtype = torch.float32
     if asymmetric:
         # Distinct gate/up/down tier assignments (exercises projection-tight storage).
         assign_g = [0 if i < experts // 2 + 1 else 1 for i in range(experts)]
@@ -170,11 +169,10 @@ def _build_ungated_pair(
     bits: tuple[int, int],
     device: torch.device,
     seed: int,
-    srow_bytes: int = 4,
     bcast_suh: bool = True,
 ):
     """Build matched ``input_major`` and ``n64_major`` ungated (``clamped_relu2``) FITQ 2.0 fixtures."""
-    srow_dtype = torch.float32 if srow_bytes == 4 else torch.float16
+    srow_dtype = torch.float32
     c0 = experts // 2
     c1 = experts - c0
     counts = (c0, c1)
@@ -239,7 +237,6 @@ def _compare_bitwise(
     block: int,
     tile: tuple[int, int, int, int],
     seed: int,
-    srow_bytes: int = 2,
     activation: str = "silu",
     ws: bool = False,
     activations: str = "a16",
@@ -263,13 +260,13 @@ def _compare_bitwise(
     if is_ungated:
         tiers_in, tiers_n64, mapping, desc, rots, counts = _build_ungated_pair(
             hidden=hidden, inter=inter, experts=experts, bits=bits,
-            device=device, seed=seed, srow_bytes=srow_bytes, bcast_suh=bcast_suh,
+            device=device, seed=seed, bcast_suh=bcast_suh,
         )
         bind_kw = dict(gate_experts=(0, 0), up_experts=counts)
     else:
         tiers_in, tiers_n64, mapping, desc, rots, counts, g_c, u_c, _d_c = _build_gated_pair(
             hidden=hidden, inter=inter, experts=experts, bits=bits, tile=tile,
-            device=device, seed=seed, srow_bytes=srow_bytes, bcast_suh=bcast_suh,
+            device=device, seed=seed, bcast_suh=bcast_suh,
             asymmetric=asymmetric,
         )
         bind_kw = dict(gate_experts=g_c, up_experts=u_c) if asymmetric else {}
@@ -294,7 +291,6 @@ def _compare_bitwise(
         activation=activation,
         rotation_input_dtype="bf16",
         full_rotation_output_dtype="bf16",
-        fitq_srow_bytes=srow_bytes,
         warp_specialized=ws,
         ws_dynamic_tiles=ws_dynamic if ws else False,
         activations=activations,
@@ -380,13 +376,12 @@ def _compare_bitwise(
         pytest.param((10345, 1035), id="fq4p5_fq5"),
     ],
 )
-@pytest.mark.parametrize("srow_bytes", [2, 4], ids=["srow2", "srow4"])
-def test_fitq2_n64_major_decode_all_codes_bitwise(bits, srow_bytes):
+def test_fitq2_n64_major_decode_all_codes_bitwise(bits):
     """Bitwise equality across ALL 14 routed FITQ 2.0 codes (fq0p5..fq6) in decode (m=1, 4, 16, 64)."""
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=bits,
         cap=64, lives=(1, 4, 16, 64), block=8, tile=(64, 128, 64, 128),
-        seed=1060_100 + bits[0] + srow_bytes, srow_bytes=srow_bytes,
+        seed=1060_100 + bits[0] + 4,
     )
 
 
@@ -406,7 +401,7 @@ def test_fitq2_n64_major_routed_a8_decode_all_codes_bitwise(bits):
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=bits,
         cap=64, lives=(1, 8, 64), block=8, tile=(64, 128, 64, 128),
-        seed=1060_180 + bits[0], srow_bytes=4,
+        seed=1060_180 + bits[0],
         ws=False, activations="a8",
         extra_compile_kw=dict(a8_decode=True),
         graph_check=(bits in ((20150, 20175), (4, 1046))),
@@ -420,26 +415,26 @@ def test_fitq2_n64_major_decode_k4_persistent_nonpersistent_and_direct_routes():
     _compare_bitwise(
         hidden=2048, inter=512, experts=16, top_k=4, bits=(4, 1046),
         cap=8, lives=(1, 3, 8), block=8, tile=(64, 256, 64, 256),
-        seed=1060_201, srow_bytes=4, graph_check=True,
+        seed=1060_201, graph_check=True,
     )
     # Non-persistent K4 decode on SM121 (m=64, tile_n=128 & 256) + asymmetric gate/up tier counts.
     _compare_bitwise(
         hidden=2048, inter=512, experts=16, top_k=4, bits=(4, 1046),
         cap=64, lives=(16, 64), block=8, tile=(64, 256, 64, 256),
-        seed=1060_202, srow_bytes=2, asymmetric=True,
+        seed=1060_202, asymmetric=True,
     )
     # Cooperative decode with tile_k=128, tile_n=128, direct_topk_routes=True, L2 evict-first.
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=(2030, 4),
         cap=1, lives=(1,), block=8, tile=(128, 128, 128, 128),
-        seed=1060_203, srow_bytes=4, direct_topk=True,
+        seed=1060_203, direct_topk=True,
         extra_compile_kw=dict(decode_schedule="l2=2"),
     )
     # Cooperative decode with L2 evict-first + L2 prefetch (_prefetch_tile_b_l2).
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=(2020, 2030),
         cap=8, lives=(1, 8), block=8, tile=(64, 128, 64, 128),
-        seed=1060_204, srow_bytes=4,
+        seed=1060_204,
         extra_compile_kw=dict(decode_schedule="l2=2,pf1=1,pf2=1,pdl=1"),
     )
 
@@ -462,7 +457,7 @@ def test_fitq2_n64_major_ws_a16_all_codes_bitwise(bits):
     _compare_bitwise(
         hidden=1024, inter=512, experts=16, top_k=4, bits=bits,
         cap=128, lives=(17, 128), block=64, tile=(64, 256, 64, 256),
-        seed=1060_300 + bits[0], srow_bytes=4, ws=True, activations="a16",
+        seed=1060_300 + bits[0], ws=True, activations="a16",
         graph_check=(bits in ((20150, 20175), (4, 1046))),
     )
 
@@ -472,7 +467,7 @@ def test_fitq2_n64_major_ws_a16_static_and_tile128():
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=(10325, 10235),
         cap=128, lives=(17, 128), block=64, tile=(64, 128, 64, 128),
-        seed=1060_350, srow_bytes=2, ws=True, ws_dynamic=False, activations="a16",
+        seed=1060_350, ws=True, ws_dynamic=False, activations="a16",
     )
 
 
@@ -494,7 +489,7 @@ def test_fitq2_n64_major_ws_a8_all_codes_bitwise(bits):
     _compare_bitwise(
         hidden=1024, inter=512, experts=16, top_k=4, bits=bits,
         cap=256, lives=(17, 129, 256), block=64, tile=(64, 256, 64, 256),
-        seed=1060_400 + bits[0], srow_bytes=4, ws=True, activations="a8",
+        seed=1060_400 + bits[0], ws=True, activations="a8",
         bcast_suh=True, shared_rot=True,
         graph_check=(bits in ((20150, 20175), (4, 1046), (10325, 10235))),
     )
@@ -505,7 +500,7 @@ def test_fitq2_n64_major_ws_a8_own_suh_and_segments():
     _compare_bitwise(
         hidden=1024, inter=512, experts=16, top_k=4, bits=(4, 1046),
         cap=128, lives=(17, 128), block=64, tile=(64, 256, 64, 256),
-        seed=1060_450, srow_bytes=4, ws=True, activations="a8",
+        seed=1060_450, ws=True, activations="a8",
         bcast_suh=False, shared_rot=False,
     )
     # Row-addressed segments kernel (FitqMixedTrellisWSA8SegmentsKernel): bitwise match input_major vs n64_major.
@@ -516,7 +511,7 @@ def test_fitq2_n64_major_ws_a8_own_suh_and_segments():
     tile = (64, 256, 64, 256)
     tiers_in, tiers_n64, mapping, desc, rots, counts, *_ = _build_gated_pair(
         hidden=hidden, inter=inter, experts=experts, bits=(4, 1046), tile=tile,
-        device=device, seed=1060_451, srow_bytes=4, bcast_suh=True,
+        device=device, seed=1060_451, bcast_suh=True,
     )
     slots = max_packed_route_slots(cap * top_k, 64, experts)
     kw = dict(
@@ -524,7 +519,7 @@ def test_fitq2_n64_major_ws_a8_own_suh_and_segments():
         tier0_num_experts=counts[0], tier1_num_experts=counts[1], route_num_experts=experts, top_k=top_k,
         max_m_blocks=(slots + 63) // 64, sms=sms, max_shared_mem=int(props.shared_memory_per_block_optin),
         force_tile_config=tile, tier0_bits=4, tier1_bits=1046, trellis_codebook=FITQ, moe_block_size=64,
-        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", fitq_srow_bytes=4,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         warp_specialized=True, ws_dynamic_tiles=True, activations="a8",
         broadcast_suh=True, ws_shared_fc1_rotation=True, row_addresses=True,
     )
@@ -564,7 +559,7 @@ def test_fitq2_n64_major_ungated_clamped_relu2_bitwise(mode):
     _compare_bitwise(
         hidden=768, inter=1024, experts=8, top_k=4, bits=(10325, 10235),
         cap=cap, lives=lives, block=block, tile=(64, 256, 64, 256),
-        seed=1060_500 + hash(mode) % 97, srow_bytes=4,
+        seed=1060_500 + hash(mode) % 97,
         activation=CLAMPED_RELU2, ws=ws, activations=act,
         bcast_suh=(mode != "a16"), graph_check=(mode == "a8"),
     )
@@ -577,7 +572,7 @@ def test_fitq2_n64_major_gpu_bind_mismatch_fails_closed():
     tile = (64, 128, 64, 128)
     tiers_in, tiers_n64, mapping, desc, rots, counts, *_ = _build_gated_pair(
         hidden=512, inter=256, experts=8, bits=(4, 1046), tile=tile,
-        device=device, seed=1060_600, srow_bytes=4,
+        device=device, seed=1060_600,
     )
     slots = max_packed_route_slots(8 * 2, 8, 8)
     kw = dict(
@@ -586,7 +581,7 @@ def test_fitq2_n64_major_gpu_bind_mismatch_fails_closed():
         max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
         tier0_bits=4, tier1_bits=1046, trellis_codebook=FITQ, moe_block_size=8,
-        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", fitq_srow_bytes=4,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
     )
     launch_in = compile_mixed_trellis(**kw, tile_order=FITQ2_TILE_ORDER_INPUT_MAJOR)
     launch_n64 = compile_mixed_trellis(**kw, tile_order=FITQ2_TILE_ORDER_N64_MAJOR)
@@ -641,7 +636,7 @@ def test_fitq2_n64_major_non_pow2_production_shape_h5120_i1152(mode, bits, expec
         hidden=5120, inter=1152, experts=8, top_k=4, bits=bits,
         cap=cap, lives=lives, block=block, tile=tile,
         seed=1060_700 + bits[0] + (1 if ws else 0) + (2 if act == "a8" else 0),
-        srow_bytes=4, ws=ws, activations=act,
+        ws=ws, activations=act,
         bcast_suh=False, shared_rot=False,
         graph_check=(mode in ("dec", "wsa8") and bits in ((20175, 2030), (4, 1046))),
     )
@@ -672,7 +667,7 @@ def test_fitq2_n64_major_sm120_lowbit_decode_copy_plans(bits, fallback, monkeypa
         hidden=512, inter=256, experts=16, top_k=4, bits=bits,
         cap=cap, lives=lives, block=8, tile=(64, 128, 64, 128),
         seed=1060_750 + bits[0] + (50 if fallback else 0),
-        srow_bytes=4, sms_override=(4 if fallback else None),
+        sms_override=(4 if fallback else None),
     )
     if _is_sm120() and seen:
         n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
@@ -697,13 +692,13 @@ def test_fitq2_n64_major_sm120_decode_fallback_n128_and_narrow_t4(bits, expected
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=bits,
         cap=32, lives=(5, 32), block=8, tile=(64, 128, 64, 128),
-        seed=1060_800 + bits[0], srow_bytes=4, sms_override=4,
+        seed=1060_800 + bits[0], sms_override=4,
     )
     # 2) Persistent m=1 (exercises narrow_t4 tile_n=32 for (2030, 4) and (4, 1046)).
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=bits,
         cap=1, lives=(1,), block=8, tile=(64, 128, 64, 128),
-        seed=1060_810 + bits[0], srow_bytes=4,
+        seed=1060_810 + bits[0],
     )
     if _is_sm120() and seen:
         n64_names = [type(k).__name__ for k in seen if getattr(k, "fitq_n64_major", False)]
@@ -726,7 +721,7 @@ def test_fitq2_n64_major_sm120_lowbit_ws_a8(bits, monkeypatch):
     _compare_bitwise(
         hidden=1024, inter=512, experts=16, top_k=4, bits=bits,
         cap=128, lives=(17, 128), block=64, tile=(64, 256, 64, 256),
-        seed=1060_850 + bits[0], srow_bytes=4, ws=True, activations="a8",
+        seed=1060_850 + bits[0], ws=True, activations="a8",
         bcast_suh=False, shared_rot=False,
     )
     if _is_sm120() and seen:
@@ -743,7 +738,7 @@ def test_fitq2_n64_major_sm120_ws_a8_coop_fc2_and_m128(monkeypatch):
     _compare_bitwise(
         hidden=512, inter=256, experts=16, top_k=4, bits=(2020, 2030),
         cap=1024, lives=(64, 1024), block=64, tile=(64, 128, 64, 128),
-        seed=1060_900, srow_bytes=4, ws=True, activations="a8",
+        seed=1060_900, ws=True, activations="a8",
         bcast_suh=False, shared_rot=False,
     )
     if _is_sm120() and seen_coop:
@@ -758,7 +753,7 @@ def test_fitq2_n64_major_sm120_ws_a8_coop_fc2_and_m128(monkeypatch):
         _compare_bitwise(
             hidden=2048, inter=512, experts=16, top_k=8, bits=bits,
             cap=1024, lives=(64, 1024), block=64, tile=(64, 256, 64, 256),
-            seed=1060_910 + bits[0], srow_bytes=4, ws=True, activations="a8",
+            seed=1060_910 + bits[0], ws=True, activations="a8",
             bcast_suh=False, shared_rot=False,
             graph_check=(bits == (4, 1046)),
         )

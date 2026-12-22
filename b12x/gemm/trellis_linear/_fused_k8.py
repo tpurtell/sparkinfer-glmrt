@@ -33,7 +33,7 @@ Its native ``srow`` follows the tiles in ``payload`` (offset ``K * N``), and the
 egress always runs, also for ``splits == 1`` raw F32.
 FITQ 2.0 (#1030 option C): the plain8 tiles are the loader's re-tile (byte
 ``8l + 4h + v`` is output ``8h + g``, input ``4c + v``), so the lane still reads
-its 8 bytes at ``8 * lane`` and every epilogue is the MC one; the ingress writes
+its 8 bytes at ``8 * lane`` and every epilogue is a paired store; the ingress writes
 the rotated rows in the A16 producer order (each 16-wide chunk in m16n8k16
 logical k order, as ``trellis_input(fitq2_order=True)``, which a ``prerotated``
 program reads). MCG/MUL1 keep their natural order.
@@ -122,7 +122,6 @@ class FusedK8TrellisDecode:
         if self.fitq is not None:
             if FITQ_BITS[self.fitq] != self.bits:
                 raise ValueError(f"fused K8 decode has no {self.fitq} route")
-            self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
             self.row_scale_offset = self.k * self.n * self.bits // 8
             self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.input_units = int(g["sharded_side"]) == 2
@@ -386,8 +385,8 @@ class FusedK8TrellisDecode:
                 if cutlass.const_expr(self.fitq_direct_raw_f32):
                     srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
                     unit = u32_as_f32(Uint32(self.output_unit_bits))
-                    s0_0, s1_0 = load_srow_pair(srow_ptr, col_base, self.fitq_srow_bytes)
-                    s0_1, s1_1 = load_srow_pair(srow_ptr, (col_base + Int32(8)), self.fitq_srow_bytes)
+                    s0_0, s1_0 = load_srow_pair(srow_ptr, col_base)
+                    s0_1, s1_1 = load_srow_pair(srow_ptr, (col_base + Int32(8)))
                     s0_0, s1_0 = s0_0 * unit, s1_0 * unit
                     s0_1, s1_1 = s0_1 * unit, s1_1 * unit
                     if row0 < live_rows:
@@ -799,7 +798,7 @@ class FusedK8TrellisDecode:
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 sc = cute.make_rmem_tensor((2 * n16_per_warp, 2), Float32)
                 for n in cutlass.range_constexpr(2 * n16_per_warp):
-                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)), self.fitq_srow_bytes)
+                    rs0, rs1 = load_srow_pair(srow_ptr, (col_base + Int32(n * 8)))
                     sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
                 for mb in cutlass.range_constexpr(active):
                     if cutlass.const_expr(mb == 0 or not gate_mb):
@@ -927,7 +926,7 @@ class FusedK8TrellisDecode:
                 t3 = t3 + u32_as_f32(v3)
             if cutlass.const_expr(self.fitq is not None):
                 srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+                rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col)
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 t0 = _mul(t0, rs0 * unit)
                 t1 = _mul(t1, rs1 * unit)

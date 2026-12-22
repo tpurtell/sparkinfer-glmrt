@@ -716,7 +716,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ernie_sm120 = is_ernie55f_sm120
         self.ernie_sm121 = is_ernie55f_sm121
         self.ernie_pipe = bool(ws_policy.use_k4_pipe)
-        # MC-FITQ: tile headers carry the address of the tile's FP32 row
+        # FITQ 2.0: tile headers carry the address of the tile's FP32 row
         # scales (header words 5..6, unused without compact weights) and the
         # stores scale each column before the FP16 rounding.
         self.ws_fitq = bool(d.fc1.fitq)
@@ -3587,7 +3587,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(table)) // Int64(2)
             index = proj * plane + Int64(local) * half + (n0 - proj * half)
-        return get_ptr_as_int64(table, Int32(0)) + index * Int64(self.fitq_srow_bytes)
+        return get_ptr_as_int64(table, Int32(0)) + index * Int64(4)
 
     def _ws_epilogue_row_scales(self, hdr: Int32):
         """The tile's row-scale address for its epilogue, read from the header
@@ -4607,7 +4607,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(4) * q
             if cutlass.const_expr(self.ws_q):
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(4)
                 for jj in cutlass.range_constexpr(2):
                     p01 = self._fitq_load_pair(sc_addr, Int64(16 * jj))
                     p23 = self._fitq_load_pair(sc_addr, Int64(16 * jj + 2))
@@ -4742,7 +4742,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(32) + Int32(4) * q
             if cutlass.const_expr(self.ws_q):
-                sc_addr = row_scales + sc_base.to(Int64) * Int64(self.fitq_srow_bytes)
+                sc_addr = row_scales + sc_base.to(Int64) * Int64(4)
                 for jj in cutlass.range_constexpr(2):
                     rs0, rs1 = self._fitq_load_pair(sc_addr, Int64(16 * jj))
                     rs2, rs3 = self._fitq_load_pair(sc_addr, Int64(16 * jj + 2))

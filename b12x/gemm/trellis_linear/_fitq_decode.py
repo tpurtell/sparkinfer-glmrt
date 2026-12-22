@@ -6,7 +6,7 @@ inputs) with:
 - Option-C lanes (``_fitq2``): one 128-bit load (fq4) or two 64-bit loads (fq6: coarse pair, fine pair) + 1 shuffle
   per tile (both staged with the loader's word interleaves), one 64-bit load for plain8, 8-tile K128 prefetch;
   activations in the producer's k order, each lane's outputs ``4c .. 4c+3`` stored as one 16-byte quad (plain8,
-  whose re-tile keeps MC's n order: MC's 8-byte pairs).
+  whose re-tile keeps contiguous n-halves: 8-byte pairs).
 - In-CTA split-K fusion on narrow/low-M shapes and SMEM-staged N64 on medium/wide shapes.
 - Fused native ``fitq_srow`` row-scale multiplication at final store / split-K reduction,
   eliminating the standalone ``scale_rows`` kernel launch completely.
@@ -130,7 +130,6 @@ class FitqDecode:
         self.input_units = int(g["sharded_side"]) == 2
         self.tile_bytes = 32 * self.bits
         self.k16_byte_stride = 8 * self.tile_bytes
-        self.fitq_srow_bytes = g.get("fitq_srow_bytes", 2)
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.routes = _fitq_route_for_shape(self.k, self.n, self.splits, self.bits)
@@ -195,7 +194,7 @@ class FitqDecode:
     @cute.jit
     def _lane_col(self, n16_global: Int32, lane: Int32):
         """First output of the lane in an N16 tile: ``4c`` (fq4 / fq6, option C: n-half ``h`` column ``j`` is output
-        ``2j + h``) or ``2c`` (plain8, whose loader re-tile keeps MC's n order: column ``j`` of half ``h`` is
+        ``2j + h``) or ``2c`` (plain8, whose loader re-tile keeps contiguous n-halves: column ``j`` of half ``h`` is
         output ``8h + j``)."""
         return n16_global * Int32(16) + (lane & Int32(3)) * Int32(2 if self.fitq == FITQ_PLAIN8 else 4)
 
@@ -205,16 +204,16 @@ class FitqDecode:
         ``(h0 v, h1 v, h0 v+1, h1 v+1)``: outputs ``col .. col+3`` (one quad), plain8 ``col, col+8, col+1, col+9``."""
         srow_ptr = payload_ptr + Int64(self.row_scale_offset)
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
-            rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
-            rs8, rs9 = load_srow_pair(srow_ptr, col + Int32(8), self.fitq_srow_bytes)
+            rs0, rs1 = load_srow_pair(srow_ptr, col)
+            rs8, rs9 = load_srow_pair(srow_ptr, col + Int32(8))
             return rs0, rs8, rs1, rs9
-        rs = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+        rs = load_srow_quad(srow_ptr, col)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
 
     @cute.jit
     def _store4(self, addr: Int64, h0v0: Float32, h1v0: Float32, h0v1: Float32, h1v1: Float32):
-        """Store the lane's accumulators ``(half, v)`` of one row at :meth:`_lane_col`: one 16-byte quad, or MC's two
+        """Store the lane's accumulators ``(half, v)`` of one row at :meth:`_lane_col`: one 16-byte quad, or plain8's two
         8-byte pairs (``+ 32`` bytes for half 1) for plain8."""
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
             st_global_v2_f32(addr, h0v0, h0v1)
@@ -362,7 +361,7 @@ class FitqDecode:
                                     total[mb, n, v] = fma_rn_f32(acc[mb, n, v], scale, total[mb, n, v])
                         cute.arch.sync_threads()
 
-                # Option C: n-half h column j is output 2j + h, so a lane's outputs are 4c .. 4c+3 (plain8: MC's order).
+                # Option C: n-half h column j is output 2j + h, so a lane's outputs are 4c .. 4c+3 (plain8: contiguous n-halves).
                 col_q = self._lane_col(n16_global, lane)
                 if cutlass.const_expr(self.splits == 1):
                     o_base = output.iterator.toint()
@@ -899,7 +898,7 @@ class FitqDecode:
                 t1 = t1 + u32_as_f32(v1)
                 t2 = t2 + u32_as_f32(v2)
                 t3 = t3 + u32_as_f32(v3)
-            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
@@ -945,7 +944,7 @@ class FitqDecode:
                 t1 = t1 + u32_as_f32(v1)
                 t2 = t2 + u32_as_f32(v2)
                 t3 = t3 + u32_as_f32(v3)
-            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col, self.fitq_srow_bytes)
+            rs0, rs1, rs2, rs3 = load_srow_quad(srow_ptr, col)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
             if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
                 st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)

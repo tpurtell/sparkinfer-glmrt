@@ -24,7 +24,7 @@ Round 3 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
      aliasing ``rotation_up`` -> ``rotation_gate`` and unlocking ``a_stages=3,
      bc_stages=4`` in FC1.
    - **Shared FC1 rotation** (``shared_fc1_rotation=True``, needs ``broadcast_suh``:
-     one SUH for every expert and both projections, as MC-FITQ checkpoints ship it):
+     one SUH for every expert and both projections, as FITQ 2.0 checkpoints ship it):
      ``ws_token_quant_rot16_a8_kernel`` quantizes each token once into one INT8 row
      (``H`` bytes + ``H/128`` float2 meta) with the in-tile ``_a8_rot16_h2`` numerics, so
      the output is bit-identical to the SM121 in-tile producer while FC1 gathers INT8
@@ -3828,7 +3828,7 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
             index = Int64(proj) * plane + Int64(local) * half + Int64(nt) * Int64(self.ws_n)
         else:
             index = Int64(local) * Int64(n_total) + Int64(nt) * Int64(self.ws_n)
-        return get_ptr_as_int64(table, Int64(0)) + index * Int64(self.fitq_srow_bytes)
+        return get_ptr_as_int64(table, Int64(0)) + index * Int64(4)
 
     @cute.jit
     def _ws_publish_tile(

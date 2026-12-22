@@ -265,7 +265,7 @@ class _WsA16SlotsMixin:
             proj = (n0 >= half).to(Int64)
             plane = self._slot_pick(s, *self._slot["b0"]).to(Int64) * half
             index = proj * plane + Int64(local) * half + (n0 - proj * half)
-        return self._slot_g(s) + index * Int64(self.fitq_srow_bytes)
+        return self._slot_g(s) + index * Int64(4)
 
     @cute.jit
     def _ws_tile_meta(

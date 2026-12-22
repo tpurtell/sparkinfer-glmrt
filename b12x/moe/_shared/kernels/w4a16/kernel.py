@@ -1114,15 +1114,13 @@ class MoEMicroKernelW4A16SmallMDirect(MoEMicroKernelBackend):
 
 
 class FitqRowScaleMixin:
-    """Read adjacent output scales in the checkpoint precision chosen at compile time."""
+    """Read adjacent output scales in FP32."""
 
     @cute.jit
     def _fitq_load_pair(self, table: Int64, column: Int64):
-        address = table + column * Int64(self.fitq_srow_bytes)
-        if cutlass.const_expr(self.fitq_srow_bytes == 4):
-            lo, hi = ld_global_nc_v2_u32(address)
-            return u32_as_f32(lo), u32_as_f32(hi)
-        return f16x2_to_f32x2(ld_global_nc_u32(address))
+        address = table + column * Int64(4)
+        lo, hi = ld_global_nc_v2_u32(address)
+        return u32_as_f32(lo), u32_as_f32(hi)
 
 
 class W4A16GemmKernel(FitqRowScaleMixin):
@@ -1166,7 +1164,6 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         l2_prefetch_k_tiles: int = 0,
         compile_sms: int | None = None,
         mixed_fitq_row_scales: bool = False,
-        fitq_srow_bytes: int = 2,
         fc1_is_gated: bool = True,
         output_dtype: str | None = None,
         tile_order: str | None = None,
@@ -1358,12 +1355,11 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         # u32 words per 16x16 tile: 8 * bits, or the FITQ code's stream words
         # (FQ2, width key 2020: 16). Every B tile size and address uses this.
         self.trellis_tile_u32 = trellis_tile_u32(trellis_bits)
-        self.fitq_srow_bytes = fitq_srow_bytes
         self.trellis_codebook = trellis_codebook
         self.trellis_pair_kind = trellis_pair_kind
         self.trellis_rate_axis = trellis_rate_axis
         self.weight_layout_trellis256_pair = trellis_pair_kind is not None
-        # MC-FITQ tiles decode to exact integer fragments; the per-output row
+        # FITQ 2.0 tiles decode to exact integer fragments; the per-output row
         # scale (fitq_srow * unit / 2, FP32) multiplies each accumulator before
         # its FP16 store, ahead of the caller's output Hadamard. The global
         # scale operand then holds that per-column table instead of one scale
@@ -1757,9 +1753,7 @@ class W4A16GemmKernel(FitqRowScaleMixin):
         ) + (
             () if self.output_dtype is None else (("output_dtype", self.output_dtype),)
         ) + (
-            (("fitq_srow_bytes", 4),) if self.fitq and self.fitq_srow_bytes == 4 else ()
-        ) + (
-            (("fitq2_layout", 1),) if self.fitq else ()
+            (("fitq2_layout", 2),) if self.fitq else ()
         ) + (
             (("fitq_q", self.fitq_code),) if getattr(self, "fitq_q", False) else ()
         ) + (
@@ -4778,8 +4772,8 @@ class W4A16GemmKernel(FitqRowScaleMixin):
             index = proj * plane + Int64(expert_idx) * half + (n0 - proj * half)
         if cutlass.const_expr(self.fitq_q):
             table = get_ptr_as_int64(global_scale, Int32(0))
-            return table + index * Int64(self.fitq_srow_bytes), ld_global_nc_f32(table - Int64(4))
-        return get_ptr_as_int64(global_scale, Int32(0)) + index * Int64(self.fitq_srow_bytes)
+            return table + index * Int64(4), ld_global_nc_f32(table - Int64(4))
+        return get_ptr_as_int64(global_scale, Int32(0)) + index * Int64(4)
 
     @cute.jit
     def _trellis_funnel256(self, a: Uint32, b: Uint32, s2: Int32):
@@ -7415,7 +7409,6 @@ class W4A16FusedMoeKernel:
         phase_l2_prefetch: bool = False,
         workspace_sms: int | None = None,
         mixed_fitq_row_scales: bool = False,
-        fitq_srow_bytes: int = 2,
         fc2_dtype: str = "fp16",
         tile_order: str | None = None,
         fitq_n64_major: bool | None = None,
@@ -7525,7 +7518,6 @@ class W4A16FusedMoeKernel:
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
-        self.fitq_srow_bytes = fitq_srow_bytes
         self.tile_order = normalize_fitq2_tile_order(
             tile_order, fitq_n64_major=fitq_n64_major
         )
@@ -7734,7 +7726,6 @@ class W4A16FusedMoeKernel:
             trellis_bits=gemm_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
-            fitq_srow_bytes=fitq_srow_bytes,
             trellis_pair_kind=self.fc1_trellis_pair_kind,
             trellis_rate_axis=(
                 "n" if self.fc1_trellis_pair_kind is not None else None
@@ -7775,7 +7766,6 @@ class W4A16FusedMoeKernel:
             trellis_bits=gemm_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
-            fitq_srow_bytes=fitq_srow_bytes,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=(
                 "k" if self.fc2_trellis_pair_kind is not None else None

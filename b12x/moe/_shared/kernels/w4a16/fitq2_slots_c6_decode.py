@@ -392,13 +392,13 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
                 + Int64(local_expert) * Int64(self.intermediate_size)
                 + Int64(local_n_tile) * Int64(tile_n)
             )
-            row_scales_addr = g_base + rs_idx * Int64(self.fitq_srow_bytes)
+            row_scales_addr = g_base + rs_idx * Int64(4)
             b_k16_stride, b_tile_base = self._b_tile_address(
                 True, tile_u32, cta_n_blocks, proj, local_expert, local_n_tile, gate_cnt,
             )
         else:
             rs_idx = Int64(local_expert) * Int64(self.hidden_size) + Int64(output_n_tile) * Int64(tile_n)
-            row_scales_addr = g_base + rs_idx * Int64(self.fitq_srow_bytes)
+            row_scales_addr = g_base + rs_idx * Int64(4)
             b_k16_stride, b_tile_base = self._b_tile_address(
                 False, tile_u32, cta_n_blocks, None, local_expert, output_n_tile, None,
             )

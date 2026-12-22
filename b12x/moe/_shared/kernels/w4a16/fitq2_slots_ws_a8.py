@@ -285,7 +285,7 @@ class _WsA8SlotsMixin:
             index = Int64(proj) * plane + Int64(local) * half + Int64(nt) * Int64(self.ws_n)
         else:
             index = Int64(local) * Int64(n_total) + Int64(nt) * Int64(self.ws_n)
-        return g + index * Int64(self.fitq_srow_bytes)
+        return g + index * Int64(4)
 
     @cute.jit
     def _ws_proj_tier(
@@ -2026,7 +2026,7 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                 dscale = self._slot_unit_dyn(dt_e, False)
                 drs_base = self._slot_g(dt_e) + (
                     Int64(dl_e) * h_i64 + Int64(nt_e) * Int64(tile_n)
-                ) * Int64(self.fitq_srow_bytes)
+                ) * Int64(4)
                 sc_col = w_n * Int32(32) + Int32(4) * q
                 down_pairs = []
                 for jj in cutlass.range_constexpr(2):

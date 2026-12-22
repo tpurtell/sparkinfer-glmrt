@@ -234,12 +234,11 @@ class Sm120PrefillA8:
         self.n = parent.n
         self.bits = parent.bits
         self.fitq = parent.fitq
-        # Columns per lane in an n16 tile: option C quads (4c), plain8 MC pairs (2c; loader re-tile keeps MC's n order).
+        # Columns per lane in an n16 tile: option C quads (4c), plain8 pairs (2c).
         self.lane_cols = 2 if self.fitq == FITQ_PLAIN8 else 4
         self.input_units = parent.input_units
         self.max_rows = parent.max_rows
         self.sk_splits = parent.sk_splits
-        self.fitq_srow_bytes = parent.fitq_srow_bytes
         self.row_scale_offset = parent.row_scale_offset
         self.output_unit_bits = parent.output_unit_bits
         self.aq_off = parent.aq_off
@@ -659,7 +658,7 @@ class Sm120PrefillA8:
                     kb += Int32(1)
 
                 # Epilogue: fused FITQ srow * unit; option C: the lane's outputs are 4c .. 4c+3 of the warp's n16
-                # column, stored as (h0 v0, h1 v0, h0 v1, h1 v1) (plain8: MC's pairs, :meth:`_st4`).
+                # column, stored as (h0 v0, h1 v0, h0 v1, h1 v1) (plain8: paired stores, :meth:`_st4`).
                 col_q = nb128 * Int32(128) + cw * Int32(16) + (lane & Int32(3)) * Int32(self.lane_cols)
                 sc0, sc1, sc2, sc3 = self._scale_quad(payload_ptr, col_q)
 
@@ -887,7 +886,7 @@ class Sm120PrefillA8:
             kb += Int32(1)
 
         # Option C: the warp's n16 tile j is MMAs n = 2j (half 0) and 2j + 1 (half 1); the lane's outputs are
-        # 16j + 4c .. 16j + 4c + 3, stored as (h0 v0, h1 v0, h0 v1, h1 v1) (plain8: MC's pairs, :meth:`_st4`).
+        # 16j + 4c .. 16j + 4c + 3, stored as (h0 v0, h1 v0, h0 v1, h1 v1) (plain8: paired stores, :meth:`_st4`).
         if cutlass.const_expr(to_partial):
             slot_off = (tile_id * sk_count + split_idx).to(Int64) * Int64(64 * 128 * 4)
             col_in = cw * Int32(32) + (lane & Int32(3)) * Int32(self.lane_cols)
@@ -933,18 +932,18 @@ class Sm120PrefillA8:
     @cute.jit
     def _scale_quad(self, payload_ptr: Int64, col_q: Int32):
         """The lane's output factors of one n16 tile in :meth:`_st4` order: ``fp32(srow) * unit`` of outputs
-        ``col_q .. col_q+3``; plain8 (MC n order) ``fp32(srow)`` of ``col_q, col_q+8, col_q+1, col_q+9``."""
+        ``col_q .. col_q+3``; plain8 (contiguous n-halves) ``fp32(srow)`` of ``col_q, col_q+8, col_q+1, col_q+9``."""
         if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
             srow_ptr = payload_ptr + Int64(self.row_scale_offset)
-            rs0, rs1 = load_srow_pair(srow_ptr, col_q, self.fitq_srow_bytes)
-            rs8, rs9 = load_srow_pair(srow_ptr, col_q + Int32(8), self.fitq_srow_bytes)
+            rs0, rs1 = load_srow_pair(srow_ptr, col_q)
+            rs8, rs9 = load_srow_pair(srow_ptr, col_q + Int32(8))
             return rs0, rs8, rs1, rs9
-        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col_q, self.fitq_srow_bytes)
+        rs = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), col_q)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         return rs[0] * unit, rs[1] * unit, rs[2] * unit, rs[3] * unit
 
     def _st4(self, addr: Int64, offset: int, h0v0, h1v0, h0v1, h1v1, cs: bool = True):
-        """One row of a lane's n16 tile at its lane column: a 16-byte quad (option C), or for plain8 (MC n order)
+        """One row of a lane's n16 tile at its lane column: a 16-byte quad (option C), or for plain8 (contiguous n-halves)
         the pairs ``(h0 v0, h0 v1)`` at ``offset`` and ``(h1 v0, h1 v1)`` at ``offset + 32``."""
         if self.fitq == FITQ_PLAIN8:
             st2 = _st_global_cs_v2_f32_offset if cs else _st_global_v2_f32_offset
@@ -1056,7 +1055,7 @@ class Sm120PrefillA8:
         row_grp = tid >> Int32(6)
         col = nb128 * Int32(128) + col_pair * Int32(2)
         srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-        rs0, rs1 = load_srow_pair(srow_ptr, col, self.fitq_srow_bytes)
+        rs0, rs1 = load_srow_pair(srow_ptr, col)
         unit = u32_as_f32(Uint32(self.output_unit_bits))
         sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
         sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit

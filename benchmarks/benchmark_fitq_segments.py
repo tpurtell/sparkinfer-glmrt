@@ -32,7 +32,7 @@ def curve(shape, precision, distribution, repeats, device):
     for bits, slots in zip((4, 6), counts):
         tier = _prepared(experts=slots, hidden=h, intermediate=i, bits=bits,
                          seed=623 + bits, device=device, tile_config=TILE, codebook="mul1")
-        scales = (torch.rand(slots * (2 * i + h), device=device, generator=rng) * 3.75 + 0.25).half()
+        scales = (torch.rand(slots * (2 * i + h), device=device, generator=rng) * 3.75 + 0.25)
         tiers.append(replace(tier, trellis=replace(tier.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),
                              w13_global_scale=scales[:slots * 2 * i], w2_global_scale=scales[slots * 2 * i:]))
     mapping, descriptor = mix.build_ordered_maps(*counts, device=device)
