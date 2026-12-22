@@ -31,7 +31,8 @@ __all__ = ["JoinedBf16Projection", "joined_tiles"]
 class _JoinedKernel(Bf16PrefillKernel):
     """``Bf16PrefillKernel``'s tile with the N tiles of two weights side by side."""
 
-    def __init__(self, widths, k: int, out_dtypes, **tiles):
+    def __init__(self, widths, k: int, out_dtypes, *, ahead: int = 2, **tiles):
+        self.ahead = int(ahead)  # K16 fragments loaded before their MMA: hides the shared-memory latency
         self.widths = tuple(int(n) for n in widths)
         self.out_dtypes = tuple(out_dtypes)
         super().__init__(sum(self.widths), k, compensated=False, **tiles)
@@ -105,7 +106,7 @@ class _JoinedKernel(Bf16PrefillKernel):
 
     @cute.jit
     def _consume(self, load, tiled_mma, thr_mma, acc, sA, sB, tidx: Int32):
-        """The ordered K16 chain; the next step's fragments load behind the current step, across stages too."""
+        """The ordered K16 chain; fragments load ``ahead`` steps early, across stages too."""
         n_per_warp = self.tile_n // self.warp_layout[1]
         ldsm = lambda count: cute.make_copy_atom(
             warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=count), BFloat16)
@@ -115,14 +116,15 @@ class _JoinedKernel(Bf16PrefillKernel):
         frag_b = thr_mma.make_fragment_B(thr_mma.partition_B(sB)[None, None, None, 0])
         source_a, source_b = copy_a.partition_S(sA), copy_b.partition_S(sB)
         target_a, target_b = copy_a.retile(frag_a), copy_b.retile(frag_b)
-        blocks = self.tile_k // 16
+        blocks, ahead = self.tile_k // 16, self.ahead
         state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_stages)
         load.consumer_wait(state, load.consumer_try_wait(state))
-        cute.copy(copy_a, source_a[None, None, 0, state.index], target_a[None, None, 0])
-        cute.copy(copy_b, source_b[None, None, 0, state.index], target_b[None, None, 0])
+        for block in cutlass.range_constexpr(ahead):
+            cute.copy(copy_a, source_a[None, None, block, state.index], target_a[None, None, block])
+            cute.copy(copy_b, source_b[None, None, block, state.index], target_b[None, None, block])
         for _ in cutlass.range(self.k_tiles - 1, unroll=min(self.k_unroll, self.k_tiles - 1)):
             for block in cutlass.range_constexpr(blocks):
-                after = (block + 1) % blocks
+                after = (block + ahead) % blocks
                 if after == 0:
                     cute.arch.fence_view_async_shared()
                     load.consumer_release(state)
@@ -132,9 +134,10 @@ class _JoinedKernel(Bf16PrefillKernel):
                 cute.copy(copy_b, source_b[None, None, after, state.index], target_b[None, None, after])
                 cute.gemm(tiled_mma, acc, frag_a[None, None, block], frag_b[None, None, block], acc)
         for block in cutlass.range_constexpr(blocks):
-            if block + 1 < blocks:
-                cute.copy(copy_a, source_a[None, None, block + 1, state.index], target_a[None, None, block + 1])
-                cute.copy(copy_b, source_b[None, None, block + 1, state.index], target_b[None, None, block + 1])
+            after = block + ahead
+            if after < blocks:
+                cute.copy(copy_a, source_a[None, None, after, state.index], target_a[None, None, after])
+                cute.copy(copy_b, source_b[None, None, after, state.index], target_b[None, None, after])
             cute.gemm(tiled_mma, acc, frag_a[None, None, block], frag_b[None, None, block], acc)
         cute.arch.fence_view_async_shared()
         load.consumer_release(state)
