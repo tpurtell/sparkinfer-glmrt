@@ -161,6 +161,11 @@ class _GroupedPointersLive:
             rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
 
+def _linear_key(g, codebook):
+    # Legacy FP16 scale kernels used the untagged geometry key.
+    return tuple(g.values()) + (("fitq_abi", 1) if codebook in FITQ_BITS else ())
+
+
 def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                                codebook="e4m3", sharded_side=1,
                                rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
@@ -200,7 +205,7 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
     routes = list(decode_route_thresholds(g))
     return compile_program(pointers, name="trellis_linear", operands=operands,
                            scalars=tuple(Scalar(name) for name in SCALARS),
-                           key=tuple(g.values()) + (("live_rows",) if live_rows else ()), version=4,
+                           key=_linear_key(g, codebook) + (("live_rows",) if live_rows else ()), version=4,
                            geometry={**g, "exact_row_cap": pointers.core.exact_row_cap,
                                      "decode_route_thresholds": routes,
                                      **({"live_rows": True} if live_rows else {})},
@@ -491,7 +496,7 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
     return compile_program(
         pointers, name="trellis_linear_fused", operands=operands,
         scalars=tuple(Scalar(name) for name in FUSED_SCALARS),
-        key=tuple(g.values()) + (("live_rows",) if live_rows else ()), version=1,
+        key=_linear_key(g, codebook) + (("live_rows",) if live_rows else ()), version=1,
         geometry={**g, "exact_row_cap": pointers.core.exact_row_cap,
                   "decode_route_thresholds": [],
                   **({"live_rows": True} if live_rows else {})},
@@ -562,7 +567,7 @@ def compile_trellis_linear_a8_aot(*, input_features, output_features, bits=8,
     return compile_program(
         _FitqA8Pointers(g), name="trellis_linear_fitq_a8",
         operands=operands, scalars=tuple(Scalar(name) for name in SCALARS),
-        key=tuple(g.values()) + ("fitq_a8",), version=1,
+        key=_linear_key(g, codebook) + ("fitq_a8",), version=1,
         geometry={**g, "activation_precision": "int8_k128",
                   "exact_row_cap": max_rows, "decode_route_thresholds": []},
         scratch={"scratch": lambda rows: fitq_a8_scratch_bytes(rows, k)},
@@ -678,7 +683,7 @@ def compile_trellis_linear_h128_a8_aot(*, input_features, output_features, bits=
     return compile_program(
         _FitqH128A8Pointers(g), name="trellis_linear_fitq_h128_a8",
         operands=operands, scalars=tuple(Scalar(name) for name in FUSED_SCALARS),
-        key=tuple(g.values()) + ("fitq_h128_a8",), version=1,
+        key=_linear_key(g, codebook) + ("fitq_h128_a8",), version=1,
         geometry={**g, "activation_precision": "int8_k128", "fused_h128_ingress": True,
                   "exact_row_cap": max_rows, "decode_route_thresholds": []},
         scratch={"scratch": lambda rows: fitq_a8_scratch_bytes(rows, k)},
@@ -739,7 +744,7 @@ def compile_trellis_linear_a8_prequant_aot(*, input_features, output_features, b
     return compile_program(
         _FitqA8PrequantPointers(g), name="trellis_linear_fitq_a8_prequant",
         operands=operands, scalars=tuple(Scalar(name) for name in FUSED_SCALARS),
-        key=tuple(g.values()) + ("fitq_a8_prequant",), version=1,
+        key=_linear_key(g, codebook) + ("fitq_a8_prequant",), version=1,
         geometry={**g, "activation_precision": "int8_k128", "prequant_input": True,
                   "exact_row_cap": max_rows, "decode_route_thresholds": []},
         scratch={"scratch": lambda rows: fitq_a8_scratch_bytes(rows, k)},
@@ -821,7 +826,7 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
     return compile_program(
         pointers, name="trellis_linear_fitq_a8_decode",
         operands=operands, scalars=tuple(Scalar(name) for name in SCALARS),
-        key=tuple(g.values()) + ("fitq_a8_decode",) + (("live_rows",) if live_rows else ()), version=2,
+        key=_linear_key(g, codebook) + ("fitq_a8_decode",) + (("live_rows",) if live_rows else ()), version=2,
         geometry={**g, "activation_precision": "int8_k128", "exact_row_cap": max_rows,
                   "decode_route_thresholds": [], **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: a8d_scratch_bytes(max_rows, k, n)},

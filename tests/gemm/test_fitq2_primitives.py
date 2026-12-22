@@ -145,7 +145,7 @@ def _kernel(kind: str, smem: bool):
                     col = f2.fitq2_output_col(lane, tj)
                     quad = f2.fitq2_epilogue_quad(h0, h1)
                     iquad = f2.fitq2_epilogue_quad(i0, i1)
-                    factors = f2.fitq2_epilogue_factors(srow.iterator.toint(), col, 4, kind)
+                    factors = f2.fitq2_epilogue_factors(srow.iterator.toint(), col, kind)
                     for half, row in enumerate((g, g + Int32(8))):
                         for j in cutlass.range_constexpr(4):
                             idx = row * Int32(N) + col + Int32(j)

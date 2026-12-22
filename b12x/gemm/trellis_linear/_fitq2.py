@@ -295,10 +295,10 @@ def fitq2_epilogue_quad(half0, half1):
     return ((half0[0], half1[0], half0[1], half1[1]), (half0[2], half1[2], half0[3], half1[3]))
 
 
-def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, width: int, kind: str):
+def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, kind: str):
     """The four FP32 output factors ``fp32(s_row[col + j]) * unit_factor`` (one ``load_srow_quad``)."""
     unit = Float32(struct.unpack("<f", struct.pack("<I", fitq2_output_unit_bits(kind)))[0])
-    return tuple(Float32(s) * unit for s in load_srow_quad(srow_ptr, col, width))
+    return tuple(Float32(s) * unit for s in load_srow_quad(srow_ptr, col))
 
 
 # ------------------------------------------------------------------------------------------------- dense kernels
