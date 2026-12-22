@@ -1,26 +1,35 @@
 """SM12x GPU oracle, invariance, graph, big-offset, real-checkpoint, and bandwidth tests for ``nvfp4_w4a16_linear``.
 
-Covers:
+Covers the 3-tile runtime dispatch (``16x8``, ``32x128``, ``64x128``):
 - Exact-reference oracle vs strict IEEE FP32 (``allow_tf32=False``) and FP64
   dequantized matmul across all 7 Muse-Glimmer DFlash2 shapes (TP1 & TP2),
-  ``M in (1, 4, 15, 16, 17, 32, 33, 64, 128)``, both ``bf16`` and ``f32``
-  outputs, ``multiplier`` and ``reciprocal`` scale kinds, edge ``N`` / ``K``
-  shapes, odd ``out_stride``, and direct ``out_stride > n`` slice writes
+  ``M in (1, 4, 15, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256)``,
+  both ``bf16`` and ``f32`` outputs, ``multiplier`` and ``reciprocal`` scale
+  kinds, edge ``N`` / ``K`` shapes, odd ``out_stride``, and direct
+  ``out_stride > n`` slice writes
+- Forced-tile bitwise comparison (``32x128`` and ``64x128`` vs ``16x8`` via
+  exact ``torch.equal``) across non-multiple-of-128 ``N`` (``1, 7, 13, 65, 129,
+  135, 4097``) and ``out_stride`` guard columns (aligned and unaligned slice
+  offsets)
 - Context K/V suffix slicing (TP1 & TP2, ``M=1..64``): shifting BOTH packed
   weight by ``q_rows * (K/2)`` and scale by ``q_rows * (K/16)`` with scalar
   ``weight_scale_2`` unchanged matches independent ``k_proj``/``v_proj``
   projections bitwise
-- Strict bitwise row-count invariance on the single fixed 16x8 tile kernel
-  (``M = 1, 4, 15, 16, 17, 32, 33, 64, 65, 128``) and ``rows == 0`` no-op
-- CUDA graph capture/replay with ``live_rows_ptr`` mutation (including ``1``,
-  live tails, ``16/17``, ``32/33``, ``64/65``), cross-bucket and eager bitwise
-  identity, poison-tail preservation, frozen kernel resolution, and zero replay
-  allocations
+- Strict bitwise row-count invariance across all 3 dispatched tiles
+  (``M = 1..512`` spanning ``16x8``, ``32x128``, ``64x128``) and ``rows == 0``
+  no-op
+- CUDA graph capture/replay with ``live_rows_ptr`` mutation (buckets
+  ``16..256``), cross-bucket and eager bitwise identity, poison-tail
+  preservation, frozen kernel resolution, and zero replay allocations
+- Targeted ``compute-sanitizer`` (``memcheck`` / ``synccheck``) coverage for
+  ``32x128``, ``64x128``, ``live_rows`` buckets (``128`` and ``256``), and
+  ``reciprocal`` scale edge cases
 - 64-bit addressing (``Int64``) big-offset test past the ``2^31``-byte boundary
+  on all 3 tiles
 - Real ``meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`` tensor parity test
   against strict IEEE FP32 oracle, ``b12x.gemm.blockscaled.w4a16``, and real
-  TP1/TP2 ``M=1`` context K/V suffix slicing
-- Warmed effective-bandwidth benchmark at ``M = 16, 32, 64`` across all 7 shapes.
+  TP1/TP2 ``M=1``/``M=16`` context K/V suffix slicing
+- Warmed effective-bandwidth benchmark at ``M = 1..1024`` across all 7 shapes.
 """
 
 from __future__ import annotations
@@ -30,13 +39,23 @@ import os
 import struct
 from pathlib import Path
 
+import cuda.bindings.driver as cuda
+import cutlass.cute as cute
 import pytest
 import torch
+from cutlass import BFloat16, Float32, Int32
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.integration.cuteafd import (
     compile_nvfp4_w4a16_linear_aot,
     dequantize_nvfp4_w4a16_reference,
+)
+from b12x.integration.cuteafd._common import compile_program
+from b12x.integration.cuteafd.nvfp4_w4a16_linear import (
+    _Nvfp4W4A16Tile16x8,
+    _Nvfp4W4A16Tiled,
+    nvfp4_w4a16_linear_operands,
+    nvfp4_w4a16_linear_scalars,
 )
 from ._cuteafd import assert_bitwise, cosine
 
@@ -162,6 +181,245 @@ def programs():
             output="bf16", global_scale_kind="reciprocal", live_rows=False
         ),
     }
+
+
+class _ForcedTileWrapper:
+    """Thin launcher forcing a single tile kernel (16x8, 32x128, or 64x128) at any (M, K, N)."""
+
+    def __init__(self, tile):
+        self.tile = tile
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        w: cute.Pointer,
+        ws: cute.Pointer,
+        s2: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0) and k > Int32(0) and n > Int32(0):
+            gm = ((rows - Int32(1)) // Int32(self.tile.cta_m)) + Int32(1)
+            gn = ((n - Int32(1)) // Int32(self.tile.cta_n)) + Int32(1)
+            self.tile._launch(x, w, ws, s2, out, rows, k, n, out_stride, gm, gn, stream)
+
+
+@pytest.fixture(scope="module")
+def forced_tile_programs():
+    built = {}
+    for output, cute_dt in (("bf16", BFloat16), ("f32", Float32)):
+        tiles = (
+            ("16x8", _Nvfp4W4A16Tile16x8(out_dtype=cute_dt, reciprocal=False)),
+            (
+                "32x128",
+                _Nvfp4W4A16Tiled(
+                    m_sub=2, n_sub=8, n_warps=2, out_dtype=cute_dt, reciprocal=False, min_blocks_per_mp=1
+                ),
+            ),
+            (
+                "64x128",
+                _Nvfp4W4A16Tiled(
+                    m_sub=4, n_sub=8, n_warps=2, out_dtype=cute_dt, reciprocal=False, min_blocks_per_mp=1
+                ),
+            ),
+        )
+        built[output] = {
+            tile_name: compile_program(
+                _ForcedTileWrapper(tile),
+                name=f"nvfp4_w4a16_forced_{tile_name}_{output}",
+                operands=nvfp4_w4a16_linear_operands(output=output, live_rows=False),
+                scalars=nvfp4_w4a16_linear_scalars(),
+                key=("nvfp4_w4a16_forced_tile_test", tile_name, output),
+                geometry={"tile": tile_name, "output_dtype": output},
+                scratch={},
+            )
+            for tile_name, tile in tiles
+        }
+    return built
+
+
+@pytest.mark.parametrize("output", ["bf16", "f32"])
+def test_forced_tiles_bitwise_parity_non128_n_and_out_stride_guards(
+    programs, forced_tile_programs, output
+):
+    """Force 32x128 and 64x128 against 16x8 for exact bitwise parity across odd/non-128 N & out_stride guards."""
+    out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
+    raw_dtype = torch.uint16 if output == "bf16" else torch.uint32
+    tiles = forced_tile_programs[output]
+    dispatched = programs[output]
+
+    # 1. Forced 32x128 and 64x128 vs 16x8 exact torch.equal across non-multiple-of-128 N and short/long K.
+    edge_shapes = (
+        (128, 1, (1, 15, 16, 17, 32, 33, 64, 65, 129)),
+        (128, 7, (1, 15, 16, 17, 32, 33, 64, 65, 129)),
+        (256, 13, (1, 16, 17, 33, 64, 65, 129)),
+        (384, 65, (1, 17, 33, 65, 129)),
+        (512, 135, (1, 17, 33, 65, 129)),
+        (640, 135, (1, 33, 65, 129, 385)),
+        (6656, 4097, (1, 33, 65, 129)),
+    )
+    gen = torch.Generator(device="cuda").manual_seed(1113)
+    for k, n, ms in edge_shapes:
+        w, ws, s2 = _make_nvfp4_weights(n, k, seed=k * 7 + n)
+        x_full = torch.randn((max(ms), k), generator=gen, device="cuda", dtype=torch.bfloat16)
+        for m in ms:
+            x = x_full[:m].contiguous()
+            ref = torch.full((m, n), float("nan"), device="cuda", dtype=out_dtype)
+            tiles["16x8"].launch(x, w, ws, s2, ref, scalars=(m, k, n, n))
+            for tile_name, prog in (
+                ("32x128", tiles["32x128"]),
+                ("64x128", tiles["64x128"]),
+                ("dispatched", dispatched),
+            ):
+                out = torch.full((m, n), float("nan"), device="cuda", dtype=out_dtype)
+                prog.launch(x, w, ws, s2, out, scalars=(m, k, n, n))
+                torch.cuda.synchronize()
+                assert torch.equal(out.view(raw_dtype), ref.view(raw_dtype)), (
+                    f"forced-tile bitwise mismatch {tile_name} vs 16x8 ({output}) K={k} N={n} M={m}"
+                )
+
+    # 2. out_stride guard columns on forced 32x128, forced 64x128, and dispatched 64x128
+    #    with non-multiple-of-128 N and both aligned and odd (unaligned) slice offsets.
+    sentinel = torch.tensor(float(-9.5), device="cuda", dtype=out_dtype)
+    guard_cases = (
+        # (M, K, N, out_stride, col_offset)
+        (33, 640, 135, 151, 0),
+        (33, 640, 135, 151, 3),
+        (385, 640, 135, 151, 0),
+        (385, 640, 135, 151, 3),
+        (129, 6656, 4097, 4113, 0),
+        (129, 6656, 4097, 4113, 3),
+    )
+    for m, k, n, out_stride, col_off in guard_cases:
+        w, ws, s2 = _make_nvfp4_weights(n, k, seed=m * 13 + n + col_off)
+        x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+        ref = torch.full((m, n), float("nan"), device="cuda", dtype=out_dtype)
+        tiles["16x8"].launch(x, w, ws, s2, ref, scalars=(m, k, n, n))
+        torch.cuda.synchronize()
+
+        for tile_name, prog in (
+            ("32x128", tiles["32x128"]),
+            ("64x128", tiles["64x128"]),
+            ("dispatched", dispatched),
+        ):
+            buf = torch.full((m, out_stride), sentinel, device="cuda", dtype=out_dtype)
+            prog.launch(
+                x,
+                w,
+                ws,
+                s2,
+                buf.reshape(-1)[col_off:],
+                scalars=(m, k, n, out_stride),
+            )
+            torch.cuda.synchronize()
+            active = buf[:, col_off : col_off + n].contiguous()
+            assert torch.equal(active.view(raw_dtype), ref.view(raw_dtype)), (
+                f"out_stride active mismatch {tile_name} ({output}) M={m} K={k} N={n} stride={out_stride} off={col_off}"
+            )
+            if col_off > 0:
+                left_exp = torch.full((m, col_off), sentinel, device="cuda", dtype=out_dtype)
+                assert torch.equal(buf[:, :col_off].contiguous().view(raw_dtype), left_exp.view(raw_dtype)), (
+                    f"out_stride left guard clobbered {tile_name} ({output}) M={m} N={n} off={col_off}"
+                )
+            right_cols = out_stride - col_off - n
+            if right_cols > 0:
+                right_exp = torch.full((m, right_cols), sentinel, device="cuda", dtype=out_dtype)
+                assert torch.equal(
+                    buf[:, col_off + n :].contiguous().view(raw_dtype), right_exp.view(raw_dtype)
+                ), f"out_stride right guard clobbered {tile_name} ({output}) M={m} N={n} off={col_off}"
+
+
+def test_sanitizer_tiled_edge_live_and_reciprocal(programs):
+    """Exact compute-sanitizer (memcheck + synccheck) matrix across 32x128, 64x128, live, and reciprocal.
+
+    Covers:
+    - 32x128 at M=33, N=135, K=128 and K=640 (plus out_stride guard columns)
+    - 64x128 at M=385, N=135, K=128 and K=640, and M=129, N=4097, K=6656 (plus out_stride guards)
+    - Live program at capacity=128 and 256 with live_rows in (0, 1, 17, 65, capacity)
+      spanning both 32x128 (N=135) and 64x128 (N=4097 at cap=128; N=16384 at cap=256)
+    - Reciprocal scale at M=33 (32x128) and M=385 (64x128)
+    """
+    gen = torch.Generator(device="cuda").manual_seed(4148)
+    sentinel = torch.tensor(float(-11.25), device="cuda", dtype=torch.bfloat16)
+
+    # 1 & 2. Dispatched 32x128 and 64x128 cases with non-multiple-of-128 N and guard columns
+    #        (including unaligned col_off=3 scalar-store path and f32 output).
+    dispatched_cases = (
+        ("32x128_k128", "bf16", 33, 128, 135, 149, 0),
+        ("32x128_k640", "bf16", 33, 640, 135, 151, 3),
+        ("32x128_k640_f32", "f32", 33, 640, 135, 151, 3),
+        ("64x128_k128", "bf16", 385, 128, 135, 149, 0),
+        ("64x128_k640", "bf16", 385, 640, 135, 151, 3),
+        ("64x128_k640_f32", "f32", 385, 640, 135, 151, 3),
+        ("64x128_n4097_k6656", "bf16", 129, 6656, 4097, 4111, 0),
+    )
+    for label, out_name, m, k, n, out_stride, col_off in dispatched_cases:
+        out_dt = torch.bfloat16 if out_name == "bf16" else torch.float32
+        sent = torch.tensor(float(-11.25), device="cuda", dtype=out_dt)
+        w, ws, s2 = _make_nvfp4_weights(n, k, seed=m * 17 + k + n + col_off)
+        x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+        buf = torch.full((m, out_stride), sent, device="cuda", dtype=out_dt)
+        programs[out_name].launch(
+            x, w, ws, s2, buf.reshape(-1)[col_off:], scalars=(m, k, n, out_stride)
+        )
+        torch.cuda.synchronize()
+        expected = _reference_matmul(x, w, ws, s2, out_dtype=out_dt)
+        _assert_oracle_close(buf[:, col_off : col_off + n].contiguous(), expected, f"sanitizer_{label}")
+        if col_off > 0:
+            left_exp = torch.full((m, col_off), sent, device="cuda", dtype=out_dt)
+            assert_bitwise(buf[:, :col_off], left_exp, f"sanitizer_{label}_left_guard")
+        right_exp = torch.full((m, out_stride - col_off - n), sent, device="cuda", dtype=out_dt)
+        assert_bitwise(buf[:, col_off + n :], right_exp, f"sanitizer_{label}_right_guard")
+
+    # 3. Live program at capacity=128 and 256 with live_rows in (0, 1, 17, 65, cap)
+    #    covering BOTH 32x128 (N=135) and 64x128 (N=4097@cap=128, N=16384@cap=256).
+    live_cases = (
+        ("cap128_32x128", 128, 640, 135),
+        ("cap128_64x128", 128, 256, 4097),
+        ("cap256_32x128", 256, 640, 135),
+        ("cap256_64x128", 256, 256, 16384),
+    )
+    for label, cap, k, n in live_cases:
+        w, ws, s2 = _make_nvfp4_weights(n, k, seed=cap * 23 + n)
+        x_buf = torch.randn((cap, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+        out_buf = torch.empty((cap, n), device="cuda", dtype=torch.bfloat16)
+        live_hdr = torch.empty((1,), device="cuda", dtype=torch.int32)
+        for lv in (0, 1, 17, 65, cap):
+            out_buf.fill_(sentinel)
+            live_hdr.fill_(lv)
+            programs["bf16_live"].launch(
+                x_buf, w, ws, s2, out_buf, live_hdr, scalars=(cap, k, n, n)
+            )
+            torch.cuda.synchronize()
+            if lv > 0:
+                eager = torch.full((lv, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+                programs["bf16"].launch(
+                    x_buf[:lv].contiguous(), w, ws, s2, eager, scalars=(lv, k, n, n)
+                )
+                torch.cuda.synchronize()
+                assert_bitwise(out_buf[:lv], eager, f"sanitizer_live_{label}_lv{lv}")
+            if lv < cap:
+                tail = torch.full((cap - lv, n), sentinel, device="cuda", dtype=torch.bfloat16)
+                assert_bitwise(out_buf[lv:], tail, f"sanitizer_live_{label}_lv{lv}_tail")
+
+    # 4. Reciprocal scale at M=33 (32x128) and M=385 (64x128).
+    for m in (33, 385):
+        for k in (128, 640):
+            n = 135
+            w, ws, s2_mul = _make_nvfp4_weights(n, k, seed=m * 29 + k, scale_2=1.0 / 4096.0)
+            s2_rec = torch.tensor([4096.0], device="cuda", dtype=torch.float32)
+            x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+            out_mul = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+            out_rec = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+            programs["bf16"].launch(x, w, ws, s2_mul, out_mul, scalars=(m, k, n, n))
+            programs["bf16_reciprocal"].launch(x, w, ws, s2_rec, out_rec, scalars=(m, k, n, n))
+            torch.cuda.synchronize()
+            assert_bitwise(out_rec, out_mul, f"sanitizer_reciprocal_M{m}_K{k}")
 
 
 @pytest.mark.parametrize("shape_spec", [*MUSE_GLIMMER_SHAPES_TP1, *MUSE_GLIMMER_SHAPES_TP2])

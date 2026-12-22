@@ -94,7 +94,7 @@ _TILE_M = 16
 _TILE_N = 8
 NVFP4_W4A16_MAX_N = 65535 * _TILE_N
 _WARPS = 4
-_TILED_MIN_ROWS = 17
+_TILED_MIN_ROWS = 16  # M=16 when n >= 16384; M>=17 for n > 3072; M>=33 for n <= 3072
 _TILED_WIDE_N_AT_16 = 16384
 _TILED_NARROW_N_MAX = 3072
 _TILED_64_MIN_ROWS = 128
@@ -102,6 +102,7 @@ _TILED_64_ALL_N_MIN_ROWS = 384
 _TILED_64_WIDE_N = 16384
 _TILED_64_MID_MAX_ROWS = 192
 _TILED_64_MID_MIN_N = 4096
+_TILED_64_MID_MAX_N = 8192
 _E2M1_LUT = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -590,13 +591,17 @@ def _mad_wide_u32(base: Int64, idx: Int32, stride: Int32, *, loc=None, ip=None) 
 
 @dsl_user_op
 def _ld_shared_v4_u32_offset(smem_addr: Int32, offset: cutlass.Constexpr, *, loc=None, ip=None):
-    """16-byte conflict-free SMEM load with compile-time byte offset."""
+    """16-byte conflict-free SMEM load with compile-time byte offset.
+
+    Marked ``has_side_effects=True`` because double-buffered activation SMEM slots
+    are refilled at the same addresses on every K-block behind named barriers.
+    """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
         f"ld.shared.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(offset)}];",
         "=r,=r,=r,=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -611,13 +616,14 @@ def _ld_shared_v4_u32_offset(smem_addr: Int32, offset: cutlass.Constexpr, *, loc
 
 
 class _Nvfp4W4A16Tile16x8:
-    """Single fixed 4-warp strided-K128 W4A16 NVFP4 16x8 tensor-core kernel.
+    """Low-M 4-warp strided-K128 W4A16 NVFP4 16x8 tensor-core kernel.
 
-    Never switches kernels by batch row count: M-major grid dimensions
-    ``(ceil(rows/16), ceil(n/8), 1)`` and per-row predicates handle every live
-    batch size ``1..2^31-1`` and every bucketed ``live_rows`` graph replay with
-    identical per-row K-block walk, MMA order, ascending warp reduction, and
-    FP32 ``weight_scale_2`` epilogue.
+    Paired with the ``32x128`` and ``64x128`` ``_Nvfp4W4A16Tiled`` kernels under
+    ``Nvfp4W4A16Linear``'s 3-tile runtime dispatch. M-major grid dimensions
+    ``(ceil(rows/16), ceil(n/8), 1)`` and per-row predicates establish the
+    bitwise reference contract (4-stripe ``K=128`` walk, MMA order, ascending
+    ``add.rn.f32`` warp reduction, and FP32 ``weight_scale_2`` epilogue) shared
+    identically across all three tiles and every bucketed ``live_rows`` replay.
     """
 
     warps = _WARPS
@@ -1225,6 +1231,24 @@ class _Nvfp4W4A16Tiled:
                         smem_rd = (
                             stage_rd_p0 if const_expr(sub_w == 0) else (stage_rd_p0 ^ Int32(16))
                         )
+                        a_frag = cute.make_rmem_tensor(
+                            cute.make_layout((self.m_sub, 8), stride=(8, 1)), Uint32
+                        )
+                        for mi in cutlass.range_constexpr(self.m_sub):
+                            lo0, lo1, lo2, lo3 = _ld_shared_v4_u32_offset(
+                                smem_rd, mi * 2048
+                            )
+                            hi0, hi1, hi2, hi3 = _ld_shared_v4_u32_offset(
+                                smem_rd, mi * 2048 + 1024
+                            )
+                            a_frag[mi, 0] = lo0
+                            a_frag[mi, 1] = hi0
+                            a_frag[mi, 2] = lo1
+                            a_frag[mi, 3] = hi1
+                            a_frag[mi, 4] = lo2
+                            a_frag[mi, 5] = hi2
+                            a_frag[mi, 6] = lo3
+                            a_frag[mi, 7] = hi3
                         b_frag = cute.make_rmem_tensor(
                             cute.make_layout((self.n_chunk, 4), stride=(4, 1)), Uint32
                         )
@@ -1261,19 +1285,14 @@ class _Nvfp4W4A16Tiled:
                                             _mad_wide_u32(s_next_k, col_i, k_sf)
                                         )
                             for mi in cutlass.range_constexpr(self.m_sub):
-                                lo0, lo1, lo2, lo3 = _ld_shared_v4_u32_offset(
-                                    smem_rd, mi * 2048
-                                )
-                                hi0, hi1, hi2, hi3 = _ld_shared_v4_u32_offset(
-                                    smem_rd, mi * 2048 + 1024
-                                )
                                 # Half 0 across all ci: packs {lo0, hi0, lo1, hi1} ONCE per n_chunk!
                                 for ci in cutlass.range_constexpr(self.n_chunk):
                                     ni = ng * self.n_chunk + ci
                                     d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                                         acc[mi, ni, 0], acc[mi, ni, 1],
                                         acc[mi, ni, 2], acc[mi, ni, 3],
-                                        lo0, hi0, lo1, hi1,
+                                        a_frag[mi, 0], a_frag[mi, 1],
+                                        a_frag[mi, 2], a_frag[mi, 3],
                                         b_frag[ci, 0], b_frag[ci, 1],
                                     )
                                     acc[mi, ni, 0], acc[mi, ni, 1], acc[mi, ni, 2], acc[mi, ni, 3] = (
@@ -1285,7 +1304,8 @@ class _Nvfp4W4A16Tiled:
                                     d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                                         acc[mi, ni, 0], acc[mi, ni, 1],
                                         acc[mi, ni, 2], acc[mi, ni, 3],
-                                        lo2, hi2, lo3, hi3,
+                                        a_frag[mi, 4], a_frag[mi, 5],
+                                        a_frag[mi, 6], a_frag[mi, 7],
                                         b_frag[ci, 2], b_frag[ci, 3],
                                     )
                                     acc[mi, ni, 0], acc[mi, ni, 1], acc[mi, ni, 2], acc[mi, ni, 3] = (
@@ -1458,14 +1478,19 @@ class Nvfp4W4A16Linear:
             and out_stride >= n
         ):
             use_16x8 = (
-                (rows < Int32(16))
-                or (rows == Int32(16) and n < Int32(_TILED_WIDE_N_AT_16))
+                (rows < Int32(_TILED_MIN_ROWS))
+                or (rows == Int32(_TILED_MIN_ROWS) and n < Int32(_TILED_WIDE_N_AT_16))
                 or (rows <= Int32(32) and n <= Int32(_TILED_NARROW_N_MAX))
             )
             use_64x128 = (rows >= Int32(_TILED_64_MIN_ROWS)) and (
                 (rows >= Int32(_TILED_64_ALL_N_MIN_ROWS))
                 or (n >= Int32(_TILED_64_WIDE_N))
-                or (rows <= Int32(_TILED_64_MID_MAX_ROWS) and n >= Int32(_TILED_64_MID_MIN_N))
+                or (rows <= Int32(_TILED_64_MIN_ROWS) and n >= Int32(_TILED_64_MID_MIN_N))
+                or (
+                    rows <= Int32(_TILED_64_MID_MAX_ROWS)
+                    and n >= Int32(_TILED_64_MID_MIN_N)
+                    and n < Int32(_TILED_64_MID_MAX_N)
+                )
             )
             if use_16x8:
                 grid_m = ((rows - Int32(1)) >> Int32(4)) + Int32(1)
