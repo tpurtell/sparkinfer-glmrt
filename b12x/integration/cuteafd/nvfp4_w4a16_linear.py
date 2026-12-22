@@ -30,21 +30,27 @@ Numerics & strict row-count bitwise invariance:
   within ``[-10, 11]``). On SM120a/SM121a, weights widen inline in registers
   via ``cvt.rn.bf16x2.e2m1x2``, ``cvt.rn.bf16x2.e4m3x2``, and ``mul.bf16x2``
   before feeding ``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32``.
-* One single fixed 4-warp ``16x8`` tile kernel handles every batch size
-  ``1..2^31-1`` and every static shape, varying only launch grid dimensions
-  ``(ceil(rows/16), ceil(n/8), 1)`` and per-row predicates—never branching on
-  batch row count to switch kernels. M-major grid ordering (``blockIdx.x`` =
-  M-tile, ``blockIdx.y`` = N-tile) launches all M-tiles for the same 8 weight
-  rows together so ``M > 16`` reuses weights and scales in L2 while keeping
-  high SM occupancy (``<= 56`` registers, 9 CTAs/SM, 0 spills, 1536 B dynamic
-  SMEM).
-* Every CTA executes the identical 4-warp strided ``K=128`` block walk (warp
-  ``w`` visits ``kb = w, w + 4, ...``), the identical intra-block MMA step
-  order, the identical pinned ascending ``add.rn.f32`` warp reduction
-  ``(((p0 + p1) + p2) + p3)``, and the identical ``mul.rn.f32``
-  ``weight_scale_2`` epilogue. Consequently every row ``r`` produces
-  bit-identical output across all live batch sizes ``1..2^31-1`` and across
-  bucketed ``live_rows`` CUDA graph replays.
+* Three zero-spill SM12x kernels share one single compiled binary and dispatch
+  strictly by runtime ``(rows, n)`` (never placing live ``rows`` in compile or
+  cache keys):
+
+  - ``16x8`` (4 warps, 1.5 KiB SMEM, ``<= 56`` regs, 9 CTAs/SM): low-M decode
+    (``rows < 16``, ``rows == 16`` with ``n < 16384``, and narrow-N
+    ``rows <= 32, n <= 3072``).
+  - ``32x128`` (8 warps = 2 N-warps x 4 K-warps, 32 KiB double-buffered
+    conflict-free SMEM): mid-M and wave-balanced high-M.
+  - ``64x128`` (8 warps = 2 N-warps x 4 K-warps, 64 KiB double-buffered
+    conflict-free SMEM): high-M wide-N and large-M compute-bound regime.
+
+* Every kernel uses M-major grid ordering (``blockIdx.x`` = M-tile,
+  ``blockIdx.y`` = N-tile) and executes the identical 4-stripe strided
+  ``K=128`` block walk (stripe ``kw`` visits ``kb = kw, kw + 4, ...``), the
+  identical intra-block MMA step order, the identical pinned ascending
+  ``add.rn.f32`` warp reduction ``(((p0 + p1) + p2) + p3)``, and the identical
+  ``mul.rn.f32`` / ``div_rn_f32`` ``weight_scale_2`` epilogue. Consequently
+  every row ``r`` produces bit-identical output across all live batch sizes
+  ``1..2^31-1``, across all ``N`` slices, and across bucketed ``live_rows``
+  CUDA graph replays.
 * All row/column-scaled byte offsets use 64-bit ``Int64`` arithmetic.
 """
 
@@ -88,6 +94,14 @@ _TILE_M = 16
 _TILE_N = 8
 NVFP4_W4A16_MAX_N = 65535 * _TILE_N
 _WARPS = 4
+_TILED_MIN_ROWS = 17
+_TILED_WIDE_N_AT_16 = 16384
+_TILED_NARROW_N_MAX = 3072
+_TILED_64_MIN_ROWS = 128
+_TILED_64_ALL_N_MIN_ROWS = 384
+_TILED_64_WIDE_N = 16384
+_TILED_64_MID_MAX_ROWS = 192
+_TILED_64_MID_MIN_N = 4096
 _E2M1_LUT = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -477,8 +491,122 @@ def _pack_bf16x2_rn(x0: Float32, x1: Float32, *, loc=None, ip=None) -> Uint32:
     )
 
 
+@dsl_user_op
+def _cp_async_cg_16_zfill(
+    smem_addr: Int32,
+    smem_off: cutlass.Constexpr,
+    gmem_addr: Int64,
+    gmem_off: cutlass.Constexpr,
+    src_size: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16-byte L2-prefetched async global->shared copy with zero-fill when src_size == 0."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_size).ir_value(loc=loc, ip=ip),
+        ],
+        f"cp.async.cg.shared.global.L2::128B [$0 + {int(smem_off)}], [$1 + {int(gmem_off)}], 16, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_commit(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.commit_group;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_group(n: cutlass.Constexpr, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        f"cp.async.wait_group {int(n)};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bar_sync_group(bar_id: Int32, thread_count: cutlass.Constexpr, *, loc=None, ip=None):
+    """Named barrier synchronizing one K-stripe group (``n_warps * 32`` threads)."""
+    llvm.inline_asm(
+        None,
+        [Int32(bar_id).ir_value(loc=loc, ip=ip)],
+        f"bar.sync $0, {int(thread_count)};",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mad_wide_u32(base: Int64, idx: Int32, stride: Int32, *, loc=None, ip=None) -> Int64:
+    """Exact 64-bit ``base + uint64(idx) * uint64(stride)`` (keeps address calc inside K-loop)."""
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int32(idx).ir_value(loc=loc, ip=ip),
+                Int32(stride).ir_value(loc=loc, ip=ip),
+                Int64(base).ir_value(loc=loc, ip=ip),
+            ],
+            "mad.wide.u32 $0, $1, $2, $3;",
+            "=l,r,r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_shared_v4_u32_offset(smem_addr: Int32, offset: cutlass.Constexpr, *, loc=None, ip=None):
+    """16-byte conflict-free SMEM load with compile-time byte offset."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        f"ld.shared.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(offset)}];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 # ---------------------------------------------------------------------------
-# Single fixed 16x8 tile kernel & dynamic-shape launcher
+# Low-M 16x8 tile kernel & High-M SMEM-staged bitwise-invariant tiled kernel
 # ---------------------------------------------------------------------------
 
 
@@ -757,8 +885,530 @@ class _Nvfp4W4A16Tile16x8:
             self._store_pair(out, a2, a3, row_hi, col, live_rows, n, out_stride)
 
 
+class _Nvfp4W4A16Tiled:
+    """High-M SMEM-staged W4A16 NVFP4 tiled kernel preserving exact ``strided_k128_w4_ordered_fold``.
+
+    CTA thread layout: ``4 K-warps (kw = warp_id & 3) x n_warps N-warps (nw = warp_id >> 2)``.
+    Each warp owns ``m_sub x n_sub`` ``m16n8`` output tiles (``cta_m = 16 * m_sub``,
+    ``cta_n = 8 * n_sub * n_warps``).
+
+    * **Activation reuse**: all ``n_warps`` warps sharing a ``kw`` stripe cooperatively
+      double-buffer ``X[cta_m, wi_pair]`` (2 ``wi`` steps = 32 contiguous bytes per ``j``,
+      100% 32B L2 sector utilization) into conflict-free swizzled SMEM
+      ``off(r, j, p) = r*128 + j*32 + (p ^ (r & 1))*16`` via ``cp.async.cg.L2::128B`` with
+      zero-fill predication for padded rows and per-``kw`` named barriers (``bar.sync``).
+    * **Weight reuse**: each ``N=8`` weight strip is loaded once per ``K=128`` block via
+      ``ld.global.nc.L1::no_allocate.v4.u32`` + ``ld.global.nc.u16``, widened inline via
+      SM12x ``F2FP.BF16.E2M1`` / ``F2FP.BF16.E4M3``, and reused across all ``m_sub``
+      (``cta_m`` rows) in registers. Next-block weights are prefetched in-place during
+      ``wi == 3`` with zero extra weight registers.
+    * **Bitwise invariance**: every ``(row, col)`` executes the exact same 4-stripe
+      ``kb = kw, kw+4, ...`` walk, identical 8-MMA ``K=128`` order, identical ascending
+      ``add.rn.f32`` fold ``(((p0 + p1) + p2) + p3)``, and identical ``weight_scale_2``
+      epilogue as ``_Nvfp4W4A16Tile16x8``.
+    """
+
+    k_warps = _WARPS
+
+    def __init__(
+        self,
+        *,
+        m_sub: int,
+        n_sub: int,
+        n_warps: int,
+        out_dtype,
+        reciprocal: bool,
+        min_blocks_per_mp: int = 1,
+    ):
+        if m_sub not in (2, 4):
+            raise ValueError(f"m_sub must be 2 or 4, got {m_sub}")
+        if n_sub not in (4, 8):
+            raise ValueError(f"n_sub must be 4 or 8, got {n_sub}")
+        if n_warps not in (2, 4):
+            raise ValueError(f"n_warps must be 2 or 4, got {n_warps}")
+        self.m_sub = int(m_sub)
+        self.n_sub = int(n_sub)
+        self.n_warps = int(n_warps)
+        self.min_blocks_per_mp = int(min_blocks_per_mp)
+        self.warps = self.k_warps * self.n_warps
+        self.group_threads = 32 * self.n_warps
+        self.cta_m = 16 * self.m_sub
+        self.warp_n = 8 * self.n_sub
+        self.cta_n = self.warp_n * self.n_warps
+        self.out_dtype = out_dtype
+        self.reciprocal = bool(reciprocal)
+        self.out_bytes = 2 if out_dtype == BFloat16 else 4
+
+        # X SMEM ring: 4 kw x 2 stages x cta_m x 128 B (100% conflict-free for write & read).
+        self.x_stage_bytes = self.cta_m * 128
+        self.x_kw_bytes = 2 * self.x_stage_bytes
+        self.smem_bytes = self.k_warps * self.x_kw_bytes
+
+        # Epilogue reuses the exact same SMEM buffer (0 extra bytes).
+        # Each mi strip needs 3 (kw=1..3) * n_warps * n_sub * 512 B.
+        self.epi_mi_bytes = (self.k_warps - 1) * self.n_warps * self.n_sub * 512
+        self.epi_m_chunk = min(self.m_sub, self.smem_bytes // self.epi_mi_bytes)
+        if self.epi_m_chunk <= 0 or (self.m_sub % self.epi_m_chunk) != 0:
+            raise ValueError(
+                f"epilogue chunking mismatch: smem={self.smem_bytes}, epi_mi={self.epi_mi_bytes}"
+            )
+        self.epi_chunks = self.m_sub // self.epi_m_chunk
+
+        # Choose N-chunk width for b_outer with split half-0/half-1 MMA loops:
+        #   - n_chunk=8 for m_sub=2, n_sub=8 (32x128_8w): 0.5 MOV/HMMA, 12 LDS/kb, 0 spills
+        #   - n_chunk=2 for m_sub=4, n_sub=8 (64x128_8w): 0 spills in <=255 regs with deferred prefetch
+        #   - n_chunk=4 otherwise: 1.0 MOV/HMMA, 0 spills
+        if self.m_sub == 2 and self.n_sub == 8:
+            self.n_chunk = 8
+        elif self.m_sub == 4 and self.n_sub == 8:
+            self.n_chunk = 2
+        else:
+            self.n_chunk = 4
+        self.defer_w_prefetch = (self.m_sub == 4 and self.n_sub == 8)
+        if (self.n_sub % self.n_chunk) != 0:
+            raise ValueError(f"n_sub={self.n_sub} must be divisible by n_chunk={self.n_chunk}")
+
+    def _storage(self):
+        class Storage:
+            pass
+
+        Storage.__annotations__ = {
+            "buf": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.smem_bytes], 128],
+        }
+        return cute.struct(Storage)
+
+    @cute.jit
+    def _store_pair(
+        self,
+        out: cute.Pointer,
+        v0: Float32,
+        v1: Float32,
+        row: Int32,
+        col: Int64,
+        live_rows: Int32,
+        n: Int32,
+        out_stride: Int32,
+    ):
+        if row < live_rows and col < Int64(n):
+            base = Int64(out.toint()) + (Int64(row) * Int64(out_stride) + col) * Int64(self.out_bytes)
+            if col + Int64(1) < Int64(n) and (base & Int64(self.out_bytes * 2 - 1)) == Int64(0):
+                if const_expr(self.out_dtype == BFloat16):
+                    st_global_u32(base, _pack_bf16x2_rn(v0, v1))
+                else:
+                    st_global_v2_f32(base, v0, v1)
+            else:
+                p0 = cute.make_ptr(
+                    self.out_dtype, base, cute.AddressSpace.gmem, assumed_align=self.out_bytes
+                )
+                p0[0] = v0.to(self.out_dtype)
+                if col + Int64(1) < Int64(n):
+                    p1 = cute.make_ptr(
+                        self.out_dtype,
+                        base + Int64(self.out_bytes),
+                        cute.AddressSpace.gmem,
+                        assumed_align=self.out_bytes,
+                    )
+                    p1[0] = v1.to(self.out_dtype)
+
+    @cute.jit
+    def _issue_x_pair(
+        self,
+        smem_wr: Int32,
+        x_k_ptr: Int64,
+        wp_gmem_off: cutlass.Constexpr,
+        m0: Int32,
+        r_base: Int32,
+        live_rows: Int32,
+        row_stride_u32: Int32,
+    ):
+        for mi in cutlass.range_constexpr(self.m_sub):
+            r0 = m0 + Int32(mi * 16) + r_base
+            sz0 = (r0 < live_rows).to(Int32) * Int32(16)
+            _cp_async_cg_16_zfill(
+                smem_wr,
+                mi * 2048,
+                _mad_wide_u32(x_k_ptr, r0, row_stride_u32),
+                wp_gmem_off,
+                sz0,
+            )
+            if const_expr(self.n_warps == 2):
+                r1 = r0 + Int32(8)
+                sz1 = (r1 < live_rows).to(Int32) * Int32(16)
+                _cp_async_cg_16_zfill(
+                    smem_wr,
+                    mi * 2048 + 1024,
+                    _mad_wide_u32(x_k_ptr, r1, row_stride_u32),
+                    wp_gmem_off,
+                    sz1,
+                )
+        _cp_async_commit()
+
+    @cute.jit
+    def _launch(
+        self,
+        x: cute.Pointer,
+        weight: cute.Pointer,
+        weight_scale: cute.Pointer,
+        weight_scale_2: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_stride: Int32,
+        grid_m: Int32,
+        grid_n: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                x, weight, weight_scale, weight_scale_2, out, rows, k, n, out_stride
+            ).launch(
+                grid=(grid_m, grid_n, 1),
+                block=(32 * self.warps, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                x,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                out,
+                rows,
+                k,
+                n,
+                out_stride,
+                live_rows_ptr,
+            ).launch(
+                grid=(grid_m, grid_n, 1),
+                block=(32 * self.warps, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Pointer,
+        weight: cute.Pointer,
+        weight_scale: cute.Pointer,
+        weight_scale_2: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        k: Int32,
+        n: Int32,
+        out_stride: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp_id = cute.arch.make_warp_uniform(tidx >> Int32(5))
+        kw = cute.arch.make_warp_uniform(warp_id & Int32(3))
+        nw = cute.arch.make_warp_uniform(warp_id >> Int32(2))
+        lane = tidx & Int32(31)
+        g = lane >> Int32(2)
+        j = lane & Int32(3)
+
+        # M-major grid: blockIdx.x = M-tile (fastest), blockIdx.y = N-tile.
+        m0 = Int32(cute.arch.block_idx()[0]) * Int32(self.cta_m)
+        n0 = Int64(cute.arch.block_idx()[1]) * Int64(self.cta_n)
+
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        if m0 >= live_rows:
+            exit_thread()
+
+        smem = cutlass_memory.SmemAllocator()
+        storage = smem.allocate(self._storage())
+        smem_base = shared_ptr_to_u32(storage.buf.data_ptr())
+
+        acc = cute.make_rmem_tensor(
+            cute.make_layout((self.m_sub, self.n_sub, 4), stride=(self.n_sub * 4, 4, 1)),
+            Float32,
+        )
+        for mi in cutlass.range_constexpr(self.m_sub):
+            for ni in cutlass.range_constexpr(self.n_sub):
+                for idx in cutlass.range_constexpr(4):
+                    acc[mi, ni, idx] = Float32(0.0)
+
+        num_k_blocks = k >> Int32(7)
+        warp_blocks = Int32(0)
+        if kw < num_k_blocks:
+            warp_blocks = (num_k_blocks - kw + Int32(self.k_warps - 1)) >> Int32(2)
+
+        n_warp = n0 + Int64(nw) * Int64(self.warp_n)
+
+        if warp_blocks > Int32(0):
+            k_half = k >> Int32(1)
+            k_sf = k >> Int32(4)
+            row_stride_u32 = k << Int32(1)
+
+            w_step = Int64(self.k_warps * 64)
+            s_step = Int64(self.k_warps * 8)
+            x_step = Int64(self.k_warps * 256)
+
+            n_last = n - Int32(1)
+            n_warp_g = Int32(n_warp) + g
+
+            w_k_ptr = Int64(weight.toint()) + Int64(kw) * Int64(64) + Int64(16 * j)
+            s_k_ptr = Int64(weight_scale.toint()) + Int64(kw) * Int64(8) + Int64(2 * j)
+
+            # Cooperative cp.async geometry within this kw group (32 * n_warps threads).
+            ltid = nw * Int32(32) + lane
+            r_base = ltid >> Int32(3)
+            j_ld = (ltid >> Int32(1)) & Int32(3)
+            p_ld = ltid & Int32(1)
+            p_wr_phys = p_ld ^ (r_base & Int32(1))
+
+            kw_smem = smem_base + kw * Int32(self.x_kw_bytes)
+            smem_wr0 = kw_smem + r_base * Int32(128) + j_ld * Int32(32) + p_wr_phys * Int32(16)
+            smem_rd0_p0 = kw_smem + g * Int32(128) + j * Int32(32) + (g & Int32(1)) * Int32(16)
+
+            x_k_ptr = (
+                Int64(x.toint())
+                + Int64(kw) * Int64(256)
+                + Int64(j_ld) * Int64(64)
+                + Int64(p_ld) * Int64(16)
+            )
+            bar_id = kw + Int32(1)
+
+            w_cur = cute.make_rmem_tensor(
+                cute.make_layout((self.n_sub, 4), stride=(4, 1)), Uint32
+            )
+            s_cur = cute.make_rmem_tensor(cute.make_layout((self.n_sub,), stride=(1,)), Uint32)
+
+            # Prologue: stage b=0 wp=0 into slot 0, issue b=0 weights, stage b=0 wp=1 into slot 1.
+            self._issue_x_pair(smem_wr0, x_k_ptr, 0, m0, r_base, live_rows, row_stride_u32)
+            for ni in cutlass.range_constexpr(self.n_sub):
+                col_i = n_warp_g + Int32(ni * 8)
+                if col_i > n_last:
+                    col_i = n_last
+                w0, w1, w2, w3 = _ld_stream_v4(_mad_wide_u32(w_k_ptr, col_i, k_half))
+                w_cur[ni, 0] = w0
+                w_cur[ni, 1] = w1
+                w_cur[ni, 2] = w2
+                w_cur[ni, 3] = w3
+                s_cur[ni] = _ld_cached_u16(_mad_wide_u32(s_k_ptr, col_i, k_sf))
+            self._issue_x_pair(
+                smem_wr0 + Int32(self.x_stage_bytes),
+                x_k_ptr,
+                32,
+                m0,
+                r_base,
+                live_rows,
+                row_stride_u32,
+            )
+
+            for b in cutlass.range(warp_blocks, unroll=1):
+                has_next = (b + Int32(1) < warp_blocks).to(Int32)
+
+                for wp in cutlass.range_constexpr(2):
+                    if const_expr(wp == 0):
+                        _cp_async_wait_group(1)
+                    else:
+                        if has_next != Int32(0):
+                            _cp_async_wait_group(1)
+                        else:
+                            _cp_async_wait_group(0)
+                    _bar_sync_group(bar_id, self.group_threads)
+
+                    stage_rd_p0 = (
+                        smem_rd0_p0
+                        if const_expr(wp == 0)
+                        else (smem_rd0_p0 + Int32(self.x_stage_bytes))
+                    )
+                    w_next_k = w_k_ptr + w_step
+                    s_next_k = s_k_ptr + s_step
+
+                    for sub_w in cutlass.range_constexpr(2):
+                        wi = wp * 2 + sub_w
+                        smem_rd = (
+                            stage_rd_p0 if const_expr(sub_w == 0) else (stage_rd_p0 ^ Int32(16))
+                        )
+                        b_frag = cute.make_rmem_tensor(
+                            cute.make_layout((self.n_chunk, 4), stride=(4, 1)), Uint32
+                        )
+                        for ng in cutlass.range_constexpr(self.n_sub // self.n_chunk):
+                            for ci in cutlass.range_constexpr(self.n_chunk):
+                                ni = ng * self.n_chunk + ci
+                                sf_lo, sf_hi = _e4m3x2_to_bf16x2_pair(s_cur[ni])
+                                sf_use = sf_lo if const_expr(wi < 2) else sf_hi
+                                b0, b1, b2, b3 = _nvfp4x8_scaled_bf16x2x4(
+                                    w_cur[ni, wi], sf_use
+                                )
+                                b_frag[ci, 0], b_frag[ci, 1], b_frag[ci, 2], b_frag[ci, 3] = (
+                                    b0, b1, b2, b3
+                                )
+                            # Prefetch next K-block weights once all w_cur values are dead (wi==3, last ng)
+                            if const_expr(
+                                (not self.defer_w_prefetch)
+                                and wi == 3
+                                and ng == (self.n_sub // self.n_chunk) - 1
+                            ):
+                                if has_next != Int32(0):
+                                    for pni in cutlass.range_constexpr(self.n_sub):
+                                        col_i = n_warp_g + Int32(pni * 8)
+                                        if col_i > n_last:
+                                            col_i = n_last
+                                        nw0, nw1, nw2, nw3 = _ld_stream_v4(
+                                            _mad_wide_u32(w_next_k, col_i, k_half)
+                                        )
+                                        w_cur[pni, 0] = nw0
+                                        w_cur[pni, 1] = nw1
+                                        w_cur[pni, 2] = nw2
+                                        w_cur[pni, 3] = nw3
+                                        s_cur[pni] = _ld_cached_u16(
+                                            _mad_wide_u32(s_next_k, col_i, k_sf)
+                                        )
+                            for mi in cutlass.range_constexpr(self.m_sub):
+                                lo0, lo1, lo2, lo3 = _ld_shared_v4_u32_offset(
+                                    smem_rd, mi * 2048
+                                )
+                                hi0, hi1, hi2, hi3 = _ld_shared_v4_u32_offset(
+                                    smem_rd, mi * 2048 + 1024
+                                )
+                                # Half 0 across all ci: packs {lo0, hi0, lo1, hi1} ONCE per n_chunk!
+                                for ci in cutlass.range_constexpr(self.n_chunk):
+                                    ni = ng * self.n_chunk + ci
+                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                        acc[mi, ni, 0], acc[mi, ni, 1],
+                                        acc[mi, ni, 2], acc[mi, ni, 3],
+                                        lo0, hi0, lo1, hi1,
+                                        b_frag[ci, 0], b_frag[ci, 1],
+                                    )
+                                    acc[mi, ni, 0], acc[mi, ni, 1], acc[mi, ni, 2], acc[mi, ni, 3] = (
+                                        d0, d1, d2, d3
+                                    )
+                                # Half 1 across all ci: packs {lo2, hi2, lo3, hi3} ONCE per n_chunk!
+                                for ci in cutlass.range_constexpr(self.n_chunk):
+                                    ni = ng * self.n_chunk + ci
+                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                        acc[mi, ni, 0], acc[mi, ni, 1],
+                                        acc[mi, ni, 2], acc[mi, ni, 3],
+                                        lo2, hi2, lo3, hi3,
+                                        b_frag[ci, 2], b_frag[ci, 3],
+                                    )
+                                    acc[mi, ni, 0], acc[mi, ni, 1], acc[mi, ni, 2], acc[mi, ni, 3] = (
+                                        d0, d1, d2, d3
+                                    )
+
+                    if has_next != Int32(0):
+                        if const_expr(wp == 0):
+                            _bar_sync_group(bar_id, self.group_threads)
+                            x_k_ptr = x_k_ptr + x_step
+                            self._issue_x_pair(
+                                smem_wr0, x_k_ptr, 0, m0, r_base, live_rows, row_stride_u32
+                            )
+                        else:
+                            w_k_ptr = w_next_k
+                            s_k_ptr = s_next_k
+                            if const_expr(self.defer_w_prefetch):
+                                for pni in cutlass.range_constexpr(self.n_sub):
+                                    col_i = n_warp_g + Int32(pni * 8)
+                                    if col_i > n_last:
+                                        col_i = n_last
+                                    nw0, nw1, nw2, nw3 = _ld_stream_v4(
+                                        _mad_wide_u32(w_k_ptr, col_i, k_half)
+                                    )
+                                    w_cur[pni, 0] = nw0
+                                    w_cur[pni, 1] = nw1
+                                    w_cur[pni, 2] = nw2
+                                    w_cur[pni, 3] = nw3
+                                    s_cur[pni] = _ld_cached_u16(
+                                        _mad_wide_u32(s_k_ptr, col_i, k_sf)
+                                    )
+                            _bar_sync_group(bar_id, self.group_threads)
+                            self._issue_x_pair(
+                                smem_wr0 + Int32(self.x_stage_bytes),
+                                x_k_ptr,
+                                32,
+                                m0,
+                                r_base,
+                                live_rows,
+                                row_stride_u32,
+                            )
+
+        # CTA-wide epilogue: warps kw=1..3 publish partials to reused SMEM; kw=0 folds in strict
+        # ascending order (((p0 + p1) + p2) + p3), applies weight_scale_2, and stores output.
+        s2 = Float32(0.0)
+        if kw == Int32(0):
+            s2 = _ld_cached_f32(Int64(weight_scale_2.toint()))
+
+        lane_off = lane * Int32(16)
+        nw_tile_stride = Int32(self.n_sub * 512)
+        src_stride = Int32(self.n_warps * self.n_sub * 512)
+        mi_stride = Int32(self.epi_mi_bytes)
+
+        for chunk in cutlass.range_constexpr(self.epi_chunks):
+            mi_start = chunk * self.epi_m_chunk
+            if m0 + Int32(mi_start * 16) < live_rows:
+                cute.arch.sync_threads()
+                if kw != Int32(0):
+                    base_wr = (
+                        smem_base
+                        + (kw - Int32(1)) * src_stride
+                        + nw * nw_tile_stride
+                        + lane_off
+                    )
+                    for ci in cutlass.range_constexpr(self.epi_m_chunk):
+                        mi = mi_start + ci
+                        if m0 + Int32(mi * 16) < live_rows:
+                            for ni in cutlass.range_constexpr(self.n_sub):
+                                _st_shared_v4_f32(
+                                    base_wr + Int32(ci) * mi_stride + Int32(ni * 512),
+                                    acc[mi, ni, 0],
+                                    acc[mi, ni, 1],
+                                    acc[mi, ni, 2],
+                                    acc[mi, ni, 3],
+                                )
+                cute.arch.sync_threads()
+                if kw == Int32(0):
+                    base_rd = smem_base + nw * nw_tile_stride + lane_off
+                    for ci in cutlass.range_constexpr(self.epi_m_chunk):
+                        mi = mi_start + ci
+                        if m0 + Int32(mi * 16) < live_rows:
+                            row_lo = m0 + Int32(mi * 16) + g
+                            row_hi = row_lo + Int32(8)
+                            for ni in cutlass.range_constexpr(self.n_sub):
+                                a0 = acc[mi, ni, 0]
+                                a1 = acc[mi, ni, 1]
+                                a2 = acc[mi, ni, 2]
+                                a3 = acc[mi, ni, 3]
+                                tile_rd = base_rd + Int32(ci) * mi_stride + Int32(ni * 512)
+                                for src in cutlass.range_constexpr(self.k_warps - 1):
+                                    p0, p1, p2, p3 = _ld_shared_v4_f32(
+                                        tile_rd + Int32(src) * src_stride
+                                    )
+                                    a0 = _add_rn_f32(a0, p0)
+                                    a1 = _add_rn_f32(a1, p1)
+                                    a2 = _add_rn_f32(a2, p2)
+                                    a3 = _add_rn_f32(a3, p3)
+                                if const_expr(self.reciprocal):
+                                    a0 = div_rn_f32(a0, s2)
+                                    a1 = div_rn_f32(a1, s2)
+                                    a2 = div_rn_f32(a2, s2)
+                                    a3 = div_rn_f32(a3, s2)
+                                else:
+                                    a0 = _mul_rn_f32(a0, s2)
+                                    a1 = _mul_rn_f32(a1, s2)
+                                    a2 = _mul_rn_f32(a2, s2)
+                                    a3 = _mul_rn_f32(a3, s2)
+                                col = n_warp + Int64(ni * 8) + Int64(2 * j)
+                                self._store_pair(out, a0, a1, row_lo, col, live_rows, n, out_stride)
+                                self._store_pair(out, a2, a3, row_hi, col, live_rows, n, out_stride)
+
+
 class Nvfp4W4A16Linear:
-    """Dynamic-shape ``(rows, k, n, out_stride)`` ModelOpt ``W4A16_NVFP4`` linear launcher."""
+    """Dynamic-shape ``(rows, k, n, out_stride)`` ModelOpt ``W4A16_NVFP4`` linear launcher.
+
+    Dispatches purely on runtime ``(rows, n)`` across three bitwise-identical
+    ``strided_k128_w4_ordered_fold`` kernels (never putting live ``rows`` in compile keys):
+
+    * ``16x8``   (4 warps, 1.5 KiB SMEM): low-M decode (``rows <= 16`` except wide-N ``M=16``;
+      narrow-N ``rows <= 32, n <= 3072``)
+    * ``32x128`` (8 warps, 32 KiB SMEM): mid-M & wave-balanced high-M
+    * ``64x128`` (8 warps, 64 KiB SMEM): high-M wide-N / large-M compute-bound regime
+    """
 
     def __init__(self, *, out_dtype=BFloat16, reciprocal: bool = False):
         self.out_dtype = out_dtype
@@ -766,6 +1416,22 @@ class Nvfp4W4A16Linear:
         self.tile = _Nvfp4W4A16Tile16x8(
             out_dtype=out_dtype,
             reciprocal=self.reciprocal,
+        )
+        self.tile_32x128 = _Nvfp4W4A16Tiled(
+            m_sub=2,
+            n_sub=8,
+            n_warps=2,
+            out_dtype=out_dtype,
+            reciprocal=self.reciprocal,
+            min_blocks_per_mp=1,
+        )
+        self.tile_64x128 = _Nvfp4W4A16Tiled(
+            m_sub=4,
+            n_sub=8,
+            n_warps=2,
+            out_dtype=out_dtype,
+            reciprocal=self.reciprocal,
+            min_blocks_per_mp=1,
         )
 
     @cute.jit
@@ -791,23 +1457,70 @@ class Nvfp4W4A16Linear:
             and (k & Int32(127)) == Int32(0)
             and out_stride >= n
         ):
-            grid_m = ((rows - Int32(1)) >> Int32(4)) + Int32(1)
-            grid_n = ((n - Int32(1)) >> Int32(3)) + Int32(1)
-            self.tile._launch(
-                x,
-                weight,
-                weight_scale,
-                weight_scale_2,
-                out,
-                rows,
-                k,
-                n,
-                out_stride,
-                grid_m,
-                grid_n,
-                stream,
-                live_rows_ptr=live_rows_ptr,
+            use_16x8 = (
+                (rows < Int32(16))
+                or (rows == Int32(16) and n < Int32(_TILED_WIDE_N_AT_16))
+                or (rows <= Int32(32) and n <= Int32(_TILED_NARROW_N_MAX))
             )
+            use_64x128 = (rows >= Int32(_TILED_64_MIN_ROWS)) and (
+                (rows >= Int32(_TILED_64_ALL_N_MIN_ROWS))
+                or (n >= Int32(_TILED_64_WIDE_N))
+                or (rows <= Int32(_TILED_64_MID_MAX_ROWS) and n >= Int32(_TILED_64_MID_MIN_N))
+            )
+            if use_16x8:
+                grid_m = ((rows - Int32(1)) >> Int32(4)) + Int32(1)
+                grid_n = ((n - Int32(1)) >> Int32(3)) + Int32(1)
+                self.tile._launch(
+                    x,
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    out,
+                    rows,
+                    k,
+                    n,
+                    out_stride,
+                    grid_m,
+                    grid_n,
+                    stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+            elif use_64x128:
+                grid_m = ((rows - Int32(1)) >> Int32(6)) + Int32(1)
+                grid_n = ((n - Int32(1)) >> Int32(7)) + Int32(1)
+                self.tile_64x128._launch(
+                    x,
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    out,
+                    rows,
+                    k,
+                    n,
+                    out_stride,
+                    grid_m,
+                    grid_n,
+                    stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+            else:
+                grid_m = ((rows - Int32(1)) >> Int32(5)) + Int32(1)
+                grid_n = ((n - Int32(1)) >> Int32(7)) + Int32(1)
+                self.tile_32x128._launch(
+                    x,
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    out,
+                    rows,
+                    k,
+                    n,
+                    out_stride,
+                    grid_m,
+                    grid_n,
+                    stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
 
     @cute.jit
     def __call__(
@@ -898,6 +1611,8 @@ def compile_nvfp4_w4a16_linear_aot(
             "output_dtype": output,
             "warps": _WARPS,
             "tile_shape": (_TILE_M, _TILE_N),
+            "tiled_shapes": ((32, 128), (64, 128)),
+            "tiled_min_rows": _TILED_MIN_ROWS,
             "grid_order": "m_major_n_minor",
             "max_n": NVFP4_W4A16_MAX_N,
             "reduction": "strided_k128_w4_ordered_fold",

@@ -7,10 +7,11 @@ Runs completely without CUDA (``CUDA_VISIBLE_DEVICES=""``):
 - Real ``meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`` header, scale-convention,
   and FP64/BF16 dequant oracle verification (skipped only if snapshot is absent)
 - Offline SM120 and SM121 AOT export, C header verification, host dynamic-SMEM check,
-  ``cuobjdump -res-usage`` asserting exactly 1 fixed 16x8 tile kernel with
-  ``STACK:0 LOCAL:0`` and ``REG <= 56`` (9 CTAs/SM), zero deprecation warnings
+  ``cuobjdump -res-usage`` asserting all 3 bitwise-identical kernels (``16x8``,
+  ``32x128``, ``64x128``) have ``STACK:0 LOCAL:0`` (with ``16x8`` keeping
+  ``REG <= 56``, 9 CTAs/SM), zero deprecation warnings
   from ``nvfp4_w4a16_linear``, and SASS instruction audit (native ``F2FP.BF16.E2M1``,
-  ``F2FP.BF16.E4M3``, ``HMMA``, zero ``STL``/``LDL`` spills).
+  ``F2FP.BF16.E4M3``, ``HMMA``, ``LDGSTS``, zero ``STL``/``LDL`` spills).
 """
 
 from __future__ import annotations
@@ -493,6 +494,8 @@ with exportable_compilation(), warnings.catch_warnings(record=True) as caught_wa
         assert prog.geometry["global_scale_kind"] == scale_kind
         assert prog.geometry["output_dtype"] == output
         assert prog.geometry["tile_shape"] == (16, 8)
+        assert prog.geometry["tiled_shapes"] == ((32, 128), (64, 128))
+        assert prog.geometry["tiled_min_rows"] == 17
         assert prog.geometry["grid_order"] == "m_major_n_minor"
         assert prog.geometry["max_n"] == NVFP4_W4A16_MAX_N
         assert prog.geometry["exact_row_cap"] == 2**31 - 1
@@ -509,8 +512,8 @@ with exportable_compilation(), warnings.catch_warnings(record=True) as caught_wa
         cubin_path = out_dir / f"{{stem}}.cubin"
         cubin_path.write_bytes(cubins[0])
 
-        # Resource audit: exactly 1 fixed 16x8 tile kernel (zero batch-row dispatch),
-        # STACK=0, LOCAL=0, REG<=56 (9 CTAs/SM).
+        # Resource audit: 3 bitwise-identical kernels (16x8 low-M, 32x128 mid-M, 64x128 high-M),
+        # ALL with STACK=0, LOCAL=0; low-M 16x8 keeps REG<=56 (9 CTAs/SM).
         res_out = subprocess.check_output(["cuobjdump", "-res-usage", str(cubin_path)], text=True)
         rows = []
         fn = None
@@ -528,21 +531,25 @@ with exportable_compilation(), warnings.catch_warnings(record=True) as caught_wa
                     int(vals.get("LOCAL", "0")),
                 ))
                 fn = None
-        assert len(rows) == 1, f"{{stem}}: expected 1 fixed 16x8 kernel, got {{rows}}"
+        assert len(rows) == 3, f"{{stem}}: expected 3 kernels (16x8, 32x128, 64x128), got {{rows}}"
         for fn_name, reg, stack, shared, local in rows:
             assert stack == 0, f"{{arch}} {{stem}} {{fn_name}}: STACK={{stack}}"
             assert local == 0, f"{{arch}} {{stem}} {{fn_name}}: LOCAL={{local}}"
-            assert reg <= 56, f"{{arch}} {{stem}} {{fn_name}}: REG={{reg}} exceeds 56 (< 9 CTAs/SM)"
+            assert reg <= 255, f"{{arch}} {{stem}} {{fn_name}}: REG={{reg}} exceeds 255"
+        low_m_regs = [r for _, r, _, _, _ in rows if r <= 56]
+        assert len(low_m_regs) == 1, f"{{arch}} {{stem}}: expected 1 low-M 16x8 kernel with REG<=56, got {{rows}}"
 
-        # Verify dynamic SMEM size in host launch code: 1536 bytes (0x600).
+        # Verify dynamic SMEM sizes in host launch code: 1536 B (0x600), 32 KiB (0x8000), 64 KiB (0x10000).
         host_asm = subprocess.check_output(["objdump", "-d", str(obj_path)], text=True)
-        assert "0x600" in host_asm, f"{{arch}} {{stem}}: missing dynamic SMEM immediate 0x600"
+        for imm in ("0x600", "0x8000", "0x10000"):
+            assert imm in host_asm, f"{{arch}} {{stem}}: missing dynamic SMEM immediate {{imm}}"
 
-        # SASS audit: native SM12x E2M1/E4M3/HMMA instructions and zero STL/LDL spills.
+        # SASS audit: native SM12x E2M1/E4M3/HMMA/LDGSTS instructions and zero STL/LDL spills.
         sass = subprocess.check_output(["cuobjdump", "-sass", str(cubin_path)], text=True)
         assert "HMMA.16816.F32.BF16" in sass, f"{{arch}} {{stem}}: missing BF16 HMMA"
         assert "F2FP.BF16.E2M1" in sass, f"{{arch}} {{stem}}: missing native SM12x E2M1 widen"
         assert "F2FP.BF16.E4M3" in sass, f"{{arch}} {{stem}}: missing native SM12x E4M3 widen"
+        assert "LDGSTS" in sass, f"{{arch}} {{stem}}: missing cp.async LDGSTS in tiled kernels"
         assert not re.search(r"\b(STL|LDL)\b", sass), f"{{arch}} {{stem}}: found local spill in SASS"
 
         print(f"OK {{arch}} {{stem}}: " + ", ".join(f"k{{i}}(REG={{r}},STK={{st}},LOC={{lo}},SHM={{sh}})" for i, (_, r, st, sh, lo) in enumerate(rows)))
