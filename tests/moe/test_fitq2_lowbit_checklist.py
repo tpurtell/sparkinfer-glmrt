@@ -214,7 +214,8 @@ def _general_bound(set_name, pattern, capacity, block, shape, seed, **kwargs):
     layer = _general_layer(set_name, pattern)
     if GENERAL is None:
         pytest.skip("no general slot kernel on this tree (#1053 tickets b-e)")
-    why = GENERAL.refuse("a8d" if kwargs.get("a8_decode") else "any", [general_bench.MARKERS[c] for c in layer.codes])
+    path = "a8d" if kwargs.get("a8_decode") else ("a16p" if kwargs.get("warp_specialized") else "a16d")
+    why = GENERAL.refuse(path, [general_bench.MARKERS[c] for c in layer.codes])
     if why:
         pytest.skip(f"{GENERAL.name}: {why}")
     device = torch.device("cuda", torch.cuda.current_device())
