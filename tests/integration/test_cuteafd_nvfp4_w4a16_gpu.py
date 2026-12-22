@@ -1,17 +1,25 @@
 """SM12x GPU oracle, invariance, graph, big-offset, real-checkpoint, and bandwidth tests for ``nvfp4_w4a16_linear``.
 
 Covers:
-- Exact-reference oracle vs FP32 dequantized matmul across all 7 Muse-Glimmer
-  DFlash2 shapes (TP1 & TP2), ``M in (1, 4, 15, 16, 17, 32, 64, 128)``, both
-  ``bf16`` and ``f32`` outputs, ``multiplier`` and ``reciprocal`` scale kinds,
-  edge ``N`` / ``K`` shapes, and direct ``out_stride > n`` slice writes
-- Strict bitwise row-count invariance across ``m16_g1``, ``m32_g2``, ``m64_g2``
+- Exact-reference oracle vs strict IEEE FP32 (``allow_tf32=False``) and FP64
+  dequantized matmul across all 7 Muse-Glimmer DFlash2 shapes (TP1 & TP2),
+  ``M in (1, 4, 15, 16, 17, 32, 33, 64, 128)``, both ``bf16`` and ``f32``
+  outputs, ``multiplier`` and ``reciprocal`` scale kinds, edge ``N`` / ``K``
+  shapes, odd ``out_stride``, and direct ``out_stride > n`` slice writes
+- Context K/V suffix slicing (TP1 & TP2, ``M=1..64``): shifting BOTH packed
+  weight by ``q_rows * (K/2)`` and scale by ``q_rows * (K/16)`` with scalar
+  ``weight_scale_2`` unchanged matches independent ``k_proj``/``v_proj``
+  projections bitwise
+- Strict bitwise row-count invariance on the single fixed 16x8 tile kernel
   (``M = 1, 4, 15, 16, 17, 32, 33, 64, 65, 128``) and ``rows == 0`` no-op
-- CUDA graph capture/replay with ``live_rows_ptr`` mutation, poison-tail
-  preservation, frozen kernel resolution, and zero replay allocations
+- CUDA graph capture/replay with ``live_rows_ptr`` mutation (including ``1``,
+  live tails, ``16/17``, ``32/33``, ``64/65``), cross-bucket and eager bitwise
+  identity, poison-tail preservation, frozen kernel resolution, and zero replay
+  allocations
 - 64-bit addressing (``Int64``) big-offset test past the ``2^31``-byte boundary
 - Real ``meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`` tensor parity test
-  against both the FP32 dequantized matmul oracle and ``b12x.gemm.blockscaled.w4a16``
+  against strict IEEE FP32 oracle, ``b12x.gemm.blockscaled.w4a16``, and real
+  TP1/TP2 ``M=1`` context K/V suffix slicing
 - Warmed effective-bandwidth benchmark at ``M = 16, 32, 64`` across all 7 shapes.
 """
 
@@ -77,7 +85,17 @@ MUSE_GLIMMER_SHAPES_TP2 = (
     ("tp2_k_proj", 6656, 512),
 )
 
-ROW_COUNTS = (1, 4, 15, 16, 17, 32, 64, 128)
+ROW_COUNTS = (1, 4, 15, 16, 17, 32, 33, 64, 128)
+
+
+def _strict_fp32_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """IEEE FP32 matmul with cuBLAS TF32 disabled (restoring prior flag)."""
+    prior = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        return a @ b
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prior
 
 
 def _make_nvfp4_weights(
@@ -115,7 +133,7 @@ def _reference_matmul(
         global_scale_kind=global_scale_kind,
         dtype=torch.float32,
     )
-    y = x.float() @ w_deq.T
+    y = _strict_fp32_matmul(x.float(), w_deq.T)
     return y.to(out_dtype)
 
 
@@ -162,8 +180,18 @@ def test_muse_glimmer_all_shapes_and_row_counts_oracle(programs, shape_spec, out
     w_deq = dequantize_nvfp4_w4a16_reference(
         weight, weight_scale, weight_scale_2, dtype=torch.float32
     )
-    expected_full = (x_full.float() @ w_deq.T).to(out_dtype)
+    expected_full = _strict_fp32_matmul(x_full.float(), w_deq.T).to(out_dtype)
     del w_deq
+
+    # Cross-check row 0 against true FP64 oracle for large K shapes as well.
+    if label in ("tp1_fc", "tp2_down_proj"):
+        w_deq_f64 = dequantize_nvfp4_w4a16_reference(
+            weight[:256], weight_scale[:256], weight_scale_2, dtype=torch.float64
+        )
+        expected_f64_row0 = (x_full[:1].double() @ w_deq_f64.T).to(out_dtype)
+        del w_deq_f64
+    else:
+        expected_f64_row0 = None
 
     with kernel_resolution_guard(f"nvfp4_w4a16_oracle_{label}_{output}"):
         for m in ROW_COUNTS:
@@ -178,6 +206,10 @@ def test_muse_glimmer_all_shapes_and_row_counts_oracle(programs, shape_spec, out
             )
             torch.cuda.synchronize()
             _assert_oracle_close(out, expected_full[:m], f"{label} {output} M={m}")
+            if expected_f64_row0 is not None and m in (1, 17, 33):
+                _assert_oracle_close(
+                    out[:1, :256], expected_f64_row0, f"{label} {output} M={m} vs FP64"
+                )
 
 
 @pytest.mark.parametrize("k", [128, 256, 384, 512, 640])
@@ -248,11 +280,97 @@ def test_out_stride_direct_qkv_slice_writes(programs, output):
     expected = torch.cat(expected_parts, dim=1)
     _assert_oracle_close(fused_out, expected, f"out_stride_qkv_{output}")
 
+    # Also verify odd out_stride (with 16B-aligned slice base) takes the scalar store path cleanly on odd rows.
+    odd_k, odd_n, odd_stride = 256, 127, 141
+    odd_col = 8 if out_dtype == torch.bfloat16 else 4  # 16B-aligned slice base
+    w_odd, ws_odd, s2_odd = _make_nvfp4_weights(odd_n, odd_k, seed=555)
+    x_odd = torch.randn((33, odd_k), device="cuda", dtype=torch.bfloat16)
+    odd_buf = torch.full((33, odd_stride), float(-9.5), device="cuda", dtype=out_dtype)
+    prog.launch(
+        x_odd,
+        w_odd,
+        ws_odd,
+        s2_odd,
+        odd_buf.reshape(-1)[odd_col:],
+        scalars=(33, odd_k, odd_n, odd_stride),
+    )
+    torch.cuda.synchronize()
+    expected_odd = _reference_matmul(x_odd, w_odd, ws_odd, s2_odd, out_dtype=out_dtype)
+    _assert_oracle_close(
+        odd_buf[:, odd_col : odd_col + odd_n], expected_odd, f"odd_stride_slice_{output}"
+    )
+    assert_bitwise(
+        odd_buf[:, :odd_col],
+        torch.full((33, odd_col), float(-9.5), device="cuda", dtype=out_dtype),
+        f"odd_stride_left_guard_{output}",
+    )
+    assert_bitwise(
+        odd_buf[:, odd_col + odd_n :],
+        torch.full((33, odd_stride - odd_col - odd_n), float(-9.5), device="cuda", dtype=out_dtype),
+        f"odd_stride_right_guard_{output}",
+    )
+
+
+@pytest.mark.parametrize("tp_mode,q_rows,k_rows,v_rows", [("tp1", 4096, 1024, 1024), ("tp2", 2048, 512, 512)])
+@pytest.mark.parametrize("output", ["bf16", "f32"])
+def test_context_kv_suffix_slicing_matches_independent_kv_projections(
+    programs, tp_mode, q_rows, k_rows, v_rows, output
+):
+    """Context K/V suffix slicing shifts BOTH packed weight (q_rows * K/2) and scale (q_rows * K/16)
+    with unchanged weight_scale_2, matching independent K,V projections and full QKV bitwise.
+    """
+    out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
+    prog = programs[output]
+    k = 6656
+    kv_rows = k_rows + v_rows
+    total_rows = q_rows + kv_rows
+    shared_s2 = 0.00023
+
+    w_q, s_q, s2 = _make_nvfp4_weights(q_rows, k, seed=7101, scale_2=shared_s2)
+    w_k, s_k, _ = _make_nvfp4_weights(k_rows, k, seed=7102, scale_2=shared_s2)
+    w_v, s_v, _ = _make_nvfp4_weights(v_rows, k, seed=7103, scale_2=shared_s2)
+
+    qkv_w = torch.cat((w_q, w_k, w_v), dim=0).contiguous()
+    qkv_s = torch.cat((s_q, s_k, s_v), dim=0).contiguous()
+
+    # Exact byte-offset suffix pointers: weight + q_rows * (K/2), scale + q_rows * (K/16), s2 unchanged.
+    kv_w_ptr = qkv_w.reshape(-1)[q_rows * (k // 2) :]
+    kv_s_ptr = qkv_s.reshape(-1)[q_rows * (k // 16) :]
+
+    gen = torch.Generator(device="cuda").manual_seed(7199)
+    for m in (1, 15, 16, 17, 32, 33, 64):
+        x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+
+        out_sliced = torch.full((m, kv_rows), float("nan"), device="cuda", dtype=out_dtype)
+        prog.launch(x, kv_w_ptr, kv_s_ptr, s2, out_sliced, scalars=(m, k, kv_rows, kv_rows))
+
+        out_k = torch.full((m, k_rows), float("nan"), device="cuda", dtype=out_dtype)
+        out_v = torch.full((m, v_rows), float("nan"), device="cuda", dtype=out_dtype)
+        prog.launch(x, w_k, s_k, s2, out_k, scalars=(m, k, k_rows, k_rows))
+        prog.launch(x, w_v, s_v, s2, out_v, scalars=(m, k, v_rows, v_rows))
+
+        out_full = torch.full((m, total_rows), float("nan"), device="cuda", dtype=out_dtype)
+        prog.launch(x, qkv_w, qkv_s, s2, out_full, scalars=(m, k, total_rows, total_rows))
+        torch.cuda.synchronize()
+
+        out_indep = torch.cat((out_k, out_v), dim=1)
+        assert_bitwise(out_sliced, out_indep, f"kv_slice vs indep K,V {tp_mode} {output} M={m}")
+        assert_bitwise(out_sliced, out_full[:, q_rows:], f"kv_slice vs full qkv {tp_mode} {output} M={m}")
+        if m in (1, 33):
+            expected = _reference_matmul(
+                x,
+                qkv_w[q_rows:],
+                qkv_s[q_rows:],
+                s2,
+                out_dtype=out_dtype,
+            )
+            _assert_oracle_close(out_sliced, expected, f"kv_slice oracle {tp_mode} {output} M={m}")
+
 
 @pytest.mark.parametrize("output", ["bf16", "f32"])
 @pytest.mark.parametrize("k,n", [(6656, 6144), (9984, 6656), (6656, 1024)])
 def test_strict_bitwise_row_count_invariance_and_zero_rows_noop(programs, output, k, n):
-    """Bit-identical outputs per row across M=1,4,15,16,17,32,33,64,65,128 (all 3 tile kernels)."""
+    """Bit-identical outputs per row across M=1,4,15,16,17,32,33,64,65,128 on the single fixed 16x8 kernel."""
     out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
     prog = programs[output]
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=2026)
@@ -321,7 +439,7 @@ def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
             )
 
     poison_val = torch.tensor(float(-7.25), device="cuda", dtype=out_dtype)
-    live_seq = [0, 1, 4, 15, 16, 17, 32, 48, 64, bucket_rows, bucket_rows + 17]
+    live_seq = [0, 1, 4, 15, 16, 17, 32, 33, 48, 64, 65, bucket_rows, bucket_rows + 17]
     # Keep unique values <= bucket_rows plus one overflow clamp check.
     seen = set()
     test_lives = []
@@ -360,6 +478,63 @@ def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
                 out_buf[eff:], expected_tail, f"poison tail live={lv} bucket={bucket_rows} {output}"
             )
     graph.reset()
+
+
+@pytest.mark.parametrize("output", ["bf16", "f32"])
+def test_cuda_graph_cross_bucket_and_eager_bitwise_identity(programs, output):
+    """Same live_rows across bucket=16/32/64/128 graphs and eager path are bit-identical."""
+    out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
+    base_prog = programs[output]
+    live_prog = programs[f"{output}_live"]
+    k, n = 6656, 2048
+    weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=9001)
+
+    buckets = (16, 32, 64, 128)
+    gen = torch.Generator(device="cuda").manual_seed(9002)
+    x_master = torch.randn((max(buckets), k), generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    graphs = {}
+    buffers = {}
+    for b in buckets:
+        xb = x_master[:b].clone()
+        ob = torch.empty((b, n), device="cuda", dtype=out_dtype)
+        hdr = torch.tensor([b], device="cuda", dtype=torch.int32)
+        live_prog.launch(xb, weight, weight_scale, weight_scale_2, ob, hdr, scalars=(b, k, n, n))
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            live_prog.launch(xb, weight, weight_scale, weight_scale_2, ob, hdr, scalars=(b, k, n, n))
+        graphs[b] = g
+        buffers[b] = (xb, ob, hdr)
+
+    poison_val = torch.tensor(float(-3.5), device="cuda", dtype=out_dtype)
+    try:
+        for live in (1, 15, 16, 17, 32, 33, 64):
+            eager = torch.full((live, n), float("nan"), device="cuda", dtype=out_dtype)
+            base_prog.launch(
+                x_master[:live].contiguous(),
+                weight,
+                weight_scale,
+                weight_scale_2,
+                eager,
+                scalars=(live, k, n, n),
+            )
+            torch.cuda.synchronize()
+            for b in buckets:
+                if live > b:
+                    continue
+                _, ob, hdr = buffers[b]
+                ob.fill_(poison_val)
+                hdr.fill_(live)
+                graphs[b].replay()
+                torch.cuda.synchronize()
+                assert_bitwise(ob[:live], eager, f"cross-bucket b={b} live={live} vs eager {output}")
+                if live < b:
+                    tail = torch.full((b - live, n), poison_val, device="cuda", dtype=out_dtype)
+                    assert_bitwise(ob[live:], tail, f"cross-bucket poison tail b={b} live={live} {output}")
+    finally:
+        for g in graphs.values():
+            g.reset()
 
 
 def test_int64_big_offset_addressing_past_2gb(programs):
@@ -465,6 +640,53 @@ def test_real_muse_glimmer_assistant_checkpoint_gpu_parity(programs):
                 )
                 torch.cuda.synchronize()
                 _assert_oracle_close(out_aot, out_b12x, f"real:{stem} vs blockscaled.w4a16")
+
+        # Real-checkpoint TP1 & TP2 M=1/M=16 context K/V suffix slicing parity
+        # (lossless target verify can mask bad draft context K/V, so verify explicitly).
+        q_w = load_tensor("layers.0.self_attn.q_proj.weight")
+        k_w = load_tensor("layers.0.self_attn.k_proj.weight")
+        v_w = load_tensor("layers.0.self_attn.v_proj.weight")
+        q_s = load_tensor("layers.0.self_attn.q_proj.weight_scale")
+        k_s = load_tensor("layers.0.self_attn.k_proj.weight_scale")
+        v_s = load_tensor("layers.0.self_attn.v_proj.weight_scale")
+        s2_qkv = load_tensor("layers.0.self_attn.q_proj.weight_scale_2")
+        k_width = int(q_w.shape[1]) * 2
+        for ranks in (1, 2):
+            for rank in range(ranks):
+                qr = int(q_w.shape[0]) // ranks
+                kr = int(k_w.shape[0]) // ranks
+                vr = int(v_w.shape[0]) // ranks
+                wq_r = q_w[rank * qr : (rank + 1) * qr].contiguous()
+                wk_r = k_w[rank * kr : (rank + 1) * kr].contiguous()
+                wv_r = v_w[rank * vr : (rank + 1) * vr].contiguous()
+                sq_r = q_s[rank * qr : (rank + 1) * qr].contiguous()
+                sk_r = k_s[rank * kr : (rank + 1) * kr].contiguous()
+                sv_r = v_s[rank * vr : (rank + 1) * vr].contiguous()
+
+                qkv_w = torch.cat((wq_r, wk_r, wv_r), dim=0).contiguous()
+                qkv_s = torch.cat((sq_r, sk_r, sv_r), dim=0).contiguous()
+                kv_w_ptr = qkv_w.reshape(-1)[qr * (k_width // 2) :]
+                kv_s_ptr = qkv_s.reshape(-1)[qr * (k_width // 16) :]
+                for m in (1, 16):
+                    x = torch.randn((m, k_width), generator=gen, device="cuda", dtype=torch.bfloat16)
+                    out_sliced = torch.full((m, kr + vr), float("nan"), device="cuda", dtype=torch.bfloat16)
+                    out_k = torch.full((m, kr), float("nan"), device="cuda", dtype=torch.bfloat16)
+                    out_v = torch.full((m, vr), float("nan"), device="cuda", dtype=torch.bfloat16)
+                    programs["bf16"].launch(
+                        x, kv_w_ptr, kv_s_ptr, s2_qkv, out_sliced, scalars=(m, k_width, kr + vr, kr + vr)
+                    )
+                    programs["bf16"].launch(
+                        x, wk_r, sk_r, s2_qkv, out_k, scalars=(m, k_width, kr, kr)
+                    )
+                    programs["bf16"].launch(
+                        x, wv_r, sv_r, s2_qkv, out_v, scalars=(m, k_width, vr, vr)
+                    )
+                    torch.cuda.synchronize()
+                    assert_bitwise(
+                        out_sliced,
+                        torch.cat((out_k, out_v), dim=1),
+                        f"real:layers.0 kv_slice vs indep TP{ranks} rank={rank} M={m}",
+                    )
 
 
 @pytest.mark.skipif(

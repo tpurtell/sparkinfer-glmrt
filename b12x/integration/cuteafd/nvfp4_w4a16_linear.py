@@ -30,13 +30,21 @@ Numerics & strict row-count bitwise invariance:
   within ``[-10, 11]``). On SM120a/SM121a, weights widen inline in registers
   via ``cvt.rn.bf16x2.e2m1x2``, ``cvt.rn.bf16x2.e4m3x2``, and ``mul.bf16x2``
   before feeding ``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32``.
-* All three tile specializations (``m16_g1``, ``m32_g2``, ``m64_g2``) share the
-  same 4-warp strided ``K=128`` block walk (warp ``w`` visits
-  ``kb = w, w + 4, ...``), the same intra-block MMA step order, the same
-  pinned ascending ``add.rn.f32`` warp reduction ``(((p0 + p1) + p2) + p3)``,
-  and the same ``mul.rn.f32`` ``weight_scale_2`` epilogue. Consequently every
-  row ``r`` produces bit-identical output across all live batch sizes
-  ``1..2^31-1`` and across bucketed ``live_rows`` CUDA graph replays.
+* One single fixed 4-warp ``16x8`` tile kernel handles every batch size
+  ``1..2^31-1`` and every static shape, varying only launch grid dimensions
+  ``(ceil(rows/16), ceil(n/8), 1)`` and per-row predicates—never branching on
+  batch row count to switch kernels. M-major grid ordering (``blockIdx.x`` =
+  M-tile, ``blockIdx.y`` = N-tile) launches all M-tiles for the same 8 weight
+  rows together so ``M > 16`` reuses weights and scales in L2 while keeping
+  high SM occupancy (``<= 56`` registers, 9 CTAs/SM, 0 spills, 1536 B dynamic
+  SMEM).
+* Every CTA executes the identical 4-warp strided ``K=128`` block walk (warp
+  ``w`` visits ``kb = w, w + 4, ...``), the identical intra-block MMA step
+  order, the identical pinned ascending ``add.rn.f32`` warp reduction
+  ``(((p0 + p1) + p2) + p3)``, and the identical ``mul.rn.f32``
+  ``weight_scale_2`` epilogue. Consequently every row ``r`` produces
+  bit-identical output across all live batch sizes ``1..2^31-1`` and across
+  bucketed ``live_rows`` CUDA graph replays.
 * All row/column-scaled byte offsets use 64-bit ``Int64`` arithmetic.
 """
 
@@ -45,7 +53,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
+import cutlass.memory as cutlass_memory
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
@@ -65,6 +73,7 @@ __all__ = [
     "NVFP4_W4A16_GROUP_SIZE",
     "NVFP4_W4A16_K_ALIGNMENT",
     "NVFP4_W4A16_LINEAR_ABI_VERSION",
+    "NVFP4_W4A16_MAX_N",
     "Nvfp4W4A16Linear",
     "compile_nvfp4_w4a16_linear_aot",
     "dequantize_nvfp4_w4a16_reference",
@@ -75,6 +84,9 @@ __all__ = [
 NVFP4_W4A16_LINEAR_ABI_VERSION = 1
 NVFP4_W4A16_GROUP_SIZE = 16
 NVFP4_W4A16_K_ALIGNMENT = 128
+_TILE_M = 16
+_TILE_N = 8
+NVFP4_W4A16_MAX_N = 65535 * _TILE_N
 _WARPS = 4
 _E2M1_LUT = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -114,8 +126,8 @@ def _validate_runtime_scalars(scalars) -> None:
         raise ValueError(
             f"k must be a positive multiple of {NVFP4_W4A16_K_ALIGNMENT}, got {k}"
         )
-    if n <= 0:
-        raise ValueError(f"n must be positive, got {n}")
+    if n <= 0 or n > NVFP4_W4A16_MAX_N:
+        raise ValueError(f"n must be in 1..{NVFP4_W4A16_MAX_N}, got {n}")
     if out_stride < n:
         raise ValueError(f"out_stride ({out_stride}) must be >= n ({n})")
 
@@ -466,37 +478,35 @@ def _pack_bf16x2_rn(x0: Float32, x1: Float32, *, loc=None, ip=None) -> Uint32:
 
 
 # ---------------------------------------------------------------------------
-# Tile kernel & dynamic-shape dispatcher
+# Single fixed 16x8 tile kernel & dynamic-shape launcher
 # ---------------------------------------------------------------------------
 
 
-class _Nvfp4W4A16TileKernel:
-    """4-warp strided-K128 W4A16 NVFP4 tensor-core tile kernel.
+class _Nvfp4W4A16Tile16x8:
+    """Single fixed 4-warp strided-K128 W4A16 NVFP4 16x8 tensor-core kernel.
 
-    All ``(m_tiles, groups)`` specializations execute the identical per-element
-    K-block walk, MMA instruction order, ascending warp reduction, and FP32
-    ``weight_scale_2`` epilogue.
+    Never switches kernels by batch row count: M-major grid dimensions
+    ``(ceil(rows/16), ceil(n/8), 1)`` and per-row predicates handle every live
+    batch size ``1..2^31-1`` and every bucketed ``live_rows`` graph replay with
+    identical per-row K-block walk, MMA order, ascending warp reduction, and
+    FP32 ``weight_scale_2`` epilogue.
     """
 
     warps = _WARPS
+    cta_m = _TILE_M
+    cta_n = _TILE_N
 
-    def __init__(self, *, m_tiles: int, groups: int, out_dtype, reciprocal: bool):
-        self.m_tiles = int(m_tiles)
-        self.groups = int(groups)
+    def __init__(self, *, out_dtype, reciprocal: bool):
         self.out_dtype = out_dtype
         self.reciprocal = bool(reciprocal)
-        self.cta_m = 16 * self.m_tiles
-        self.cta_n = 8 * self.groups
-        self.num_slots = self.m_tiles * self.groups
-        self.frags = 4 * self.num_slots
         self.out_bytes = 2 if out_dtype == BFloat16 else 4
 
     def _storage(self):
         class Storage:
             pass
 
-        # [WARPS, num_slots, 32, 4] FP32 -> 16-byte aligned per (warp, slot, lane).
-        words = self.warps * self.num_slots * 32 * 4
+        # Warps 1..3 store 4 FP32 accumulators per lane (1536 bytes, 16-byte aligned).
+        words = (self.warps - 1) * 32 * 4
         Storage.__annotations__ = {
             "partial": cute.struct.Align[cute.struct.MemRange[Float32, words], 16],
         }
@@ -516,7 +526,7 @@ class _Nvfp4W4A16TileKernel:
     ):
         if row < live_rows and col < Int64(n):
             base = Int64(out.toint()) + (Int64(row) * Int64(out_stride) + col) * Int64(self.out_bytes)
-            if col + Int64(1) < Int64(n) and (out_stride & Int32(1)) == Int32(0):
+            if col + Int64(1) < Int64(n) and (base & Int64(self.out_bytes * 2 - 1)) == Int64(0):
                 if const_expr(self.out_dtype == BFloat16):
                     st_global_u32(base, _pack_bf16x2_rn(v0, v1))
                 else:
@@ -547,8 +557,8 @@ class _Nvfp4W4A16TileKernel:
         k: Int32,
         n: Int32,
         out_stride: Int32,
-        grid_n: Int32,
         grid_m: Int32,
+        grid_n: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
@@ -556,7 +566,7 @@ class _Nvfp4W4A16TileKernel:
             self.kernel(
                 x, weight, weight_scale, weight_scale_2, out, rows, k, n, out_stride
             ).launch(
-                grid=(grid_n, grid_m, 1),
+                grid=(grid_m, grid_n, 1),
                 block=(32 * self.warps, 1, 1),
                 stream=stream,
             )
@@ -573,7 +583,7 @@ class _Nvfp4W4A16TileKernel:
                 out_stride,
                 live_rows_ptr,
             ).launch(
-                grid=(grid_n, grid_m, 1),
+                grid=(grid_m, grid_n, 1),
                 block=(32 * self.warps, 1, 1),
                 stream=stream,
             )
@@ -598,21 +608,20 @@ class _Nvfp4W4A16TileKernel:
         g = lane >> Int32(2)
         j = lane & Int32(3)
 
-        n0 = Int64(cute.arch.block_idx()[0]) * Int64(self.cta_n)
-        m0 = Int32(cute.arch.block_idx()[1]) * Int32(self.cta_m)
+        # M-major grid: blockIdx.x = M-tile (fastest), blockIdx.y = N-tile.
+        m0 = Int32(cute.arch.block_idx()[0]) * Int32(self.cta_m)
+        n0 = Int64(cute.arch.block_idx()[1]) * Int64(self.cta_n)
 
         live_rows = load_live_rows(rows, live_rows_ptr)
         if m0 >= live_rows:
             exit_thread()
 
-        live_tiles = (live_rows - m0 + Int32(15)) >> Int32(4)
-
-        smem = cutlass_utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self._storage())
         partial_base = shared_ptr_to_u32(storage.partial.data_ptr())
 
-        acc = cute.make_rmem_tensor(cute.make_layout((self.frags,), stride=(1,)), Float32)
-        for i in cutlass.range_constexpr(self.frags):
+        acc = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
+        for i in cutlass.range_constexpr(4):
             acc[i] = Float32(0.0)
 
         num_k_blocks = k >> Int32(7)
@@ -631,196 +640,117 @@ class _Nvfp4W4A16TileKernel:
             s_step = Int64(self.warps * 8)
             x_step = Int64(self.warps * 256)
 
-            w_ptrs = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Int64)
-            s_ptrs = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Int64)
-            w_base = Int64(weight.toint()) + Int64(warp_id) * Int64(64) + Int64(16 * j)
-            s_base = Int64(weight_scale.toint()) + Int64(warp_id) * Int64(8) + Int64(2 * j)
+            col_row = n0 + Int64(g)
             n_last = Int64(n - Int32(1))
-            for gi in cutlass.range_constexpr(self.groups):
-                col_row = n0 + Int64(8 * gi) + Int64(g)
-                if col_row > n_last:
-                    col_row = n_last
-                w_ptrs[gi] = w_base + col_row * k_half64
-                s_ptrs[gi] = s_base + col_row * k_sf64
+            if col_row > n_last:
+                col_row = n_last
 
+            w_ptr = (
+                Int64(weight.toint())
+                + Int64(warp_id) * Int64(64)
+                + Int64(16 * j)
+                + col_row * k_half64
+            )
+            s_ptr = (
+                Int64(weight_scale.toint())
+                + Int64(warp_id) * Int64(8)
+                + Int64(2 * j)
+                + col_row * k_sf64
+            )
             x_row0 = (
                 Int64(x.toint())
                 + Int64(m0 + g) * row_stride_x
                 + Int64(warp_id) * Int64(256)
                 + Int64(64 * j)
             )
+            r_lo = m0 + g
+            r_hi = r_lo + Int32(8)
 
-            w_cur = cute.make_rmem_tensor(cute.make_layout((4 * self.groups,), stride=(1,)), Uint32)
-            w_nxt = cute.make_rmem_tensor(cute.make_layout((4 * self.groups,), stride=(1,)), Uint32)
-            s_cur = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Uint32)
-            s_nxt = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Uint32)
-            for i in cutlass.range_constexpr(4 * self.groups):
+            w_cur = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Uint32)
+            w_nxt = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Uint32)
+            s_cur = cute.make_rmem_tensor(cute.make_layout((1,), stride=(1,)), Uint32)
+            s_nxt = cute.make_rmem_tensor(cute.make_layout((1,), stride=(1,)), Uint32)
+            for i in cutlass.range_constexpr(4):
                 w_nxt[i] = Uint32(0)
-            for gi in cutlass.range_constexpr(self.groups):
-                s_nxt[gi] = Uint32(0)
+            s_nxt[0] = Uint32(0)
 
-            for gi in cutlass.range_constexpr(self.groups):
-                w0, w1, w2, w3 = _ld_stream_v4(w_ptrs[gi])
-                w_cur[4 * gi + 0] = w0
-                w_cur[4 * gi + 1] = w1
-                w_cur[4 * gi + 2] = w2
-                w_cur[4 * gi + 3] = w3
-                s_cur[gi] = _ld_cached_u16(s_ptrs[gi])
+            w0, w1, w2, w3 = _ld_stream_v4(w_ptr)
+            w_cur[0] = w0
+            w_cur[1] = w1
+            w_cur[2] = w2
+            w_cur[3] = w3
+            s_cur[0] = _ld_cached_u16(s_ptr)
 
             for b in cutlass.range(warp_blocks, unroll=1):
                 if b + Int32(1) < warp_blocks:
-                    for gi in cutlass.range_constexpr(self.groups):
-                        w_next_addr = w_ptrs[gi] + w_step
-                        s_next_addr = s_ptrs[gi] + s_step
-                        w_ptrs[gi] = w_next_addr
-                        s_ptrs[gi] = s_next_addr
-                        nw0, nw1, nw2, nw3 = _ld_stream_v4(w_next_addr)
-                        w_nxt[4 * gi + 0] = nw0
-                        w_nxt[4 * gi + 1] = nw1
-                        w_nxt[4 * gi + 2] = nw2
-                        w_nxt[4 * gi + 3] = nw3
-                        s_nxt[gi] = _ld_cached_u16(s_next_addr)
+                    w_ptr = w_ptr + w_step
+                    s_ptr = s_ptr + s_step
+                    nw0, nw1, nw2, nw3 = _ld_stream_v4(w_ptr)
+                    w_nxt[0] = nw0
+                    w_nxt[1] = nw1
+                    w_nxt[2] = nw2
+                    w_nxt[3] = nw3
+                    s_nxt[0] = _ld_cached_u16(s_ptr)
 
-                sf_lo = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Uint32)
-                sf_hi = cute.make_rmem_tensor(cute.make_layout((self.groups,), stride=(1,)), Uint32)
-                for gi in cutlass.range_constexpr(self.groups):
-                    flo, fhi = _e4m3x2_to_bf16x2_pair(s_cur[gi])
-                    sf_lo[gi] = flo
-                    sf_hi[gi] = fhi
+                sf_lo, sf_hi = _e4m3x2_to_bf16x2_pair(s_cur[0])
 
                 for wi in cutlass.range_constexpr(4):
-                    bw = cute.make_rmem_tensor(cute.make_layout((4 * self.groups,), stride=(1,)), Uint32)
-                    for gi in cutlass.range_constexpr(self.groups):
-                        sf_use = sf_lo[gi] if const_expr(wi < 2) else sf_hi[gi]
-                        b0, b1, b2, b3 = _nvfp4x8_scaled_bf16x2x4(w_cur[4 * gi + wi], sf_use)
-                        bw[4 * gi + 0] = b0
-                        bw[4 * gi + 1] = b1
-                        bw[4 * gi + 2] = b2
-                        bw[4 * gi + 3] = b3
-
-                    x_word_off = Int64(wi * 16)
-                    for mt in cutlass.range_constexpr(self.m_tiles):
-                        if const_expr(mt == 0):
-                            r_lo = m0 + g
-                            r_hi = r_lo + Int32(8)
-                            x_lo_addr = x_row0 + x_word_off
-                            lo0, lo1, lo2, lo3 = _ld_cached_pred_v4(x_lo_addr, r_lo, live_rows)
-                            hi0, hi1, hi2, hi3 = _ld_cached_pred_v4(
-                                x_lo_addr + row_stride_8, r_hi, live_rows
-                            )
-                            for gi in cutlass.range_constexpr(self.groups):
-                                f = 4 * gi
-                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                    acc[f],
-                                    acc[f + 1],
-                                    acc[f + 2],
-                                    acc[f + 3],
-                                    lo0,
-                                    hi0,
-                                    lo1,
-                                    hi1,
-                                    bw[4 * gi + 0],
-                                    bw[4 * gi + 1],
-                                )
-                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                    d0,
-                                    d1,
-                                    d2,
-                                    d3,
-                                    lo2,
-                                    hi2,
-                                    lo3,
-                                    hi3,
-                                    bw[4 * gi + 2],
-                                    bw[4 * gi + 3],
-                                )
-                                acc[f], acc[f + 1], acc[f + 2], acc[f + 3] = d0, d1, d2, d3
-                        else:
-                            if Int32(mt) < live_tiles:
-                                r_lo = m0 + Int32(16 * mt) + g
-                                r_hi = r_lo + Int32(8)
-                                x_lo_addr = x_row0 + Int64(2 * mt) * row_stride_8 + x_word_off
-                                lo0, lo1, lo2, lo3 = _ld_cached_pred_v4(x_lo_addr, r_lo, live_rows)
-                                hi0, hi1, hi2, hi3 = _ld_cached_pred_v4(
-                                    x_lo_addr + row_stride_8, r_hi, live_rows
-                                )
-                                for gi in cutlass.range_constexpr(self.groups):
-                                    f = 4 * (mt * self.groups + gi)
-                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                        acc[f],
-                                        acc[f + 1],
-                                        acc[f + 2],
-                                        acc[f + 3],
-                                        lo0,
-                                        hi0,
-                                        lo1,
-                                        hi1,
-                                        bw[4 * gi + 0],
-                                        bw[4 * gi + 1],
-                                    )
-                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                        d0,
-                                        d1,
-                                        d2,
-                                        d3,
-                                        lo2,
-                                        hi2,
-                                        lo3,
-                                        hi3,
-                                        bw[4 * gi + 2],
-                                        bw[4 * gi + 3],
-                                    )
-                                    acc[f], acc[f + 1], acc[f + 2], acc[f + 3] = d0, d1, d2, d3
+                    sf_use = sf_lo if const_expr(wi < 2) else sf_hi
+                    b0, b1, b2, b3 = _nvfp4x8_scaled_bf16x2x4(w_cur[wi], sf_use)
+                    x_lo_addr = x_row0 + Int64(wi * 16)
+                    lo0, lo1, lo2, lo3 = _ld_cached_pred_v4(x_lo_addr, r_lo, live_rows)
+                    hi0, hi1, hi2, hi3 = _ld_cached_pred_v4(
+                        x_lo_addr + row_stride_8, r_hi, live_rows
+                    )
+                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                        acc[0], acc[1], acc[2], acc[3], lo0, hi0, lo1, hi1, b0, b1
+                    )
+                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                        d0, d1, d2, d3, lo2, hi2, lo3, hi3, b2, b3
+                    )
+                    acc[0], acc[1], acc[2], acc[3] = d0, d1, d2, d3
 
                 x_row0 = x_row0 + x_step
-                for i in cutlass.range_constexpr(4 * self.groups):
+                for i in cutlass.range_constexpr(4):
                     w_cur[i] = w_nxt[i]
-                for gi in cutlass.range_constexpr(self.groups):
-                    s_cur[gi] = s_nxt[gi]
+                s_cur[0] = s_nxt[0]
 
-        # Store per-warp partials to shared memory (one barrier covers all slots).
-        warp_smem_stride = Int32(self.num_slots * 32 * 16)
+        # Warps 1..3 publish partials to SMEM; warp 0 folds in ascending order (((p0 + p1) + p2) + p3).
+        warp_smem_stride = Int32(32 * 16)
         lane_smem_off = lane * Int32(16)
-        my_base = partial_base + warp_id * warp_smem_stride + lane_smem_off
-        for slot in cutlass.range_constexpr(self.num_slots):
-            f = 4 * slot
+        if warp_id != Int32(0):
             _st_shared_v4_f32(
-                my_base + Int32(slot * 32 * 16),
-                acc[f],
-                acc[f + 1],
-                acc[f + 2],
-                acc[f + 3],
+                partial_base + (warp_id - Int32(1)) * warp_smem_stride + lane_smem_off,
+                acc[0],
+                acc[1],
+                acc[2],
+                acc[3],
             )
         cute.arch.sync_threads()
 
-        s2 = _ld_cached_f32(Int64(weight_scale_2.toint()))
-        if const_expr(self.reciprocal):
-            s2 = div_rn_f32(Float32(1.0), s2)
+        if warp_id == Int32(0):
+            s2 = _ld_cached_f32(Int64(weight_scale_2.toint()))
+            if const_expr(self.reciprocal):
+                s2 = div_rn_f32(Float32(1.0), s2)
 
-        for slot in cutlass.range_constexpr(self.num_slots):
-            if Int32(slot % self.warps) == warp_id:
-                mt = slot // self.groups
-                gi = slot % self.groups
-                if Int32(mt) < live_tiles:
-                    slot_base = partial_base + Int32(slot * 32 * 16) + lane_smem_off
-                    a0, a1, a2, a3 = _ld_shared_v4_f32(slot_base)
-                    for src in cutlass.range_constexpr(1, self.warps):
-                        p0, p1, p2, p3 = _ld_shared_v4_f32(
-                            slot_base + Int32(src) * warp_smem_stride
-                        )
-                        a0 = _add_rn_f32(a0, p0)
-                        a1 = _add_rn_f32(a1, p1)
-                        a2 = _add_rn_f32(a2, p2)
-                        a3 = _add_rn_f32(a3, p3)
-                    a0 = _mul_rn_f32(a0, s2)
-                    a1 = _mul_rn_f32(a1, s2)
-                    a2 = _mul_rn_f32(a2, s2)
-                    a3 = _mul_rn_f32(a3, s2)
-                    row_lo = m0 + Int32(16 * mt) + g
-                    row_hi = row_lo + Int32(8)
-                    col = n0 + Int64(8 * gi) + Int64(2 * j)
-                    self._store_pair(out, a0, a1, row_lo, col, live_rows, n, out_stride)
-                    self._store_pair(out, a2, a3, row_hi, col, live_rows, n, out_stride)
+            a0, a1, a2, a3 = acc[0], acc[1], acc[2], acc[3]
+            for src in cutlass.range_constexpr(self.warps - 1):
+                p0, p1, p2, p3 = _ld_shared_v4_f32(
+                    partial_base + Int32(src * 32 * 16) + lane_smem_off
+                )
+                a0 = _add_rn_f32(a0, p0)
+                a1 = _add_rn_f32(a1, p1)
+                a2 = _add_rn_f32(a2, p2)
+                a3 = _add_rn_f32(a3, p3)
+            a0 = _mul_rn_f32(a0, s2)
+            a1 = _mul_rn_f32(a1, s2)
+            a2 = _mul_rn_f32(a2, s2)
+            a3 = _mul_rn_f32(a3, s2)
+            row_lo = m0 + g
+            row_hi = row_lo + Int32(8)
+            col = n0 + Int64(2 * j)
+            self._store_pair(out, a0, a1, row_lo, col, live_rows, n, out_stride)
+            self._store_pair(out, a2, a3, row_hi, col, live_rows, n, out_stride)
 
 
 class Nvfp4W4A16Linear:
@@ -829,14 +759,9 @@ class Nvfp4W4A16Linear:
     def __init__(self, *, out_dtype=BFloat16, reciprocal: bool = False):
         self.out_dtype = out_dtype
         self.reciprocal = bool(reciprocal)
-        self.m16_g1 = _Nvfp4W4A16TileKernel(
-            m_tiles=1, groups=1, out_dtype=out_dtype, reciprocal=self.reciprocal
-        )
-        self.m32_g2 = _Nvfp4W4A16TileKernel(
-            m_tiles=2, groups=2, out_dtype=out_dtype, reciprocal=self.reciprocal
-        )
-        self.m64_g2 = _Nvfp4W4A16TileKernel(
-            m_tiles=4, groups=2, out_dtype=out_dtype, reciprocal=self.reciprocal
+        self.tile = _Nvfp4W4A16Tile16x8(
+            out_dtype=out_dtype,
+            reciprocal=self.reciprocal,
         )
 
     @cute.jit
@@ -858,62 +783,27 @@ class Nvfp4W4A16Linear:
             rows > Int32(0)
             and k > Int32(0)
             and n > Int32(0)
+            and n <= Int32(NVFP4_W4A16_MAX_N)
             and (k & Int32(127)) == Int32(0)
             and out_stride >= n
         ):
-            if rows <= Int32(16) or (rows <= Int32(32) and n <= Int32(2048)):
-                grid_n = (n + Int32(7)) >> Int32(3)
-                grid_m = (rows + Int32(15)) >> Int32(4)
-                self.m16_g1._launch(
-                    x,
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    out,
-                    rows,
-                    k,
-                    n,
-                    out_stride,
-                    grid_n,
-                    grid_m,
-                    stream,
-                    live_rows_ptr=live_rows_ptr,
-                )
-            elif rows <= Int32(32):
-                grid_n = (n + Int32(15)) >> Int32(4)
-                self.m32_g2._launch(
-                    x,
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    out,
-                    rows,
-                    k,
-                    n,
-                    out_stride,
-                    grid_n,
-                    Int32(1),
-                    stream,
-                    live_rows_ptr=live_rows_ptr,
-                )
-            else:
-                grid_n = (n + Int32(15)) >> Int32(4)
-                grid_m = (rows + Int32(63)) >> Int32(6)
-                self.m64_g2._launch(
-                    x,
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    out,
-                    rows,
-                    k,
-                    n,
-                    out_stride,
-                    grid_n,
-                    grid_m,
-                    stream,
-                    live_rows_ptr=live_rows_ptr,
-                )
+            grid_m = ((rows - Int32(1)) >> Int32(4)) + Int32(1)
+            grid_n = ((n - Int32(1)) >> Int32(3)) + Int32(1)
+            self.tile._launch(
+                x,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                out,
+                rows,
+                k,
+                n,
+                out_stride,
+                grid_m,
+                grid_n,
+                stream,
+                live_rows_ptr=live_rows_ptr,
+            )
 
     @cute.jit
     def __call__(
@@ -1003,7 +893,9 @@ def compile_nvfp4_w4a16_linear_aot(
             "global_scale_kind": global_scale_kind,
             "output_dtype": output,
             "warps": _WARPS,
-            "tile_schedule": {"m16_g1": (16, 8), "m32_g2": (32, 16), "m64_g2": (64, 16)},
+            "tile_shape": (_TILE_M, _TILE_N),
+            "grid_order": "m_major_n_minor",
+            "max_n": NVFP4_W4A16_MAX_N,
             "reduction": "strided_k128_w4_ordered_fold",
             "exact_row_cap": 2**31 - 1,
             **({"live_rows": True} if live_rows else {}),

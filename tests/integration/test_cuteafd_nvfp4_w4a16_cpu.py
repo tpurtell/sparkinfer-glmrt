@@ -7,9 +7,10 @@ Runs completely without CUDA (``CUDA_VISIBLE_DEVICES=""``):
 - Real ``meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`` header, scale-convention,
   and FP64/BF16 dequant oracle verification (skipped only if snapshot is absent)
 - Offline SM120 and SM121 AOT export, C header verification, host dynamic-SMEM check,
-  ``cuobjdump -res-usage`` asserting ``STACK:0 LOCAL:0`` on every GPU kernel, and
-  SASS instruction audit (native ``F2FP.BF16.E2M1``, ``F2FP.BF16.E4M3``, ``HMMA``,
-  zero ``STL``/``LDL`` spills).
+  ``cuobjdump -res-usage`` asserting exactly 1 fixed 16x8 tile kernel with
+  ``STACK:0 LOCAL:0`` and ``REG <= 56`` (9 CTAs/SM), zero deprecation warnings
+  from ``nvfp4_w4a16_linear``, and SASS instruction audit (native ``F2FP.BF16.E2M1``,
+  ``F2FP.BF16.E4M3``, ``HMMA``, zero ``STL``/``LDL`` spills).
 """
 
 from __future__ import annotations
@@ -85,6 +86,7 @@ def test_lazy_exports_and_contract_validation():
         NVFP4_W4A16_GROUP_SIZE,
         NVFP4_W4A16_K_ALIGNMENT,
         NVFP4_W4A16_LINEAR_ABI_VERSION,
+        NVFP4_W4A16_MAX_N,
         _validate_runtime_scalars,
         nvfp4_w4a16_linear_operands,
         nvfp4_w4a16_linear_scalars,
@@ -93,6 +95,7 @@ def test_lazy_exports_and_contract_validation():
     assert cuteafd.compile_nvfp4_w4a16_linear_aot is not None
     assert cuteafd.dequantize_nvfp4_w4a16_reference is not None
     assert cuteafd.NVFP4_W4A16_LINEAR_ABI_VERSION == NVFP4_W4A16_LINEAR_ABI_VERSION == 1
+    assert cuteafd.NVFP4_W4A16_MAX_N == NVFP4_W4A16_MAX_N == 65535 * 8
     assert NVFP4_W4A16_GROUP_SIZE == 16
     assert NVFP4_W4A16_K_ALIGNMENT == 128
 
@@ -148,6 +151,7 @@ def test_lazy_exports_and_contract_validation():
         (16, 64, 16, 16),
         (16, 144, 16, 16),
         (16, 128, 0, 16),
+        (16, 128, NVFP4_W4A16_MAX_N + 1, NVFP4_W4A16_MAX_N + 1),
         (16, 128, 16, 8),
         (2**31, 128, 16, 16),
     ):
@@ -358,6 +362,50 @@ def test_real_muse_glimmer_assistant_checkpoint_headers_and_oracle():
             rel_err = float((ref_f64 - emul_f32).abs().max() / ref_f64.abs().max().clamp_min(1e-6))
             assert rel_err < 1e-5, f"{stem}: FP32-via-BF16 vs FP64 rel_err={rel_err}"
 
+        # Verify TP1 & TP2 context K/V suffix slicing shifts BOTH packed weight (q_rows * K/2)
+        # and scale (q_rows * K/16) with shared weight_scale_2 unchanged.
+        def read_u8_2d(name: str) -> torch.Tensor:
+            info = header[name]
+            s, e = info["data_offsets"]
+            f.seek(data_start + s)
+            raw = bytearray(f.read(e - s))
+            return torch.frombuffer(raw, dtype=torch.uint8).reshape(info["shape"]).clone()
+
+        q_w = read_u8_2d("layers.0.self_attn.q_proj.weight")
+        k_w = read_u8_2d("layers.0.self_attn.k_proj.weight")
+        v_w = read_u8_2d("layers.0.self_attn.v_proj.weight")
+        q_s = read_u8_2d("layers.0.self_attn.q_proj.weight_scale")
+        k_s = read_u8_2d("layers.0.self_attn.k_proj.weight_scale")
+        v_s = read_u8_2d("layers.0.self_attn.v_proj.weight_scale")
+        s2_qkv = read_f32_scalar("layers.0.self_attn.q_proj.weight_scale_2")
+        k_width = int(q_w.shape[1]) * 2
+        for ranks in (1, 2):
+            for rank in range(ranks):
+                qr = q_w.shape[0] // ranks
+                kr = k_w.shape[0] // ranks
+                vr = v_w.shape[0] // ranks
+                wq_r = q_w[rank * qr : (rank + 1) * qr]
+                wk_r = k_w[rank * kr : (rank + 1) * kr]
+                wv_r = v_w[rank * vr : (rank + 1) * vr]
+                sq_r = q_s[rank * qr : (rank + 1) * qr]
+                sk_r = k_s[rank * kr : (rank + 1) * kr]
+                sv_r = v_s[rank * vr : (rank + 1) * vr]
+
+                qkv_w_flat = torch.cat((wq_r, wk_r, wv_r), dim=0).contiguous().reshape(-1)
+                qkv_s_flat = torch.cat((sq_r, sk_r, sv_r), dim=0).contiguous().reshape(-1)
+                kv_w_sliced = qkv_w_flat[qr * (k_width // 2) :].reshape(kr + vr, k_width // 2)
+                kv_s_sliced = qkv_s_flat[qr * (k_width // 16) :].reshape(kr + vr, k_width // 16)
+
+                deq_sliced = dequantize_nvfp4_w4a16_reference(kv_w_sliced, kv_s_sliced, s2_qkv)
+                deq_indep = torch.cat(
+                    (
+                        dequantize_nvfp4_w4a16_reference(wk_r, sk_r, s2_qkv),
+                        dequantize_nvfp4_w4a16_reference(wv_r, sv_r, s2_qkv),
+                    ),
+                    dim=0,
+                )
+                assert torch.equal(deq_sliced, deq_indep), f"TP{ranks} rank {rank} K/V suffix mismatch"
+
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_offline_aot_export_header_smem_zero_spill_and_sass(tmp_path: Path, arch: str):
@@ -366,12 +414,13 @@ def test_offline_aot_export_header_smem_zero_spill_and_sass(tmp_path: Path, arch
 import re
 import struct
 import subprocess
+import warnings
 from pathlib import Path
 import torch
 
 from b12x._lib.aot_target import describe_target
 from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header
-from b12x.integration.cuteafd import compile_nvfp4_w4a16_linear_aot
+from b12x.integration.cuteafd import NVFP4_W4A16_MAX_N, compile_nvfp4_w4a16_linear_aot
 
 arch = {arch!r}
 describe_target(arch)
@@ -419,7 +468,8 @@ cases = [
     ("bf16", "reciprocal", False),
 ]
 
-with exportable_compilation():
+with exportable_compilation(), warnings.catch_warnings(record=True) as caught_warnings:
+    warnings.simplefilter("always")
     for output, scale_kind, live_rows in cases:
         suffix = ""
         if scale_kind != "multiplier":
@@ -442,6 +492,9 @@ with exportable_compilation():
         assert prog.geometry["k_alignment"] == 128
         assert prog.geometry["global_scale_kind"] == scale_kind
         assert prog.geometry["output_dtype"] == output
+        assert prog.geometry["tile_shape"] == (16, 8)
+        assert prog.geometry["grid_order"] == "m_major_n_minor"
+        assert prog.geometry["max_n"] == NVFP4_W4A16_MAX_N
         assert prog.geometry["exact_row_cap"] == 2**31 - 1
         assert prog.geometry.get("live_rows", False) is live_rows
 
@@ -456,7 +509,8 @@ with exportable_compilation():
         cubin_path = out_dir / f"{{stem}}.cubin"
         cubin_path.write_bytes(cubins[0])
 
-        # Resource audit: exactly 3 tile kernels, STACK=0, LOCAL=0, REG<=128.
+        # Resource audit: exactly 1 fixed 16x8 tile kernel (zero batch-row dispatch),
+        # STACK=0, LOCAL=0, REG<=56 (9 CTAs/SM).
         res_out = subprocess.check_output(["cuobjdump", "-res-usage", str(cubin_path)], text=True)
         rows = []
         fn = None
@@ -474,16 +528,15 @@ with exportable_compilation():
                     int(vals.get("LOCAL", "0")),
                 ))
                 fn = None
-        assert len(rows) == 3, f"{{stem}}: expected 3 kernels (m16_g1, m32_g2, m64_g2), got {{rows}}"
+        assert len(rows) == 1, f"{{stem}}: expected 1 fixed 16x8 kernel, got {{rows}}"
         for fn_name, reg, stack, shared, local in rows:
             assert stack == 0, f"{{arch}} {{stem}} {{fn_name}}: STACK={{stack}}"
             assert local == 0, f"{{arch}} {{stem}} {{fn_name}}: LOCAL={{local}}"
-            assert reg <= 128, f"{{arch}} {{stem}} {{fn_name}}: REG={{reg}} exceeds 128"
+            assert reg <= 56, f"{{arch}} {{stem}} {{fn_name}}: REG={{reg}} exceeds 56 (< 9 CTAs/SM)"
 
-        # Verify dynamic SMEM sizes in host launch code: 2048, 8192, 16384.
+        # Verify dynamic SMEM size in host launch code: 1536 bytes (0x600).
         host_asm = subprocess.check_output(["objdump", "-d", str(obj_path)], text=True)
-        for imm in ("0x800", "0x2000", "0x4000"):
-            assert imm in host_asm, f"{{arch}} {{stem}}: missing dynamic SMEM immediate {{imm}}"
+        assert "0x600" in host_asm, f"{{arch}} {{stem}}: missing dynamic SMEM immediate 0x600"
 
         # SASS audit: native SM12x E2M1/E4M3/HMMA instructions and zero STL/LDL spills.
         sass = subprocess.check_output(["cuobjdump", "-sass", str(cubin_path)], text=True)
@@ -493,6 +546,13 @@ with exportable_compilation():
         assert not re.search(r"\b(STL|LDL)\b", sass), f"{{arch}} {{stem}}: found local spill in SASS"
 
         print(f"OK {{arch}} {{stem}}: " + ", ".join(f"k{{i}}(REG={{r}},STK={{st}},LOC={{lo}},SHM={{sh}})" for i, (_, r, st, sh, lo) in enumerate(rows)))
+
+own_deprecations = [
+    f"{{w.filename}}:{{w.lineno}}: {{w.message}}"
+    for w in caught_warnings
+    if issubclass(w.category, DeprecationWarning) and "nvfp4_w4a16_linear" in str(w.filename)
+]
+assert not own_deprecations, f"{{arch}}: unexpected DeprecationWarnings in nvfp4_w4a16_linear: {{own_deprecations}}"
 
 assert not torch.cuda.is_initialized()
 """

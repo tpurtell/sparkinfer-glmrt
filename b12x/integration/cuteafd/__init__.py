@@ -121,6 +121,7 @@ _NVFP4_W4A16_LINEAR_EXPORTS = frozenset(
         "NVFP4_W4A16_GROUP_SIZE",
         "NVFP4_W4A16_K_ALIGNMENT",
         "NVFP4_W4A16_LINEAR_ABI_VERSION",
+        "NVFP4_W4A16_MAX_N",
         "Nvfp4W4A16Linear",
         "compile_nvfp4_w4a16_linear_aot",
         "dequantize_nvfp4_w4a16_reference",
