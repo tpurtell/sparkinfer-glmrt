@@ -157,7 +157,7 @@ def test_a16_path_validation_takes_fq5_and_refuses_aliases():
                                descriptor_bits=9, experts=4, path="a8_prefill")
 
 
-def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes():
+def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes(monkeypatch):
     def go(*kinds, **kw):
         return fs.fitq2_slots_dispatch("sm_120", _markers(*kinds), 2048, 512, 16, path="a16_decode", **kw)
 
@@ -169,6 +169,11 @@ def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes():
         fs.fitq2_slots_dispatch("sm_120", _markers("fq4", "fq5"), 2048, 512, 16, path="a8_decode")
     with pytest.raises(ValueError, match="stored-width alias"):
         fs.fitq2_slots_dispatch("sm_120", [2], 2048, 512, 16, path="a16_decode")
+    # Every path has a slot kernel now, under the same policy; a path without one is still refused by name.
+    assert set(fs._DISPATCH_KINDS) == set(fs.SLOT_DISPATCH_PATHS) and not fs.FITQ2_SLOTS_FASTER_CELLS
+    assert fs.fitq2_slots_dispatch("sm_120", _markers("fq2"), 2048, 512, 1024, path="a16_prefill") == "flat"
+    kinds = {p: k for p, k in fs._DISPATCH_KINDS.items() if p != "a16_prefill"}
+    monkeypatch.setattr(fs, "_DISPATCH_KINDS", kinds)
     with pytest.raises(ValueError, match="no slot kernel in this tree"):
         fs.fitq2_slots_dispatch("sm_120", _markers("fq2"), 2048, 512, 16, path="a16_prefill")
 
@@ -179,7 +184,8 @@ def test_bench_backend_serves_a16_decode():
     assert be.refuse("a16d", _markers("fq4", "fq5")) is None
     assert be.refuse("a8d", _markers("fq4", "fq5")) is not None
     assert be.refuse("a8p", _markers("fq4", "fq5")) is None
-    assert "path a16p" in be.refuse("a16p", _markers("fq2",))
+    assert be.refuse("a16p", _markers("fq4", "fq5")) is None
+    assert "unknown path a32p" in be.refuse("a32p", _markers("fq2",))
     seen = {}
 
     def fake(**kw):

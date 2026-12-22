@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a8_host as host
+from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import WS16S_MOE_BLOCK_SIZE
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import (
     WS8S_CLASSES,
     WS8S_MARKERS,
@@ -185,6 +186,7 @@ target = describe_target(sys.argv[1])
 import types
 from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a8_host as host
+from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import WS16S_MOE_BLOCK_SIZE
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 mt.b12x_compile = lambda kernel, *a, **k: object()
 mt._trellis256_execution_lut = lambda *a, **k: None
@@ -241,6 +243,7 @@ from b12x._lib.aot_target import describe_target
 target = describe_target("sm_120a")
 from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a16_host as ws16
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 for mod in (mt, fs):
     mod.b12x_compile = lambda kernel, *a, **k: object()
@@ -253,6 +256,7 @@ paths = {
     "a16_decode": dict(size_m=16, activations="a16", a8_decode=False),
     "a8_prefill": dict(size_m=1024, activations="a8", a8_decode=False, warp_specialized=True, a8_schedule="fused",
                        broadcast_suh=True, ws_dynamic_tiles=True),
+    "a16_prefill": dict(size_m=1024, activations="a16", a8_decode=False, warp_specialized=True, ws_dynamic_tiles=True),
 }
 for path, extra in paths.items():
     kw = dict(hidden_size=2048, intermediate_size=512, top_k=8, route_num_experts=256, max_m_blocks=160, sms=sms,
@@ -261,6 +265,7 @@ for path, extra in paths.items():
     for entry in (fs.compile_fitq2_slots, mt.compile_mixed_trellis):
         for block in (None, 8, 16, 32, 64):
             fs._CACHE.clear()
+            ws16._CACHE.clear()
             try:
                 launch = entry(**kw, **({} if block is None else {"moe_block_size": block}))
                 got = [launch.moe_block_size, repr(launch.kernel.__cache_key__)]
@@ -273,7 +278,7 @@ for path, extra in paths.items():
 def test_an_omitted_route_block_takes_the_paths_own_default():
     """Review #4096: ``compile_fitq2_slots`` handed the decodes' block of 8 to the WS INT8 prefill, which takes 16, 32
     or 64. Through both entry points an omitted ``moe_block_size`` plans the path's default (the decodes 8, the
-    prefill 64) and an explicit one is left alone."""
+    prefills 64) and an explicit one is left alone."""
     import json
     import os
     import subprocess
@@ -285,9 +290,10 @@ def test_an_omitted_route_block_takes_the_paths_own_default():
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("[")]
     got = {(path, entry, block): (used, plan) for path, entry, block, used, plan in rows}
-    assert len(got) == 30
-    takes = {"a8_decode": (8,), "a16_decode": (8,), "a8_prefill": (16, 32, 64)}
-    default = {"a8_decode": 8, "a16_decode": 8, "a8_prefill": host.WS8S_MOE_BLOCK_SIZE}
+    assert len(got) == 40
+    takes = {"a8_decode": (8,), "a16_decode": (8,), "a8_prefill": (16, 32, 64), "a16_prefill": (16, 32, 64)}
+    default = {"a8_decode": 8, "a16_decode": 8, "a8_prefill": host.WS8S_MOE_BLOCK_SIZE,
+               "a16_prefill": WS16S_MOE_BLOCK_SIZE}
     for (path, entry, block), (used, plan) in got.items():
         want = default[path] if block is None else block if block in takes[path] else None
         assert used == want, (path, entry, block, used, plan[:300])

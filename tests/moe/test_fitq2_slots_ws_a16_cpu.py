@@ -2,6 +2,8 @@
 and the compile_fitq2_slots delegation."""
 from __future__ import annotations
 
+import types
+
 import pytest
 
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots, fitq2_slots_ws_a16_host as host
@@ -166,6 +168,32 @@ def test_ws16s_compile_fitq2_slots_delegates(monkeypatch):
         activations="a16", a8_decode=False, warp_specialized=True, ws_dynamic_tiles=True, moe_block_size=64)
     assert out == "launch" and seen["tier_bits"] == [20125, 2020] and seen["ws_dynamic_tiles"] is True
     assert seen["moe_block_size"] == 64 and seen["live_rows"] is False
+
+
+
+def test_ws16s_shared_entry_refuses_only_combinations_without_a_kernel():
+    common = dict(size_m=1024, hidden_size=2048, intermediate_size=512, top_k=8, route_num_experts=256,
+                  max_m_blocks=160, sms=188, max_shared_mem=101376, force_tile_config=(64, 256, 64, 256),
+                  tier_bits=[2020])
+    for kw in (dict(activations="a16", a8_decode=True, warp_specialized=True), dict(activations="a8", a8_decode=False)):
+        with pytest.raises(ValueError, match="routed INT8 decode.*A16 decode.*WS prefill.*got activations="):
+            fitq2_slots.compile_fitq2_slots(**common, **kw)
+
+
+def test_ws16s_shared_bench_backend_serves_a16p():
+    """``--general auto`` runs the WS A16 prefill through its host's backend, chosen by the launch's path."""
+    be, launch = fitq2_slots.bench_backend(), types.SimpleNamespace(path="a16_prefill")
+    assert be.refuse("a16p", [M["fq4"], M["fq5"]]) is None and "codes" in be.refuse("a16p", [])
+    calls = []
+
+    class Host:
+        def __getattr__(self, name):
+            return lambda *a, **k: calls.append(name) or name
+
+    be._ws_a16 = Host
+    assert be.bind(launch, None) == "bind" and be.buffers(launch, None, 1) == "buffers"
+    assert be.run(None, None, None, types.SimpleNamespace(launch=launch), None) == "run"
+    assert be.route(launch, 1024) == "route" and calls == ["bind", "buffers", "run", "route"]
 
 
 def test_ws16s_compile_refuses_unsupported_options():

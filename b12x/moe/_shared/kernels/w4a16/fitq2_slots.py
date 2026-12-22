@@ -230,8 +230,9 @@ def compile_fitq2_slots(
     ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
     defaults (:func:`a8r_validate_plan`). ``a8_decode`` defaults to ``not warp_specialized``: ``warp_specialized=True``
-    is the WS INT8 prefill (:func:`.fitq2_slots_ws_a8_host.compile_fitq2_slots_ws_a8`). ``moe_block_size`` defaults to
-    the path's own: 8 for the decodes, ``WS8S_MOE_BLOCK_SIZE`` for the WS INT8 prefill."""
+    is the WS prefill, INT8 (:func:`.fitq2_slots_ws_a8_host.compile_fitq2_slots_ws_a8`) or A16
+    (:func:`.fitq2_slots_ws_a16_host.compile_fitq2_slots_ws_a16`) by ``activations``. ``moe_block_size`` defaults to
+    the path's own: 8 for the decodes, ``WS8S_MOE_BLOCK_SIZE`` / ``WS16S_MOE_BLOCK_SIZE`` for the WS prefills."""
     if a8_decode is None:
         a8_decode = not warp_specialized
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
@@ -241,9 +242,8 @@ def compile_fitq2_slots(
             from .fitq2_slots_ws_a8_host import WS8S_MOE_BLOCK_SIZE as default_block
             from .fitq2_slots_ws_a8_host import compile_fitq2_slots_ws_a8 as compile_path
         elif ws_a16:
+            from .fitq2_slots_ws_a16_host import WS16S_MOE_BLOCK_SIZE as default_block
             from .fitq2_slots_ws_a16_host import compile_fitq2_slots_ws_a16 as compile_path
-
-            default_block = 64
         else:
             default_block, compile_path = 8, _compile_fitq2_slots_a16
         if moe_block_size is None:
@@ -260,8 +260,9 @@ def compile_fitq2_slots(
         )
     if not a8_decode or activations != "a8":
         raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode (activations='a8', a8_decode=True), an A16 "
-                         "decode (activations='a16', a8_decode=False, warp_specialized=False) and a WS INT8 prefill "
-                         "(activations='a8', warp_specialized=True); A16 prefill runs the paired kernels")
+                         "decode (activations='a16', a8_decode=False, warp_specialized=False) and a WS prefill "
+                         "(activations='a8' or 'a16', a8_decode=False, warp_specialized=True); got "
+                         f"activations={activations!r}, a8_decode={a8_decode}, warp_specialized={warp_specialized}")
     if moe_block_size is None:
         moe_block_size = 8
     options.pop("slot_kernel", None)
@@ -1219,13 +1220,22 @@ def run_bound_mixed_trellis_slots(
 # ----------------------------------------------------------------------------------------------- bench (f)
 class _BenchBackend:
     """General backend of ``benchmarks/bench_fitq2_general.py`` (``--general auto``): the routed INT8 decode
-    (``a8d``, ticket (b)) and the A16 decode (``a16d``, ticket (d): C6 on SM120, the generic kernel elsewhere)."""
+    (``a8d``, ticket (b)), the A16 decode (``a16d``, ticket (d): C6 on SM120, the generic kernel elsewhere), the WS
+    INT8 prefill (``a8p``, ticket (c)) and the WS A16 prefill (``a16p``, ticket (e): its host's own backend)."""
 
     name = "fitq2-slots"
 
+    @staticmethod
+    def _ws_a16():
+        from .fitq2_slots_ws_a16_host import bench_backend
+
+        return bench_backend()
+
     def refuse(self, path, markers):
+        if path == "a16p":
+            return self._ws_a16().refuse(path, markers)
         if path not in ("a8d", "a16d", "a8p"):
-            return f"fitq2-slots: no slot kernel for path {path} yet (tickets (b), (d): the routed decodes; (c): a8p)"
+            return f"fitq2-slots: unknown path {path}"
         if not 1 <= len(markers) <= SLOT_COUNT:
             return f"fitq2-slots: {len(markers)} codes (1..{SLOT_COUNT})"
         try:
@@ -1249,6 +1259,8 @@ class _BenchBackend:
         return compile_fitq2_slots(**opts)
 
     def bind(self, launch, layer):
+        if getattr(launch, "path", "") == "a16_prefill":
+            return self._ws_a16().bind(launch, layer)
         if getattr(launch, "path", "") == "a8_prefill":
             from dataclasses import replace
 
@@ -1265,6 +1277,8 @@ class _BenchBackend:
                                         layer.rotations, launch, counts=layer.counts)
 
     def buffers(self, launch, device, sms):
+        if getattr(launch, "path", "") == "a16_prefill":
+            return self._ws_a16().buffers(launch, device, sms)
         if getattr(launch, "path", "") == "a8_prefill":
             from .fitq2_slots_ws_a8_host import make_fitq2_slots_ws_a8_buffers
 
@@ -1272,6 +1286,8 @@ class _BenchBackend:
         return make_slot_buffers(launch, device=device, sms=sms)
 
     def run(self, x, weights, ids, binding, buffers, live_rows_ptr=None):
+        if getattr(binding.launch, "path", "") == "a16_prefill":
+            return self._ws_a16().run(x, weights, ids, binding, buffers, live_rows_ptr=live_rows_ptr)
         if getattr(binding.launch, "path", "") == "a8_prefill":
             if live_rows_ptr is not None:
                 raise ValueError("the WS INT8 prefill runs exact rows (no live_rows_ptr), as the paired programs")
@@ -1281,6 +1297,8 @@ class _BenchBackend:
         return run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers, live_rows_ptr=live_rows_ptr)
 
     def route(self, launch, capacity):
+        if getattr(launch, "path", "") == "a16_prefill":
+            return self._ws_a16().route(launch, capacity)
         if getattr(launch, "path", "") == "a8_prefill":
             k = launch.kernel
             return {"slot_class": launch.slot_class, "menu": list(launch.code_menu), "kernel": launch.slot_kernel,

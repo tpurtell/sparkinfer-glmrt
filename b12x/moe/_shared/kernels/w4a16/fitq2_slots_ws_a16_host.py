@@ -70,6 +70,8 @@ from .kernel import W4A16FusedMoeKernel, _cutlass_element_dtype, _fake_m_for_spe
 from .mixed_trellis_ws import ws_prerotate_default
 
 PATH = "a16_prefill"
+# Route block of a plan that names none: the WS A16 programs take 16, 32 or 64 rows, never the decodes' 8.
+WS16S_MOE_BLOCK_SIZE = 64
 _CACHE: dict[tuple[object, ...], FitqSlotsCompileResult] = {}
 # Planner options the WS A16 slot class takes only at the value given (the paired WS A16 FITQ Q program's).
 _FIXED_OPTIONS = {
@@ -140,7 +142,7 @@ def compile_fitq2_slots_ws_a16(
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
     activation: str = "silu",
-    moe_block_size: int = 64,
+    moe_block_size: int = WS16S_MOE_BLOCK_SIZE,
     rotation_input_dtype: str = "bf16",
     full_rotation_output_dtype: str = "fp32",
     route_ids_dtype: torch.dtype = torch.int32,
@@ -683,6 +685,7 @@ def bench_backend():
 
 
 __all__ = [
+    "WS16S_MOE_BLOCK_SIZE",
     "FitqWsA16SlotsCompileResult",
     "bench_backend",
     "bind_ws_a16_slots",
