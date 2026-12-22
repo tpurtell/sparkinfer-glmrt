@@ -355,7 +355,6 @@ def _stage_program(core, name: str, ingress: bool):
             if cutlass.const_expr(ingress):
                 core.launch_ingress(cute.make_tensor(x, cute.make_layout(core.max_rows * k)),
                                     cute.make_tensor(suh, cute.make_layout(k)),
-                                    cute.make_tensor(scales, cute.make_layout(k // 128)),
                                     cute.make_tensor(scratch, one), rows, rows, stream)
             else:
                 core.launch_quantize(cute.make_tensor(inputs, one), cute.make_tensor(scales, one),
@@ -393,8 +392,7 @@ def test_a8_decode_ingress_matches_transform_quantizer(k: int):
     suh = (sign * (0.5 + torch.rand(k, device="cuda", generator=gen) * 1.5)).to(torch.float16)
     rotated = torch.empty((64, k), dtype=torch.bfloat16, device="cuda")
     inputs = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
-    bs_a = torch.empty(k // 128, dtype=torch.float16, device="cuda")
-    bs_b = torch.empty_like(bs_a)
+    bs = torch.empty(k // 128, dtype=torch.float16, device="cuda")
     aq, asc, s_off, _, _, total = a8d_scratch_layout(64, k, n)
     sc_a = torch.empty(total, dtype=torch.uint8, device="cuda")
     sc_b = torch.empty_like(sc_a)
@@ -403,11 +401,10 @@ def test_a8_decode_ingress_matches_transform_quantizer(k: int):
     for rows in range(1, 65):
         sc_a.fill_(0xA5)
         sc_b.fill_(0x5A)
-        tin.launch(x, suh, rotated, bs_a, scalars=(rows, 4096))
-        quant.launch(x, suh, inputs, bs_a, sc_a, scalars=(rows,))
-        ingr.launch(x, suh, inputs, bs_b, sc_b, scalars=(rows,))
+        tin.launch(x, suh, rotated, bs, scalars=(rows, 4096))
+        quant.launch(x, suh, inputs, bs, sc_a, scalars=(rows,))
+        ingr.launch(x, suh, inputs, bs, sc_b, scalars=(rows,))
         torch.cuda.synchronize()
-        assert torch.equal(bs_b, bs_a)
         assert torch.equal(sc_b[aq:aq + rows * k], sc_a[aq:aq + rows * k]), rows
         fa = sc_a[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
         fb = sc_b[asc:asc + asc_bytes].view(torch.int32).view(nkb, rows_pad)[:, :rows]
@@ -416,6 +413,127 @@ def test_a8_decode_ingress_matches_transform_quantizer(k: int):
         ca = sc_a[s_off:s_off + 128 * rows].view(torch.int32).view(rows, 32)[:, :chains]
         cb = sc_b[s_off:s_off + 128 * rows].view(torch.int32).view(rows, 32)[:, :chains]
         assert torch.equal(cb, ca), rows
+
+
+# (K, output widths of one shared input in launch order, the counter owner first where the group has it).
+SHARED_INPUTS = (
+    (2048, 8192, (8192, 4096)),           # Qwen4 qkv, z
+    (2048, 8192, (8192, 512, 512, 640)),  # q, k, v, index_qk
+    (2048, 8192, (512, 512)),             # shared gate, up: no owner in the group
+    (4096, 2048, (2048,)),                # out_proj, o_proj
+    (512, 2048, (2048,)),                 # shared down
+    (8192, 5632, (5632, 512)),
+    (22528, 256, (256,)),
+)
+
+
+class _Matrix:
+    """A random weight: today's two-launch program and its shared-input GEMM."""
+
+    def __init__(self, rng, codebook: str, k: int, n: int, owner: bool):
+        from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+        from b12x.integration.cuteafd.trellis_linear import (
+            compile_trellis_linear_a8_decode_aot,
+            compile_trellis_linear_a8_decode_prequant_aot,
+        )
+
+        raw, _ = _tiles(rng, k * n // 256, ref.DENSE_CODE[codebook])
+        srow = np.frombuffer(rng.uniform(0.25, 4.0, n).astype(np.float32).tobytes(), dtype=np.uint8)
+        self.payload = torch.tensor(np.concatenate([np.frombuffer(raw, dtype=np.uint8), srow]), device="cuda")
+        self.n, self.owner = n, owner
+        g = dict(input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook, max_rows=64,
+                 fitq_srow_bytes=4)
+        self.two_launch = compile_trellis_linear_a8_decode_aot(**g, rotation_count=1)
+        self.prequant = compile_trellis_linear_a8_decode_prequant_aot(**g, counter_owner=owner)
+        self.scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
+
+
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k5"))
+@pytest.mark.parametrize("k", sorted({k for k, _, _ in SHARED_INPUTS}))
+def test_a8_decode_shared_input_bitwise(codebook: str, k: int):
+    """One input step, then every matrix that reads the input: the bits of today's ``trellis_input``, quantizer and
+    GEMM per matrix, at rows 1..64 in the engine's launch order. The one scratch starts each pass as garbage (counters
+    too) or as the last group left it; no host sync separates the launches of a group. A GEMM that is not the counter
+    owner leaves every byte of the scratch alone."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_input_a8_decode_aot
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
+
+    groups = [(owner, widths) for features, owner, widths in SHARED_INPUTS if features == k]
+    owner = groups[0][0]
+    rng = np.random.default_rng(1111 + k)
+    matrices = {n: _Matrix(rng, codebook, k, n, n == owner) for n in {n for _, widths in groups for n in widths}}
+    tin = compile_trellis_input_aot(features=k, max_rows=64, output_dtype="bf16", fitq2_order=True)
+    shared = compile_trellis_input_a8_decode_aot(input_features=k, output_features=owner, codebook=codebook, max_rows=64)
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    gen = torch.Generator(device="cuda").manual_seed(k)
+    # One input and sign vector per group, so rows left by the group before are the wrong ones.
+    xs, suhs = [], []
+    for _ in groups:
+        x = torch.randn((64, k), device="cuda", generator=gen) * torch.exp(torch.randn((64, 1), device="cuda", generator=gen))
+        x[3, 128:256] = 0  # amax floor
+        sign = torch.randint(0, 2, (k,), device="cuda", generator=gen) * 2 - 1
+        xs.append(x.to(torch.bfloat16))
+        suhs.append((sign * (0.5 + torch.rand(k, device="cuda", generator=gen) * 1.5)).to(torch.float16))
+    rotated = torch.empty((64, k), dtype=torch.bfloat16, device="cuda")
+    pointer = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
+    ones = torch.empty(k // 128, dtype=torch.float16, device="cuda")
+    scratch = torch.empty(a8d_scratch_bytes(64, k, max(owner, *matrices)), dtype=torch.uint8, device="cuda")
+    want = {n: torch.empty((64, n), device="cuda") for n in matrices}
+    got = [[torch.empty((64, n), device="cuda") for n in widths] for _, widths in groups]
+    for rows in range(1, 65):
+        for garbage in (True, False):
+            if garbage:
+                scratch.random_(0, 256, generator=gen)
+            for (_, widths), x, suh, outs in zip(groups, xs, suhs, got):
+                shared.launch(x, suh, scratch, scalars=(rows, limit))
+                for n, out in zip(widths, outs):
+                    out.fill_(float("nan"))
+                    matrices[n].prequant.launch(matrices[n].payload, scratch, out, scalars=(rows, limit))
+        for (_, widths), x, suh, outs in zip(groups, xs, suhs, got):
+            tin.launch(x, suh, rotated, ones, scalars=(rows, limit))
+            for n, out in zip(widths, outs):
+                m = matrices[n]
+                m.two_launch.launch(pointer, m.payload, ones, m.scratch, want[n], scalars=(rows, 0, limit))
+                assert torch.equal(out[:rows].view(torch.int32), want[n][:rows].view(torch.int32)), (rows, n)
+                assert torch.isnan(out[rows:]).all(), (rows, n)
+        for n, m in matrices.items():
+            if not m.owner:
+                shared.launch(xs[0], suhs[0], scratch, scalars=(rows, limit))
+                before = scratch.clone()
+                m.prequant.launch(m.payload, scratch, want[n], scalars=(rows, limit))
+                assert torch.equal(scratch, before), (rows, n)
+
+
+@pytest.mark.parametrize("n", (4096, 512, 640))
+def test_a8_decode_plain8_counter_route_matches_n16(n: int):
+    """plain8 at 49..64 rows on SM120: the two-launch program takes the cross-CTA counter route, the shared-input GEMM
+    the N16 route, and both give the reference's bits."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_scratch_bytes
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_linear_a8_decode_aot,
+        compile_trellis_linear_a8_decode_prequant_aot,
+    )
+
+    k, codebook = 2048, "fitq_plain8"
+    counted, n16 = (Fitq2A8Decode(k, n, codebook, fitq_srow_bytes=4, counters=c) for c in (True, False))
+    if counted.sm121:
+        pytest.skip("GB10 has no counter route for plain8 K2048")
+    assert counted.route_counts(counted.routes[-1]) and not n16.route_counts(n16.routes[-1])
+    case = _Case(np.random.default_rng(n), "plain8", k, n, 1, 4)
+    g = dict(input_features=k, output_features=n, bits=8, codebook=codebook, max_rows=64, fitq_srow_bytes=4)
+    old = compile_trellis_linear_a8_decode_aot(**g, rotation_count=2)
+    new = compile_trellis_linear_a8_decode_prequant_aot(**g)
+    scratch = torch.empty(a8d_scratch_bytes(64, k, n), dtype=torch.uint8, device="cuda")
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    a, b = torch.empty((64, n), device="cuda"), torch.empty((64, n), device="cuda")
+    for rows in range(49, 65):
+        # The old program leaves its quantized activations in the scratch; the new GEMM reads them.
+        old.launch(case.inputs, case.payload, case.block_scales.cuda(), scratch, a, scalars=(rows, rows & 1, limit))
+        new.launch(case.payload, scratch, b, scalars=(rows, limit))
+        torch.cuda.synchronize()
+        case.check(a, rows, rows & 1)
+        case.check(b, rows, rows & 1)
 
 
 def test_a8_decode_division_tables_exhaustive():
