@@ -63,6 +63,7 @@ from ._qwen4_kernels import (
     Qwen4Add,
     Qwen4AddPostNorm,
     Qwen4HcGate,
+    Qwen4HcMix,
     Qwen4HcPost,
     Qwen4MtpNorm,
     Qwen4PleConv,
@@ -158,10 +159,25 @@ def hc_scratch_bytes(g: Qwen4Geometry, rows: int, inject: bool = True) -> int:
     return _align(rows * c * 2) + _align(rows * d_width * 2) + _align(rows * r * 2) + _align(u)
 
 
-class _Hc:
-    """Norm (optionally after the previous site's post), low-rank mix, and the injection weights."""
+# DECODE_ROWS (decode and verify) ends at 128 rows. Every launch up to it runs ``_Hc``'s decode route,
+# whatever its width (duel #717, gate 2); exact launches above it are prefill and run the prefill route.
+HC_DECODE_MAX_ROWS = 128
+# Prefill row tiles of Qwen4 MoE's split HC down [260, 8192]: three 96-column tiles read the normed streams
+# three times, where 64-column tiles need a fifth one for the last 4 columns.
+HC_PREFILL_DOWN_TILES = {"warp_layout": (8, 1), "tile_m": 128, "tile_n": 96, "num_stages": 3}
 
-    def __init__(self, g: Qwen4Geometry, *, post: bool, inject: bool):
+
+class _Hc:
+    """Norm (optionally after the previous site's post), low-rank mix, and the injection weights.
+
+    The decode route's ``Qwen4TmaHcUpMix`` has 16-row tiles, which spread a few rows over many SMs and
+    save a launch. At prefill widths those tiles load ``w_up`` once every 16 rows, and that traffic
+    sets the time (#1116), so the prefill route has larger tiles and leaves ``Qwen4HcMix`` a launch of
+    its own. Both routes take the same K16 products in the same order and round at the same points:
+    a row has the same bits in either.
+    """
+
+    def __init__(self, g: Qwen4Geometry, *, post: bool, inject: bool, prefill: bool = True):
         self.g, self.post, self.inject = g, post, inject
         c, r = g.hc_width, g.hc_lowrank
         self.d_width = r + (g.hc_count if inject else 0)
@@ -180,9 +196,20 @@ class _Hc:
         self.up_mix = Qwen4TmaHcUpMix(
             g.hidden, g.hc_count, r, tile_m=16, tile_n_h=16, tile_k=64, num_stages=4, use_pdl=True
         )
+        self.prefill = bool(prefill)
+        if self.prefill:
+            from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
+
+            self.prefill_di = self.di
+            if self.splits > 1:
+                self.prefill_di = splitk.SplitKBf16Projection(self.d_width, c, self.splits, use_pdl=True,
+                                                              **HC_PREFILL_DOWN_TILES)
+            self.prefill_up = TmaBf16Projection(c, r, tiles_by_rows=(), use_pdl=True)
+            self.prefill_mix = Qwen4HcMix(g.hidden, g.hc_count)
 
     def key(self) -> tuple:
-        return (self.g, self.post, self.inject, self.norm.key(), _key(self.di), self.up_mix.key())
+        prefill = (HC_DECODE_MAX_ROWS, _key(self.prefill_di), _key(self.prefill_up)) if self.prefill else ()
+        return (self.g, self.post, self.inject, self.norm.key(), _key(self.di), self.up_mix.key()) + prefill
 
     @cute.jit
     def body(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, norm: cute.Pointer,
@@ -201,7 +228,33 @@ class _Hc:
     def _tail(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
               y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
               live_rows_ptr: cute.Pointer | None = None):
-        """Everything after the norm: down projection, gate (writes ``inject``), fused up projection + mix."""
+        """Everything after the norm: down projection, gate (writes ``inject``), up projection and mix."""
+        if cutlass.const_expr(self.prefill and live_rows_ptr is None):
+            if rows <= Int32(HC_DECODE_MAX_ROWS):
+                self._decode_route(normed, inject, w_di, w_up, y, scratch, rows, stream)
+            else:
+                self._prefill_route(normed, inject, w_di, w_up, y, scratch, rows, stream)
+        else:
+            self._decode_route(normed, inject, w_di, w_up, y, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def _decode_route(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
+                      y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                      live_rows_ptr: cute.Pointer | None = None):
+        a, _ = self._down_gate(self.di, normed, inject, w_di, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.up_mix._launch(a, w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def _prefill_route(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
+                       y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        a, u = self._down_gate(self.prefill_di, normed, inject, w_di, scratch, rows, stream)
+        self.prefill_up(a, w_up, u, rows, stream)
+        self.prefill_mix._launch(u, normed, y, rows, stream)
+
+    @cute.jit
+    def _down_gate(self, di, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, scratch: cute.Pointer,
+                   rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        """``di`` and the gate; the gate's ``a`` and the free ``u`` region (``hc_scratch_bytes``)."""
         g = self.g
         m = Int64(rows)
         base = Int64(scratch.toint())
@@ -211,13 +264,13 @@ class _Hc:
         bf16 = cutlass.BFloat16
         if cutlass.const_expr(self.splits > 1):
             part = _ptr(cutlass.Float32, u_off)
-            self.di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
+            di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
+            di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
                               live_rows_ptr=live_rows_ptr)
-        self.up_mix._launch(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+        return _ptr(bf16, a_off), _ptr(bf16, u_off)
 
 
 class _HcPre(_Hc):
@@ -270,7 +323,7 @@ class _HcNormed(_Hc):
     normed by ``add_post_norm``; this runs the down projection, gate, up projection and mix."""
 
     def __init__(self, g: Qwen4Geometry):
-        super().__init__(g, post=True, inject=True)
+        super().__init__(g, post=True, inject=True, prefill=False)  # decode launches only
 
     def key(self) -> tuple:
         return ("normed",) + super().key()
