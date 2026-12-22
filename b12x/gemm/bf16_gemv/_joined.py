@@ -31,11 +31,11 @@ __all__ = ["JoinedBf16Projection", "joined_tiles"]
 class _JoinedKernel(Bf16PrefillKernel):
     """``Bf16PrefillKernel``'s tile with the N tiles of two weights side by side."""
 
-    def __init__(self, widths, k: int, out_dtypes, *, ahead: int = 2, **tiles):
+    def __init__(self, widths, k: int, out_dtypes, *, ahead: int = 3, tile_k: int = 128, **tiles):
         self.ahead = int(ahead)  # K16 fragments loaded before their MMA: hides the shared-memory latency
         self.widths = tuple(int(n) for n in widths)
         self.out_dtypes = tuple(out_dtypes)
-        super().__init__(sum(self.widths), k, compensated=False, **tiles)
+        super().__init__(sum(self.widths), k, compensated=False, tile_k=tile_k, **tiles)
         self.first = (self.widths[0] + self.tile_n - 1) // self.tile_n  # N tiles of the first weight
         self.n_tiles = self.first + (self.widths[1] + self.tile_n - 1) // self.tile_n
 
@@ -163,13 +163,14 @@ class _JoinedKernel(Bf16PrefillKernel):
 
 
 def joined_tiles(widths) -> tuple:
-    """``(rows, warp_m, warp_n, tile_m, tile_n, num_stages)`` in ascending rows, 64 K a stage.
+    """``(rows, warp_m, warp_n, tile_m, tile_n, num_stages)`` in ascending rows, 128 K a stage.
 
-    Up to 1,024 outputs the chain sets the time: 16 columns and one or two MMAs a step. Wider pairs read enough
-    to be bound by memory; 32 columns let 64 rows share one weight read."""
+    Up to 1,024 outputs the chain sets the time: 16 columns and one MMA per warp and step (31 cycles a step in
+    the compiled loop, 45 in the default 16-row tile). Wider pairs are bound by memory: 32 columns, and 64 rows
+    share one weight read."""
     if sum(widths) <= 1024:
-        return ((16, 1, 2, 16, 16, 24), (64, 2, 1, 32, 16, 16))
-    return ((16, 1, 2, 16, 16, 16), (64, 4, 1, 64, 32, 8))
+        return ((16, 1, 2, 16, 16, 12), (64, 2, 2, 32, 16, 8))
+    return ((16, 1, 2, 16, 16, 8), (64, 4, 1, 64, 32, 4))
 
 
 class JoinedBf16Projection:
