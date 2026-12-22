@@ -31,14 +31,15 @@ K, CAP, GUARD = 5632, 832, 64
 A = "layers.{}.attention."
 GROUPS = {  # layers, ((tensor, rows of card 0, output), ...)
     "gdp": (40, ((A + "w_decay", 20, "bf16"), (A + "w_beta", 60, "bf16"))),
+    "gdp1": (40, ((A + "w_decay", 40, "bf16"), (A + "w_beta", 120, "bf16"))),  # the whole layer, on one RTX
     "moe": (36, (("layers.{}.gate", 512, "f32"), ("layers.{}.routed_expert_down_proj", 1536, "bf16"))),
     "index": (12, ((A + "indexer.wk", 128, "bf16"), (A + "indexer.weights_proj", 8, "bf16"))),
     "index_q": (12, ((A + "indexer.wq_b", 1024, "bf16"),)),
 }
-SPLIT = ("gdp", "index")
-TILES = {"moe": ((1, 2, 16, 16, 12), (2, 2, 32, 16, 8), (2, 2, 32, 32, 6), (4, 2, 64, 32, 4)),
-         "gdp": ((1, 8), (2, 8), (1, 16), (2, 16), (4, 16))}
-TILES["index"] = TILES["gdp"]
+SPLIT = ("gdp", "gdp1", "index")
+TILES = {"moe": ((1, 2, 16, 16, 12), (4, 1, 64, 32, 4)),
+         "gdp": ((2, 4), (4, 4), (1, 8), (4, 8), (2, 16))}
+TILES["gdp1"] = TILES["index"] = TILES["gdp"]
 DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32}
 Q_TILES = ((16, 1, 2, 16, 16, 12, 128), (64, 2, 2, 32, 16, 8, 128))
 STEP_US = {4: 21340.0, 64: 41780.0}  # traced step on two RTX (#1124)
@@ -219,7 +220,7 @@ def main() -> int:
     ap.add_argument("--load-only", action="store_true", help="CPU: read and check the checkpoint's tensors")
     ap.add_argument("--bits", action="store_true")
     ap.add_argument("--time", action="store_true")
-    ap.add_argument("--groups", default=",".join(GROUPS))
+    ap.add_argument("--groups", default="gdp,moe,index,index_q")
     ap.add_argument("--rows", default="1,4,8,16,32,64")
     ap.add_argument("--bit-rows", default="1,2,3,4,7,8,9,15,16,17,31,32,33,48,63,64,65,127,128,129,832")
     ap.add_argument("--tiles", action="store_true", help="also the other candidates for the one tile")

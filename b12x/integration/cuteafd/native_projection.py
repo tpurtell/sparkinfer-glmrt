@@ -153,10 +153,10 @@ def compile_bf16_joined_projection_aot(*, input_features: int, output_features: 
     cute_dtypes = tuple(cute_dtype for _, cute_dtype in dtypes)
     if reduction == "ordered_k16":
         launch = JoinedBf16Projection(widths, k, out_dtypes=cute_dtypes)
-        detail = dict(tile=launch.tile, x_tile_rows=launch.tile_m)
+        detail = dict()
     elif reduction == "split_k":
         launch = JoinedSkinnyBf16Projection(widths, k, out_dtypes=cute_dtypes)
-        detail = dict(tile=launch.tile, threads=launch.threads, x_tile_rows=1)
+        detail = dict(threads=launch.threads)
     else:
         raise ValueError("reduction is ordered_k16 or split_k")
     return compile_program(launch, name="bf16_joined_projection", operands=(
@@ -165,4 +165,5 @@ def compile_bf16_joined_projection_aot(*, input_features: int, output_features: 
         *(Operand(f"out{i}", dtype, f"[rows,{n}]", "out") for i, (n, (dtype, _)) in enumerate(zip(widths, dtypes)))),
         scalars=(Scalar("rows"),), key=launch.key(),
         geometry=dict(width=k, outputs=list(widths), output_dtypes=[str(dtype) for dtype, _ in dtypes],
-                      reduction=reduction, decode_rows=MAX_DECODE_ROWS, **detail))
+                      reduction=reduction, decode_rows=MAX_DECODE_ROWS, tile=launch.tile,
+                      x_tile_rows=launch.tile_rows, **detail))
