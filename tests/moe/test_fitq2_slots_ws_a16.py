@@ -432,36 +432,68 @@ def test_ws16s_equals_paired_program_bitwise(program, rows):
 
 
 # ----------------------------------------------------------------------------------- trap, stress
+# CUDA_ERROR_LAUNCH_FAILED: what the driver reports for a kernel's ``trap``.
+_TRAP_ERROR = "719"
 _TRAP_CHILD = r"""
 import sys, torch
 from dataclasses import replace
 sys.path.insert(0, sys.argv[1])
+case = sys.argv[2]
+from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16 import _WsA16SlotsMixin
 from tests.moe import test_fitq2_slots_ws_a16 as t
-codes, fc1, fc2 = t.make_layer("T1", "run2")
-layer, _ = t.build_layer(t.QWEN, codes, fc1, fc2)
+if case == "missing_leaf":
+    # Weights, codes and transfers stay valid; only fq2's leaf is gone, so nothing but the trap can fail.
+    setup = _WsA16SlotsMixin._slots_setup
+    def without_fq2(self, menu_tiers, slot_class):
+        setup(self, menu_tiers, slot_class)
+        kept = tuple(leaf for leaf in self.dispatch_order if leaf[0] != t.MARKERS["fq2"])
+        assert len(kept) == len(self.dispatch_order) - 1
+        self.dispatch_order = kept
+    _WsA16SlotsMixin._slots_setup = without_fq2
 launch, buffers = t.launch_for("L", 1024, t.QWEN)
-b = t.bind(layer, launch)
 x, ids, w = t.inputs(t.QWEN[0], 7, rows=256)
+def bound(pattern):
+    codes, fc1, fc2 = t.make_layer("T1", pattern)
+    layer, oracle_args = t.build_layer(t.QWEN, codes, fc1, fc2)
+    return codes, t.bind(layer, launch), oracle_args
+codes, good, oracle_args = bound("run2")
+assert "fq2" in codes
+bad = good if case == "missing_leaf" else replace(good, codes=(9999,) + good.codes[1:])
+if case == "missing_leaf":
+    _, good, oracle_args = bound("one:fq1p25")
+out = t.run_bound_ws_a16_slots(x, w, ids, good, buffers)
 torch.cuda.synchronize()
-bad = replace(b, codes=(9999,) + b.codes[1:])
+t.assert_bitwise_equal(out, t.oracle(x, ids, w, *oracle_args), "valid binding")
+torch.cuda.synchronize()
+print("VALID OK", flush=True)
 try:
     t.run_bound_ws_a16_slots(x, w, ids, bad, buffers)
+except RuntimeError as e:
+    print("launch raised", type(e).__name__, str(e)[:200], flush=True)
+# A device fault stays on the context, so this reports it whichever call saw it first; a host-side error does not.
+try:
     torch.cuda.synchronize()
-except Exception as e:
-    print("TRAPPED", type(e).__name__, str(e)[:200])
-    sys.exit(0)
-print("NO TRAP")
-sys.exit(1)
+except torch.AcceleratorError as e:
+    print("DEVICE FAULT", e.error_code, str(e).splitlines()[0][:200], flush=True)
+else:
+    print("NO DEVICE FAULT", flush=True)
 """
 
 
-def test_ws16s_dispatch_default_leaf_traps():
-    """A slot code outside the class menu (bypassing bind validation) hits the dispatch tree's trap leaf: the launch
-    fails instead of skipping the work silently. Runs in a child process (the trap poisons the CUDA context)."""
+@pytest.mark.parametrize("case", ["bad_code", "missing_leaf"])
+def test_ws16s_dispatch_default_leaf_traps(case):
+    """A slot code without a leaf hits the dispatch tree's trap: the launch fails instead of skipping the work
+    silently. ``bad_code`` binds a code outside the class menu past the bind validation; ``missing_leaf`` runs a valid
+    binding on a program built without one code's leaf. A valid binding on the same program is bitwise first. Child
+    process: the trap poisons the CUDA context, and the altered program must not reach a compile cache."""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    proc = subprocess.run([sys.executable, "-c", _TRAP_CHILD, root], capture_output=True, text=True, timeout=1500,
-                          env=dict(os.environ, PYTHONPATH=root))
-    assert proc.returncode == 0 and "TRAPPED" in proc.stdout, proc.stdout[-2000:] + proc.stderr[-3000:]
+    proc = subprocess.run([sys.executable, "-c", _TRAP_CHILD, root, case], capture_output=True, text=True,
+                          timeout=1500, env=dict(os.environ, PYTHONPATH=root, B12X_COMPILE_DISK_CACHE="0"))
+    log = proc.stdout[-2000:] + proc.stderr[-3000:]
+    lines = proc.stdout.splitlines()
+    assert proc.returncode == 0 and "VALID OK" in lines, log
+    assert any(line.startswith(f"DEVICE FAULT {_TRAP_ERROR} ") for line in lines), log
+    print(proc.stdout)
 
 
 @pytest.mark.parametrize("order", ORDERS)
