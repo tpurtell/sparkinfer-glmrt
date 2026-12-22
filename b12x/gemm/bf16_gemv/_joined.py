@@ -165,8 +165,8 @@ def joined_tiles(widths) -> tuple:
     Up to 1,024 outputs the chain sets the time: 16 columns and one or two MMAs a step. Wider pairs read enough
     to be bound by memory; 32 columns let 64 rows share one weight read."""
     if sum(widths) <= 1024:
-        return ((16, 1, 2, 16, 16, 24), (64, 4, 1, 64, 16, 20))
-    return ((16, 1, 2, 16, 16, 16), (64, 4, 1, 64, 32, 16))
+        return ((16, 1, 2, 16, 16, 24), (64, 2, 1, 32, 16, 16))
+    return ((16, 1, 2, 16, 16, 16), (64, 4, 1, 64, 32, 8))
 
 
 class JoinedBf16Projection:
