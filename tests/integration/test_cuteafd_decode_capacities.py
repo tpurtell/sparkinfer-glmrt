@@ -314,10 +314,11 @@ def test_a_row_keeps_its_bits_in_every_decode_capacity(package, mode):
 @pytest.mark.parametrize("projection", ["gate_up", "down"])
 def test_control_another_order_of_the_sum_changes_bits(package, projection):
     x = package.inputs(0)
+    # Every route has weight: four-bit activations hide most of what the gate/up order changes, and
+    # with one route per row an input set can happen to show nothing.
     ids, gamma = package.routes(0, "spread")
-    one = package.one_route(gamma)
     x_reversed, weights = getattr(package, f"reversed_{projection}")(x)
-    got, reference = package.launch(x_reversed, ids, one, weights=weights), package.launch(x, ids, one)
+    got, reference = package.launch(x_reversed, ids, gamma, weights=weights), package.launch(x, ids, gamma)
     if package.cancel:
         assert _differ(got, reference) > 0
     else:
