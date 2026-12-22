@@ -247,6 +247,29 @@ def test_reciprocal_scale_convention(programs):
     _assert_oracle_close(out_rec, expected, "reciprocal")
     assert_bitwise(out_rec, out_mul, "reciprocal vs multiplier exact power-of-2 scale 2^-12")
 
+    # Regression (#4086): subnormal reciprocal scale 2^-128 must not overflow 1/s2 into inf/NaN.
+    s2_sub = torch.tensor([2.0**-128], device="cuda", dtype=torch.float32)
+    x_zero = torch.zeros((16, k), device="cuda", dtype=torch.bfloat16)
+    out_zero = torch.full((16, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    programs["bf16_reciprocal"].launch(
+        x_zero, weight, weight_scale, s2_sub, out_zero, scalars=(16, k, n, n)
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_zero).all(), "subnormal reciprocal scale produced non-finite output on zero input"
+    assert torch.equal(out_zero, torch.zeros_like(out_zero)), "0 / 2^-128 must be exact 0"
+
+    # Also test a finite nonzero ratio with subnormal scale: (weight=1.0, scale=2^-6, x=2^-122) => acc=2^-128, acc/s2=1.0.
+    w_one = torch.full((16, 128 // 2), 0x02, device="cuda", dtype=torch.uint8)  # lo=2 (+1.0), hi=0 (0.0)
+    ws_tiny = torch.full((16, 128 // 16), 0x08, device="cuda", dtype=torch.uint8)  # E4M3FN 2^-6
+    x_tiny = torch.zeros((16, 128), device="cuda", dtype=torch.bfloat16)
+    x_tiny[:, 0] = torch.tensor(2.0**-122, dtype=torch.bfloat16)
+    out_tiny = torch.full((16, 16), float("nan"), device="cuda", dtype=torch.bfloat16)
+    programs["bf16_reciprocal"].launch(
+        x_tiny, w_one, ws_tiny, s2_sub, out_tiny, scalars=(16, 128, 16, 16)
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_tiny, torch.ones_like(out_tiny)), f"expected exact 1.0, got {out_tiny[0, :4]}"
+
 
 @pytest.mark.parametrize("output", ["bf16", "f32"])
 def test_out_stride_direct_qkv_slice_writes(programs, output):
@@ -280,35 +303,36 @@ def test_out_stride_direct_qkv_slice_writes(programs, output):
     expected = torch.cat(expected_parts, dim=1)
     _assert_oracle_close(fused_out, expected, f"out_stride_qkv_{output}")
 
-    # Also verify odd out_stride (with 16B-aligned slice base) takes the scalar store path cleanly on odd rows.
+    # Also verify odd out_stride AND natural element-aligned slice base (column 3, non-16B aligned)
+    # pass AotProgram.run and take the scalar store path cleanly without clobbering guards.
     odd_k, odd_n, odd_stride = 256, 127, 141
-    odd_col = 8 if out_dtype == torch.bfloat16 else 4  # 16B-aligned slice base
-    w_odd, ws_odd, s2_odd = _make_nvfp4_weights(odd_n, odd_k, seed=555)
-    x_odd = torch.randn((33, odd_k), device="cuda", dtype=torch.bfloat16)
-    odd_buf = torch.full((33, odd_stride), float(-9.5), device="cuda", dtype=out_dtype)
-    prog.launch(
-        x_odd,
-        w_odd,
-        ws_odd,
-        s2_odd,
-        odd_buf.reshape(-1)[odd_col:],
-        scalars=(33, odd_k, odd_n, odd_stride),
-    )
-    torch.cuda.synchronize()
-    expected_odd = _reference_matmul(x_odd, w_odd, ws_odd, s2_odd, out_dtype=out_dtype)
-    _assert_oracle_close(
-        odd_buf[:, odd_col : odd_col + odd_n], expected_odd, f"odd_stride_slice_{output}"
-    )
-    assert_bitwise(
-        odd_buf[:, :odd_col],
-        torch.full((33, odd_col), float(-9.5), device="cuda", dtype=out_dtype),
-        f"odd_stride_left_guard_{output}",
-    )
-    assert_bitwise(
-        odd_buf[:, odd_col + odd_n :],
-        torch.full((33, odd_stride - odd_col - odd_n), float(-9.5), device="cuda", dtype=out_dtype),
-        f"odd_stride_right_guard_{output}",
-    )
+    for odd_col in (3, 8 if out_dtype == torch.bfloat16 else 4):
+        w_odd, ws_odd, s2_odd = _make_nvfp4_weights(odd_n, odd_k, seed=555 + odd_col)
+        x_odd = torch.randn((33, odd_k), device="cuda", dtype=torch.bfloat16)
+        odd_buf = torch.full((33, odd_stride), float(-9.5), device="cuda", dtype=out_dtype)
+        prog.launch(
+            x_odd,
+            w_odd,
+            ws_odd,
+            s2_odd,
+            odd_buf.reshape(-1)[odd_col:],
+            scalars=(33, odd_k, odd_n, odd_stride),
+        )
+        torch.cuda.synchronize()
+        expected_odd = _reference_matmul(x_odd, w_odd, ws_odd, s2_odd, out_dtype=out_dtype)
+        _assert_oracle_close(
+            odd_buf[:, odd_col : odd_col + odd_n], expected_odd, f"odd_stride_slice_{output}_c{odd_col}"
+        )
+        assert_bitwise(
+            odd_buf[:, :odd_col],
+            torch.full((33, odd_col), float(-9.5), device="cuda", dtype=out_dtype),
+            f"odd_stride_left_guard_{output}_c{odd_col}",
+        )
+        assert_bitwise(
+            odd_buf[:, odd_col + odd_n :],
+            torch.full((33, odd_stride - odd_col - odd_n), float(-9.5), device="cuda", dtype=out_dtype),
+            f"odd_stride_right_guard_{output}_c{odd_col}",
+        )
 
 
 @pytest.mark.parametrize("tp_mode,q_rows,k_rows,v_rows", [("tp1", 4096, 1024, 1024), ("tp2", 2048, 512, 512)])

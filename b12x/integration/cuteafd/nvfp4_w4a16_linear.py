@@ -169,7 +169,7 @@ def nvfp4_w4a16_linear_operands(
             out_torch_dtype,
             "[rows,out_stride]",
             "out",
-            align=16,
+            align=2 if out_torch_dtype == torch.bfloat16 else 4,
             note="row-major output; writes columns 0..n with row pitch out_stride",
         ),
     )
@@ -730,8 +730,6 @@ class _Nvfp4W4A16Tile16x8:
 
         if warp_id == Int32(0):
             s2 = _ld_cached_f32(Int64(weight_scale_2.toint()))
-            if const_expr(self.reciprocal):
-                s2 = div_rn_f32(Float32(1.0), s2)
 
             a0, a1, a2, a3 = acc[0], acc[1], acc[2], acc[3]
             for src in cutlass.range_constexpr(self.warps - 1):
@@ -742,10 +740,16 @@ class _Nvfp4W4A16Tile16x8:
                 a1 = _add_rn_f32(a1, p1)
                 a2 = _add_rn_f32(a2, p2)
                 a3 = _add_rn_f32(a3, p3)
-            a0 = _mul_rn_f32(a0, s2)
-            a1 = _mul_rn_f32(a1, s2)
-            a2 = _mul_rn_f32(a2, s2)
-            a3 = _mul_rn_f32(a3, s2)
+            if const_expr(self.reciprocal):
+                a0 = div_rn_f32(a0, s2)
+                a1 = div_rn_f32(a1, s2)
+                a2 = div_rn_f32(a2, s2)
+                a3 = div_rn_f32(a3, s2)
+            else:
+                a0 = _mul_rn_f32(a0, s2)
+                a1 = _mul_rn_f32(a1, s2)
+                a2 = _mul_rn_f32(a2, s2)
+                a3 = _mul_rn_f32(a3, s2)
             row_lo = m0 + g
             row_hi = row_lo + Int32(8)
             col = n0 + Int64(2 * j)
