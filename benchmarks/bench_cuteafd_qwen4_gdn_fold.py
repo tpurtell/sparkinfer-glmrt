@@ -377,7 +377,7 @@ def mixed(rng):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out")
-    ap.add_argument("--arms", default="s4,s8,s16,f4/1,f4/2,f4/4,f8/1,f8/2,f8/4")
+    ap.add_argument("--arms", default="s4,s8,f4/1,f4/2,f4/4")
     ap.add_argument("--heads", type=int, default=32)
     ap.add_argument("--iters", type=int, default=24)
     ap.add_argument("--bits-only", action="store_true")
