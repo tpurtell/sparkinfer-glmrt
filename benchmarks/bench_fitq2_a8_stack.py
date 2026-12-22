@@ -47,7 +47,7 @@ OWNER = 8192  # the widest output of K2048 in the engine's package: its GEMM own
 TILE_WORDS = 48
 # Other routes for the pointer form: (rows bucket, 8-token blocks, sub-warps, splits per warp, mode). ``b8``: 8 sub-warps
 # also above 16 rows, for gate|up's 64 output tiles.
-ROUTES = {"gate_up": {"b8": tuple((r, r // 8, 8, 1, "q") for r in (8, 16, 32, 48, 64))}, "qkvi": {}}
+ROUTES = {"gate_up": {"b8": tuple((r, r // 8, 8, 1, "q") for r in (8, 16, 32, 48, 64))}, "qkvi": {}, "qkv_z": {}}
 GUARD = 4096
 STEP_US = {4: 6930.0, 64: 17050.0}  # untraced step before #1111 (#1109)
 CALC_US = {4: {"gate_up": 212, "qkvi": 153, "qkv_z": 101}, 64: {"gate_up": 297, "qkvi": 233, "qkv_z": 260}}
@@ -84,7 +84,7 @@ def programs(shard=(0, 1)):
     singles = {n for _, parts in GROUPS.values() for _, n in parts}
     for n in singles | set(sums.values()):
         work["out", n] = lambda n=n: compile_trellis_output_aot(features=n, output_dtype="bf16", max_rows=4096)
-        work["gemm", n] = lambda n=n: gemm(n, n == OWNER or n in sums.values())
+        work["gemm", n] = lambda n=n: gemm(n, n == OWNER or n in sums.values() and n != sums["gate_up"])
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_stack_routes
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot
 
@@ -199,7 +199,10 @@ class Group:
         self.sets = [Weights(suh, matrices, check=c == 0) for c in range(copies) for suh, matrices in layers]
         buffer = lambda count, dtype: torch.zeros(count, dtype=dtype, device="cuda")
         self.scratch_sep = buffer(a8d_scratch_bytes(CAP, K, OWNER) + GUARD, torch.uint8)
-        self.scratch_stack = buffer(a8d_scratch_bytes(CAP, K, self.total) + GUARD, torch.uint8)
+        # gate|up uses no counters: in every arm it runs on the shared input step of the widest matrix, as in the engine.
+        self.step = OWNER if name == "gate_up" else self.total
+        self.scratch_stack = self.scratch_sep if name == "gate_up" else \
+            buffer(a8d_scratch_bytes(CAP, K, self.total) + GUARD, torch.uint8)
         self.acc = buffer(CAP * self.total + GUARD, torch.float32)
         self.accs = [self.acc] * len(self.widths)
         self.outs = [buffer(CAP * n + GUARD, torch.bfloat16) for n in self.widths]
@@ -223,16 +226,14 @@ class Group:
 
     def stacked(self, w, rows, gemm="gemm"):
         s = (rows, self.limit)
-        self.p["in", self.total].launch(self.x, w.suh, self.scratch_stack, scalars=s)
+        self.p["in", self.step].launch(self.x, w.suh, self.scratch_stack, scalars=s)
         self.p[gemm, self.total].launch(w.stacked, self.scratch_stack, self.acc, scalars=s)
         self.p["out", self.total].launch(self.acc, w.stacked_svh, self.out, scalars=s)
 
     def pointers(self, w, rows, route=""):
         s = (rows, self.limit)
-        # gate|up uses no counters: it runs on the shared input step of the widest matrix.
-        first, scratch = (OWNER, self.scratch_sep) if self.name == "gate_up" else (self.total, self.scratch_stack)
-        self.p["in", first].launch(self.x, w.suh, scratch, scalars=s)
-        self.p["ptr" + route, self.total].launch(*w.payload, scratch, self.acc, scalars=s)
+        self.p["in", self.step].launch(self.x, w.suh, self.scratch_stack, scalars=s)
+        self.p["ptr" + route, self.total].launch(*w.payload, self.scratch_stack, self.acc, scalars=s)
         self.p["ptrout", self.total].launch(self.acc, *w.svh, self.out, scalars=s)
 
     def arms(self, rows):
@@ -300,7 +301,7 @@ def bits(g: Group, layers: int, rows_list, emit):
                 tiles = g.widths[0] * K // 256 * TILE_WORDS * 4
                 bad = w.stacked.clone()
                 bad[:tiles] = other.stacked[:tiles]
-                g.p["in", g.total].launch(g.x, w.suh, g.scratch_stack, scalars=(rows, g.limit))
+                g.p["in", g.step].launch(g.x, w.suh, g.scratch_stack, scalars=(rows, g.limit))
                 g.p["gemm", g.total].launch(bad, g.scratch_stack, g.acc, scalars=(rows, g.limit))
                 n = g.widths[0]
                 caught += not same(g.acc[:rows * g.total].view(rows, -1)[:, :n], g.accs[0][:rows * n].view(rows, n))

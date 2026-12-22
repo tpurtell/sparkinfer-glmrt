@@ -517,7 +517,8 @@ def test_a8_decode_stacked_bitwise(codebook: str, widths, owner: bool):
     """One launch of several matrices, each read through its own payload and signs, against their single programs on
     the same input step: F32 rows and BF16 output rows bit for bit at rows 1..64. Then the last N16 tile and the last
     row scale of one matrix at a time change: only that tile's 16 outputs and that one output may follow, so no tile
-    reads the matrix next to its own. Payloads are separate allocations with guards behind the outputs."""
+    reads the matrix next to its own. Payloads are separate allocations with guards behind the outputs. Captured graphs
+    replay the launches' bits."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
     from b12x.integration.cuteafd import trellis_linear as tl
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_aot, compile_trellis_output_stacked_aot
@@ -572,6 +573,25 @@ def test_a8_decode_stacked_bitwise(codebook: str, widths, owner: bool):
             assert torch.equal(got_acc[:, start:start + w], a.view(torch.int32)), (rows, w, start)
             assert torch.equal(got_out[:, start:start + w], o.view(torch.int16)), (rows, w, start)
             start += w
+
+    # A captured graph replays the same bits whatever the scratch and the planes held before, also on new input rows.
+    for rows in (1, 16, 33, 64):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step.launch(x, suh, scratch, scalars=(rows, limit))
+            stacked.launch(*payloads, scratch, acc, scalars=(rows, limit))
+            out_stacked.launch(acc, *svhs, out, scalars=(rows, limit))
+        for _ in range(3):
+            x.copy_(x.roll(1, 0))
+            want = run(rows)
+            for repeat in range(2):
+                if repeat == 0:
+                    scratch.random_(0, 256, generator=gen)
+                acc.fill_(float("nan"))
+                out.fill_(float("nan"))
+                graph.replay()
+                assert torch.equal(acc[:rows * n].view(torch.int32).view(rows, n), want[0]), (rows, repeat)
+                assert torch.equal(out[:rows * n].view(torch.int16).view(rows, n), want[1]), (rows, repeat)
 
     tile = (payloads[0].numel() - 4 * widths[0]) // (k * widths[0] // 256)
     for rows in (1, 16, 32, 64):
