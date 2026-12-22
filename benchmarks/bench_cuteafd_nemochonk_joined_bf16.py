@@ -38,7 +38,7 @@ GROUPS = {  # layers, ((tensor, rows of card 0, output), ...)
 }
 SPLIT = ("gdp", "gdp1", "index")
 TILES = {"moe": ((1, 2, 16, 16, 12), (4, 1, 64, 32, 4)),
-         "gdp": ((2, 4), (4, 4), (1, 8), (4, 8), (2, 16))}
+         "gdp": ((1, 8), (4, 8), (2, 16))}
 TILES["gdp1"] = TILES["index"] = TILES["gdp"]
 DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32}
 Q_TILES = ((16, 1, 2, 16, 16, 12, 128), (64, 2, 2, 32, 16, 8, 128))

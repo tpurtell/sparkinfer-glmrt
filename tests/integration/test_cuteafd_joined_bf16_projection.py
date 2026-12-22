@@ -6,7 +6,7 @@ error is that of the single programs. One kernel serves 1 to 128 rows, so a row'
 the batch; wider batches run the single programs.
 
 Reads past the end: every operand ends at an unmapped page, so a read or write behind it faults. Memcheck does not
-report TMA reads of the ordered chain. A fault ends the CUDA context, hence one process per case.
+report TMA reads before Compute Sanitizer 2026.2. A fault ends the CUDA context, hence processes of their own.
 """
 
 from __future__ import annotations
@@ -146,17 +146,16 @@ def _copy(target, source, size):
     assert result[0] == d.CUresult.CUDA_SUCCESS, result
 
 
-def _guarded_case(case, rows, missing):
+def _guarded_launch(case, rows, missing):
     """``missing`` rows fewer in ``x`` than the program may read."""
-    k, widths, outputs, reduction = GUARDED[case]
-    joined, x, w, run_joined, _ = _case(k, widths, outputs, reduction)
+    joined, x, w, run_joined, _ = case
     want = run_joined(rows)
     source = x[:_x_rows(joined, rows) - missing].clone()
     source[rows:] = float("nan")
     operands = [_guarded(t.nbytes) for t in (source, *w, *want)]
     for target, tensor in zip(operands, (source, *w)):
         _copy(target, tensor, tensor.nbytes)
-    print("guarded launch", flush=True)
+    print("guarded launch", rows, flush=True)
     joined.launch(*operands, scalars=(rows,))
     torch.cuda.synchronize()
     got = [torch.empty_like(o) for o in want]
@@ -167,20 +166,19 @@ def _guarded_case(case, rows, missing):
 
 
 def _run_guarded(case, rows, missing=0):
-    return subprocess.run([sys.executable, "-m", __name__, *map(str, (case, rows, missing))], capture_output=True,
+    return subprocess.run([sys.executable, "-m", __name__, *map(str, (case, missing, *rows))], capture_output=True,
                           text=True, timeout=600, cwd=Path(__file__).resolve().parents[2])
 
 
-@pytest.mark.parametrize("rows", GUARD_ROWS)
 @pytest.mark.parametrize("case", range(len(GUARDED)))
-def test_nothing_behind_the_operands_is_touched(case, rows):
-    done = _run_guarded(case, rows)
+def test_nothing_behind_the_operands_is_touched(case):
+    done = _run_guarded(case, GUARD_ROWS)
     assert done.returncode == 0 and "guarded ok" in done.stdout, done.stdout[-500:] + done.stderr[-1500:]
 
 
 @pytest.mark.parametrize("case,rows", [(0, 33), (1, 4), (1, 33), (2, 4)])
 def test_the_guard_page_catches_one_missing_row(case, rows):
-    done = _run_guarded(case, rows, missing=1)
+    done = _run_guarded(case, [rows], missing=1)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
     assert "CUDA" in done.stderr, done.stderr[-1500:]
 
@@ -194,5 +192,8 @@ def test_unsupported_shapes_are_refused():
 
 
 if __name__ == "__main__":
-    _guarded_case(*map(int, sys.argv[1:4]))
+    shape, short, *counts = map(int, sys.argv[1:])
+    programs = _case(*GUARDED[shape])
+    for count in counts:
+        _guarded_launch(programs, count, short)
     print("guarded ok", flush=True)

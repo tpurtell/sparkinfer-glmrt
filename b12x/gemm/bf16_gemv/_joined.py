@@ -29,7 +29,7 @@ from cutlass.cute.nvgpu import cpasync, warp
 from b12x._lib.intrinsics import pack_f32x2_to_bfloat2, st_global_u32
 
 from ._prefill import Bf16PrefillKernel, _assume_tma_source_aligned
-from ._skinny import SkinnyBf16Gemv, TmaBf16Projection
+from ._skinny import SkinnyBf16Gemv, TmaBf16Projection, _bf16_hi, _bf16_lo, _ld_stream
 
 __all__ = ["JoinedBf16Projection", "JoinedSkinnyBf16Projection", "MAX_DECODE_ROWS"]
 
@@ -247,7 +247,7 @@ class _JoinedSkinnyKernel:
             acc[i] = Float32(0.0)
         w_base = weight + column * Int64(self.k * 2) + Int64(tidx) * Int64(16)
         x_base = Int64(x.toint()) + Int64(row0) * Int64(self.k * 2) + Int64(tidx) * Int64(16)
-        self.gemv._loop_fixed(acc, w_base, x_base, self.rows_per_tile)  # the whole tile; live rows are stored
+        self._loop(acc, w_base, x_base, live)
         for i in cutlass.range_constexpr(self.gemv.outputs):
             value = acc[i]
             for shift in cutlass.range_constexpr(5):
@@ -264,6 +264,21 @@ class _JoinedSkinnyKernel:
                 self.parts[0]._store(partial, out0, column, row0, live, tidx)
 
 
+    @cute.jit
+    def _loop(self, acc: cute.Tensor, w_base: Int64, x_base: Int64, live: Int32):
+        for step in cutlass.range_constexpr(self.gemv.steps):
+            offset = step * self.threads * 16
+            wv = cute.make_rmem_tensor(cute.make_layout((self.cols * 8,), stride=(1,)), Float32)
+            for c in cutlass.range_constexpr(self.cols):
+                words = _ld_stream(w_base + Int64(c * self.k * 2 + offset))
+                for j in cutlass.range_constexpr(4):
+                    wv[8 * c + 2 * j] = _bf16_lo(words[j])
+                    wv[8 * c + 2 * j + 1] = _bf16_hi(words[j])
+            for m in cutlass.range_constexpr(self.rows_per_tile):
+                if Int32(m) < live:
+                    self.gemv._accumulate(acc, wv, x_base + Int64(m * self.k * 2 + offset), m)
+
+
 def _split_threads(k: int) -> int:
     """The largest CTA of whole warps, at most 512 threads, whose threads take equal shares of the K / 8 vectors."""
     vectors = int(k) // 8
@@ -278,21 +293,21 @@ SKINNY_TILE = (2, 8)  # columns and rows a CTA, for every decode and verify widt
 
 class JoinedSkinnyBf16Projection:
     """``JoinedBf16Projection``'s ABI over the split-K kernel up to ``MAX_DECODE_ROWS`` rows, separate
-    ``TmaBf16Projection`` launches (the MMA chain) above. Reads whole tiles of ``x`` too."""
+    ``TmaBf16Projection`` launches (the MMA chain) above. Reads ``rows`` rows of ``x``."""
 
     def __init__(self, widths, k: int, *, out_dtypes=(BFloat16, BFloat16), tile: tuple = SKINNY_TILE):
         self.widths, self.k, self.out_dtypes = tuple(int(n) for n in widths), int(k), tuple(out_dtypes)
         if len(self.widths) != 2 or any(n <= 0 or n % 4 for n in self.widths):
             raise ValueError("a joined skinny projection takes two widths in multiples of four")
         self.threads, self.tile = _split_threads(self.k), tuple(map(int, tile))
-        cols, self.tile_rows = self.tile
-        self.joined = _JoinedSkinnyKernel(self.widths, self.k, self.out_dtypes, cols=cols,
-                                          rows_per_tile=self.tile_rows, threads=self.threads)
+        self.tile_rows = 1  # rows ``x`` is read in
+        self.joined = _JoinedSkinnyKernel(self.widths, self.k, self.out_dtypes, cols=self.tile[0],
+                                          rows_per_tile=self.tile[1], threads=self.threads)
         self.separate = [TmaBf16Projection(n, self.k, out_dtype=dtype, tiles_by_rows=())
                          for n, dtype in zip(self.widths, self.out_dtypes)]
 
     def key(self) -> tuple:
-        return ("joined_skinny_whole", self.widths, self.k, tuple(map(str, self.out_dtypes)), self.threads, self.tile) \
+        return ("joined_skinny_fixed", self.widths, self.k, tuple(map(str, self.out_dtypes)), self.threads, self.tile) \
             + tuple(launch.key() for launch in self.separate)
 
     @cute.jit

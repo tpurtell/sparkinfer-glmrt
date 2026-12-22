@@ -145,7 +145,7 @@ def compile_bf16_joined_projection_aot(*, input_features: int, output_features: 
     ``ordered_k16``: the bits of two ``compile_bf16_projection_aot`` programs at every row count. ``split_k``: K
     split over threads, other bits than the chain. Up to ``decode_rows`` rows one kernel with one tile runs, and a
     row's bits do not depend on the batch; above, the two separate programs. ``x`` must hold ``rows`` rounded up to
-    ``x_tile_rows`` in that range, whatever stands behind the live rows."""
+    ``x_tile_rows`` in that range (1 for ``split_k``), whatever stands behind the live rows."""
     from b12x.gemm.bf16_gemv._joined import JoinedBf16Projection, JoinedSkinnyBf16Projection, MAX_DECODE_ROWS
 
     k, widths = int(input_features), tuple(int(n) for n in output_features)
