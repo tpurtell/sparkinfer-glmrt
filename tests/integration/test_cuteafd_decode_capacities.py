@@ -162,10 +162,12 @@ class Package:
         return [codes, scales]
 
     def _mirror(self, codes, scales, slot):
-        """Second half of K = minus the first half, except for 1 % of the bytes. The gate/up rows
-        repeat too, so that the activations the down projection sums also come in equal pairs."""
+        """Second half of K = minus the first half, except for 1 % of the bytes, or two bytes per sum
+        where a narrow slice would have fewer: a sum without any is exactly zero and shows nothing.
+        The gate/up rows repeat too, so that the activations the down projection sums also come in
+        equal pairs."""
         half, scale_half = codes.shape[2] // 2, scales.shape[2] // 2
-        keep = torch.rand(codes[:, :, half:].shape, device="cuda", generator=_generator(900 + slot)) < 0.01
+        keep = torch.rand(codes[:, :, half:].shape, device="cuda", generator=_generator(900 + slot)) < max(0.01, 2 / half)
         if self.g.weights == "bf16":
             negative = -codes[:, :, :half]
         else:
@@ -219,7 +221,7 @@ class Package:
         capacity = capacity or next(c for c in CAPACITIES if c >= rows)
         out = torch.full((rows + 2, self.g.hidden), 11, device="cuda", dtype=torch.bfloat16)
         scratch = self.scratch[:self.scratch_bytes[capacity]].fill_(next(self.poison))
-        self.programs[capacity].launch(x.contiguous(), ids.contiguous(), gamma.contiguous(), *(weights or self.weights),
+        self.programs[capacity].launch(x.clone(), ids.contiguous(), gamma.contiguous(), *(weights or self.weights),
                                        out[1:], scratch, scalars=(rows,))
         torch.cuda.synchronize()
         assert bool((out[[0, -1]] == 11).all()), "wrote outside the output"
@@ -236,7 +238,8 @@ class Package:
         extent, count = (rows, cols)[dim - 1], (rows, cols)[dim - 1] // block
 
         def flip(matrix):
-            parts = matrix.view(*matrix.shape[:dim], count, matrix.shape[dim] // count, *matrix.shape[dim + 1:])
+            groups = min(count, matrix.shape[dim])  # one FP8 scale spans 128, so it may cover two blocks
+            parts = matrix.view(*matrix.shape[:dim], groups, matrix.shape[dim] // groups, *matrix.shape[dim + 1:])
             return parts.flip(dim).reshape(matrix.shape).contiguous()
 
         assert extent % block == 0
@@ -261,8 +264,9 @@ class Package:
         return x, weights
 
     def reversed_down(self, x):
-        """The same for the down projection: the intermediate columns change places, in all three matrices."""
-        weights, block = list(self.weights), 64 if self.g.weights == "nvfp4" else 128
+        """The same for the down projection: the intermediate columns change places, in all three matrices.
+        A narrow slice has only two blocks of 128, and a + b = b + a: FP8 and NVFP4 reverse blocks of 64."""
+        weights, block = list(self.weights), 64 if self.g.weights in ("fp8", "nvfp4") else 128
         for slot in (0, 1):
             self._flip(weights, slot, 1, block)
         self._flip(weights, 2, 2, block)
@@ -288,12 +292,14 @@ def test_only_the_exact_slice_runs_the_small_row_kernels(package):
 
 @pytest.mark.parametrize("mode", ["spread", "same", "mixed"])
 def test_a_row_keeps_its_bits_in_every_decode_capacity(package, mode):
+    zeros = []  # judged last: a poor input must not hide the comparison
     for seed in range(2):
         x = package.inputs(seed)
         ids, gamma = package.routes(seed, mode)
         for weight in (gamma, package.one_route(gamma, seed)):
             alone = package.alone(x, ids, weight)
-            assert bool(alone.isfinite().all()) and float((alone == 0).float().mean()) < 0.7
+            zeros.append(float((alone == 0).float().mean()))
+            assert bool(alone.isfinite().all())
             runs = [(rows, None) for rows in BATCHES]
             runs += [(rows, c) for rows in (1, 16) for c in CAPACITIES if c > rows]
             for rows, capacity in runs:
@@ -302,6 +308,7 @@ def test_a_row_keeps_its_bits_in_every_decode_capacity(package, mode):
                 assert differ == 0, f"{rows} rows in m{capacity or 'first fit'}: {differ} elements differ from m1"
             order = torch.arange(ROWS - 1, -1, -1, device="cuda")
             assert _differ(package.launch(x[order], ids[order], weight[order]), alone[order]) == 0, "reversed rows"
+    assert max(zeros) < 0.7, f"the rows are equal, but the inputs say little: exact zeros {zeros}"
 
 
 @pytest.mark.parametrize("projection", ["gate_up", "down"])
