@@ -521,7 +521,7 @@ def test_a8_decode_plain8_counter_route_matches_n16(n: int):
     if counted.sm121:
         pytest.skip("GB10 has no counter route for plain8 K2048")
     assert counted.route_counts(counted.routes[-1]) and not n16.route_counts(n16.routes[-1])
-    case = _Case(np.random.default_rng(n), "plain8", k, n, 1, 4)
+    case = _Case(np.random.default_rng(n), "plain8", k, n, 1)
     g = dict(input_features=k, output_features=n, bits=8, codebook=codebook, max_rows=64)
     old = compile_trellis_linear_a8_decode_aot(**g, rotation_count=2)
     new = compile_trellis_linear_a8_decode_prequant_aot(**g)
