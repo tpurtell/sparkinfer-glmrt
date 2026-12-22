@@ -85,7 +85,7 @@ MUSE_GLIMMER_SHAPES_TP2 = (
     ("tp2_k_proj", 6656, 512),
 )
 
-ROW_COUNTS = (1, 4, 15, 16, 17, 32, 33, 64, 128)
+ROW_COUNTS = (1, 4, 15, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256)
 
 
 def _strict_fp32_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -221,7 +221,7 @@ def test_edge_shapes_odd_n_and_short_k(programs, k, n, output):
     prog = programs[output]
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=k * 31 + n)
     gen = torch.Generator(device="cuda").manual_seed(k * 17 + n)
-    for m in (1, 16, 17, 32, 33, 64):
+    for m in (1, 16, 17, 32, 33, 64, 129, 256):
         x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
         out = torch.full((m, n), float("nan"), device="cuda", dtype=out_dtype)
         prog.launch(x, weight, weight_scale, weight_scale_2, out, scalars=(m, k, n, n))
@@ -392,14 +392,14 @@ def test_context_kv_suffix_slicing_matches_independent_kv_projections(
 
 
 @pytest.mark.parametrize("output", ["bf16", "f32"])
-@pytest.mark.parametrize("k,n", [(6656, 6144), (9984, 6656), (6656, 1024)])
+@pytest.mark.parametrize("k,n", [(6656, 6144), (6656, 8704), (6656, 19968), (9984, 6656), (6656, 1024)])
 def test_strict_bitwise_row_count_invariance_and_zero_rows_noop(programs, output, k, n):
-    """Bit-identical outputs per row across M=1,4,15,16,17,32,33,64,65,128 on the single fixed 16x8 kernel."""
+    """Bit-identical outputs per row across M=1..512 spanning 16x8, 32x128, and 64x128 tiles."""
     out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
     prog = programs[output]
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=2026)
 
-    sweep = (1, 4, 15, 16, 17, 32, 33, 64, 65, 128)
+    sweep = (1, 4, 15, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256, 512)
     gen = torch.Generator(device="cuda").manual_seed(99)
     x_full = torch.randn((max(sweep), k), generator=gen, device="cuda", dtype=torch.bfloat16)
 
@@ -427,11 +427,11 @@ def test_strict_bitwise_row_count_invariance_and_zero_rows_noop(programs, output
 
     ref_full = outputs[max(sweep)]
     for m in sweep:
-        assert_bitwise(outputs[m], ref_full[:m], f"invariance {output} K={k} N={n} M={m} vs M=128")
+        assert_bitwise(outputs[m], ref_full[:m], f"invariance {output} K={k} N={n} M={m} vs M=512")
 
 
 @pytest.mark.parametrize("output", ["bf16", "f32"])
-@pytest.mark.parametrize("bucket_rows", [16, 32, 64, 128])
+@pytest.mark.parametrize("bucket_rows", [16, 32, 64, 128, 256])
 def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
     programs, output, bucket_rows, monkeypatch
 ):
@@ -439,7 +439,7 @@ def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
     out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
     base_prog = programs[output]
     live_prog = programs[f"{output}_live"]
-    k, n = 6656, 3072
+    k, n = 6656, 6144
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=31415)
 
     gen = torch.Generator(device="cuda").manual_seed(2718)
@@ -463,7 +463,7 @@ def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
             )
 
     poison_val = torch.tensor(float(-7.25), device="cuda", dtype=out_dtype)
-    live_seq = [0, 1, 4, 15, 16, 17, 32, 33, 48, 64, 65, bucket_rows, bucket_rows + 17]
+    live_seq = [0, 1, 4, 15, 16, 17, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256, bucket_rows, bucket_rows + 17]
     # Keep unique values <= bucket_rows plus one overflow clamp check.
     seen = set()
     test_lives = []
@@ -506,14 +506,14 @@ def test_cuda_graph_live_rows_replay_poison_tail_and_zero_alloc(
 
 @pytest.mark.parametrize("output", ["bf16", "f32"])
 def test_cuda_graph_cross_bucket_and_eager_bitwise_identity(programs, output):
-    """Same live_rows across bucket=16/32/64/128 graphs and eager path are bit-identical."""
+    """Same live_rows across bucket=16/32/64/128/256 graphs (spanning 16x8, 32x128, 64x128) and eager are bit-identical."""
     out_dtype = torch.bfloat16 if output == "bf16" else torch.float32
     base_prog = programs[output]
     live_prog = programs[f"{output}_live"]
-    k, n = 6656, 2048
+    k, n = 6656, 6144
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=9001)
 
-    buckets = (16, 32, 64, 128)
+    buckets = (16, 32, 64, 128, 256)
     gen = torch.Generator(device="cuda").manual_seed(9002)
     x_master = torch.randn((max(buckets), k), generator=gen, device="cuda", dtype=torch.bfloat16)
 
@@ -533,7 +533,7 @@ def test_cuda_graph_cross_bucket_and_eager_bitwise_identity(programs, output):
 
     poison_val = torch.tensor(float(-3.5), device="cuda", dtype=out_dtype)
     try:
-        for live in (1, 15, 16, 17, 32, 33, 64):
+        for live in (1, 15, 16, 17, 32, 33, 64, 128, 129, 256):
             eager = torch.full((live, n), float("nan"), device="cuda", dtype=out_dtype)
             base_prog.launch(
                 x_master[:live].contiguous(),
@@ -562,32 +562,36 @@ def test_cuda_graph_cross_bucket_and_eager_bitwise_identity(programs, output):
 
 
 def test_int64_big_offset_addressing_past_2gb(programs):
-    """Verify Int64 row/output byte addressing does not overflow past 2^31 bytes."""
+    """Verify Int64 row/output byte addressing does not overflow past 2^31 bytes on all 3 tiles."""
     free_bytes, _ = torch.cuda.mem_get_info()
     if free_bytes < (4 << 30):
         pytest.skip(f"need >= 4 GiB free VRAM for 2 GiB big-offset test, got {free_bytes / (1<<30):.2f} GiB")
 
-    # Allocate a >2 GiB output buffer via large out_stride so the tail rows cross 2^31 bytes:
-    # rows=128, out_stride=8_388_608 (16 MiB/row in BF16) => 128 * 16 MiB = 2.0 GiB;
-    # use rows=136 => 2.125 GiB (> 2^31 bytes!).
+    # Reuse one ~2.25 GiB flat BF16 buffer across all three dispatched tiles:
+    #   - rows=16  (16x8):   stride=72_000_000 -> row 15 starts at 2.16 GB (> 2^31)
+    #   - rows=136 (32x128): stride=8_388_608  -> row 135 starts at 2.26 GB (> 2^31)
+    #   - rows=400 (64x128): stride=2_850_000  -> row 399 starts at 2.27 GB (> 2^31)
     k, n = 256, 128
-    rows = 136
-    out_stride = 8 * 1024 * 1024  # 16 MiB/row -> row 135 starts at byte 2,264,924,160 (> 2^31)
-    assert (rows - 1) * out_stride * 2 > (1 << 31)
-
     weight, weight_scale, weight_scale_2 = _make_nvfp4_weights(n, k, seed=6464)
-    x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)
-    big_out = torch.empty((rows, out_stride), device="cuda", dtype=torch.bfloat16)
-    # Poison the last 16 rows' active columns before launch.
-    big_out[rows - 16 :, :n] = float("nan")
+    flat_elems = 1_160_000_000  # 2.32 GB in BF16
+    big_flat = torch.empty((flat_elems,), device="cuda", dtype=torch.bfloat16)
 
-    programs["bf16"].launch(
-        x, weight, weight_scale, weight_scale_2, big_out, scalars=(rows, k, n, out_stride)
-    )
-    torch.cuda.synchronize()
-
-    expected = _reference_matmul(x, weight, weight_scale, weight_scale_2, out_dtype=torch.bfloat16)
-    _assert_oracle_close(big_out[:, :n].contiguous(), expected, "int64_big_offset_out_gt_2gb")
+    for label, rows, out_stride in (
+        ("tile16x8", 16, 72_000_000),
+        ("tile32x128", 136, 8 * 1024 * 1024),
+        ("tile64x128", 400, 2_850_000),
+    ):
+        assert (rows - 1) * out_stride * 2 > (1 << 31)
+        assert rows * out_stride <= flat_elems
+        x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)
+        big_out = big_flat[: rows * out_stride].view(rows, out_stride)
+        big_out[rows - 16 :, :n] = float("nan")
+        programs["bf16"].launch(
+            x, weight, weight_scale, weight_scale_2, big_out, scalars=(rows, k, n, out_stride)
+        )
+        torch.cuda.synchronize()
+        expected = _reference_matmul(x, weight, weight_scale, weight_scale_2, out_dtype=torch.bfloat16)
+        _assert_oracle_close(big_out[:, :n].contiguous(), expected, f"int64_big_offset_{label}_gt_2gb")
 
 
 @pytest.mark.skipif(
@@ -718,13 +722,13 @@ def test_real_muse_glimmer_assistant_checkpoint_gpu_parity(programs):
     reason="set B12X_RUN_NVFP4_BENCH=1 to run the warmed bandwidth benchmark",
 )
 def test_warmed_bandwidth_benchmark_muse_glimmer_shapes(programs):
-    """Measure warmed latency and effective weight bandwidth at M=16, 32, 64."""
+    """Measure warmed latency, effective bandwidth, and TFLOP/s across M=1..1024."""
     prog = programs["bf16"]
-    warmup, iters = 10, 50
+    warmup, iters = 10, 30
     for label, k, n in MUSE_GLIMMER_SHAPES_TP1:
         w, ws, s2 = _make_nvfp4_weights(n, k, seed=4096)
         weight_bytes = n * (k // 2) + n * (k // 16) + 4
-        for m in (16, 32, 64):
+        for m in (1, 16, 32, 64, 128, 256, 512, 1024):
             x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
             out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
             for _ in range(warmup):
@@ -740,7 +744,8 @@ def test_warmed_bandwidth_benchmark_muse_glimmer_shapes(programs):
             ms = start.elapsed_time(end) / iters
             total_bytes = weight_bytes + (m * k + m * n) * 2
             gbps = (total_bytes / 1e9) / (ms / 1e3)
+            tflops = (2.0 * m * k * n) / (ms * 1e9)
             print(
-                f"BENCH {label:16s} K={k:5d} N={n:5d} M={m:2d}: "
-                f"{ms * 1000:7.1f} us  eff_bw={gbps:7.1f} GB/s  w_MB={weight_bytes / 1e6:5.1f}"
+                f"BENCH {label:16s} K={k:5d} N={n:5d} M={m:4d}: "
+                f"{ms * 1000:7.1f} us  eff_bw={gbps:7.1f} GB/s  {tflops:6.1f} TFLOP/s  w_MB={weight_bytes / 1e6:5.1f}"
             )
