@@ -240,7 +240,8 @@ class _Gdn:
                             else _PrefillW8A16(p, g.hidden))
             self.o_proj = Fp8Projection(g.hidden, v, prefill_rows=rows)
         self.conv = Qwen4GdnConv(channels=c, proj_width=p)
-        self.conv_state = GlmfKdaConvState(channels=c, proj_width=p)
+        # Prefill capacities: one CTA scans 64 rows for sequence ends instead of one CTA per row.
+        self.conv_state = GlmfKdaConvState(channels=c, proj_width=p, row_block=0 if self.chunked is None else 64)
         self.recurrent = Qwen4GdnRecurrent(heads=g.gdn_value_heads, key_heads=g.gdn_key_heads, ab_stride=p,
                                            replay_rows=self.replay_rows)
         self.norm = Qwen4GdnGatedNorm(heads=g.gdn_value_heads, eps=g.norm_eps, gate_stride=p,
