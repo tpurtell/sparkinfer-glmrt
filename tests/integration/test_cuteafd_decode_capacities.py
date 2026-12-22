@@ -40,6 +40,10 @@ CASES = {
     "nvfp4-dynamic-padded": ("inkling2_nvfp4", 4, 16),
     "nvfp4-dynamic-w576": ("inkling2_nvfp4", 4, 16),  # exact slice: own kernels up to 16 rows
     "nvfp4-dynamic": ("inkling2_nvfp4", 2, 16),
+    "nvfp4-dynamic-mini": ("inkling2_mini_nvfp4", 1, 16),
+    "nvfp4-qwen4": ("qwen4_nvfp4a4", 4, 16),
+    "fp8-qwen4": ("qwen4", 4, 128),
+    "mxfp8-stream-mini": ("inkling2_mini_mxfp8", 1, 32),
     "bf16-gemv": ("step5_bf16", 4, 16),
     "nvfp4-modelopt-dense": ("lfm3_dense_nvfp4", 1, 16),  # one expert, so every row is in its chunks
     "mxfp4-clamped-relu2-nano": ("nemochonk_nano", 2, 32),
