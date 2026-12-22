@@ -10,7 +10,7 @@ Every arm owns 16 state slots per layer. A step of n sequences runs for 16 / n d
 recurrences before all commits, so that at least 1 GB lies between two reads of one state (the L2 is 128 MB).
 Bits: every output row and the flushed state against ``base``, with fixed and random sequence shapes.
 Times: CUDA events around each step, launches queued behind a spin kernel, arms interleaved in rotating order.
-  bench_cuteafd_qwen4_gdn_fold.py --out F [--bits-only | --compile-only] [--heads 32] [--iters 24]"""
+  bench_cuteafd_qwen4_gdn_fold.py --out F [--bits-only | --time-only | --compile-only] [--heads 32] [--iters 24]"""
 import argparse, json, random, statistics, sys, time
 
 import torch
@@ -381,6 +381,7 @@ def main():
     ap.add_argument("--heads", type=int, default=32)
     ap.add_argument("--iters", type=int, default=24)
     ap.add_argument("--bits-only", action="store_true")
+    ap.add_argument("--time-only", action="store_true")
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--configs", default="1x4,4x4,8x4,16x4,16x1,16x8")
     ap.add_argument("--memory-fraction", type=float, default=0.6)
@@ -422,7 +423,7 @@ def main():
              for mode in (("none", "half", "all") if rows > 1 else ("none",))]
     rng = random.Random(1121)
     cases += [(f"random {i}", [mixed(rng) for _ in range(12)]) for i in range(6)]
-    for label, steps in cases:
+    for label, steps in () if a.time_only else cases:
         reference = None
         for name in ["base", *names, *(["f4/2 sabotaged"] if label == "random 0" and "f4/2" in names else [])]:
             arm = Arm(name.split()[0], progs, state0, max(len(s) for s in steps))
