@@ -2924,7 +2924,7 @@ def compile_mixed_trellis(
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
     activation: str = "silu",
-    moe_block_size: int = 8,
+    moe_block_size: int | None = None,
     rotation_input_dtype: str = "bf16",
     full_rotation_output_dtype: str = "fp32",
     fc2_dtype: str = "fp16",
@@ -2989,6 +2989,8 @@ def compile_mixed_trellis(
             _mul1_routed_decode_override=_mul1_routed_decode_override,
             _sm121_mul1_routed_decode_override=_sm121_mul1_routed_decode_override,
         )
+    if moe_block_size is None:     # left to the slot planner above, whose paths have different defaults
+        moe_block_size = 8
     if tier0_num_experts is None or tier1_num_experts is None:
         raise TypeError("compile_mixed_trellis needs tier0_num_experts and tier1_num_experts")
     activation = normalize_moe_activation(activation)

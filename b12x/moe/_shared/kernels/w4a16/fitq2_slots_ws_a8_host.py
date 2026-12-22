@@ -64,6 +64,8 @@ from .kernel import W4A16FusedMoeKernel, _cutlass_element_dtype, _fake_m_for_spe
 
 WS8S_SLOT_ABI_VERSION = 1
 WS8S_KERNELS = ("sm120", "generic")
+# The route block of the WS INT8 prefill when the caller names none (the kernels take 16, 32 or 64).
+WS8S_MOE_BLOCK_SIZE = 64
 # One bit per FITQ 2.0 routed code (the slot ABI ladder, :data:`.fitq2_slots.FITQ2_CODE_LADDER`).
 _LADDER = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
            "fq5", "fq5p5", "fq6")
@@ -217,7 +219,7 @@ def compile_fitq2_slots_ws_a8(
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
     activation: str = "silu",
-    moe_block_size: int = 64,
+    moe_block_size: int = WS8S_MOE_BLOCK_SIZE,
     rotation_input_dtype: str = "bf16",
     full_rotation_output_dtype: str = "fp32",
     route_ids_dtype: torch.dtype = torch.int32,
@@ -586,8 +588,9 @@ def bind_fitq2_slots_ws_a8(
 
     The storage contract is :func:`.fitq2_slots.bind_mixed_trellis_slots`'s (projection-tight slot storage, ``3 x E``
     descriptors, a permutation ``global_to_combined``, ``E``-row rotation tables). With ``broadcast_suh`` the kernels
-    read the first SUH row only; with the shared FC1 rotation gate and up SUH must be equal. Host only: bind before
-    graph capture."""
+    read one SUH row for every expert, so the up and gate SUH tables hold exactly one row (``H`` values), as SVH does
+    with ``broadcast_svh``; with the shared FC1 rotation the two must be equal. Host only: bind before graph
+    capture."""
     from .fitq_ws_a8 import FITQ_WS_A8_CODE_MAX_MAG, compute_fitq_ws_a8_accum_shift
     from .mixed_trellis import (
         _descriptor_bits,
@@ -647,7 +650,7 @@ def bind_fitq2_slots_ws_a8(
 
     H = launch.hidden_size
     inter_cols = (3 if gated else 2) * launch.intermediate_size
-    suh_ok = (H, E * H) if launch.broadcast_suh else (E * H,)
+    suh_ok = (H,) if launch.broadcast_suh else (E * H,)
     svh_ok = (H,) if launch.broadcast_svh else (E * H,)
     checks = [("intermediate rotations", rotations.intermediate, (E * inter_cols,)),
               ("up SUH", rotations.up_suh, suh_ok), ("down SVH", rotations.down_svh, svh_ok)]
@@ -833,6 +836,7 @@ def run_fitq2_slots_ws_a8(
 __all__ = [
     "FitqSlotsWsA8Binding",
     "FitqSlotsWsA8CompileResult",
+    "WS8S_MOE_BLOCK_SIZE",
     "bind_fitq2_slots_ws_a8",
     "compile_fitq2_slots_ws_a8",
     "compute_fitq_w2_scale_bound_slots",

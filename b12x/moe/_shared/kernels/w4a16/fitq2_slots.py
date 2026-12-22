@@ -211,7 +211,7 @@ def compile_fitq2_slots(
     fitq_n64_major: bool | None = None,
     swiglu_limit: float | None = None,
     activation: str = "silu",
-    moe_block_size: int = 8,
+    moe_block_size: int | None = None,
     rotation_input_dtype: str = "bf16",
     full_rotation_output_dtype: str = "fp32",
     route_ids_dtype: torch.dtype = torch.int32,
@@ -228,15 +228,19 @@ def compile_fitq2_slots(
     ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
     defaults (:func:`a8r_validate_plan`). ``a8_decode`` defaults to ``not warp_specialized``: ``warp_specialized=True``
-    is the WS INT8 prefill (:func:`.fitq2_slots_ws_a8_host.compile_fitq2_slots_ws_a8`)."""
+    is the WS INT8 prefill (:func:`.fitq2_slots_ws_a8_host.compile_fitq2_slots_ws_a8`). ``moe_block_size`` defaults to
+    the path's own: 8 for the decodes, ``WS8S_MOE_BLOCK_SIZE`` for the WS INT8 prefill."""
     if a8_decode is None:
         a8_decode = not warp_specialized
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
     if ws_a8 or (activations == "a16" and not a8_decode and not warp_specialized):
         if ws_a8:
+            from .fitq2_slots_ws_a8_host import WS8S_MOE_BLOCK_SIZE as default_block
             from .fitq2_slots_ws_a8_host import compile_fitq2_slots_ws_a8 as compile_path
         else:
-            compile_path = _compile_fitq2_slots_a16
+            default_block, compile_path = 8, _compile_fitq2_slots_a16
+        if moe_block_size is None:
+            moe_block_size = default_block
         return compile_path(
             size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
             route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
@@ -251,6 +255,8 @@ def compile_fitq2_slots(
         raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode (activations='a8', a8_decode=True), an A16 "
                          "decode (activations='a16', a8_decode=False, warp_specialized=False) and a WS INT8 prefill "
                          "(activations='a8', warp_specialized=True); A16 prefill runs the paired kernels")
+    if moe_block_size is None:
+        moe_block_size = 8
     options.pop("slot_kernel", None)
     options.pop("tier0_num_experts", None)
     options.pop("tier1_num_experts", None)

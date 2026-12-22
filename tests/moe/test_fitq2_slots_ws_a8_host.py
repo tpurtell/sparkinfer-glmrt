@@ -235,6 +235,101 @@ def test_every_class_keeps_its_ctas_resident_with_static_shared_memory(arch):
         assert not host.ws8s_ctas_fit(r["dynamic"] + slack + 1, r["ctas"], r["smem"]), r
 
 
+_BLOCK_CHILD = r"""
+import json, types
+from b12x._lib.aot_target import describe_target
+target = describe_target("sm_120a")
+from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+for mod in (mt, fs):
+    mod.b12x_compile = lambda kernel, *a, **k: object()
+    mod._trellis256_execution_lut = lambda *a, **k: None
+mt.compile_w4a16_topk_sum = lambda **k: types.SimpleNamespace(**k)
+ws.compile_fitq_topk_sum_a8 = lambda **k: types.SimpleNamespace(**k)
+sms = int(target.multi_processor_count)
+paths = {
+    "a8_decode": dict(size_m=16, activations="a8", a8_decode=True),
+    "a16_decode": dict(size_m=16, activations="a16", a8_decode=False),
+    "a8_prefill": dict(size_m=1024, activations="a8", a8_decode=False, warp_specialized=True, a8_schedule="fused",
+                       broadcast_suh=True, ws_dynamic_tiles=True),
+}
+for path, extra in paths.items():
+    kw = dict(hidden_size=2048, intermediate_size=512, top_k=8, route_num_experts=256, max_m_blocks=160, sms=sms,
+              workspace_sms=sms, max_shared_mem=int(target.shared_memory_per_block_optin), trellis_codebook="fitq",
+              force_tile_config=(64, 256, 64, 256), tier_bits=(2020, 2030), fitq_srow_bytes=4, **extra)
+    for entry in (fs.compile_fitq2_slots, mt.compile_mixed_trellis):
+        for block in (None, 8, 16, 32, 64):
+            fs._CACHE.clear()
+            try:
+                launch = entry(**kw, **({} if block is None else {"moe_block_size": block}))
+                got = [launch.moe_block_size, repr(launch.kernel.__cache_key__)]
+            except ValueError as e:
+                got = [None, str(e)]
+            print(json.dumps([path, entry.__name__, block, *got]))
+"""
+
+
+def test_an_omitted_route_block_takes_the_paths_own_default():
+    """Review #4096: ``compile_fitq2_slots`` handed the decodes' block of 8 to the WS INT8 prefill, which takes 16, 32
+    or 64. Through both entry points an omitted ``moe_block_size`` plans the path's default (the decodes 8, the
+    prefill 64) and an explicit one is left alone."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    proc = subprocess.run([sys.executable, "-c", _BLOCK_CHILD], capture_output=True, text=True, timeout=600,
+                          env=dict(os.environ, PYTHONPATH=root, CUDA_VISIBLE_DEVICES=""))
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("[")]
+    got = {(path, entry, block): (used, plan) for path, entry, block, used, plan in rows}
+    assert len(got) == 30
+    takes = {"a8_decode": (8,), "a16_decode": (8,), "a8_prefill": (16, 32, 64)}
+    default = {"a8_decode": 8, "a16_decode": 8, "a8_prefill": host.WS8S_MOE_BLOCK_SIZE}
+    for (path, entry, block), (used, plan) in got.items():
+        want = default[path] if block is None else block if block in takes[path] else None
+        assert used == want, (path, entry, block, used, plan[:300])
+        if block is None:
+            assert plan == got[path, entry, default[path]][1], (path, entry)
+
+
+def _bind_one_layer(broadcast, *, up_rows, gate_rows, E=8, H=128):
+    from dataclasses import MISSING, fields
+
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
+    from tests.moe.test_fitq2_slots_cpu import _cpu_tier
+
+    values = dict(hidden_size=H, intermediate_size=H, top_k=2, total_experts=E, route_num_experts=E,
+                  trellis_codebook="fitq", fitq_srow_bytes=2, tile_order="input_major", activation="silu",
+                  slot_class="L", code_menu=host.ws8s_class_menu("L"), broadcast_suh=broadcast, broadcast_svh=False,
+                  fitq_ws_a8_accum_bits=32, fitq_ws_a8_shared_rotation=False)
+    launch = host.FitqSlotsWsA8CompileResult(**{
+        f.name: values.get(f.name) for f in fields(host.FitqSlotsWsA8CompileResult)
+        if f.default is MISSING and f.default_factory is MISSING})
+    rows = [list(range(E))] * 3
+    # Rows that differ per expert: what a one-row device view would drop silently.
+    suh = lambda n: torch.arange(1, n + 1, dtype=torch.float16).repeat_interleave(H).contiguous()  # noqa: E731
+    rotations = MixedTrellisRotations(intermediate=torch.ones(E, 3 * H, dtype=torch.float16), gate_suh=suh(gate_rows),
+                                      up_suh=suh(up_rows), down_svh=torch.ones(E, H, dtype=torch.float16))
+    return host.bind_fitq2_slots_ws_a8([_cpu_tier(2020, E, E)], [2020], torch.arange(E, dtype=torch.int32),
+                                       torch.tensor(rows, dtype=torch.int32).reshape(-1), rotations, launch,
+                                       counts=((E, E, E),))
+
+
+def test_bind_takes_exactly_the_suh_rows_the_kernel_reads():
+    """Review #4096: with ``broadcast_suh`` the kernels view one SUH row, so a per-expert table is refused by name
+    (it would rotate every expert with row 0); without it, a single row is."""
+    assert _bind_one_layer(True, up_rows=1, gate_rows=1).k == 1
+    assert _bind_one_layer(False, up_rows=8, gate_rows=8).k == 1
+    for broadcast, right, wrong, size in ((True, 1, 8, 128), (False, 8, 1, 1024)):
+        with pytest.raises(ValueError, match=f"up SUH must be .* {size} elements"):
+            _bind_one_layer(broadcast, up_rows=wrong, gate_rows=right)
+        with pytest.raises(ValueError, match=f"gate SUH must be .* {size} elements"):
+            _bind_one_layer(broadcast, up_rows=right, gate_rows=wrong)
+
+
 def test_ws8s_device_parameters_are_reassigned_only_to_be_returned():
     """(d)'s hang (871b5eb2): a copied body's local that shares a kernel parameter's name overwrites it for the rest
     of a persistent CTA. No ``@cute.kernel`` here stores a parameter's name; a device helper may only where it returns
