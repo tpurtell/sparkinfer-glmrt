@@ -30,8 +30,9 @@ GUARD_ROWS = (1, 15, 17, 64, 65, 127, 128)
 # whole and on one of two GPUs, and whether a K-split output stays FP32.
 NATIVE = {
     "kimi": ((18432, 1536, 0), (9216, 1536, 0), (7168, 12288, 0), (7168, 6144, 1), (1536, 7168, 0), (640, 7168, 0),
-             (12288, 7168, 0), (6144, 7168, 0), (3072, 7168, 0), (7168, 6144, 0), (7168, 3072, 1), (3584, 7168, 0),
-             (7168, 3584, 0), (33792, 7168, 0), (16896, 7168, 0), (7168, 33792, 0), (7168, 16896, 1)),
+             (12288, 7168, 0), (6144, 7168, 0), (3072, 7168, 0), (7168, 6144, 0), (7168, 3072, 0), (7168, 3072, 1),
+             (3584, 7168, 0), (7168, 3584, 0), (33792, 7168, 0), (16896, 7168, 0), (7168, 33792, 0), (7168, 16896, 0),
+             (7168, 16896, 1)),
     "muse": ((8192, 8192, 0), (8192, 4096, 0), (8192, 4096, 1), (4096, 8192, 0), (1024, 8192, 0), (512, 8192, 0),
              (2048, 8192, 0), (8192, 2048, 1)),
     "inkling2": ((6144, 4608, 1), (3072, 4608, 1), (768, 4608, 1), (384, 4608, 1), (1024, 4608, 1), (512, 4608, 1),
@@ -39,7 +40,7 @@ NATIVE = {
 }
 NATIVE_CASES = [f"native-{family}-{n}-{k}-{'f32' if f32 else 'bf16'}"
                 for family, shapes in NATIVE.items() for n, k, f32 in shapes]
-QWEN4_CASES = ["router", "shared", "attn_in_w8", "attn_o_w8", "gdn_w8"]
+QWEN4_CASES = ["router", "shared", "shared_tp2", "attn_in_w8", "attn_o_w8", "gdn_w8"]
 CASES = QWEN4_CASES + NATIVE_CASES
 
 
@@ -102,18 +103,22 @@ def _case(name):
             program.launch(place(x[first:first + rows].clone()), *map(place, weight), out, scalars=(rows,))
             return (out,)
         return launch
-    if name in ("router", "shared"):
+    if name in ("router", "shared", "shared_tp2"):
         x = _randn((BUDGET, g.hidden), 1)
         if name == "router":
             program = qwen4.compile_qwen4_router_scores_aot(g)
             weights = (_randn((g.routed_experts, g.hidden), 2, 0.02),)
             shape, dtype = g.routed_experts, torch.float32
         else:
-            program = qwen4.compile_qwen4_shared_aot(g)
+            from b12x.integration.cuteafd._common import qwen4_tp2_half
+
+            tp2 = name == "shared_tp2"  # one of two GPUs: half the inner width, an unrounded FP32 partial
+            shared = qwen4_tp2_half(g) if tp2 else g
+            program = qwen4.compile_qwen4_shared_aot(shared, output_dtype="float32" if tp2 else "bfloat16")
             gate_up = _randn((program.geometry["rows"], g.hidden), 2, 0.02)
-            gate_up[2 * g.shared_inter + 1:] = 0
-            weights = (gate_up, _randn((g.hidden, g.shared_inter), 3, 0.02))
-            shape, dtype = g.hidden, torch.bfloat16
+            gate_up[2 * shared.shared_inter + 1:] = 0
+            weights = (gate_up, _randn((g.hidden, shared.shared_inter), 3, 0.02))
+            shape, dtype = g.hidden, torch.float32 if tp2 else torch.bfloat16
 
         def launch(first, rows, place=keep):
             out = torch.full((rows, shape), float("nan"), dtype=dtype, device="cuda")
