@@ -1,6 +1,7 @@
 """Two BF16 projections of the same rows in one launch (``compile_bf16_joined_projection_aot``).
 
-``ordered_k16`` returns the bits of two ``compile_bf16_projection_aot`` programs at every row count.
+``ordered_k16`` returns the bits of two ``compile_bf16_projection_aot`` programs at every row count,
+also with ``whole_tile``, which reads 16 rows of ``x`` whatever stands behind the live ones.
 ``split_k`` sums in another order: its rows do not depend on the batch up to 128 rows, its error is
 that of the single programs, and wider batches run those programs.
 """
@@ -25,10 +26,11 @@ def _b12x():
     require_b12x()
 
 
-def _case(k, widths, outputs, reduction):
+def _case(k, widths, outputs, reduction, whole_tile=False):
     from b12x.integration.cuteafd.native_projection import compile_bf16_joined_projection_aot, compile_bf16_projection_aot
 
-    joined = compile_bf16_joined_projection_aot(input_features=k, output_features=widths, outputs=outputs, reduction=reduction)
+    joined = compile_bf16_joined_projection_aot(input_features=k, output_features=widths, outputs=outputs,
+                                                reduction=reduction, whole_tile=whole_tile)
     single = [compile_bf16_projection_aot(input_features=k, output_features=n, output=o) for n, o in zip(widths, outputs)]
     gen = torch.Generator(device="cuda").manual_seed(k + sum(widths))
     x = torch.randn((max(ROWS), k), generator=gen, device="cuda").bfloat16()
@@ -38,8 +40,9 @@ def _case(k, widths, outputs, reduction):
         return [torch.full((max(ROWS) + 1, n), float("nan"), dtype=DTYPE[o], device="cuda") for n, o in zip(widths, outputs)]
 
     def run_joined(rows, first=0):
-        out = blank()
-        joined.launch(x[first:], *w, *out, scalars=(rows,))
+        out, source = blank(), x[first:first + max(rows, 16)].clone()
+        source[rows:] = float("nan")
+        joined.launch(source, *w, *out, scalars=(rows,))
         return _checked(out, rows)
 
     def run_single(rows):
@@ -62,10 +65,11 @@ def _same(a, b):
     return all(torch.equal(p.contiguous().view(torch.uint8), q.contiguous().view(torch.uint8)) for p, q in zip(a, b))
 
 
+@pytest.mark.parametrize("whole_tile", [False, True])
 @pytest.mark.parametrize("k,widths,outputs", CHAIN)
-def test_chain_pairs_keep_the_single_programs_bits(k, widths, outputs):
-    joined, _, _, run_joined, run_single = _case(k, widths, outputs, "ordered_k16")
-    assert joined.geometry["reduction"] == "ordered_k16"
+def test_chain_pairs_keep_the_single_programs_bits(k, widths, outputs, whole_tile):
+    joined, _, _, run_joined, run_single = _case(k, widths, outputs, "ordered_k16", whole_tile)
+    assert (joined.geometry["reduction"], joined.geometry["x_rows_min"]) == ("ordered_k16", 16 if whole_tile else 1)
     for rows in ROWS:
         assert _same(run_joined(rows), run_single(rows)), rows
 
