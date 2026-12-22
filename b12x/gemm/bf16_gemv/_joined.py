@@ -232,6 +232,7 @@ class _JoinedSkinnyKernel:
         self.k, self.cols, self.rows_per_tile, self.threads = int(k), int(cols), int(rows_per_tile), int(threads)
         self.parts = [SkinnyBf16Gemv(n, k, out_dtype=dtype, cols=cols, rows_per_tile=rows_per_tile, threads=threads)
                       for n, dtype in zip(widths, out_dtypes)]
+        self.gemv = self.parts[0]  # the tile both weights share
         self.first = self.parts[0].n // self.cols
         self.blocks = self.first + self.parts[1].n // self.cols
 
@@ -245,7 +246,6 @@ class _JoinedSkinnyKernel:
     @cute.kernel
     def kernel(self, x: cute.Pointer, w0: cute.Pointer, w1: cute.Pointer, out0: cute.Pointer, out1: cute.Pointer,
                rows: Int32):
-        gemv = self.parts[0]
         tidx = Int32(cute.arch.thread_idx()[0])
         block = Int32(cute.arch.block_idx()[0])
         row0 = Int32(cute.arch.block_idx()[1]) * Int32(self.rows_per_tile)
@@ -254,32 +254,32 @@ class _JoinedSkinnyKernel:
         weight, column = Int64(w0.toint()), Int64(block) * Int64(self.cols)
         if second:
             weight, column = Int64(w1.toint()), Int64(block - Int32(self.first)) * Int64(self.cols)
-        storage = cutlass_utils.SmemAllocator().allocate(gemv._storage())
+        storage = cutlass_utils.SmemAllocator().allocate(self.gemv._storage())
         partial = storage.partial.get_tensor(
-            cute.make_layout((gemv.warps, gemv.outputs), stride=(gemv.outputs, 1)))
-        acc = cute.make_rmem_tensor(cute.make_layout((gemv.outputs,), stride=(1,)), Float32)
-        for i in cutlass.range_constexpr(gemv.outputs):
+            cute.make_layout((self.gemv.warps, self.gemv.outputs), stride=(self.gemv.outputs, 1)))
+        acc = cute.make_rmem_tensor(cute.make_layout((self.gemv.outputs,), stride=(1,)), Float32)
+        for i in cutlass.range_constexpr(self.gemv.outputs):
             acc[i] = Float32(0.0)
         w_base = weight + column * Int64(self.k * 2) + Int64(tidx) * Int64(16)
         x_base = Int64(x.toint()) + Int64(row0) * Int64(self.k * 2) + Int64(tidx) * Int64(16)
         if live >= Int32(self.rows_per_tile):
-            gemv._loop_fixed(acc, w_base, x_base, self.rows_per_tile)
+            self.gemv._loop_fixed(acc, w_base, x_base, self.rows_per_tile)
         elif live == Int32(4):
-            gemv._loop_fixed(acc, w_base, x_base, 4)
+            self.gemv._loop_fixed(acc, w_base, x_base, 4)
         elif live == Int32(1):
-            gemv._loop_fixed(acc, w_base, x_base, 1)
+            self.gemv._loop_fixed(acc, w_base, x_base, 1)
         else:
             self._loop_live(acc, w_base, x_base, live)
-        for i in cutlass.range_constexpr(gemv.outputs):
+        for i in cutlass.range_constexpr(self.gemv.outputs):
             value = acc[i]
             for shift in cutlass.range_constexpr(5):
                 value = value + cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
             acc[i] = value
         if tidx % Int32(32) == Int32(0):
-            for i in cutlass.range_constexpr(gemv.outputs):
+            for i in cutlass.range_constexpr(self.gemv.outputs):
                 partial[tidx // Int32(32), i] = acc[i]
         cute.arch.sync_threads()
-        if tidx < Int32(gemv.outputs):
+        if tidx < Int32(self.gemv.outputs):
             if second:
                 self.parts[1]._store(partial, out1, column, row0, live, tidx)
             else:
@@ -287,8 +287,7 @@ class _JoinedSkinnyKernel:
 
     @cute.jit
     def _loop_live(self, acc: cute.Tensor, w_base: Int64, x_base: Int64, live: Int32):
-        gemv = self.parts[0]
-        for step in cutlass.range_constexpr(gemv.steps):
+        for step in cutlass.range_constexpr(self.gemv.steps):
             offset = step * self.threads * 16
             wv = cute.make_rmem_tensor(cute.make_layout((self.cols * 8,), stride=(1,)), Float32)
             for c in cutlass.range_constexpr(self.cols):
@@ -298,7 +297,7 @@ class _JoinedSkinnyKernel:
                     wv[8 * c + 2 * j + 1] = _bf16_hi(words[j])
             for m in cutlass.range_constexpr(self.rows_per_tile):
                 if Int32(m) < live:
-                    gemv._accumulate(acc, wv, x_base + Int64(m * self.k * 2 + offset), m)
+                    self.gemv._accumulate(acc, wv, x_base + Int64(m * self.k * 2 + offset), m)
 
 
 def _split_threads(k: int) -> int:
