@@ -68,6 +68,18 @@ def test_qwen4_hc_and_gdn_ba_uniform_route_contract_cpu():
         )
 
 
+def test_split_k_projection_tiles_cannot_change_the_partition_cpu():
+    """``partial_bytes`` and the folds size the partials by ``splits``: a tile setting may not write other planes."""
+    from b12x.integration.cuteafd import qwen4
+    from b12x.integration.cuteafd._qwen4moe_splitk import SplitKBf16Projection
+
+    tiled = SplitKBf16Projection(260, 8192, 16, use_pdl=True, **qwen4.HC_PREFILL_DOWN_TILES)
+    assert tiled.splits == tiled.inner.kernel.split_k == 16
+    for split_k in (8, 16):
+        with pytest.raises(ValueError, match="split_k"):
+            SplitKBf16Projection(260, 8192, 16, **{**qwen4.HC_PREFILL_DOWN_TILES, "split_k": split_k})
+
+
 def _graph_kernel_symbols(graph: torch.cuda.CUDAGraph) -> list[str]:
     import cuda.bindings.driver as cuda
 
