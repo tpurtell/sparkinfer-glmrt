@@ -116,7 +116,7 @@ def test_lazy_exports_and_contract_validation():
             expected_dtype,
         ]
         assert [o.role for o in base_ops] == ["in", "in", "in", "in", "out"]
-        assert [o.align for o in base_ops] == [16, 16, 8, 4, 16]
+        assert [o.align for o in base_ops] == [16, 16, 8, 4, 2 if output == "bf16" else 4]
 
         live_ops = nvfp4_w4a16_linear_operands(output=output, live_rows=True)
         assert [o.name for o in live_ops] == [o.name for o in base_ops] + ["live_rows_ptr"]
