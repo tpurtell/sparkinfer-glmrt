@@ -5,7 +5,8 @@ the sequences and against a recurrence that first applies the last steps' accept
 One simulated decode step = every GDN layer's recurrence (``spec`` = 1), then the commit of the accepted rows.
 Arms: ``base`` (today's two kernels) and ``control`` (the same programs again); ``sC`` (sequences split over
 CTAs, groups of C rows, today's commit); ``fC/N`` (fold: pending rows applied by the next recurrence, each
-sequence's state stored every N steps, no commit).
+sequence's state stored every N steps, no commit); ``pC/N`` (the same fold with the pending rows' records loaded
+ahead, together with the state, instead of row after row).
 Every arm owns 16 state slots per layer. A step of n sequences runs for 16 / n disjoint slot sets, all
 recurrences before all commits, so that at least 1 GB lies between two reads of one state (the L2 is 128 MB).
 Bits: every output row and the flushed state against ``base``, with fixed and random sequence shapes.
@@ -18,10 +19,11 @@ import torch
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 
 from b12x._lib.intrinsics import ld_global_nc_v2_u32, ld_global_v4_f32, ld_shared_v4_f32, shared_ptr_to_u32, \
-    st_global_v4_f32, st_shared_v4_f32
+    st_global_v4_f32, st_shared_v4_f32, u32_as_f32
+from b12x._lib.live_rows import ld_global_i32_held
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 from b12x.integration.cuteafd._glm_kernels import _rsqrt, _warp_sum
@@ -35,6 +37,7 @@ LAYERS, SLOTS, KEY_HEADS = 30, 16, 16
 STEP_ROWS = 128                # rows of today's replay record
 HALF = 32                      # pending rows per slot and half of the fold's record area
 FOLD_ROWS = SLOTS * 2 * HALF   # rows of the fold's record
+AHEAD = 8                      # pending rows whose records a thread holds in registers at once
 
 
 class GdnFold(Qwen4GdnRecurrent):
@@ -42,9 +45,9 @@ class GdnFold(Qwen4GdnRecurrent):
     ``[z * group, (z + 1) * group)``. ``fold``: ``tables`` i32 ``[4, rows]`` holds each row's record row and, at a
     sequence's first row, its first pending record row, its pending rows and whether to store the state after them."""
 
-    def __init__(self, *, group: int, fold: bool, **kw):
+    def __init__(self, *, group: int, fold: bool, ahead: bool, **kw):
         super().__init__(use_pdl=False, **kw)
-        self.group, self.fold = int(group), bool(fold)
+        self.group, self.fold, self.ahead = int(group), bool(fold), bool(ahead)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
@@ -63,6 +66,23 @@ class GdnFold(Qwen4GdnRecurrent):
         self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, first_t, out_t, replay, tables_t, spec, rows).launch(
             grid=(self.heads, HEAD // self.v_block, (rows + Int32(self.group - 1)) // Int32(self.group)),
             block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _load_ahead(self, k_at: Int64, g_at: Int64, v_at: Int64, pending: Int64, begin: Int32, count: Int32,
+                    pk: cute.Tensor, pg: cute.Tensor, pv: cute.Tensor):
+        """Issues the record loads of pending rows ``begin .. begin + AHEAD`` (below ``count``) without using any."""
+        for i in cutlass.range_constexpr(AHEAD):
+            if begin + Int32(i) < count:
+                at = pending + Int64(begin + Int32(i))
+                k_0, k_1, k_2, k_3 = ld_global_v4_f32(k_at + at * Int64(self.key_heads * HEAD * 4))
+                pk[4 * i] = k_0
+                pk[4 * i + 1] = k_1
+                pk[4 * i + 2] = k_2
+                pk[4 * i + 3] = k_3
+                g0, g1 = ld_global_nc_v2_u32(g_at + at * Int64(self.heads * 2 * 4))
+                pg[2 * i] = u32_as_f32(g0)
+                pg[2 * i + 1] = u32_as_f32(g1)
+                pv[i] = u32_as_f32(Uint32(ld_global_i32_held(v_at + at * Int64(self.heads * HEAD * 4))))
 
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, a_raw: cute.Tensor, b_raw: cute.Tensor, a_log: cute.Tensor,
@@ -138,6 +158,19 @@ class GdnFold(Qwen4GdnRecurrent):
         if current >= Int64(0):
             s0, s1, s2, s3 = ld_global_v4_f32(state_base + current * slot_bytes)
 
+        pk = cute.make_rmem_tensor(cute.make_layout((4 * AHEAD,), stride=(1,)), Float32)
+        pg = cute.make_rmem_tensor(cute.make_layout((2 * AHEAD,), stride=(1,)), Float32)
+        pv = cute.make_rmem_tensor(cute.make_layout((AHEAD,), stride=(1,)), Float32)
+        pending = Int64(0)
+        count = Int32(0)
+        k_at = replay_k_base + (kh * Int64(HEAD) + k0) * Int64(4)
+        g_at = base + Int64(layout["gates"]) + head * Int64(2 * 4)
+        v_at = base + Int64(layout["v"]) + (head * Int64(HEAD) + v_row) * Int64(4)
+        if cutlass.const_expr(self.ahead):
+            pending = Int64(tables[1, Int64(r0)])
+            count = Int32(tables[2, Int64(r0)])
+            self._load_ahead(k_at, g_at, v_at, pending, Int32(0), count, pk, pg, pv)
+
         t0 = r0
         while t0 < live:
             rem = live - t0
@@ -198,7 +231,33 @@ class GdnFold(Qwen4GdnRecurrent):
                     else:
                         s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                     current = slot
-                if cutlass.const_expr(self.fold):
+                    if cutlass.const_expr(self.ahead):
+                        pending = Int64(tables[1, row])
+                        count = Int32(tables[2, row])
+                        self._load_ahead(k_at, g_at, v_at, pending, Int32(0), count, pk, pg, pv)
+                if cutlass.const_expr(self.ahead):
+                    if Int32(seq_first[row]) == Int32(row):
+                        done = Int32(0)
+                        go = Int32(1)
+                        while go == Int32(1):
+                            go = Int32(0)
+                            for i in cutlass.range_constexpr(AHEAD):
+                                if done + Int32(i) < count:
+                                    decay = pg[2 * i]
+                                    s0, s1, s2, s3 = s0 * decay, s1 * decay, s2 * decay, s3 * decay
+                                    memory = s0 * pk[4 * i] + s1 * pk[4 * i + 1] + s2 * pk[4 * i + 2] + s3 * pk[4 * i + 3]
+                                    delta = (pv[i] - _warp_sum(memory)) * pg[2 * i + 1]
+                                    s0 = s0 + pk[4 * i] * delta
+                                    s1 = s1 + pk[4 * i + 1] * delta
+                                    s2 = s2 + pk[4 * i + 2] * delta
+                                    s3 = s3 + pk[4 * i + 3] * delta
+                            done = done + Int32(AHEAD)
+                            if done < count:
+                                self._load_ahead(k_at, g_at, v_at, pending, done, count, pk, pg, pv)
+                                go = Int32(1)
+                        if Int32(tables[3, row]) != Int32(0):
+                            st_global_v4_f32(state_base + slot * slot_bytes, s0, s1, s2, s3)
+                elif cutlass.const_expr(self.fold):
                     if Int32(seq_first[row]) == Int32(row):
                         pending = Int64(tables[1, row])
                         count = Int32(tables[2, row])
@@ -275,12 +334,13 @@ def programs(heads, arms):
         out["commit", rows] = compile_program(
             k, name="bench1121_commit", operands=(op("state", f32), op("replay", f32), op("tables", i32, 4)),
             scalars=(Scalar("sequences"), Scalar("layers"), Scalar("slots")), key=("bench1121", heads, rows))
-    for fold, group in sorted({(a[0] == "f", int(a[1:].split("/")[0])) for a in arms if a[0] in "sf"}):
-        k = GdnFold(group=group, fold=fold, replay_rows=FOLD_ROWS if fold else STEP_ROWS, **kw)
-        out["f" if fold else "s", group] = compile_program(
+    for kind, group in sorted({(a[0], int(a[1:].split("/")[0])) for a in arms}):
+        fold = kind != "s"
+        k = GdnFold(group=group, fold=fold, ahead=kind == "p", replay_rows=FOLD_ROWS if fold else STEP_ROWS, **kw)
+        out[kind, group] = compile_program(
             k, name="bench1121_split", operands=(*head, op("seq_first", i32, 4), op("out", bf), op("replay", f32),
                                                  op("tables", i32, 4)),
-            scalars=step, key=("bench1121", heads, group, fold))
+            scalars=step, key=("bench1121", heads, group, kind))
     return out
 
 
@@ -290,7 +350,7 @@ class Arm:
     def __init__(self, name, progs, state0, sets):
         self.name, self.p, self.heads = name, progs, state0.shape[2]
         self.state = state0.clone()
-        self.fold = name[0] == "f"
+        self.fold = name[0] in "fp"
         self.kind = "base" if name in ("base", "control") else (name[0], int(name[1:].split("/")[0]))
         self.every = int(name.split("/")[1]) if self.fold else 1
         rows = FOLD_ROWS if self.fold else STEP_ROWS
@@ -377,7 +437,7 @@ def mixed(rng):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out")
-    ap.add_argument("--arms", default="s4,s8,f4/1,f4/2,f4/4")
+    ap.add_argument("--arms", default="s8,p4/1,p4/2,p8/1,p8/2")
     ap.add_argument("--heads", type=int, default=32)
     ap.add_argument("--iters", type=int, default=24)
     ap.add_argument("--bits-only", action="store_true")
@@ -425,7 +485,7 @@ def main():
     cases += [(f"random {i}", [mixed(rng) for _ in range(12)]) for i in range(6)]
     for label, steps in () if a.time_only else cases:
         reference = None
-        for name in ["base", *names, *(["f4/2 sabotaged"] if label == "random 0" and "f4/2" in names else [])]:
+        for name in ["base", *names, *[n + " sabotaged" for n in names if label == "random 0" and n in ("f4/2", "p8/2")]]:
             arm = Arm(name.split()[0], progs, state0, max(len(s) for s in steps))
             arm.sabotage = "sabotaged" in name
             got = []
