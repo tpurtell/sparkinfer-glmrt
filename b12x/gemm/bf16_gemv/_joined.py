@@ -12,8 +12,9 @@ pointers: a CTA owns columns of one of the two.
   the bytes set the time. The bits differ from the chain's.
 
 Decode and verify rows, up to ``MAX_DECODE_ROWS``, always run one kernel with one
-tile: neither the kernel nor a row's bits depend on the batch. Only wider prefill
-batches run the separate launches.
+tile: neither the kernel nor a row's bits depend on the batch. 128 rows is where the
+kernel changes, not a limit: for wider prefill batches the same object launches its
+two ``TmaBf16Projection`` kernels one after the other, whatever the row count.
 
 ``JoinedBf16Projection`` reads ``x`` in whole tiles of 32 rows there: the caller's
 ``x`` holds at least the live rows rounded up to 32. The contents behind the live
@@ -185,8 +186,8 @@ class JoinedBf16Projection:
     """``(x, w0, w1, out0, out1, rows, stream)``: dense ``[rows, N]`` outputs, BF16 or FP32 each.
 
     Up to ``MAX_DECODE_ROWS`` rows, ``x`` must hold at least ``rows`` rounded up to ``tile_rows`` (32): whole tiles are
-    read, whatever stands behind the live rows. Wider batches (prefill) run two separate ``TmaBf16Projection``
-    launches, which read ``rows``."""
+    read, whatever stands behind the live rows. For wider batches (prefill) this call launches two
+    ``TmaBf16Projection`` kernels instead, which read ``rows``."""
 
     def __init__(self, widths, k: int, *, out_dtypes=(BFloat16, BFloat16), tile: tuple = CHAIN_TILE):
         self.widths, self.k = tuple(int(n) for n in widths), int(k)
@@ -298,8 +299,8 @@ SKINNY_TILE = (2, 8)  # columns and rows a CTA, for every decode and verify widt
 
 
 class JoinedSkinnyBf16Projection:
-    """``JoinedBf16Projection``'s ABI over the split-K kernel up to ``MAX_DECODE_ROWS`` rows, separate
-    ``TmaBf16Projection`` launches (the MMA chain) above. Reads ``rows`` rows of ``x``."""
+    """``JoinedBf16Projection``'s ABI over the split-K kernel up to ``MAX_DECODE_ROWS`` rows. For wider batches this
+    call launches two ``TmaBf16Projection`` kernels (the MMA chain) instead. Reads ``rows`` rows of ``x``."""
 
     def __init__(self, widths, k: int, *, out_dtypes=(BFloat16, BFloat16), tile: tuple = SKINNY_TILE):
         self.widths, self.k, self.out_dtypes = tuple(int(n) for n in widths), int(k), tuple(out_dtypes)

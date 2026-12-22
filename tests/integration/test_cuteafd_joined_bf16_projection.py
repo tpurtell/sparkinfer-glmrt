@@ -3,7 +3,7 @@
 ``ordered_k16`` returns the bits of two ``compile_bf16_projection_aot`` programs at every row count and
 reads whole tiles of ``x`` whatever stands behind the live rows. ``split_k`` sums in another order: its
 error is that of the single programs. One kernel serves 1 to 128 rows, so a row's bits do not depend on
-the batch; wider batches run the single programs.
+the batch. Wider batches, prefill's, run the single programs' kernels in the same program.
 
 Reads past the end: every operand ends at an unmapped page, so a read or write behind it faults. Memcheck of Compute
 Sanitizer 2026.1 and 2026.2 did not report such TMA reads of this kernel. A fault ends the CUDA context, hence
@@ -22,7 +22,7 @@ import torch
 
 from ..conftest import require_b12x
 
-ROWS = (1, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33, 63, 64, 65, 127, 128, 129, 200)
+ROWS = (1, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33, 63, 64, 65, 127, 128, 129, 200, 1000, 2752, 4095, 4096)  # prefill units have up to 4096
 DECODE_ROWS = 128
 CHAIN = [(3072, (512, 768), ("f32", "bf16")), (5632, (512, 1536), ("f32", "bf16"))]
 SPLIT = [(3072, (12, 36), ("bf16", "bf16")), (3072, (24, 72), ("bf16", "bf16")), (3072, (128, 4), ("bf16", "bf16")),
@@ -111,7 +111,7 @@ def test_split_pairs_are_row_invariant_and_as_exact(k, widths, outputs):
         assert error <= 1.02 * base
 
 
-GUARD_ROWS = (1, 4, 15, 16, 17, 33, 63, 64, 65, 128, 129)
+GUARD_ROWS = (1, 4, 15, 16, 17, 33, 63, 64, 65, 128, 129, 200, 2752, 4095, 4096)
 GUARDED = [(*shape, "ordered_k16") for shape in CHAIN] + [(5632, (20, 60), ("bf16", "bf16"), "split_k"),
                                                          (5632, (128, 8), ("bf16", "bf16"), "split_k")]
 
@@ -178,7 +178,7 @@ def test_nothing_behind_the_operands_is_touched(case):
     assert done.returncode == 0 and "guarded ok" in done.stdout, done.stdout[-500:] + done.stderr[-1500:]
 
 
-@pytest.mark.parametrize("case,rows", [(0, 33), (1, 4), (1, 33), (2, 4)])
+@pytest.mark.parametrize("case,rows", [(0, 33), (1, 4), (1, 33), (2, 4), (1, 4096), (2, 4096)])
 def test_the_guard_page_catches_one_missing_row(case, rows):
     done = _run_guarded(case, [rows], missing=1)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
