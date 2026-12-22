@@ -96,7 +96,7 @@ class Package:
 
     def inputs(self, seed, mode):
         """``spread``: random experts; ``same``: one route set, so an expert gets every row. The scale of ``x`` varies
-        between the H128 blocks, so that the FP32 sums over K really round."""
+        between the H128 blocks, so that the FP32 sums over K really round; SiLU rows are small enough for FP16."""
         generator = torch.Generator(device=self.device).manual_seed(seed)
 
         def rand(*shape):
@@ -105,7 +105,8 @@ class Package:
         def randn(*shape):
             return torch.randn(shape, device=self.device, generator=generator)
 
-        x = (randn(ROWS, self.hidden // 128, 128) * torch.exp(randn(ROWS, self.hidden // 128, 1) * 1.5) * 0.02)
+        scale = 0.02 if self.activation == "situ" else 0.002
+        x = randn(ROWS, self.hidden // 128, 128) * torch.exp(randn(ROWS, self.hidden // 128, 1) * 1.5) * scale
         score = rand(ROWS, ACTIVE) if mode == "spread" else rand(1, ACTIVE).expand(ROWS, ACTIVE)
         ids, weights = score.topk(self.top_k, -1).indices.int(), rand(ROWS, self.top_k) + 1e-3
         return x.view(ROWS, self.hidden).bfloat16(), ids, weights / weights.sum(1, keepdim=True)
@@ -129,7 +130,8 @@ def package(request):
 def test_a_row_keeps_its_bits_in_every_decode_capacity(package, mode):
     x, ids, weights = package.inputs(1, mode)
     alone = torch.cat([package.launch(x[i:i + 1], ids[i:i + 1], weights[i:i + 1]) for i in range(ROWS)])
-    assert bool(alone.isfinite().all()) and float((alone == 0).float().mean()) < 0.1
+    assert bool(alone.isfinite().all()), "the data overflows"
+    assert float((alone == 0).float().mean()) < 0.1
     for rows in BATCHES:
         for first in {0, ROWS - rows}:
             part = slice(first, first + rows)
