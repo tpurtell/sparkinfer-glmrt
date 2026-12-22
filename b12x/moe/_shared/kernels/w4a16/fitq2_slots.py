@@ -22,9 +22,11 @@ Entry points:
 - :func:`fitq2_slots_dispatch`: which program a layer runs by default (the old one for one or two codes).
 - :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
 
-Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)) and the A16 decode
+Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)); the A16 decode
 (``activations="a16"``, ticket (d)): the SM120 C6 dedicated kernel (:mod:`.fitq2_slots_c6_decode`) where every code
-of the layer has a C6 body and the geometry is C6's, else the generic A16 decode (:mod:`.fitq2_slots_a16_decode`).
+of the layer has a C6 body and the geometry is C6's, else the generic A16 decode (:mod:`.fitq2_slots_a16_decode`); and
+the WS INT8 prefill (``activations="a8", warp_specialized=True``, ticket (c): :mod:`.fitq2_slots_ws_a8`, host side in
+:mod:`.fitq2_slots_ws_a8_host`).
 """
 from __future__ import annotations
 
@@ -65,6 +67,7 @@ from .fitq2_slots_a8_decode import (
     a8s_marker,
     a8s_marker_kind,
 )
+from .fitq2_slots_ws_a8 import ws8s_canonical_kind
 from .host import max_packed_route_slots
 from .kernel import (
     W4A16FusedMoeKernel,
@@ -214,7 +217,7 @@ def compile_fitq2_slots(
     route_ids_dtype: torch.dtype = torch.int32,
     workspace_sms: int | None = None,
     activations: str = "a8",
-    a8_decode: bool = True,
+    a8_decode: bool | None = None,
     live_rows: bool = False,
     warp_specialized: bool = False,
     **options,
@@ -224,9 +227,17 @@ def compile_fitq2_slots(
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
     ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). Other planner options must keep the routed INT8 decode's
-    defaults (:func:`a8r_validate_plan`)."""
-    if activations == "a16" and not a8_decode and not warp_specialized:
-        return _compile_fitq2_slots_a16(
+    defaults (:func:`a8r_validate_plan`). ``a8_decode`` defaults to ``not warp_specialized``: ``warp_specialized=True``
+    is the WS INT8 prefill (:func:`.fitq2_slots_ws_a8_host.compile_fitq2_slots_ws_a8`)."""
+    if a8_decode is None:
+        a8_decode = not warp_specialized
+    ws_a8 = activations == "a8" and warp_specialized and not a8_decode
+    if ws_a8 or (activations == "a16" and not a8_decode and not warp_specialized):
+        if ws_a8:
+            from .fitq2_slots_ws_a8_host import compile_fitq2_slots_ws_a8 as compile_path
+        else:
+            compile_path = _compile_fitq2_slots_a16
+        return compile_path(
             size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
             route_num_experts=route_num_experts, max_m_blocks=max_m_blocks, sms=sms, max_shared_mem=max_shared_mem,
             force_tile_config=force_tile_config, tier_bits=tier_bits, slot_class=slot_class,
@@ -237,9 +248,9 @@ def compile_fitq2_slots(
             workspace_sms=workspace_sms, live_rows=live_rows, **options,
         )
     if not a8_decode or activations != "a8":
-        raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode (activations='a8', a8_decode=True) and an "
-                         "A16 decode (activations='a16', a8_decode=False, warp_specialized=False); prefill runs the "
-                         "paired kernels")
+        raise ValueError("the FITQ 2.0 slot ABI has a routed INT8 decode (activations='a8', a8_decode=True), an A16 "
+                         "decode (activations='a16', a8_decode=False, warp_specialized=False) and a WS INT8 prefill "
+                         "(activations='a8', warp_specialized=True); A16 prefill runs the paired kernels")
     options.pop("slot_kernel", None)
     options.pop("tier0_num_experts", None)
     options.pop("tier1_num_experts", None)
@@ -710,7 +721,8 @@ def fitq2_code_menu_mask_a16(markers: Sequence[int]) -> int:
 SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 # The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
 # body for). A path without one is refused by name.
-_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canonical_kind}
+_DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canonical_kind,
+                   "a8_prefill": ws8s_canonical_kind}
 # One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
 # the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
 # ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
@@ -1199,13 +1211,17 @@ class _BenchBackend:
     name = "fitq2-slots"
 
     def refuse(self, path, markers):
-        if path not in ("a8d", "a16d"):
-            return f"fitq2-slots: no slot kernel for path {path} yet (tickets (b), (d): the routed decodes)"
+        if path not in ("a8d", "a16d", "a8p"):
+            return f"fitq2-slots: no slot kernel for path {path} yet (tickets (b), (d): the routed decodes; (c): a8p)"
         if not 1 <= len(markers) <= SLOT_COUNT:
             return f"fitq2-slots: {len(markers)} codes (1..{SLOT_COUNT})"
         try:
             if path == "a8d":
                 a8s_class_for(markers)
+            elif path == "a8p":
+                from .fitq2_slots_ws_a8_host import ws8s_plan
+
+                ws8s_plan(markers)
             else:
                 a16s_plan(tuple(markers), c6_ok=False)
         except ValueError as e:
@@ -1220,16 +1236,45 @@ class _BenchBackend:
         return compile_fitq2_slots(**opts)
 
     def bind(self, launch, layer):
+        if getattr(launch, "path", "") == "a8_prefill":
+            from dataclasses import replace
+
+            from .fitq2_slots_ws_a8_host import bind_fitq2_slots_ws_a8
+
+            rot = layer.rotations
+            if launch.broadcast_suh:
+                # The bench's legacy_bind for the paired arm: one SUH row, gate's for both projections when gated.
+                gate = None if rot.gate_suh is None else rot.gate_suh[:1].contiguous()
+                rot = replace(rot, gate_suh=gate, up_suh=gate if gate is not None else rot.up_suh[:1].contiguous())
+            return bind_fitq2_slots_ws_a8(layer.tiers, layer.markers, layer.global_to_combined, layer.descriptor,
+                                          rot, launch, counts=layer.counts)
         return bind_mixed_trellis_slots(layer.tiers, layer.markers, layer.global_to_combined, layer.descriptor,
                                         layer.rotations, launch, counts=layer.counts)
 
     def buffers(self, launch, device, sms):
+        if getattr(launch, "path", "") == "a8_prefill":
+            from .fitq2_slots_ws_a8_host import make_fitq2_slots_ws_a8_buffers
+
+            return make_fitq2_slots_ws_a8_buffers(launch, device=device, sms=sms)
         return make_slot_buffers(launch, device=device, sms=sms)
 
     def run(self, x, weights, ids, binding, buffers, live_rows_ptr=None):
+        if getattr(binding.launch, "path", "") == "a8_prefill":
+            if live_rows_ptr is not None:
+                raise ValueError("the WS INT8 prefill runs exact rows (no live_rows_ptr), as the paired programs")
+            from .fitq2_slots_ws_a8_host import run_fitq2_slots_ws_a8
+
+            return run_fitq2_slots_ws_a8(x, weights, ids, binding, buffers)
         return run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers, live_rows_ptr=live_rows_ptr)
 
     def route(self, launch, capacity):
+        if getattr(launch, "path", "") == "a8_prefill":
+            k = launch.kernel
+            return {"slot_class": launch.slot_class, "menu": list(launch.code_menu), "kernel": launch.slot_kernel,
+                    "class": type(k).__name__, "tiles": list(k.ws_tiles), "coop_fc2": bool(k.ws_coop_fc2),
+                    "fp16_gate": bool(getattr(k, "ws_fp16_gate", False)), "dynamic": bool(k.ws_dynamic),
+                    "fc1_stages": [k._layout_fc1["a_stages"], k._layout_fc1["bc_stages"]],
+                    "fc2_stages": [k._layout_fc2["a_stages"], k._layout_fc2["bc_stages"]]}
         return {"slot_kernel": launch.slot_kernel, "slot_class": launch.slot_class, "menu": list(launch.code_menu),
                 "launches": [list(r) for r in launch.route_launches], "blocks_per_sm": launch.blocks_per_sm,
                 "smem": launch.shared_memory_bytes}

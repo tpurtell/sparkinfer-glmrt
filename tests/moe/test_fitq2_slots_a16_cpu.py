@@ -178,7 +178,8 @@ def test_bench_backend_serves_a16_decode():
     assert be.refuse("a16d", _markers("fq1", "fq1p5", "fq2p5")) is None
     assert be.refuse("a16d", _markers("fq4", "fq5")) is None
     assert be.refuse("a8d", _markers("fq4", "fq5")) is not None
-    assert "path a8p" in be.refuse("a8p", _markers("fq2",))
+    assert be.refuse("a8p", _markers("fq4", "fq5")) is None
+    assert "path a16p" in be.refuse("a16p", _markers("fq2",))
     seen = {}
 
     def fake(**kw):
