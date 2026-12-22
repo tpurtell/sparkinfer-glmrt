@@ -116,9 +116,27 @@ _NEMOCHONK_ATTN_EXPORTS = frozenset(
 )
 
 
+_NVFP4_W4A16_LINEAR_EXPORTS = frozenset(
+    {
+        "NVFP4_W4A16_GROUP_SIZE",
+        "NVFP4_W4A16_K_ALIGNMENT",
+        "NVFP4_W4A16_LINEAR_ABI_VERSION",
+        "Nvfp4W4A16Linear",
+        "compile_nvfp4_w4a16_linear_aot",
+        "dequantize_nvfp4_w4a16_reference",
+        "nvfp4_w4a16_linear_operands",
+        "nvfp4_w4a16_linear_scalars",
+    }
+)
+
+
 def __getattr__(name: str):
     if name in _NEMOCHONK_ATTN_EXPORTS:
         from . import nemochonk_attn
 
         return getattr(nemochonk_attn, name)
+    if name in _NVFP4_W4A16_LINEAR_EXPORTS:
+        from . import nvfp4_w4a16_linear
+
+        return getattr(nvfp4_w4a16_linear, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
