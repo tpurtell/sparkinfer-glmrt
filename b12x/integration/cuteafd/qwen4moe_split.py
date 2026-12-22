@@ -60,6 +60,7 @@ __all__ = [
     "compile_qwen4moe_gdn_projected_aot",
     "compile_qwen4moe_mtp_norm_aot",
     "compile_qwen4moe_shared_act_aot",
+    "compile_qwen4moe_shared_act_joined_aot",
     "compile_qwen4moe_shared_gate_aot",
 ]
 
@@ -450,6 +451,29 @@ def compile_qwen4moe_shared_act_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_row
         operands=operands, scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "inter": i, **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: shared_act_scratch_bytes(g, rows)}, doc=__doc__)
+
+
+class _SharedActJoined(_SharedAct):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, gate_up: cute.Pointer, w_gate: cute.Pointer, hidden: cute.Pointer,
+                 logit: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.swiglu._launch(gate_up, hidden, rows, stream)
+        self.dot(x, w_gate, logit, rows, stream)
+
+
+def compile_qwen4moe_shared_act_joined_aot(g: Qwen4MoeGeometry = QWEN4_MOE):
+    """``qwen4moe_shared_act`` on gate and up rows that already lie side by side (one stacked launch wrote both)."""
+    _check(g)
+    h, i = g.hidden, g.shared_inter
+    return compile_program(_SharedActJoined(g), name="qwen4moe_shared_act_joined",
+        operands=(
+            Operand("x", torch.bfloat16, f"[rows,{h}]"),
+            Operand("gate_up", torch.bfloat16, f"[rows,{2 * i}]", note="shared_expert gate_proj | up_proj rows"),
+            Operand("w_gate", torch.bfloat16, f"[1,{h}]", note="shared_expert_gate"),
+            Operand("hidden", torch.bfloat16, f"[rows,{i}]", "out", note="down_proj input"),
+            Operand("logit", torch.bfloat16, "[rows]", "out", align=2)),
+        scalars=(Scalar("rows"),), key=(g,), geometry={"hidden": h, "inter": i},
+        doc=compile_qwen4moe_shared_act_joined_aot.__doc__)
 
 
 class _SharedGate:

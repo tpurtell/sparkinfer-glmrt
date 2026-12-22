@@ -310,6 +310,26 @@ def test_shared_seams_against_reference(rows):
         assert _same(one_h, hidden[-1:]) and _same(one_l, logit[-1:])
 
 
+@pytest.mark.parametrize("rows", [1, 5, 16, 64])
+def test_joined_shared_act_matches_the_packing_one(rows):
+    _gpu()
+    from b12x.integration.cuteafd import qwen4moe_split as split
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+
+    act, joined = split.compile_qwen4moe_shared_act_aot(), split.compile_qwen4moe_shared_act_joined_aot()
+    gen = torch.Generator(device="cuda").manual_seed(1119 + rows)
+    h, i = g.hidden, g.shared_inter
+    rand = lambda *shape: torch.randn(shape, device="cuda", generator=gen).bfloat16()
+    x, gate_up, w_gate = rand(rows, h), rand(rows, 2 * i), rand(1, h)
+    outs = [(torch.zeros((rows, i), dtype=torch.bfloat16, device="cuda"),
+             torch.zeros(rows, dtype=torch.bfloat16, device="cuda")) for _ in range(2)]
+    scratch = torch.empty(act.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda")
+    act.launch(x, gate_up[:, :i].contiguous(), gate_up[:, i:].contiguous(), w_gate, *outs[0], scratch, scalars=[rows])
+    joined.launch(x, gate_up, w_gate, *outs[1], scalars=[rows])
+    torch.cuda.synchronize()
+    assert _same(outs[0][0], outs[1][0]) and _same(outs[0][1], outs[1][1])
+
+
 def test_live_twins_replay_in_a_captured_graph():
     """One captured graph of the live twins replays at any live row count, bitwise the exact-row
     launches, padding rows untouched (frozen graph, row count in device memory)."""

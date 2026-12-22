@@ -506,6 +506,106 @@ def test_a8_decode_shared_input_bitwise(codebook: str, k: int):
     assert bool((guard == 0xA5).all())
 
 
+# (output widths of a stack, whether it owns the counters): Qwen4 gate|up and q|k|v|index_qk, and stacks with a matrix of
+# a single N128 block at the start, in the middle and at the end.
+STACKS = (((512, 512), False), ((8192, 512, 512, 640), True), ((128, 640), False), ((640, 128, 256, 128), True))
+
+
+@pytest.mark.parametrize("codebook", ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k5"))
+@pytest.mark.parametrize("widths,owner", STACKS)
+def test_a8_decode_stacked_bitwise(codebook: str, widths, owner: bool):
+    """One launch of several matrices, each read through its own payload and signs, against their single programs on
+    the same input step: F32 rows and BF16 output rows bit for bit at rows 1..64. Then the last N16 tile and the last
+    row scale of one matrix at a time change: only that tile's 16 outputs and that one output may follow, so no tile
+    reads the matrix next to its own. Payloads are separate allocations with guards behind the outputs."""
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+    from b12x.integration.cuteafd import trellis_linear as tl
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_aot, compile_trellis_output_stacked_aot
+
+    k, n = 2048, sum(widths)
+    rng = np.random.default_rng(1119 + n)
+    payloads, svhs = [], []
+    for w in widths:
+        raw, _ = _tiles(rng, k * w // 256, ref.DENSE_CODE[codebook])
+        srow = np.frombuffer(rng.uniform(0.25, 4.0, w).astype(np.float32).tobytes(), dtype=np.uint8)
+        payloads.append(torch.tensor(np.concatenate([np.frombuffer(raw, dtype=np.uint8), srow]), device="cuda"))
+        svhs.append(torch.tensor(rng.choice(np.float32([-1.0, 1.0]), w) * rng.uniform(0.5, 2.0, w), dtype=torch.float16,
+                                 device="cuda"))
+    wide = max(8192, n)
+    shared = tl.compile_trellis_input_a8_decode_aot(input_features=k, output_features=wide, codebook=codebook, max_rows=64)
+    step = tl.compile_trellis_input_a8_decode_aot(input_features=k, output_features=n, codebook=codebook, max_rows=64) \
+        if owner else shared
+    stacked = tl.compile_trellis_linear_a8_decode_stacked_aot(
+        input_features=k, output_widths=widths, codebook=codebook, max_rows=64, counter_owner=owner)
+    out_stacked = compile_trellis_output_stacked_aot(widths=widths)
+    single = {w: (tl.compile_trellis_linear_a8_decode_prequant_aot(
+        input_features=k, output_features=w, bits=ref.DENSE_BITS[codebook], codebook=codebook, max_rows=64),
+        compile_trellis_output_aot(features=w, output_dtype="bf16", max_rows=4096)) for w in set(widths)}
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    gen = torch.Generator(device="cuda").manual_seed(n)
+    x = torch.randn((64, k), device="cuda", generator=gen) * torch.exp(torch.randn((64, 1), device="cuda", generator=gen))
+    x[3, 128:256] = 0
+    x = x.to(torch.bfloat16)
+    suh = (torch.randint(0, 2, (k,), device="cuda", generator=gen) * 2 - 1).to(torch.float16)
+    scratch = torch.empty(a8d_scratch_bytes(64, k, wide), dtype=torch.uint8, device="cuda")
+    acc = torch.empty(64 * n + 4096, device="cuda")
+    out = torch.empty(64 * n + 4096, dtype=torch.bfloat16, device="cuda")
+
+    def run(rows):
+        scratch.random_(0, 256, generator=gen)
+        acc.fill_(float("nan"))
+        out.fill_(float("nan"))
+        step.launch(x, suh, scratch, scalars=(rows, limit))
+        stacked.launch(*payloads, scratch, acc, scalars=(rows, limit))
+        out_stacked.launch(acc, *svhs, out, scalars=(rows, limit))
+        assert torch.isnan(acc[rows * n:]).all() and torch.isnan(out[rows * n:]).all(), rows
+        return acc[:rows * n].view(torch.int32).view(rows, n).clone(), out[:rows * n].view(torch.int16).view(rows, n).clone()
+
+    for rows in range(1, 65):
+        got_acc, got_out = run(rows)
+        shared.launch(x, suh, scratch, scalars=(rows, limit))
+        start = 0
+        for w, payload, svh in zip(widths, payloads, svhs):
+            a, o = torch.empty((rows, w), device="cuda"), torch.empty((rows, w), dtype=torch.bfloat16, device="cuda")
+            single[w][0].launch(payload, scratch, a, scalars=(rows, limit))
+            single[w][1].launch(a, svh, o, scalars=(rows, limit))
+            assert torch.equal(got_acc[:, start:start + w], a.view(torch.int32)), (rows, w, start)
+            assert torch.equal(got_out[:, start:start + w], o.view(torch.int16)), (rows, w, start)
+            start += w
+
+    tile = (payloads[0].numel() - 4 * widths[0]) // (k * widths[0] // 256)
+    for rows in (1, 16, 32, 64):
+        base, _ = run(rows)
+        start = 0
+        for w, payload in zip(widths, payloads):
+            saved = payload.clone()
+            # K16 stride of 8 tiles; the last tile of every K16 of the last N128 block is outputs w - 16 .. w - 1.
+            tiles = payload[:k * w // 256 * tile].view(w // 128, k // 16, 8, tile)
+            tiles[-1, :, 7] = tiles[-1, :, 7].flip(0).clone()
+            changed = (run(rows)[0] != base).any(dim=0).nonzero()[:, 0]
+            assert changed.numel() and changed.min() >= start + w - 16 and changed.max() < start + w, (rows, w, start)
+            payload.copy_(saved)
+            srow = payload[-4 * w:].view(torch.float32)
+            srow[-1] *= 2
+            changed = (run(rows)[0] != base).any(dim=0).nonzero()[:, 0]
+            assert changed.tolist() == [start + w - 1], (rows, w, start)
+            payload.copy_(saved)
+            start += w
+
+
+def test_a8_decode_stacked_refuses_bad_widths():
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_decode_stacked_aot
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot
+
+    for widths in ((512,), (512, 512, 512), (512, 64)):
+        with pytest.raises(ValueError):
+            compile_trellis_linear_a8_decode_stacked_aot(input_features=2048, output_widths=widths, codebook="fitq_q4k6")
+        with pytest.raises(ValueError):
+            compile_trellis_output_stacked_aot(widths=widths)
+    with pytest.raises(ValueError):
+        compile_trellis_output_stacked_aot(widths=(512, 512), max_rows=65)
+
+
 @pytest.mark.parametrize("n", (4096, 512, 640))
 def test_a8_decode_plain8_counter_route_matches_n16(n: int):
     """plain8 at 49..64 rows on SM120: the two-launch program takes the cross-CTA counter route, the shared-input GEMM

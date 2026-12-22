@@ -506,3 +506,81 @@ def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, 
         scalars=(Scalar("rows"), Scalar("cta_limit")),
         key=tuple(g.values()) + (("live_rows",) if live_rows else ()),
         geometry={**g, "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})}, doc=__doc__)
+
+
+class _StackedOutput2:
+    """``_Transform``'s output kernel over the rows of several matrices side by side, each with its own signs."""
+
+    def __init__(self, widths, max_rows):
+        self.widths, self.features = widths, sum(widths)
+        self.max_rows, self.blocks = max_rows, self.features // 128
+        self.core = _Transform(self.features, max_rows, False)
+
+    @cute.kernel
+    def kernel(self, source: cute.Pointer, scales, output: cute.Pointer, rows: Int32):
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane, warp = tid & Int32(31), tid >> Int32(5)
+        task = Int32(cute.arch.block_idx()[0]) * Int32(4) + warp
+        step = Int32(cute.arch.grid_dim()[0]) * Int32(4)
+        x = cute.make_tensor(source, cute.make_layout(self.max_rows * self.features))
+        y = cute.make_tensor(output, cute.make_layout(self.max_rows * self.features))
+        while task < rows * Int32(self.blocks):
+            row, block = task // Int32(self.blocks), task % Int32(self.blocks)
+            # The block's signs: matrix i holds the outputs from start on.
+            signs = Int64(scales[0].toint())
+            start = self.widths[0]
+            for i in cutlass.range_constexpr(1, len(self.widths)):
+                here = Int64(scales[i].toint()) - Int64(start * 2)
+                signs = Int64(cutlass.select_(block >= Int32(start // 128), here, signs))
+                start += self.widths[i]
+            col = block * Int32(128) + lane * Int32(4)
+            s = cute.make_tensor(cute.make_ptr(Float16, signs, cute.AddressSpace.gmem, assumed_align=2),
+                                 cute.make_layout(self.features))
+            offset = row.to(Int64) * Int64(self.features) + col.to(Int64)
+            s0, s1 = s[col].to(Float32), s[col + Int32(1)].to(Float32)
+            s2, s3 = s[col + Int32(2)].to(Float32), s[col + Int32(3)].to(Float32)
+            self.core._transform_at(x, y, x, offset, row, block, lane, s0, s1, s2, s3)
+            task += step
+
+    @cute.jit
+    def launch(self, input: cute.Pointer, svhs, output: cute.Pointer, rows: Int32, cta_limit: Int32,
+               stream: cuda.CUstream):
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            self.kernel(input, svhs, output, rows).launch(
+                grid=(min((rows * Int32(self.blocks) + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, output: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1), output, rows, cta_limit, stream)
+
+
+class _StackedOutput4(_StackedOutput2):
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, svh_2: cute.Pointer,
+                 svh_3: cute.Pointer, output: cute.Pointer, rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1, svh_2, svh_3), output, rows, cta_limit, stream)
+
+
+def compile_trellis_output_stacked_aot(*, widths, max_rows=64):
+    """``compile_trellis_output_aot`` (BF16) of 2 or 4 matrices whose F32 rows lie side by side
+    (``compile_trellis_linear_a8_decode_stacked_aot``), in one launch: ``svh_i`` holds matrix ``i``'s own signs, and
+    ``output`` ``[rows, sum(widths)]`` the matrices' BF16 rows side by side, with the bits of their single programs."""
+    widths = tuple(int(w) for w in widths)
+    launches = {2: _StackedOutput2, 4: _StackedOutput4}
+    if len(widths) not in launches or any(w <= 0 or w % 128 for w in widths):
+        raise ValueError(f"trellis_output_stacked takes 2 or 4 widths, multiples of 128, got {widths}")
+    # Above 64 rows the single program changes its schedule; the INT8 decode stops there.
+    if not 0 < max_rows <= 64:
+        raise ValueError(f"trellis_output_stacked supports max_rows 1..64, got {max_rows}")
+    n = sum(widths)
+    return compile_program(
+        launches[len(widths)](widths, max_rows), name="trellis_output_stacked",
+        operands=(Operand("input", torch.float32, f"[rows,{n}]"),
+                  *(Operand(f"svh_{i}", torch.float16, f"[{w}]") for i, w in enumerate(widths)),
+                  Operand("output", torch.bfloat16, f"[rows,{n}]", "out")),
+        scalars=(Scalar("rows"), Scalar("cta_limit")), key=(widths, max_rows),
+        geometry={"features": n, "widths": list(widths), "output_dtype": "bf16", "max_rows": max_rows,
+                  "exact_row_cap": max_rows},
+        doc=compile_trellis_output_stacked_aot.__doc__)

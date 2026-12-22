@@ -233,3 +233,19 @@ def test_a8_decode_prequant_refuses_a_fused_route(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="fused 8-row route"):
         _ptx(tmp_path, Launch(1), 3, 0)
     assert ".entry" in _ptx(tmp_path, Launch(0), 3, 0)
+
+
+def test_a8_decode_stack_routes_change_only_the_measured_buckets():
+    """A stack's own routes: RTX, 2 splits, up to 16 rows. GB10, other K and the shared-memory buckets keep the table,
+    and the kernel accepts every route of both core stacks."""
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode, a8d_routes, a8d_stack_routes
+
+    for widths, b_subs in (((512, 512), (8, 8)), ((8192, 512, 512, 640), (2, 1))):
+        n = sum(widths)
+        table, stack = a8d_routes(2048, n, kind="fq6"), a8d_stack_routes(2048, n, kind="fq6")
+        assert stack[2:] == table[2:]
+        assert [(r[2], r[4]) for r in stack[:2]] == [(b, "q") for b in b_subs]
+        assert a8d_stack_routes(2048, n, sm121=True, kind="fq6") == a8d_routes(2048, n, sm121=True, kind="fq6")
+        assert a8d_stack_routes(4096, n, kind="fq6") == a8d_routes(4096, n, kind="fq6")
+        Fitq2A8Decode(2048, n, "fitq_q4k6", widths=widths, routes=stack)

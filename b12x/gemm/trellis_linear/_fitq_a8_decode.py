@@ -325,6 +325,19 @@ def a8d_routes(k: int, n: int = 0, *, sm121: bool = False, targets=None, fused_t
     return tuple(routes)
 
 
+def a8d_stack_routes(k: int, n: int, *, sm121: bool = False, kind: str = "fq4"):
+    """:func:`a8d_routes` of several matrices in one launch (``n``: the sum of their outputs), with the RTX sub-warps
+    measured for them up to 16 rows and 2 splits (#1119, fq6 K2048): 8 where the stack has fewer N16 tiles than the
+    GPU has SMs (N1024: 1..8 rows 7.9 -> 4.4 us), 1 at 16 rows for a wide one (N9856: 16.7 -> 14.4 us)."""
+    routes = list(a8d_routes(k, n, sm121=sm121, kind=kind))
+    if not sm121 and (k + 1023) // 1024 == 2:
+        few = n // 16 <= 128
+        for i, (rows, tb_n, b_sub, spw, mode) in enumerate(routes[:2]):
+            if mode == A8D_QUANT:
+                routes[i] = (rows, tb_n, 8 if few else (1 if tb_n == 2 else b_sub), spw, mode)
+    return tuple(routes)
+
+
 # --------------------------------------------------------------------------------------------- PTX helpers
 def _asm_f32(text: str, args, loc, ip):
     return Float32(llvm.inline_asm(T.f32(), [Float32(a).ir_value(loc=loc, ip=ip) for a in args], text,
@@ -500,9 +513,11 @@ class Fitq2A8Decode:
 
     def __init__(self, k: int, n: int, codebook: str, *, sharded_side: int = 1, max_rows: int = A8D_MAX_ROWS,
                  routes=None, pipeline: bool = True, min_blocks: int | None = None,
-                 dyn_pipe: bool | None = None, s_ahead: int | None = None, counters: bool = True):
+                 dyn_pipe: bool | None = None, s_ahead: int | None = None, counters: bool = True,
+                 widths: tuple[int, ...] | None = None):
         """``counters`` False: no route uses the scratch's arrival counters, so the GEMM can follow an activation stage
-        of another matrix (:meth:`route_counts`), any number of times."""
+        of another matrix (:meth:`route_counts`), any number of times. ``widths``: the ``n`` outputs are those of
+        several matrices, one after another: ``payload`` is the first one's, ``stack`` the pointers of the others'."""
         self.kind = a8d_kind(codebook)
         # N16 routes: one block's loads ahead of its math (unrolled), or A16's per-block loop; launch bound.
         self.pipeline_ok = bool(pipeline)
@@ -525,6 +540,11 @@ class Fitq2A8Decode:
         if not 0 < max_rows <= A8D_MAX_ROWS:
             raise ValueError(f"INT8 decode supports max_rows 1..{A8D_MAX_ROWS}")
         self.k, self.n = int(k), int(n)
+        self.widths = None if widths is None else tuple(int(w) for w in widths)
+        if self.widths is not None and (len(self.widths) < 2 or sum(self.widths) != self.n or sharded_side != 1
+                                        or any(w <= 0 or w % 128 for w in self.widths)):
+            raise ValueError(f"INT8 decode: stacked widths {self.widths} must be multiples of 128 that add up to N={n}, "
+                             "sharded side 1")
         self.input_units = sharded_side == 2
         self.max_rows = int(max_rows)
         self.rows_pad = a8d_rows_pad(self.max_rows)
@@ -535,6 +555,8 @@ class Fitq2A8Decode:
         self.tile_bytes = a8d_tile_bytes(self.kind)
         self.k16_byte_stride = 8 * self.tile_bytes
         self.row_scale_offset = self.k * self.n // 256 * self.tile_bytes
+        # From the kernels' row scale base: the payload itself, or a stacked matrix's own row scales (_matrix_ptrs).
+        self.srow_off = self.row_scale_offset if self.widths is None else 0
         self.centre = a8d_centre(self.kind)
         self.unit_bits = a8d_unit_bits(self.kind)
         self.split_code = self.kind in ("fq4", "fq6")
@@ -546,7 +568,8 @@ class Fitq2A8Decode:
         self.st_chains, self.st_per, self.st_tpc = a8d_stage_geometry(self.k)
         self.stage_threads = 32 * self.st_per * self.st_tpc
         if routes is None:
-            routes = a8d_routes(self.k, self.n, sm121=self.sm121, kind=self.kind)
+            table = a8d_routes if self.widths is None else a8d_stack_routes
+            routes = table(self.k, self.n, sm121=self.sm121, kind=self.kind)
         routes = tuple(routes)
         # Buckets up to the first that holds max_rows.
         if not (self.split_code or self.plain8):
@@ -804,6 +827,26 @@ class Fitq2A8Decode:
             st_global_v2_f32(addr, v0, v1)
 
     @cute.jit
+    def _matrix_ptrs(self, payload: cute.Tensor, stack, nb: Int32):
+        """Stacked matrices: ``(tiles, row scales)`` of the matrix that holds N128 block ``nb``, rebased so that the
+        stack's own tile offsets and output columns address them. A tile lies in one matrix (widths are N128 blocks)."""
+        block_bytes = self.k // 2 * self.tile_bytes
+        tiles, srow = Int64(0), Int64(0)
+        start = 0
+        for i in cutlass.range_constexpr(len(self.widths)):
+            base = payload.iterator.toint() if cutlass.const_expr(i == 0) else stack[i - 1].toint()
+            blocks = self.widths[i] // 128
+            t = base - Int64(start * block_bytes)
+            r = base + Int64(blocks * block_bytes - start * 128 * 4)
+            if cutlass.const_expr(i == 0):
+                tiles, srow = t, r
+            else:
+                here = nb >= Int32(start)
+                tiles, srow = Int64(cutlass.select_(here, t, tiles)), Int64(cutlass.select_(here, r, srow))
+            start += blocks
+        return tiles, srow
+
+    @cute.jit
     def _lane_bases(self, payload_ptr: Int64, lane: Int32):
         if cutlass.const_expr(self.split_code):
             first, second = fitq2_lane_word_offsets(lane, self.dense_id)
@@ -1058,7 +1101,7 @@ class Fitq2A8Decode:
     @cute.kernel
     def gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
              output: cute.Tensor, rows: Int32, rotation_id: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr,
-             spw: cutlass.Constexpr, fused: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+             spw: cutlass.Constexpr, fused: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None, stack=None):
         rows = _kernel_rows(rows, live_rows_ptr)
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
@@ -1087,7 +1130,11 @@ class Fitq2A8Decode:
 
         g = lane >> Int32(2)
         c = lane & Int32(3)
-        payload_ptr = payload.iterator.toint()
+        if cutlass.const_expr(self.widths is None):
+            payload_ptr = payload.iterator.toint()
+            srow_ptr = payload_ptr
+        else:
+            payload_ptr, srow_ptr = self._matrix_ptrs(payload, stack, Int32(0))
         w_base, w_base_f = self._lane_bases(payload_ptr, lane)
         consts = fitq2_lane_consts(lane, self.dense_id) if cutlass.const_expr(self.split_code) else None
         policy = weight_stream_policy(Int32(1))
@@ -1108,10 +1155,13 @@ class Fitq2A8Decode:
             while task < Int32(n_tiles):
                 nb = task >> Int32(3)
                 n16_sub = task & Int32(7)
+                if cutlass.const_expr(self.widths is not None):
+                    payload_ptr, srow_ptr = self._matrix_ptrs(payload, stack, nb)
+                    w_base, w_base_f = self._lane_bases(payload_ptr, lane)
                 total = cute.make_rmem_tensor((tb_n, 4), Float32)
                 total.fill(Float32(0.0))
                 # The epilogue's row factors are static payload: load them first.
-                fa, fb = self._srow_pair(payload_ptr + Int64(self.row_scale_offset), task * Int32(16), g)
+                fa, fb = self._srow_pair(srow_ptr + Int64(self.srow_off), task * Int32(16), g)
                 if cutlass.const_expr(pipeline):
                     # Unrolled; the next block's weights and activations load before this block's math.
                     depth = 1 if nblk > 1 else 0
@@ -1340,7 +1390,7 @@ class Fitq2A8Decode:
                 self._rescale(total, a0, a1, a2, a3, sc[tb, 0], sc[tb, 1], tb)
 
     @cute.jit
-    def _reduce_tile(self, tile_n: Int32, rows: Int32, tid: Int32, part_ptr: Int64, sm_sums: Int32, payload_ptr: Int64,
+    def _reduce_tile(self, tile_n: Int32, rows: Int32, tid: Int32, part_ptr: Int64, sm_sums: Int32, srow_ptr: Int64,
                      out_ptr: Int64):
         """The last split CTA of an N64 tile: ``((0 + T_0) + T_1) + ..`` in split order, the centre term and the row
         factor, as the N16 epilogue; one item = 4 outputs of one token."""
@@ -1359,7 +1409,7 @@ class Fitq2A8Decode:
                 negc = Float32(-self.centre)
                 for e in cutlass.range_constexpr(4):
                     sums[e] = fma_rn_f32(negc, sv, sums[e])
-            f = load_srow_quad(payload_ptr + Int64(self.row_scale_offset), n0)
+            f = load_srow_quad(srow_ptr + Int64(self.srow_off), n0)
             o = cute.make_rmem_tensor((4,), Float32)
             for e in cutlass.range_constexpr(4):
                 fe = f[e]
@@ -1371,7 +1421,7 @@ class Fitq2A8Decode:
 
     @cute.kernel
     def gemm_s(self, scratch: cute.Tensor, payload: cute.Tensor, output: cute.Tensor, rows: Int32,
-               tb_n: cutlass.Constexpr, serial: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+               tb_n: cutlass.Constexpr, serial: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None, stack=None):
         """Shared-memory route: CTA = 4 warps = one N64 tile; the warps share the quantizer's INT8 activations through
         two cp.async stages (one barrier per K128) and each keeps its N16 tile's split totals ``T`` (the N16 kernel's
         chain). Cross-CTA (task = tile * splits + split): ``T`` goes to the scratch and the CTA that arrives last on
@@ -1393,7 +1443,11 @@ class Fitq2A8Decode:
         g = lane >> Int32(2)
         c = lane & Int32(3)
         x_lane = sm + g * Int32(A8D_STAGE_STRIDE) + c * Int32(32)
-        payload_ptr = payload.iterator.toint()
+        if cutlass.const_expr(self.widths is None):
+            payload_ptr = payload.iterator.toint()
+            srow_ptr = payload_ptr
+        else:
+            payload_ptr, srow_ptr = self._matrix_ptrs(payload, stack, Int32(0))
         w_base, w_base_f = self._lane_bases(payload_ptr, lane)
         consts = fitq2_lane_consts(lane, self.dense_id) if cutlass.const_expr(self.split_code) else None
         policy = weight_stream_policy(Int32(1))
@@ -1410,6 +1464,9 @@ class Fitq2A8Decode:
                     n16 = task * Int32(4) + warp
                     nb = n16 >> Int32(3)
                     n16_sub = n16 & Int32(7)
+                    if cutlass.const_expr(self.widths is not None):
+                        payload_ptr, srow_ptr = self._matrix_ptrs(payload, stack, nb)
+                        w_base, w_base_f = self._lane_bases(payload_ptr, lane)
                     grand = cute.make_rmem_tensor((tb_n, 4), Float32)
                     grand.fill(Float32(0.0))
                     total = cute.make_rmem_tensor((tb_n, 4), Float32)
@@ -1441,7 +1498,7 @@ class Fitq2A8Decode:
                                 grand[tb, e] = add_rn_f32(grand[tb, e], total[tb, e])
                     _cp_async_wait_n(0)
                     # The N16 epilogue, per warp.
-                    fa, fb = self._srow_pair(payload_ptr + Int64(self.row_scale_offset), n16 * Int32(16), g)
+                    fa, fb = self._srow_pair(srow_ptr + Int64(self.srow_off), n16 * Int32(16), g)
                     if cutlass.const_expr(self.unit_bits is not None):
                         unit = u32_as_f32(Uint32(self.unit_bits))
                         fa = _mul_rn_f32(fa, unit)
@@ -1476,6 +1533,9 @@ class Fitq2A8Decode:
                     n16 = tile_n * Int32(4) + warp
                     nb = n16 >> Int32(3)
                     n16_sub = n16 & Int32(7)
+                    if cutlass.const_expr(self.widths is not None):
+                        payload_ptr, srow_ptr = self._matrix_ptrs(payload, stack, nb)
+                        w_base, w_base_f = self._lane_bases(payload_ptr, lane)
                     kb0 = split * Int32(8)
                     total = cute.make_rmem_tensor((tb_n, 4), Float32)
                     total.fill(Float32(0.0))
@@ -1521,7 +1581,7 @@ class Fitq2A8Decode:
                     cute.arch.sync_threads()
                     if ld_shared_i32(flag) != Int32(0):
                         threadfence()
-                        self._reduce_tile(tile_n, rows, tid, part_ptr, sm_sums, payload_ptr, out_ptr)
+                        self._reduce_tile(tile_n, rows, tid, part_ptr, sm_sums, srow_ptr, out_ptr)
                     if task + step < tasks:
                         cute.arch.sync_threads()
                     task += step
@@ -1546,19 +1606,19 @@ class Fitq2A8Decode:
     def _launch_route(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
                       output: cute.Tensor, rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                       route: cutlass.Constexpr, quantize: cutlass.Constexpr,
-                      live_rows_ptr: cute.Pointer | None = None):
+                      live_rows_ptr: cute.Pointer | None = None, stack=None):
         _, tb_n, b_sub, spw, mode = route
         fused = self.route_quantizes(route, quantize)
         if cutlass.const_expr(quantize and not fused):
             self.launch_quantize(inputs, scales, scratch, rows, rotation_id, cta_limit, stream, live_rows_ptr)
         if cutlass.const_expr(mode == A8D_SMEM):
             serial = not self.route_counts(route)
-            self.gemm_s(scratch, payload, output, rows, tb_n, serial, live_rows_ptr).launch(
+            self.gemm_s(scratch, payload, output, rows, tb_n, serial, live_rows_ptr, stack).launch(
                 grid=(min(Int32(self.n // 64 * (1 if serial else self.splits)), cta_limit), 1, 1), block=(128, 1, 1),
                 stream=stream, use_pdl=True)
         else:
             self.gemm(inputs, scales, scratch, payload, output, rows, rotation_id, tb_n, b_sub, spw,
-                      fused, live_rows_ptr).launch(
+                      fused, live_rows_ptr, stack).launch(
                 grid=(min(Int32(self.n // 16), cta_limit), 1, 1), block=(32 * self.route_warps(route), 1, 1),
                 stream=stream, use_pdl=True, **({"min_blocks_per_mp": self.min_blocks} if self.min_blocks else {}))
 
@@ -1566,19 +1626,19 @@ class Fitq2A8Decode:
     def launch_gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
                     output: cute.Tensor, rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                     live_rows_ptr: cute.Pointer | None = None, index: cutlass.Constexpr = 0,
-                    quantize: cutlass.Constexpr = True):
+                    quantize: cutlass.Constexpr = True, stack=None):
         """The bucket of ``rows`` (exact rows, or the live program's bucket rows): its quantizer (unfused routes) and
         its GEMM. ``quantize`` False: the GEMM alone, which reads neither ``inputs`` nor ``scales`` (both None)."""
         if cutlass.const_expr(index == len(self.routes) - 1):
             self._launch_route(inputs, scales, scratch, payload, output, rows, rotation_id, cta_limit, stream,
-                               self.routes[index], quantize, live_rows_ptr)
+                               self.routes[index], quantize, live_rows_ptr, stack)
         else:
             if rows <= Int32(self.routes[index][0]):
                 self._launch_route(inputs, scales, scratch, payload, output, rows, rotation_id, cta_limit, stream,
-                                   self.routes[index], quantize, live_rows_ptr)
+                                   self.routes[index], quantize, live_rows_ptr, stack)
             else:
                 self.launch_gemm(inputs, scales, scratch, payload, output, rows, rotation_id, cta_limit, stream,
-                                 live_rows_ptr, index + 1, quantize)
+                                 live_rows_ptr, index + 1, quantize, stack)
 
     @cute.jit
     def launch_ingress(self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32, cta_limit: Int32,
@@ -1608,10 +1668,10 @@ class Fitq2A8Decode:
 
     @cute.jit
     def call_prequant(self, payload: cute.Tensor, scratch: cute.Tensor, output: cute.Tensor, rows: Int32,
-                      cta_limit: Int32, stream: cuda.CUstream):
+                      cta_limit: Int32, stream: cuda.CUstream, stack=None):
         """The GEMM on the scratch an ingress of the same K, row capacity and ``rows`` wrote."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self.launch_gemm(None, None, scratch, payload, output, rows, Int32(0), cta_limit, stream, None, 0, False)
+            self.launch_gemm(None, None, scratch, payload, output, rows, Int32(0), cta_limit, stream, None, 0, False, stack)
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor,
