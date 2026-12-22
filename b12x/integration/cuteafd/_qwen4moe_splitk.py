@@ -49,6 +49,8 @@ class SplitKBf16Projection:
         self.use_pdl = bool(use_pdl)
         if self.splits < 2:
             raise ValueError("a split-K projection needs at least two parts")
+        if "split_k" in tiles:
+            raise ValueError("splits sets the K partition; tiles may not set split_k")
         cfg = {"split_k": self.splits, **tiles}
         if self.use_pdl:
             cfg["use_pdl"] = True
