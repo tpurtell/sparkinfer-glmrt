@@ -940,7 +940,7 @@ def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_feat
     ``counter_owner=True``: the matrix the input step was compiled for, with the measured routes; one launch after
     each input step, because its cross-CTA route leaves the arrival counters used.
     """
-    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
+    from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_input_bytes, a8d_scratch_bytes
 
     name = "trellis_linear_fitq_a8_decode_prequant"
     g = _a8_decode_geometry(name, input_features, output_features, bits=bits, codebook=codebook,
@@ -948,7 +948,8 @@ def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_feat
                             fitq_srow_bytes=fitq_srow_bytes)
     k, n = g["input_features"], g["output_features"]
     payload_bytes = fitq_payload_bytes(k, n, codebook, fitq_srow_bytes=fitq_srow_bytes)
-    scratch_bytes = a8d_scratch_bytes(max_rows, k, n)
+    # Only the counter owner reaches past the activations, whose size the input step's own N doesn't change.
+    scratch_bytes = a8d_scratch_bytes(max_rows, k, n) if counter_owner else a8d_input_bytes(max_rows, k)
     operands = (
         Operand("payload", torch.uint8, f"[{payload_bytes}]"),
         Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
