@@ -36,7 +36,7 @@ GROUPS = {  # layers, ((tensor, rows of card 0, output), ...)
 }
 DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32}
 SPLIT_TILES = ((8, 1, 8, 352), (64, 4, 8, 352))
-Q_TILES = ((16, 1, 2, 16, 16, 24), (64, 2, 1, 32, 16, 16))
+Q_TILES = ((16, 1, 2, 16, 16, 12, 128), (64, 2, 2, 32, 16, 8, 128))
 STEP_US = {4: 21340.0, 64: 41780.0}  # traced step on two RTX (#1124)
 CALC_US = {4: {"gdp": 446, "moe": 236, "index": 137, "index_q": 40}, 64: {"gdp": 670, "moe": 640, "index": 161, "index_q": 40}}
 
