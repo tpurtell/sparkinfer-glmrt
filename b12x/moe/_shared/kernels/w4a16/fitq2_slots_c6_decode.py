@@ -90,7 +90,7 @@ from .mixed_trellis_k4 import (
     _st_global_relaxed_gpu_i32,
 )
 
-C6S_VERSION = 1
+C6S_VERSION = 2
 C6S_SLOTS = 4
 # FITQ 2.0 kinds of the C6 class menus (ticket (p) RESULTS.md section 3), nested; fq4 = the T4 sizing switch.
 _LOW_KINDS = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75")
@@ -619,18 +619,18 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
         code1: cutlass.Int32,
         code2: cutlass.Int32,
         code3: cutlass.Int32,
-        gate0: cutlass.Int32,
-        gate1: cutlass.Int32,
-        gate2: cutlass.Int32,
-        gate3: cutlass.Int32,
-        up0: cutlass.Int32,
-        up1: cutlass.Int32,
-        up2: cutlass.Int32,
-        up3: cutlass.Int32,
-        fc2_0: cutlass.Int32,
-        fc2_1: cutlass.Int32,
-        fc2_2: cutlass.Int32,
-        fc2_3: cutlass.Int32,
+        n_gate0: cutlass.Int32,
+        n_gate1: cutlass.Int32,
+        n_gate2: cutlass.Int32,
+        n_gate3: cutlass.Int32,
+        n_up0: cutlass.Int32,
+        n_up1: cutlass.Int32,
+        n_up2: cutlass.Int32,
+        n_up3: cutlass.Int32,
+        n_fc2_0: cutlass.Int32,
+        n_fc2_1: cutlass.Int32,
+        n_fc2_2: cutlass.Int32,
+        n_fc2_3: cutlass.Int32,
         active_m: cutlass.Int32,
         max_live_blocks: cutlass.Int32,
         persistent_ctas: cutlass.Int32,
@@ -1085,8 +1085,8 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
                                 slot, proj, is_fc1_rt,
                                 s0_w13, s0_w2, s0_w13g, s0_w2g, s1_w13, s1_w2, s1_w13g, s1_w2g,
                                 s2_w13, s2_w2, s2_w13g, s2_w2g, s3_w13, s3_w2, s3_w13g, s3_w2g,
-                                code0, code1, code2, code3, gate0, gate1, gate2, gate3,
-                                up0, up1, up2, up3, fc2_0, fc2_1, fc2_2, fc2_3,
+                                code0, code1, code2, code3, n_gate0, n_gate1, n_gate2, n_gate3,
+                                n_up0, n_up1, n_up2, n_up3, n_fc2_0, n_fc2_1, n_fc2_2, n_fc2_3,
                             )
                             if local_expert < lim:
                                 use_evict_first = Int32(1)

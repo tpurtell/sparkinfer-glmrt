@@ -8,12 +8,15 @@
 """
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a16_decode as a16g
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_c6_decode as c6s
 from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import W4A16MixedTrellisSM120FitqLowDecode
 from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, trellis_tile_u32
@@ -81,6 +84,23 @@ def test_c6_class_layout_fits_four_ctas_and_keeps_regions_apart(cls, tile_n, a_s
         assert a_off == depth * slab and fold_off == a_off + depth * a_slab
         assert fold_off + fold <= zero16
     assert zero16 >= 8 * (tile_n + 8) * 2 and ctrl == zero16 + 16 and words * 4 >= ctrl + 44
+
+
+def test_slot_kernels_never_reassign_a_device_parameter():
+    """A local of a copied kernel body that shares a parameter's name overwrites it for the rest of a persistent CTA
+    (C6's ROT action stores ``up0, up1``; as slot parameters those were the up-expert counts, and the CTA's next
+    up-projection chunk compared its expert with per-thread garbage and hung)."""
+    seen = 0
+    for mod in (c6s, a16g, a8s):
+        for fn in ast.walk(ast.parse(Path(mod.__file__).read_text())):
+            if not isinstance(fn, ast.FunctionDef) or not any(
+                    isinstance(d, ast.Attribute) and d.attr in ("kernel", "jit") for d in fn.decorator_list):
+                continue
+            seen += 1
+            params = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+            stored = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            assert not stored & params, (mod.__name__, fn.name, sorted(stored & params))
+    assert seen >= 3
 
 
 def test_a16_plan_picks_c6_where_every_code_has_a_body():
