@@ -948,6 +948,24 @@ def test_fitq_q_ws_policy_qwen4_long_prefill():
     )
 
 
+@pytest.mark.parametrize("hidden,inter,limit,in_tile_from", [
+    (2048, 512, False, 2048), (4096, 2048, True, None), (4096, 1024, True, 2047), (2048, 256, False, 2752),
+])
+def test_fitq_q_sm120_paired_programs_rotate_like_the_flat_ones(hidden, inter, limit, in_tile_from):
+    """One measured rule for flat and paired FITQ Q A16 prefill on SM120 (#1099): Qwen4 rotates FC1's input in the
+    tiles from capacity 2048, GLM Flash TP1 hoists at every capacity, other shapes follow the 128 MiB boundary."""
+    for capacity in (256, 1024, 2047, 2048, 2752, 4096):
+        flat, *paired = (
+            resolve_k4_mul1_ws_policy(
+                hidden_size=hidden, intermediate_size=inter, top_k=8, tier0_bits=lo, tier1_bits=hi, codebook="fitq",
+                activation="silu", has_swiglu_limit=limit, compact_weights=False, row_addresses=False, ws_wire=False,
+                activations="a16", capacity=capacity, block=64, capability=(12, 0), fitq_q=True)
+            for lo, hi in ((2, 2), (2, 3), (3, 4), (4, 5)))
+        assert all(p == flat for p in paired), (capacity, flat, paired)
+        in_tile = in_tile_from is not None and capacity >= in_tile_from
+        assert flat.override_prerotate is (False if in_tile else None), capacity
+
+
 @pytest.mark.parametrize("inter", (384, 768, 1152, 2304))
 @pytest.mark.parametrize("activations", ("a16", "a8"))
 def test_v41_mul1_k2p5_ws_policy(inter: int, activations: str) -> None:
