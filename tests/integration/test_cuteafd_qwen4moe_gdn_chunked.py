@@ -225,6 +225,66 @@ def test_qwen4moe_gdn_chunked_edge_shapes_oracle(rows):
     assert _rel(state_f[1], ref_state) <= 0.02, f"rows={rows}: state rel={_rel(state_f[1], ref_state):.4e}"
 
 
+def _conv_state_program(row_block: int):
+    """The Qwen4 MoE conv-state update alone, with one CTA per ``row_block`` rows (0: per row)."""
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g, Operand, Scalar, compile_program
+    from b12x.integration.cuteafd._glmf_kernels import GlmfKdaConvState
+
+    c, p = g.gdn_conv_width, g.gdn_in_width
+    return compile_program(
+        GlmfKdaConvState(channels=c, proj_width=p, row_block=row_block), name=f"test_qwen4moe_conv_state_{row_block}",
+        operands=(Operand("proj", torch.bfloat16, f"[rows,{p}]"),
+                  Operand("conv_state", torch.bfloat16, f"[slots,3,{c}]", "inout", align=2),
+                  Operand("slots", torch.int32, "[rows]", align=4), Operand("seq_first", torch.int32, "[rows]", align=4),
+                  Operand("replay", torch.bfloat16, f"[rows,{c}]", "out")),
+        scalars=(Scalar("spec"), Scalar("rows")), key=(c, p, row_block))
+
+
+def test_qwen4moe_gdn_conv_state_row_block_by_capacity():
+    """Prefill capacities scan 64 rows per CTA; decode capacities (which may record every row) keep one row."""
+    require_b12x()
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd.qwen4_gdn import _Gdn, _GdnSpec
+
+    assert _Gdn(g, 4096).conv_state.row_block == 64
+    assert _GdnSpec(g, 64).conv_state.row_block == 0
+    assert _GdnSpec(g, 128, decode=True).conv_state.row_block == 0
+
+
+@pytest.mark.parametrize("rows", [1, 3, 64, 65, 4096])
+def test_qwen4moe_gdn_conv_state_row_block_exact(rows):
+    """Scanning 64 rows per CTA stores the same conv state as one CTA per row: one sequence, and
+    sequences that end on, before and after a block edge (one without a slot)."""
+    require_b12x()
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+
+    c, p, guard = g.gdn_conv_width, g.gdn_in_width, 4096
+    gen = torch.Generator(device="cuda").manual_seed(1120 + rows)
+    proj = torch.randn(rows, p, generator=gen, device="cuda").bfloat16()
+    state0 = torch.randn(8, 3, c, generator=gen, device="cuda").bfloat16()
+    replay = torch.zeros(rows, c, dtype=torch.bfloat16, device="cuda")
+    for starts in ([0], sorted({s for s in (0, 1, 3, 63, 64, 66) if s < rows})):
+        ends = [*starts[1:], rows]
+        sizes = torch.tensor([e - s for s, e in zip(starts, ends)], device="cuda")
+        ids = [1 + i for i in range(len(starts))]
+        if len(ids) > 2:
+            ids[1] = -1
+        first = torch.tensor(starts, dtype=torch.int32, device="cuda").repeat_interleave(sizes)
+        slots = torch.tensor(ids, dtype=torch.int32, device="cuda").repeat_interleave(sizes)
+        expected = state0.clone()
+        for slot, s, e in zip(ids, starts, ends):
+            if slot >= 0:
+                expected[slot] = torch.cat([state0[slot], proj[s:e, :c]])[-3:]
+        for row_block in (0, 64):
+            store = torch.full((state0.numel() + guard,), 7.0, dtype=torch.bfloat16, device="cuda")
+            store[:state0.numel()] = state0.flatten()
+            state = store[:state0.numel()].view_as(state0)
+            _conv_state_program(row_block).launch(proj, state, slots, first, replay, scalars=(0, rows))
+            torch.cuda.synchronize()
+            assert _same(state, expected), f"rows={rows} starts={starts} row_block={row_block}"
+            assert bool((store[state0.numel():] == 7.0).all()), "write past the conv state"
+
+
 @pytest.mark.parametrize("units", [(4096, 4096, 104), (4096, 4096, 8), (500, 64, 65, 17)])
 def test_qwen4moe_gdn_multi_unit_and_warm_prefix_exact(units):
     """Multi-unit prefills (incl. 8296 = 4096+4096+104 and 8200 = 4096+4096+8) match the oracle,
