@@ -8,6 +8,10 @@ and live_rows (cap=64) CUDA-graph twins, with:
   - Identical CUDA graph kernel node counts and kernel symbol sequences across
     Q = 1, 2, 16, 17, 32, 33, 64 (exact) and matching live_rows twins.
   - 0-bit difference on row_0 (and all shared prefix rows) across all widths.
+
+The rule is about decode and verify rows (DECODE_ROWS, at most 128), where a row's launch width may
+not pick its kernels. Exact-row HC launches above 128 rows are prefill and run their own down projection,
+up projection and mix (#1116): the tests below pin that boundary, and that both routes give a row the same bits.
 """
 from __future__ import annotations
 
@@ -21,19 +25,16 @@ import torch
 TEST_ROWS = (1, 2, 16, 17, 32, 33, 64)
 
 
+def _rows_branches(fn) -> list[str]:
+    """Source of every comparison on ``rows`` in ``fn``."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    return [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Compare)
+            and "rows" in {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}]
+
+
 def _assert_no_rows_branch_ast(fn, *, allow_zero_guard: bool = True) -> None:
-    src = textwrap.dedent(inspect.getsource(fn))
-    tree = ast.parse(src)
-    bad = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
-            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-            if "rows" not in names:
-                continue
-            text = ast.unparse(node)
-            if allow_zero_guard and text.replace(" ", "") in ("rows>Int32(0)", "rows>0"):
-                continue
-            bad.append(text)
+    bad = [text for text in _rows_branches(fn)
+           if not (allow_zero_guard and text.replace(" ", "") in ("rows>Int32(0)", "rows>0"))]
     assert not bad, f"{fn.__qualname__} branches on batch rows: {bad}"
 
 
@@ -52,7 +53,12 @@ def test_qwen4_hc_and_gdn_ba_uniform_route_contract_cpu():
     assert not hasattr(hc_fn, "fold_up_mix")
     assert hc_moe.up_mix.tile_m == 16 and hc_fn.up_mix.tile_m == 16
 
-    _assert_no_rows_branch_ast(qwen4._Hc._tail, allow_zero_guard=False)
+    # One boundary, above every decode/verify row budget, and none in the decode-only programs.
+    assert qwen4.HC_DECODE_MAX_ROWS == 128
+    assert _rows_branches(qwen4._Hc._tail) == ["rows <= Int32(HC_DECODE_MAX_ROWS)"]
+    assert _rows_branches(qwen4._Hc._decode_route) == _rows_branches(qwen4._Hc._down_gate) == []
+    assert hc_moe.prefill and hc_fn.prefill
+    assert not qwen4._HcNormed(_common.QWEN4_MOE).prefill
     _assert_no_rows_branch_ast(_qwen4_hc_fused.Qwen4TmaHcUpMix._launch, allow_zero_guard=True)
 
     for shape in ((260, 8192), (256, 8192), (64, 2048)):
@@ -234,6 +240,91 @@ def test_qwen4moe_hc_uniform_topology_and_bitwise_invariance_gpu():
             torch.cuda.synchronize()
             got = normed[:q] if name == "add_post_norm" else y_out[:q]
             _bits_eq(got, y_by_q[q], f"{name} live vs exact Q={q}")
+
+
+def _hc_site_program(g, kind: str, prefill: bool):
+    """``hc_pre``, ``hc_post_pre`` or ``head`` with the prefill route, or with the decode route at every row count."""
+    from b12x.integration.cuteafd import qwen4
+
+    if prefill:
+        return {"hc_pre": qwen4.compile_qwen4_hc_pre_aot, "hc_post_pre": qwen4.compile_qwen4_hc_post_pre_aot,
+                "head": qwen4.compile_qwen4_head_aot}[kind](g)
+    cls = {"hc_pre": qwen4._HcPre, "hc_post_pre": qwen4._HcPostPre, "head": qwen4._Head}[kind]
+    shipped = _hc_site_program(g, kind, True)
+    launch = cls(g)
+    launch.prefill = False
+    return qwen4.compile_program(launch, name=f"{shipped.name}_decode_route", operands=shipped.operands,
+                                 scalars=shipped.scalars, key=launch.key())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("geometry", ("moe", "flash_next"))
+@pytest.mark.parametrize("kind", ("hc_pre", "hc_post_pre", "head"))
+def test_qwen4_hc_prefill_route_matches_decode_route_gpu(geometry, kind):
+    """Past 128 rows an exact launch takes the prefill route: the decode route's bits for every row, at tile
+    boundaries and off them, inside the declared scratch. Up to 128 rows its kernels are the decode route's."""
+    from b12x.integration.cuteafd import _common, qwen4
+
+    g = _common.QWEN4_MOE if geometry == "moe" else _common.QWEN38_FLASH_NEXT
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(1116)
+    h, n, c, r = g.hidden, g.hc_count, g.hc_width, g.hc_lowrank
+    inject = kind != "head"
+    rows_max, guard = 4096, 4096
+
+    def randn(shape, scale):
+        return (torch.randn(shape, generator=gen, device=dev) * scale).bfloat16()
+
+    loud = torch.exp(torch.randn((h,), generator=gen, device=dev))
+    residual = (torch.randn((rows_max, n, h), generator=gen, device=dev) * 0.2 * loud).bfloat16()
+    delta = (torch.randn((rows_max, h), generator=gen, device=dev) * 0.1 * loud).bfloat16()
+    inj_in = (1 + 0.2 * torch.randn((rows_max, n), generator=gen, device=dev)).bfloat16()
+    norm = randn((c,), 0.1)
+    w_di = randn((r + n if inject else r, c), 3 * c ** -0.5)
+    w_up = randn((c, r), 6 * r ** -0.5)
+
+    def run(program, rows):
+        scratch_bytes = qwen4.hc_scratch_bytes(g, rows, inject=inject)
+        scratch = torch.full((scratch_bytes + guard,), 0xFF, dtype=torch.uint8, device=dev)
+        y = torch.full((rows * h + guard,), 7.0, dtype=torch.bfloat16, device=dev)
+        inj = torch.full((rows * n + guard,), 7.0, dtype=torch.bfloat16, device=dev)
+        inj[: rows * n] = inj_in[:rows].flatten()
+        out = torch.full((rows * c + guard,), 7.0, dtype=torch.bfloat16, device=dev)
+        res = residual[:rows]
+        args = {"hc_pre": (res, norm, w_di, w_up, y, inj, scratch),
+                "hc_post_pre": (delta[:rows], res, inj, norm, w_di, w_up, out, y, scratch),
+                "head": (res, norm, w_di, w_up, y, scratch)}[kind]
+        program.launch(*args, scalars=(rows,))
+        torch.cuda.synchronize()
+        assert bool((scratch[scratch_bytes:] == 0xFF).all()), f"{kind} rows={rows} wrote past its scratch"
+        for name, buf, size in (("y", y, rows * h), ("inject", inj, rows * n), ("residual_out", out, rows * c)):
+            assert bool((buf[size:] == 7).all()), f"{kind} rows={rows} wrote past {name}"
+        assert bool(torch.isfinite(y[: rows * h].float()).all())
+        return y, inj, out
+
+    shipped, decode = (_hc_site_program(g, kind, prefill) for prefill in (True, False))
+    for rows in (1, 128, 129, 1000, 4095, 4096):
+        for name, a, b in zip(("y", "inject", "residual_out"), run(shipped, rows), run(decode, rows)):
+            _bits_eq(a, b, f"{geometry} {kind} {name} rows={rows}")
+
+    def kernels(program, rows):
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        scratch = torch.empty((qwen4.hc_scratch_bytes(g, rows, inject=inject),), dtype=torch.uint8, device=dev)
+        y, out = torch.empty_like(delta), torch.empty_like(residual)
+        inj, res = inj_in.clone(), residual[:rows]
+        args = {"hc_pre": (res, norm, w_di, w_up, y, inj, scratch),
+                "hc_post_pre": (delta[:rows], res, inj, norm, w_di, w_up, out, y, scratch),
+                "head": (res, norm, w_di, w_up, y, scratch)}[kind]
+        with torch.cuda.graph(graph):
+            program.launch(*args, scalars=(rows,))
+        return _graph_kernel_symbols(graph)
+
+    for rows in (1, 64, 65, 128):
+        names = kernels(shipped, rows)
+        assert len(names) == len(kernels(decode, rows)) == 4 and "HcUpMix" in names[-1], (rows, names)
+    for rows in (129, 4096):
+        names = kernels(shipped, rows)
+        assert len(names) == 5 and "HcMix" in names[-1] and not any("HcUpMix" in v for v in names), (rows, names)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

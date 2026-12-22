@@ -41,14 +41,15 @@ def partial_bytes(n: int, splits: int, rows: int) -> int:
 class SplitKBf16Projection:
     """``TmaBf16Projection`` with a fixed K partition at every row count, writing FP32 partials."""
 
-    def __init__(self, n: int, k: int, splits: int, tiles_by_rows: tuple = (), *, use_pdl: bool = False):
+    def __init__(self, n: int, k: int, splits: int, tiles_by_rows: tuple = (), *, use_pdl: bool = False, **tiles):
+        """``tiles`` (``Bf16PrefillKernel`` tile settings) replace ``prefill_config``'s past ``tiles_by_rows``."""
         from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
 
         self.n, self.k, self.splits = int(n), int(k), int(splits)
         self.use_pdl = bool(use_pdl)
         if self.splits < 2:
             raise ValueError("a split-K projection needs at least two parts")
-        cfg = {"split_k": self.splits}
+        cfg = {"split_k": self.splits, **tiles}
         if self.use_pdl:
             cfg["use_pdl"] = True
         self.inner = TmaBf16Projection(self.n, self.k, out_dtype=Float32, tiles_by_rows=tuple(tiles_by_rows),
