@@ -42,8 +42,9 @@ RTX = [("qwen4", 640), ("qwen4", 384), ("qwen4", 256), ("kimik3", 3072), ("kimik
 # (family, width, compact, decode schedule, 128-wide tile at two CTAs per SM)
 SPARK = [("qwen4", 640, False, None, False), ("qwen4", 256, True, STREAM, False),
          ("kimik3", 512, False, STREAM, False), ("kimik3", 384, False, None, False),
-         ("muse", 1024, False, None, False), ("muse", 768, False, STREAM, True), ("muse", 640, False, STREAM, True),
-         ("inkling2", 640, True, None, False), ("inkling2", 384, False, None, False)]
+         ("muse", 1024, False, None, False), ("muse", 768, False, STREAM, True), ("muse", 768, True, STREAM, True),
+         ("muse", 640, False, STREAM, True), ("inkling2", 640, True, None, False),
+         ("inkling2", 384, False, None, False), ("inkling2", 384, True, None, False)]
 CASES = [(12, 0, *case, False, None, False) for case in RTX] + [(12, 1, *case) for case in SPARK]
 
 
