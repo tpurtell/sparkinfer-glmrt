@@ -136,3 +136,21 @@ def compile_bf16_projection_aot(*, input_features: int, output_features: int, ou
         scalars=(Scalar("rows"),), key=key + (("live_rows",) if live_rows else ()),
         geometry=dict(width=k, outputs=n, output_dtype=str(dtype), reduction="ordered_k16",
                       tiles_by_rows=tiles, **({"live_rows": True} if live_rows else {})))
+
+
+def compile_bf16_joined_projection_aot(*, input_features: int, output_features: tuple[int, int],
+                                       outputs: tuple[str, str] = ("bf16", "bf16")):
+    """Two BF16 projections of one input in one launch: the bits of two ``compile_bf16_projection_aot``
+    programs at every row count, with each weight and output behind its own pointer."""
+    from b12x.gemm.bf16_gemv._joined import JoinedBf16Projection
+
+    k, widths = int(input_features), tuple(int(n) for n in output_features)
+    dtypes = [_output_types(output) for output in outputs]
+    launch = JoinedBf16Projection(widths, k, out_dtypes=tuple(cute_dtype for _, cute_dtype in dtypes))
+    return compile_program(launch, name="bf16_joined_projection", operands=(
+        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        *(Operand(f"w{i}", torch.bfloat16, f"[{n},{k}]") for i, n in enumerate(widths)),
+        *(Operand(f"out{i}", dtype, f"[rows,{n}]", "out") for i, (n, (dtype, _)) in enumerate(zip(widths, dtypes)))),
+        scalars=(Scalar("rows"),), key=launch.key(),
+        geometry=dict(width=k, outputs=list(widths), output_dtypes=[str(dtype) for dtype, _ in dtypes],
+                      reduction="ordered_k16", tiles_by_rows=launch.tiles_by_rows))
