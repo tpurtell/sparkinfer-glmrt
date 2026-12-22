@@ -1757,10 +1757,10 @@ def compile_glmf_ffn_aot(g: GLMFGeometry = GLM53_FLASH, *, inter: int, max_rows:
 
 
 class _RouterScores:
-    def __init__(self, e: int, h: int):
+    def __init__(self, e: int, h: int, decode_rows: int | None = None):
         from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection
 
-        self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32)
+        self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32, max_skinny_rows=decode_rows)
 
     def key(self) -> tuple:
         return self.proj.key()

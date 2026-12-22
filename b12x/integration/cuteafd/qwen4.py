@@ -116,7 +116,8 @@ def _ptr(dtype, address: Int64, align: int = 16):
     return cute.make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
 
-def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None):
+def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None, decode_rows: int | None = None):
+    """``decode_rows``: one kernel to that many rows; without it the crossover may lie inside the decode budget."""
     from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection, TmaBf16Projection
 
     if isinstance(geometry, Qwen4MoeGeometry):
@@ -126,7 +127,7 @@ def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None):
     # K = R (320) has no skinny GEMV split (K/8 = 40 threads); the TMA route serves every row count.
     if (k // 8) % 32:
         return TmaBf16Projection(n, k, out_dtype=out_dtype)
-    return RoutedBf16Projection(n, k, out_dtype=out_dtype)
+    return RoutedBf16Projection(n, k, out_dtype=out_dtype, max_skinny_rows=decode_rows)
 
 
 def _key(projection) -> tuple:
@@ -673,7 +674,7 @@ def compile_qwen4_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, liv
     from .glmf import _RouterScores, _RouterScoresLive
 
     e, h = g.routed_experts, g.hidden
-    launch = _RouterScores(e, h)
+    launch = _RouterScores(e, h, HC_DECODE_MAX_ROWS)
     program_launch = _RouterScoresLive(launch) if live_rows else launch
     return compile_program(
         program_launch, name=qwen_core_name(g, "router_scores"),
@@ -739,7 +740,7 @@ class _Shared:
                 self.down = _projection(g.hidden, i, geometry=g)
                 self.scale = Qwen4SharedGate(g.hidden, 1, 0)  # the [rows] logit array
         else:
-            self.gate_up = _projection(self.rows, g.hidden, geometry=g)
+            self.gate_up = _projection(self.rows, g.hidden, geometry=g, decode_rows=HC_DECODE_MAX_ROWS)
             self.swiglu = Qwen4SwiGLU(i, self.rows)
             self.down = _projection(g.hidden, i, cutlass.Float32 if fp32_out else cutlass.BFloat16, geometry=g)
             self.scale = (Fp32SharedGate if fp32_out else Qwen4SharedGate)(g.hidden, self.rows, 2 * i)

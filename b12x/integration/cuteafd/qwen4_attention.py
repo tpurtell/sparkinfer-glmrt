@@ -94,8 +94,8 @@ then merges FP32 partials. Explicit prefill writes BF16 directly at any live wid
 taken as E4M3 only, ``w_in_fp8``/``w_in_scale`` and ``w_o_fp8``/``w_o_scale``
 (FP32 128x128 block scales ``[ceil(N/128), K/128]``, one layout for decode and
 prefill), no BF16 weight operand: decode programs run FP8 GEMV tiles up to the
-program's decode capacity (``FP8_DECODE_ROWS``; bitwise the ``fp8`` programs'
-E4M3 route) then W8A16 TMA; prefill
+program's decode capacity (``max_rows``; bitwise the ``fp8`` programs'
+E4M3 route); prefill
 programs take ``fp8_rows`` (0: W8A16, bitwise the BF16 program over
 ``bf16(w * s)``; nonzero: W8A8, E4M3 activations per row and 128-K block).
 Their scratch appends the W8A8 rows (prefill) after the regions below.
@@ -118,7 +118,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
-from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
+from ._fp8_weights import Fp8Projection, check_w8_mode, decode_gemv_rows, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name, \
     qwen4moe_decode_tiles
@@ -191,9 +191,9 @@ def attn_producer_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 
 class _AttentionProjection:
-    def __init__(self, g: Qwen4Geometry, fp8: bool = False):
+    def __init__(self, g: Qwen4Geometry, max_rows: int, fp8: bool = False):
         moe = isinstance(g, Qwen4MoeGeometry)
-        self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=moe,
+        self.proj = projection(g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,
                                fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())
 
     @cute.jit
@@ -220,8 +220,8 @@ class _AttentionProjectionLive:
 
 
 class _AttentionProjectionFp8(_AttentionProjection):
-    def __init__(self, g: Qwen4Geometry):
-        super().__init__(g, fp8=True)
+    def __init__(self, g: Qwen4Geometry, max_rows: int):
+        super().__init__(g, max_rows, fp8=True)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
@@ -243,7 +243,8 @@ class _AttentionProjectionFp8Live:
 class _AttentionProjectionW8:
     def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool):
         self.width = g.attn_in_width
-        self.proj = Fp8Projection(g.attn_in_width, g.hidden, prefill_rows=int(max_rows) if prefill else None)
+        self.proj = Fp8Projection(g.attn_in_width, g.hidden, decode_rows=decode_gemv_rows(max_rows),
+                                  prefill_rows=int(max_rows) if prefill else None)
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
@@ -259,7 +260,7 @@ class _AttentionProjectionW8Decode(_AttentionProjectionW8):
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+        self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(self.proj.max_gemv_rows), stream)
 
 
 class _AttentionProjectionW8DecodeLive:
@@ -269,7 +270,7 @@ class _AttentionProjectionW8DecodeLive:
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
                  scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.inner.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
+        self.inner.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(self.inner.proj.max_gemv_rows), stream,
                         live_rows_ptr=live_rows_ptr)
 
 
@@ -297,7 +298,7 @@ def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, m
         program_launch = _AttentionProjectionW8DecodeLive(launch) if live_rows else launch
         weights = fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=prefill)
     else:
-        launch = _AttentionProjectionFp8(g) if fp8 else _AttentionProjection(g)
+        launch = (_AttentionProjectionFp8 if fp8 else _AttentionProjection)(g, max_rows)
         program_launch = (_AttentionProjectionFp8Live(launch) if fp8 else _AttentionProjectionLive(launch)) \
             if live_rows else launch
         weights = (Operand("w_in", torch.bfloat16, f"[{g.attn_in_width},{g.hidden}]"),
@@ -539,9 +540,9 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
 
 
 class _Producer:
-    def __init__(self, g: Qwen4Geometry, fp8: bool = False, kv_format: str = "bf16"):
+    def __init__(self, g: Qwen4Geometry, max_rows: int, fp8: bool = False, kv_format: str = "bf16"):
         self.g, self.fp8, self.kv_format = g, bool(fp8), kv_format
-        self.proj = projection(g.attn_in_width, g.hidden, self.fp8)
+        self.proj = projection(g.attn_in_width, g.hidden, self.fp8, decode_rows=decode_gemv_rows(max_rows))
         self.post = Qwen4AttnPost(g, kv_format)
         self.pool = Qwen4PoolKeys(g)
 
@@ -593,8 +594,8 @@ class _ProducerLive:
 
 
 class _ProducerFp8(_Producer):
-    def __init__(self, g: Qwen4Geometry, kv_format: str = "bf16"):
-        super().__init__(g, fp8=True, kv_format=kv_format)
+    def __init__(self, g: Qwen4Geometry, max_rows: int, kv_format: str = "bf16"):
+        super().__init__(g, max_rows, fp8=True, kv_format=kv_format)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
@@ -631,7 +632,8 @@ class _ProducerW8:
 
     def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool, kv_format: str = "bf16"):
         self.g, self.kv_format = g, kv_format
-        self.proj = Fp8Projection(g.attn_in_width, g.hidden, prefill_rows=int(max_rows) if prefill else None)
+        self.proj = Fp8Projection(g.attn_in_width, g.hidden, decode_rows=decode_gemv_rows(max_rows),
+                                  prefill_rows=int(max_rows) if prefill else None)
         self.post = Qwen4AttnPost(g, kv_format)
         self.pool = Qwen4PoolKeys(g)
 
@@ -669,8 +671,8 @@ class _ProducerW8Decode(_ProducerW8):
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.body(x, w_in_fp8, w_in_scale, q_norm, k_norm, iq_norm, ik_norm, positions,
                   rope_positions, block_rope_positions, kv_slots, pool_slots,
-                  kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows, Int32(FP8_DECODE_ROWS),
-                  stream)
+                  kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows,
+                  Int32(self.proj.max_gemv_rows), stream)
 
 
 class _ProducerW8DecodeLive:
@@ -687,7 +689,7 @@ class _ProducerW8DecodeLive:
         self.inner.body(x, w_in_fp8, w_in_scale, q_norm, k_norm, iq_norm, ik_norm, positions,
                         rope_positions, block_rope_positions, kv_slots, pool_slots,
                         kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows,
-                        Int32(FP8_DECODE_ROWS), stream, live_rows_ptr=live_rows_ptr)
+                        Int32(self.inner.proj.max_gemv_rows), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerW8Prefill(_ProducerW8):
@@ -708,7 +710,7 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
                                     kv_format: str = "bf16", live_rows: bool = False) -> AotProgram:
     """Full-attention producer for ``rows <= max_rows``; see the module docstring.
     ``fp8`` adds ``w_in_fp8``/``w_in_scale`` (E4M3, FP32 128x128 block scales) for rows up to
-    the program's decode capacity (``FP8_DECODE_ROWS``); ``fp8_only`` (``"decode"`` /
+    the program's decode capacity; ``fp8_only`` (``"decode"`` /
     ``"prefill"``) takes them in place of ``w_in``."""
     if isinstance(g, Qwen4MoeGeometry):
         raise ValueError("Qwen4 MoE uses the separate attention projection and record writer")
@@ -730,7 +732,7 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
         launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, max_rows, prefill, kv_format)
         program_launch = _ProducerW8DecodeLive(launch) if live_rows else launch
     else:
-        launch = (_ProducerFp8 if fp8 else _Producer)(g, kv_format=kv_format)
+        launch = (_ProducerFp8 if fp8 else _Producer)(g, max_rows, kv_format=kv_format)
         program_launch = (_ProducerFp8Live(launch) if fp8 else _ProducerLive(launch)) if live_rows else launch
     h, n, d, ih = g.hidden, g.heads, g.head_dim, g.index_heads
     weights = (fp8_only_operands("w_in", g.attn_in_width, h, prefill=prefill) if fp8_only is not None else
@@ -1193,12 +1195,12 @@ def attn_o_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 
 class _AttnO:
-    def __init__(self, g: Qwen4Geometry, fp8: bool = False, fp32_out: bool = False):
+    def __init__(self, g: Qwen4Geometry, max_rows: int, fp8: bool = False, fp32_out: bool = False):
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
         moe = isinstance(g, Qwen4MoeGeometry)
         self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(
-            g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,
+            g.hidden, g.heads * g.head_dim, self.fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,
             fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
 
     def key(self) -> tuple:
@@ -1229,8 +1231,8 @@ class _AttnOLive:
 
 
 class _AttnOFp8(_AttnO):
-    def __init__(self, g: Qwen4Geometry):
-        super().__init__(g, fp8=True)
+    def __init__(self, g: Qwen4Geometry, max_rows: int):
+        super().__init__(g, max_rows, fp8=True)
 
     @cute.jit
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
@@ -1257,7 +1259,8 @@ class _AttnOW8:
     def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool):
         self.g = g
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
-        self.o_proj = Fp8Projection(g.hidden, g.heads * g.head_dim, prefill_rows=int(max_rows) if prefill else None)
+        self.o_proj = Fp8Projection(g.hidden, g.heads * g.head_dim, decode_rows=decode_gemv_rows(max_rows),
+                                    prefill_rows=int(max_rows) if prefill else None)
 
     def key(self) -> tuple:
         return ("w8", self.o_proj.key(), self.g)
@@ -1280,7 +1283,7 @@ class _AttnOW8Decode(_AttnOW8):
     @cute.jit
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+        self.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(self.o_proj.max_gemv_rows), stream)
 
 
 class _AttnOW8DecodeLive:
@@ -1291,8 +1294,8 @@ class _AttnOW8DecodeLive:
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.inner.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
-                        live_rows_ptr=live_rows_ptr)
+        self.inner.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows,
+                        Int32(self.inner.o_proj.max_gemv_rows), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOW8Prefill(_AttnOW8):
@@ -1337,7 +1340,7 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
             scratch={"scratch": launch.scratch_bytes},
             doc=__doc__,
         )
-    launch = _AttnOFp8(g) if fp8 else _AttnO(g, fp32_out=fp32_out)
+    launch = _AttnOFp8(g, max_rows) if fp8 else _AttnO(g, max_rows, fp32_out=fp32_out)
     program_launch = (_AttnOFp8Live(launch) if fp8 else _AttnOLive(launch)) if live_rows else launch
     h, w = g.hidden, g.heads * g.head_dim
     operands = with_live_rows((

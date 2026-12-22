@@ -35,8 +35,7 @@ projections as E4M3 only (no BF16 copy): ``w_in_fp8 [P,H]`` / ``w_in_scale`` and
 ``w_out_fp8 [H,V]`` / ``w_out_scale`` (FP32 128x128 block scales ``[ceil(N/128), K/128]``,
 one layout for decode and prefill programs) in place of ``w_in`` / ``w_out``
 (``Fp8Projection``: decode programs run FP8 GEMV tiles up to the program's decode
-capacity (``FP8_DECODE_ROWS``), bitwise the ``fp8`` programs' E4M3 route, then
-the W8A16 TMA GEMM; prefill programs add the
+capacity ``max_rows``, bitwise the ``fp8`` programs' E4M3 route; prefill programs add the
 scalar ``fp8_rows``: 0 runs W8A16, bitwise the BF16 program over ``bf16(w * s)``
 weights, nonzero W8A8 with E4M3 activations per row and 128-K block for ``w_out``;
 ``w_in`` (16480 rows, not whole 128-row scale blocks) stays W8A16).
@@ -64,7 +63,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
-from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
+from ._fp8_weights import Fp8Projection, check_w8_mode, decode_gemv_rows, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4MoeGeometry, QwenHybridGeometry, Scalar, compile_program, qwen_core_name, \
     qwen4moe_decode_tiles
@@ -227,18 +226,20 @@ class _Gdn:
         self.fp8 = bool(fp8)
         # w8 ("decode" / "prefill"): FP8-only projections (no BF16 weight operands).
         self.w8 = w8
+        gemv_rows = decode_gemv_rows(max_rows)
         if w8 is None:
-            self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,
+            self.in_proj = projection(p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,
                                       fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
             self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(
-                g.hidden, v, self.fp8, fixed_bf16=fixed,
+                g.hidden, v, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,
                 fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
-            self.in_proj = (Fp8Projection(p, g.hidden, prefill_rows=rows) if rows is None or p % 128 == 0
+            self.in_proj = (Fp8Projection(p, g.hidden, prefill_rows=rows, decode_rows=gemv_rows)
+                            if rows is None or p % 128 == 0
                             else _PrefillW8A16(p, g.hidden))
-            self.o_proj = Fp8Projection(g.hidden, v, prefill_rows=rows)
+            self.o_proj = Fp8Projection(g.hidden, v, prefill_rows=rows, decode_rows=gemv_rows)
         self.conv = Qwen4GdnConv(channels=c, proj_width=p)
         # Prefill capacities: one CTA scans 64 rows for sequence ends instead of one CTA per row.
         self.conv_state = GlmfKdaConvState(channels=c, proj_width=p, row_block=0 if self.chunked is None else 64)
@@ -426,7 +427,7 @@ class _GdnW8(_Gdn):
 
 
 class _GdnW8Decode(_GdnW8):
-    """Decode capacities (speculative replay record; FP8 GEMV to the decode capacity, W8A16 above)."""
+    """Decode capacities (speculative replay record; FP8 GEMV at every row count)."""
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer, conv_w: cute.Pointer,
@@ -435,7 +436,8 @@ class _GdnW8Decode(_GdnW8):
                  seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, spec: Int32, stream: cuda.CUstream):
         self.body_w8(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state,
-                     state, slots, seq_first, out, replay, scratch, rows, spec, Int32(FP8_DECODE_ROWS), stream)
+                     state, slots, seq_first, out, replay, scratch, rows, spec,
+                     Int32(self.in_proj.max_gemv_rows), stream)
 
 
 class _GdnW8DecodeLive:
@@ -449,7 +451,8 @@ class _GdnW8DecodeLive:
                  seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer,
                  live_rows_ptr: cute.Pointer, rows: Int32, spec: Int32, stream: cuda.CUstream):
         self.inner.body_w8(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state,
-                           state, slots, seq_first, out, replay, scratch, rows, spec, Int32(FP8_DECODE_ROWS), stream,
+                           state, slots, seq_first, out, replay, scratch, rows, spec,
+                           Int32(self.inner.in_proj.max_gemv_rows), stream,
                            live_rows_ptr=live_rows_ptr)
 
 
@@ -503,7 +506,7 @@ def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
         + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "key_heads": g.gdn_key_heads, "value_heads": heads, "head_dim": g.gdn_head_dim,
                   "max_rows": max_rows, "in_width": p, "eps": g.norm_eps, "fp8_weights": "only", "mode": mode,
-                  "fp8_gemv_rows": FP8_DECODE_ROWS if not prefill else 0,
+                  "fp8_gemv_rows": launch.in_proj.max_gemv_rows if not prefill else 0,
                   "chunked_min_rows": CHUNKED_MIN_ROWS if launch.chunked is not None else None,
                   "replay_rows": launch.replay_rows if spec else None, "replay_bytes": record if spec else None,
                   **({"live_rows": True} if live_rows else {})},
@@ -519,7 +522,7 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
     """One GDN layer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds ``w_in_fp8``/``w_in_scale`` and ``w_out_fp8``/``w_out_scale`` (E4M3 with
     FP32 128x128 block scales) after each BF16 weight for rows up to the program's
-    decode capacity (``FP8_DECODE_ROWS``). ``fp8_only``
+    decode capacity. ``fp8_only``
     (``"decode"`` for speculative decode programs, ``"prefill"`` for chunked prefill
     capacities > 64) takes those E4M3 weights and scales in place of the BF16 ones
     (no BF16 weight operand). ``decode=True`` keeps the decode structures (token-sequential

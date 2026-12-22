@@ -57,7 +57,7 @@ from ._fp8_native_consumer import native_k64
 __all__ = ["FP8_DECODE_ROWS", "FP8_GEMV_CONFIG", "FP8_GEMV_GROUPS_DEFAULT", "FP8_GEMV_ROWS", "FP8_GEMV_WIDE",
            "FP8_GEMV_WIDE_KERNEL",
            "Fp8Projection",
-           "decode_tile_n", "fp8_gemv_shipped_warps", "fp8_gemv_tuning", "fp8_gemv_wide",
+           "decode_gemv_rows", "decode_tile_n", "fp8_gemv_shipped_warps", "fp8_gemv_tuning", "fp8_gemv_wide",
            "fp8_gemv_wide_kernel", "MmaFp8Gemv",
            "RoutedFp8Projection", "TmaFp8Gemm", "check_w8_mode",
            "fp8_only_operands", "fp8_operands", "fp8_scale_shape", "gemv_warps", "projection", "w8_scalars"]
@@ -72,6 +72,11 @@ FP8_GEMV_ROWS = 16
 # CTA (``FP8_GEMV_WIDE``), so the switch at FP8_GEMV_ROWS is a grid split of the
 # same K walk, bitwise.
 FP8_DECODE_ROWS = 64
+
+
+def decode_gemv_rows(max_rows: int) -> int:
+    """``decode_rows`` of a decode program built for ``max_rows``: the GEMV serves all of them."""
+    return max(FP8_DECODE_ROWS, int(max_rows))
 
 
 def fp8_scale_shape(n: int, k: int) -> tuple[int, int]:
