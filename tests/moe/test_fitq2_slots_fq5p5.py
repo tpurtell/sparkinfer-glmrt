@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import functools
 import os
+import re
 import subprocess
 import sys
 from dataclasses import fields, replace
@@ -472,14 +473,18 @@ def _guard_layer(layer, missing):
 
 
 def _guard_buffers(buffers, rows):
-    """The output with exactly ``rows`` rows and every scratch buffer on guard pages (shared ones stay shared)."""
+    """The output with exactly ``rows`` rows and every scratch buffer on guard pages (shared ones stay shared). The
+    kernels want them 16-byte aligned, so a small integer table may have up to 12 bytes between its end and the page."""
     done, new = {}, {}
     for f in fields(buffers):
         t = getattr(buffers, f.name)
         if isinstance(t, torch.Tensor) and t.numel():
             key = (t.data_ptr(), t.nbytes)
             if key not in done:
-                done[key] = _guarded(t[:rows] if f.name == "output" else t)
+                t = t[:rows] if f.name == "output" else t
+                pad = -t.nbytes % 16 // t.element_size()
+                whole = torch.cat([t.flatten(), t.new_zeros(pad)])
+                done[key] = _guarded(whole)[:t.numel()].view(t.shape)
             new[f.name] = done[key]
     return replace(buffers, **new)
 
@@ -525,7 +530,8 @@ def test_the_guard_page_catches_16_missing_bytes(path):
     words where the tile has 44 reaches equally far behind a complete one."""
     done = _run_guarded(path, "with-fq0p5-fq6", missing=16)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert "CUDA" in done.stderr, done.stderr[-2500:]
+    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    print(done.stderr[-300:])
 
 
 # --------------------------------------------------------------------------------------------------- load
