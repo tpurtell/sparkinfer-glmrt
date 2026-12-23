@@ -478,7 +478,11 @@ class _SharedActJoinedLive:
 
 
 def compile_qwen4moe_shared_act_joined_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_rows: bool = False):
-    """``qwen4moe_shared_act`` on gate and up rows that already lie side by side (one stacked launch wrote both)."""
+    """``qwen4moe_shared_act`` on gate and up rows that already lie side by side (one stacked launch wrote both).
+
+    ``live_rows=True`` appends ``live_rows_ptr`` (clamped to ``[0, rows]``: ``< 0`` -> ``0``, ``> rows`` or ``NULL`` ->
+    full bucket ``rows``), bounding active rows so padded rows are neither read nor written; ``*live_rows_ptr`` must
+    not change between ``ingress`` and the consuming prequant/stacked/output GEMMs."""
     _check(g)
     h, i = g.hidden, g.shared_inter
     operands = with_live_rows((

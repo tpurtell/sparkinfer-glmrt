@@ -797,7 +797,10 @@ def compile_trellis_linear_a8_decode_aot(*, input_features, output_features, bit
     ``input_block_scales`` per K128. Activations are quantised per ``(row, K128)`` on every call (FORMAT_2_DEV
     section 4); weights are the decoded codes as INT8 (``q``, or ``q ^ 0x80`` for fq5, fq5p5, fq6 and plain8) with
     the factored-centre epilogue. Never replaces exact A16 automatically. Bits depend on the shape only, never on the
-    row count (decode and verify safe); ``live_rows=True`` appends ``live_rows_ptr`` as the A16 live programs do.
+    row count (decode and verify safe); ``live_rows=True`` appends ``live_rows_ptr`` (clamped to ``[0, rows]``:
+    ``< 0`` -> ``0``, ``> rows`` or ``NULL`` -> full bucket ``rows``). On SM120's non-fused N16 route all bucket rows
+    are computed from scratch and only stores are limited to ``live_rows`` via epilogue reload; ``*live_rows_ptr`` must
+    not change between the quantizer and consuming GEMM.
 
     The engine runs ``compile_trellis_input_a8_decode_aot`` and ``compile_trellis_linear_a8_decode_prequant_aot``; this
     program, checked against the NumPy reference, is what their tests compare with.
@@ -912,8 +915,10 @@ def compile_trellis_input_a8_decode_aot(*, input_features, output_features, code
     and the quantiser of ``compile_trellis_linear_a8_decode_aot`` leave. It serves every matrix with the same
     ``input_features``, ``max_rows`` and ``suh``. ``output_features`` and ``codebook`` name the one matrix whose
     arrival counters it resets: that matrix's program is the ``counter_owner`` one. ``live_rows=True`` appends
-    ``live_rows_ptr``: the bucket ``rows`` picks the launch grid, ``*live_rows_ptr`` bounds the active rows read and
-    quantised, and counters are still zeroed on every launch.
+    ``live_rows_ptr``: the bucket ``rows`` picks the launch grid, ``*live_rows_ptr`` is clamped to ``[0, rows]``
+    (``< 0`` -> ``0``, ``> rows`` or ``NULL`` -> full bucket ``rows``) and bounds the active rows read and quantised,
+    counters are still zeroed on every launch (including ``live == 0``), and ``*live_rows_ptr`` must not change
+    between ``ingress`` and the consuming prequant/stacked/output GEMMs.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
 
@@ -950,8 +955,11 @@ def compile_trellis_linear_a8_decode_prequant_aot(*, input_features, output_feat
     ``counter_owner=False``: any number of launches after one input step of this ``input_features`` and ``max_rows``.
     ``counter_owner=True``: the matrix the input step was compiled for, with the measured routes; one launch after
     each input step, because its cross-CTA route leaves the arrival counters used. ``live_rows=True`` appends
-    ``live_rows_ptr``: the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed and stored,
-    and padded rows are untouched.
+    ``live_rows_ptr``: the bucket ``rows`` picks the route, and ``*live_rows_ptr`` is clamped to ``[0, rows]``
+    (``< 0`` -> ``0``, ``> rows`` or ``NULL`` -> full bucket ``rows``). On SM120's N16 route all bucket rows are
+    computed from scratch and only stores are limited to ``live_rows`` (padded output rows are untouched; SM121 and
+    shared-memory ``"s"`` routes bound both compute and stores). ``*live_rows_ptr`` must not change between
+    ``ingress`` and the consuming prequant/stacked/output GEMMs.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_input_bytes, a8d_scratch_bytes
 
@@ -1036,8 +1044,11 @@ def compile_trellis_linear_a8_decode_stacked_aot(*, input_features, output_width
     program. The matrices share the codebook and the input step's ``suh``; every width is a multiple of 128.
     ``counter_owner=True`` needs an input step compiled for ``sum(output_widths)`` right before each launch.
     ``routes`` replaces the measured routes (sweeps and tests); routes never change the bits. ``live_rows=True``
-    appends ``live_rows_ptr``: the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed and
-    stored, and padded rows are untouched.
+    appends ``live_rows_ptr``: the bucket ``rows`` picks the route, and ``*live_rows_ptr`` is clamped to ``[0, rows]``
+    (``< 0`` -> ``0``, ``> rows`` or ``NULL`` -> full bucket ``rows``). On SM120's N16 route all bucket rows are
+    computed from scratch and only stores are limited to ``live_rows`` (padded output rows are untouched; SM121 and
+    shared-memory ``"s"`` routes bound both compute and stores). ``*live_rows_ptr`` must not change between
+    ``ingress`` and the consuming prequant/stacked/output GEMMs.
     """
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_input_bytes, a8d_scratch_bytes
 

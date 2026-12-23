@@ -587,8 +587,9 @@ def compile_trellis_output_stacked_aot(*, widths, max_rows=64, live_rows: bool =
     """``compile_trellis_output_aot`` (BF16) of 2 or 4 matrices whose F32 rows lie side by side
     (``compile_trellis_linear_a8_decode_stacked_aot``), in one launch: ``svh_i`` holds matrix ``i``'s own signs, and
     ``output`` ``[rows, sum(widths)]`` the matrices' BF16 rows side by side, with the bits of their single programs.
-    ``live_rows=True`` appends ``live_rows_ptr`` so bucketed decode graphs bound active rows without reading or
-    writing padded rows."""
+    ``live_rows=True`` appends ``live_rows_ptr`` (clamped to ``[0, rows]``: ``< 0`` -> ``0``, ``> rows`` or ``NULL`` ->
+    full bucket ``rows``) so bucketed decode graphs bound active rows without reading or writing padded rows;
+    ``*live_rows_ptr`` must not change between ``ingress`` and the consuming prequant/stacked/output GEMMs."""
     widths = tuple(int(w) for w in widths)
     launches = ({2: _StackedOutput2Live, 4: _StackedOutput4Live} if live_rows
                 else {2: _StackedOutput2, 4: _StackedOutput4})
