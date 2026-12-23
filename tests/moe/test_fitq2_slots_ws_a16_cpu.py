@@ -48,6 +48,7 @@ def _check(codes, fc1, fc2, *, menu_class="H", gated=True, counts=None, rows=Non
 def test_ws16s_menus_nested_and_classes():
     assert WS16S_CLASSES["L"] == WS16S_CLASSES["M"][:8] and WS16S_CLASSES["M"] == WS16S_CLASSES["H"][:11]
     assert len(WS16S_CLASSES["H"]) == 14 and "fq5" in WS16S_CLASSES["H"] and "fq5p5" not in WS16S_CLASSES["H"]
+    assert set(WS16S_CLASSES["X"]) == set(WS16S_CLASSES["H"]) | {"fq5p5"}
     assert ws16s_class_for([M["fq1p25"], M["fq1p75"], M["fq2"]]) == "L"
     assert ws16s_class_for([M["fq1"], M["fq1p5"], M["fq2p5"]]) == "L"
     assert ws16s_class_for([M["fq0p75"], M["fq2"], M["fq4"]]) == "M"

@@ -23,9 +23,9 @@ consumers and the SM120 cooperative FC2 kernel are the stock methods copied with
 paired classes stay untouched (they remain the comparators and the default route until the switch-over, ticket (g)).
 
 Width classes (ticket (p) RESULTS.md section 4, signed off by agy and codex): ``L`` = fq0p5 .. fq2p5, ``M`` = L +
-fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6. A layer runs the smallest class holding all its codes. Shared rings are
-sized by the class's widest tile. ``ws_wide`` (fq5's ``2 * dot - row_sum`` recovery, with A-side row sums) exists only
-in class H and only in fq5's body.
+fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6, ``X`` = H + fq5p5. A layer runs the smallest class holding all
+its codes. Shared rings are sized by the class's widest tile. ``ws_wide`` (the ``2 * dot - row_sum`` recovery of
+fq5 and fq5p5, with A-side row sums) exists only in classes H and X and only in those codes' bodies.
 
 Kernel families (as the paired planner picks them):
 
@@ -97,10 +97,11 @@ from .mixed_trellis_ws import (
 WS8S_VERSION = 1
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
-# Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode (no fq5p5 layout).
+# Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
 WS8S_MARKERS: dict[str, int] = {
     "fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175, "fq2": 2020,
-    "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046,
+    "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
+    "fq5p5": 10355, "fq6": 1046,
 }
 # Width classes (ticket (p) RESULTS.md section 4): nested menus in width order.
 WS8S_CLASSES: dict[str, tuple[str, ...]] = {
@@ -108,8 +109,10 @@ WS8S_CLASSES: dict[str, tuple[str, ...]] = {
     "M": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4"),
     "H": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
           "fq5", "fq6"),
+    "X": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
+          "fq5", "fq5p5", "fq6"),
 }
-WS8S_CLASS_ORDER = ("L", "M", "H")
+WS8S_CLASS_ORDER = ("L", "M", "H", "X")
 # Codes with a body in the SM120 cooperative FC2.
 WS8S_COOP_CODES = ("fq2", "fq3")
 # Stored-width aliases of the k8 markers (read as their code; refused where the canonical marker is required).
@@ -152,7 +155,7 @@ def ws8s_class_for(markers) -> str:
     for name in WS8S_CLASS_ORDER:
         if kinds <= set(WS8S_CLASSES[name]):
             return name
-    raise AssertionError("class H holds every WS A8 code")
+    raise AssertionError("class X holds every WS A8 code")
 
 
 @dsl_user_op
@@ -207,7 +210,7 @@ class _WsA8SlotsMixin:
         self.menu_wide = tuple(
             bool(b in FITQ_A16_LAYOUTS and FITQ_A16_LAYOUTS[b].centre2 > 127) for b in self.ws_bits
         )
-        # fq5 (class H only): its body recovers the odd centre from A-side row sums (FC1 prerotation and the FC1
+        # fq5 (H, X) and fq5p5 (X): the body recovers the odd centre from A-side row sums (FC1 prerotation and the FC1
         # epilogue's FC2 quantization store them; the other bodies read only the scale).
         self.ws_wide = any(self.menu_wide)
         self.ws_needs_row_sum = self.ws_wide

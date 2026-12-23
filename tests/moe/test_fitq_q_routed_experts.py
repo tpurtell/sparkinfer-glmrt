@@ -1101,6 +1101,7 @@ def _emulate_fitq2_ws_a8_cpu(
     corrupt_s10_lo_swap: bool = False,
     omit_wide_row_sum: bool = False,
     act_override: tuple[np.ndarray, np.ndarray] | None = None,
+    swiglu_limit: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Independent pure-CPU emulation of FITQ 2.0 WS A8 (using ``tests._reference.fitq2_trellis`` only).
 
@@ -1191,6 +1192,9 @@ def _emulate_fitq2_ws_a8_cpu(
             uh = _cpu_had128_quad_f32(u_f32[:, sl], scaled=True)
             ig = np.float32(gh * g_svh[None, sl])
             iu = np.float32(uh * u_svh[None, sl])
+            if swiglu_limit is not None:
+                lim = np.float32(swiglu_limit)
+                ig, iu = np.minimum(ig, lim), np.clip(iu, -lim, lim)
             # _fast_sigmoid_f32: 1 / (1 + 2^(-log2(e) * x))
             t = np.float32(ig * _cpu_u32_to_f32(np.uint32(0xBFB8AA3B)))
             sig = np.float32(np.float32(1.0) / np.float32(np.float32(np.exp2(t)) + np.float32(1.0)))

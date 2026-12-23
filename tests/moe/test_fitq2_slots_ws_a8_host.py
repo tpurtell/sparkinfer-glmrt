@@ -19,14 +19,14 @@ from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import (
 )
 from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FITQ_WS_A8_CODE_MAX_MAG, compute_fitq_w2_scale_bound
 
-L, M, H = (WS8S_CLASSES[c] for c in "LMH")
+L, M, H, X = (WS8S_CLASSES[c] for c in "LMHX")
 
 
 def test_class_menus_nest_and_cover_every_code():
-    assert set(L) < set(M) < set(H)
-    assert (len(L), len(M), len(H)) == (8, 11, 14)
-    assert {ws8s_canonical_kind(m, "t") for m in WS8S_MARKERS.values()} == set(H)
-    for cls in "LMH":
+    assert set(L) < set(M) < set(H) < set(X)
+    assert (len(L), len(M), len(H), len(X)) == (8, 11, 14, 15)
+    assert {ws8s_canonical_kind(m, "t") for m in WS8S_MARKERS.values()} == set(X)
+    for cls in "LMHX":
         menu = ws8s_class_menu(cls)
         assert len(set(menu)) == len(menu) == len(WS8S_CLASSES[cls])
 

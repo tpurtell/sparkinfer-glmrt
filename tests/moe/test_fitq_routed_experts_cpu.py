@@ -800,6 +800,7 @@ def test_fitq_q_tables_and_tile_geometry():
     assert tc.FITQ_Q_WIDTHS == {
         **{key: code for key, (code, _) in Q_CODES.items()},
         10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
+        10355: "fitq_q3k5p5",  # slot kernels only (test_fitq2_slots_x_cpu.py)
         # Codes below 2 bits (#1052, tests/moe/test_fitq2_lowbit_cpu.py).
         20050: "fitq_fq0p5", 20075: "fitq_fq0p75", 20100: "fitq_fq1", 20125: "fitq_fq1p25",
         20150: "fitq_fq1p5", 20175: "fitq_fq1p75",

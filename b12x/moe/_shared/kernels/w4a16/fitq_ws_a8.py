@@ -116,6 +116,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_Q4K6_KEY,
     FITQ_A16_LAYOUTS,
     FITQ_LOW_LAYOUTS,
+    FITQ_SLOT_ONLY_KEYS,
     FITQ_Q_STREAM_BITS,
     FITQ_Q_WIDTHS,
     fitq_stored_width,
@@ -1220,6 +1221,9 @@ def fitq_ws_a8_fused_eligibility(
         return False, "requires projection-major non-pair trellis256 weights"
     # Stored-width form, whether the caller passes planner markers or widths (fq6: 1046 -> 6; fq2/fq3: 2020/2030 -> 2/3).
     t0_b, t1_b = fitq_stored_width(tier0_bits), fitq_stored_width(tier1_bits)
+    for key in (t0_b, t1_b):
+        if key in FITQ_SLOT_ONLY_KEYS:
+            return False, f"{FITQ_SLOT_ONLY_KEYS[key]} (marker {key}) runs on the slot kernels only (class X)"
     q_tiers = {t0_b, t1_b} <= set(FITQ_WS_A8_Q_BITS)
     # A code below 2 bits (#1052) also pairs with fq6 (stored width 6, static unit).
     low = bool({t0_b, t1_b} & set(FITQ_LOW_LAYOUTS))

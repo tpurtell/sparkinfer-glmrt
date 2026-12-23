@@ -341,7 +341,7 @@ def validate_ws_a16_slot_layer(
     descriptor_bits: int,
     experts: int,
 ) -> None:
-    """:func:`.fitq2_slots.validate_slot_layer` for the WS A16 code table (fq5 has an A16 body, no INT8 one):
+    """:func:`.fitq2_slots.validate_slot_layer` for the WS A16 code table (fq5 and fq5p5 have an A16 body, no INT8 one):
     ``1 <= k <= 4`` distinct canonical codes of the binary's menu; per resident slot ``(gate, up, down)`` counts in
     ``[0, 2**descriptor_bits]``, one nonzero, gate 0 when ungated; the descriptor ``3 x E``'s used rows decode every
     column to ``slot < k``, ``local < count`` with each (row, slot)'s locals exactly ``0 .. count - 1``; an ungated

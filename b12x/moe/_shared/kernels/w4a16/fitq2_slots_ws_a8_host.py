@@ -467,7 +467,7 @@ def validate_ws8s_layer(
     experts: int,
 ) -> None:
     """DESIGN-1053 section 1.4(i) host checks (:func:`.fitq2_slots.validate_slot_layer`'s contract) with the WS A8
-    code table (it also decodes fq5)."""
+    code table (it also decodes fq5 and fq5p5)."""
     from .fitq2_slots import validate_slot_layer
 
     k = len(codes)
