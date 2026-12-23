@@ -457,6 +457,7 @@ def test_dense_fq5p5_kernels_read_the_same_weights_from_the_same_bytes(int8):
 def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
     """``mma.m16n8k32`` with ``u8`` A and ``s8`` B on this chip: all 256 x 256 byte pairs and the constant extremes,
     against INT32 arithmetic, from non-zero accumulators."""
+    import cuda.bindings.driver as cuda
     import cutlass.cute as cute
     from cutlass import Int32, Int64, Uint32
     from cutlass.cute.runtime import from_dlpack
@@ -494,10 +495,11 @@ def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
             st_global_u32(get_ptr_as_int64(d_t, Int64(at * Int32(4) + Int32(i))), Uint32(res[i]))
 
     @cute.jit
-    def launch(a_t, b_t, c_t, d_t):
-        one(a_t, b_t, c_t, d_t).launch(grid=(batches, 1, 1), block=(32, 1, 1))
+    def launch(a_t: cute.Tensor, b_t: cute.Tensor, c_t: cute.Tensor, d_t: cute.Tensor, stream):
+        one(a_t, b_t, c_t, d_t).launch(grid=(batches, 1, 1), block=(32, 1, 1), stream=stream)
 
-    launch(*(from_dlpack(t, assumed_align=16) for t in (ta, tb, tc, out)))
+    args = (*(from_dlpack(t) for t in (ta, tb, tc, out)), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    cute.compile(launch, *args)(*args)
     torch.cuda.synchronize()
     want = start + np.einsum("bmk,bnk->bmn", a.astype(np.int64), b.astype(np.int64))
     want = np.stack([want[:, g + 8 * r, 2 * c + n] for r in range(2) for n in range(2)], 2)
@@ -555,9 +557,9 @@ def test_int8_prefill_at_the_largest_block_sums(shape, signs, monkeypatch):
 @pytest.mark.parametrize("code", ["fq5", "fq5p5"])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_int8_decode_at_the_largest_block_sums(shape, code, signs, monkeypatch):
-    """As above on the INT8 decode, for both codes it recovers with the row sum (229 and 195 per weight): one row (split-K
-    routes on the narrow shapes) to 64 rows (cooperative routes), against the oracle, whose INT8 activations are all
-    +127 or all -127 in FC1 and in FC2."""
+    """As above on the INT8 decode, for both codes it recovers with the row sum (229 and 195 per weight): 1 row (split-K
+    on the narrow shapes) to 64 rows (cooperative), against the oracle, whose INT8 activations are all +127 or all -127
+    in FC1 and in FC2."""
     _keep_one_shape(shape)
     x_sign, act_sign = signs
     hidden, width, experts, _ = SHAPES[shape]
