@@ -65,6 +65,7 @@ FITQ_A16_LAYOUTS = {
     10235: FitqA16Layout("fitq_q2k3p5", 6, 24, 2, False, 1, 4, 42),
     10345: FitqA16Layout("fitq_q3k4p5", 10, 32, 2, True, 1, 4, 57),
     1035: FitqA16Layout("fitq_q3k5", 8, 32, 3, True, 4, 7, 229),
+    10355: FitqA16Layout("fitq_q3k5p5", 6, 24, 4, True, 3, 4, 195),
 }
 # FITQ 2.0 codes below 2 bits (#1052; decoders in kernels/w4a16/fitq2_lowbit.py). Planar coarse rings, no fine
 # words; ``q3`` selects nothing for them (their decode family lives in fitq2_lowbit), so it is False. Markers
@@ -83,6 +84,9 @@ FITQ_CODES.update(FITQ_Q_WIDTHS)
 # The K6 marker uses a six-bit stream with an interleaved fine plane.
 FITQ_Q4K6_KEY = 1046
 FITQ_CODES[FITQ_Q4K6_KEY] = "fitq_q4k6"
+# Codes only the slot kernels run (fitq2_slots, class X): the flat, paired and three-tier programs refuse them by
+# name.
+FITQ_SLOT_ONLY_KEYS: dict[int, str] = {10355: "fq5p5"}
 # Width keys that are code ids -> stored bits per weight K (such a key's tile holds 8 * K words).
 FITQ_STREAM_BITS: dict[int, int] = {**FITQ_Q_STREAM_BITS, FITQ_Q4K6_KEY: 6}
 

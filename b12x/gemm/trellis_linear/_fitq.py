@@ -13,7 +13,7 @@ from cutlass import Int32, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x.moe._shared.trellis_codebooks import FITQ_A16_LAYOUTS, FitqA16Layout
+from b12x.moe._shared.trellis_codebooks import FITQ_A16_LAYOUTS
 
 FITQ_T4 = "fitq_t4"
 FITQ_PLAIN8 = "fitq_plain8"
@@ -203,10 +203,6 @@ FITQ_Q_SPECS.update({
     spec.code: (key, spec.q3, spec.words / 8, spec.delta, spec.centre2)
     for key, spec in FITQ_A16_LAYOUTS.items()
 })
-
-
-# Dense-only 5.5 bpw. Keep this out of the routed pair allowlist.
-FITQ_A16_CODES["fitq_q3k5p5"] = FitqA16Layout("fitq_q3k5p5", 6, 24, 4, True, 3, 4, 195)
 
 
 def is_fitq_q(codebook) -> bool:

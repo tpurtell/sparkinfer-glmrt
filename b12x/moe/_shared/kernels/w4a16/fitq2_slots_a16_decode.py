@@ -2,8 +2,8 @@
 
 This is the cooperative W4A16 mixed-Trellis kernel (:class:`W4A16MixedTrellisKernel`, the "generic decode") on the
 slot ABI of DESIGN-1053 section 1.4(i). It serves every layer the SM120 C6 dedicated decode does not (SM121, and SM120
-layers holding fq2p5 / fq3p5 / fq4p5 / fq5). One class binary per (arch, geometry, width class, tile order) serves
-every layer whose codes lie in the class menu. Each layer binds :data:`A16G_SLOTS` = 4 slots; a slot carries a
+layers holding fq2p5 / fq3p5 / fq4p5 / fq5 / fq5p5). One class binary per (arch, geometry, width class, tile order)
+serves every layer whose codes lie in the class menu. Each layer binds :data:`A16G_SLOTS` = 4 slots; a slot carries a
 runtime code id (the planner marker, e.g. 20125), its own weight / row-scale bases and its gate / up / down expert
 counts. The descriptor ``slot << bits | local`` and the one ``total_experts = E`` stride are the slot ABI's (D2, D10).
 
@@ -26,7 +26,8 @@ paired kernel's. The only differences are the shared-memory region (the class ma
 class minimum ``blocks_per_sm``). The e4m3 scale tensors are never read by ``trellis_t256`` GEMMs; slot 0's binds them.
 
 Width classes (smallest class holding every code of a layer wins): ``L`` = fq0p5..fq2p5, ``M`` = L + fq3, fq3p5,
-``H`` = M + fq4, fq4p5, fq5, fq6. fq5p5 has no planner marker and no generic A16 body, so it is not in any menu.
+``H`` = M + fq4, fq4p5, fq5, fq6, ``X`` = H + fq5p5. fq5p5 has a class of its own so that the programs of every layer
+without it stay as they were.
 
 The paired class :class:`W4A16MixedTrellisKernel` is untouched: it stays the comparator and the fallback until the
 switch-over (DESIGN-1053 D7).
@@ -58,16 +59,19 @@ A16G_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of the codes the generic A16 decode runs, in ladder order.
 A16G_MARKERS: dict[str, int] = {
     "fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
-    "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046,
+    "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
+    "fq5p5": 10355, "fq6": 1046,
 }
 A16G_CODES: tuple[str, ...] = tuple(A16G_MARKERS)
+A16G_X_CODES = ("fq5p5",)  # class X only
 # Width classes of the generic A16 decode: nested menus in width order (ticket (d) compile census).
 A16G_CLASSES: dict[str, tuple[str, ...]] = {
     "L": A16G_CODES[:8],    # fq0p5 .. fq2p5 (<= 20 words)
     "M": A16G_CODES[:10],   # + fq3, fq3p5 (<= 28 words)
-    "H": A16G_CODES,        # + fq4, fq4p5, fq5, fq6 (<= 48 words)
+    "H": tuple(c for c in A16G_CODES if c not in A16G_X_CODES),  # + fq4, fq4p5, fq5, fq6 (<= 48 words)
+    "X": A16G_CODES,        # + fq5p5 (44 words)
 }
-A16G_CLASS_ORDER = ("L", "M", "H")
+A16G_CLASS_ORDER = ("L", "M", "H", "X")
 # Stored-width aliases of fq2 / fq3 / fq6 (accepted by the class lookup, never as a slot code).
 _STORED_WIDTH_KINDS = {2: "fq2", 3: "fq3", 6: "fq6"}
 _MARKER_KINDS = {marker: kind for kind, marker in A16G_MARKERS.items()}
@@ -105,7 +109,7 @@ def a16g_class_for(markers) -> str:
     for name in A16G_CLASS_ORDER:
         if kinds <= set(A16G_CLASSES[name]):
             return name
-    raise AssertionError("H holds every generic A16 code")
+    raise AssertionError("X holds every generic A16 code")
 
 
 def a16g_tier_bits(marker: int) -> int:

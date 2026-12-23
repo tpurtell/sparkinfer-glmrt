@@ -24,8 +24,9 @@ producer, the consumer and the two K loops are the stock methods of :mod:`.mixed
 marked ``[slots]``; the paired classes stay untouched (they remain the comparators and the default route until the
 switch-over, ticket (g)).
 
-Width classes (as ticket (c)): ``L`` = fq0p5 .. fq2p5, ``M`` = L + fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6. A
-layer runs the smallest class holding all its codes. The weight ring slots are sized by the class's widest tile.
+Width classes (as ticket (c)): ``L`` = fq0p5 .. fq2p5, ``M`` = L + fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6,
+``X`` = H + fq5p5. A layer runs the smallest class holding all its codes. The weight ring slots are sized by
+the class's widest tile.
 
 Kernel family: the stock FITQ Q WS A16 kernel (``W4A16MixedTrellisWSKernel`` with the ``fitq_q`` policy) on both
 SM120 and SM121, with a separate activation launch, as every paired WS A16 program except ``(fq2, fq3)`` (fused
@@ -82,10 +83,11 @@ from .mixed_trellis_ws import (
 WS16S_VERSION = 1
 WS16S_SLOTS = 4
 WS16S_ABSENT_CODE = 0
-# Planner markers (the slot ABI's runtime code ids) of every code the WS A16 K loops decode (no fq5p5 layout).
+# Planner markers (the slot ABI's runtime code ids) of every code the WS A16 K loops decode.
 WS16S_MARKERS: dict[str, int] = {
     "fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175, "fq2": 2020,
-    "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046,
+    "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
+    "fq5p5": 10355, "fq6": 1046,
 }
 # Width classes: nested menus in width order (as the WS INT8 prefill, ticket (c)).
 WS16S_CLASSES: dict[str, tuple[str, ...]] = {
@@ -93,8 +95,10 @@ WS16S_CLASSES: dict[str, tuple[str, ...]] = {
     "M": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4"),
     "H": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
           "fq5", "fq6"),
+    "X": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
+          "fq5", "fq5p5", "fq6"),
 }
-WS16S_CLASS_ORDER = ("L", "M", "H")
+WS16S_CLASS_ORDER = ("L", "M", "H", "X")
 # Stored-width aliases of the k8 markers (read as their code; refused where the canonical marker is required).
 _STORED_ALIASES = {2: "fq2", 3: "fq3", 6: "fq6"}
 
@@ -135,7 +139,7 @@ def ws16s_class_for(markers) -> str:
     for name in WS16S_CLASS_ORDER:
         if kinds <= set(WS16S_CLASSES[name]):
             return name
-    raise AssertionError("class H holds every WS A16 code")
+    raise AssertionError("class X holds every WS A16 code")
 
 
 @dsl_user_op

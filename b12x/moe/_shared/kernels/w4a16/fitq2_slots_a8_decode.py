@@ -93,6 +93,8 @@ A8S_CLASSES: dict[str, tuple[str, ...]] = {
     "H": A8R_CODES,        # + fq4, fq4p5, fq6
 }
 A8S_CLASS_ORDER = ("L", "M", "H")
+# Slot classes of the other paths this decode does not have, with the code that keeps them out.
+A8S_REFUSED_CLASSES = {"X": "fq5p5"}
 # SM120 / SM121 occupancy model (64K registers in 4 sub-partitions, 256-register warp unit, 100 KiB per SM with a
 # 1 KiB reserve per CTA and 128 B granularity, 1536 threads per SM).
 _SM_SMEM = 102400
@@ -125,6 +127,9 @@ def a8s_marker_kind(marker: int) -> str:
 
 def a8s_class_menu(slot_class: str) -> tuple[int, ...]:
     """Markers of a class menu, in width order."""
+    if slot_class in A8S_REFUSED_CLASSES:
+        raise ValueError(f"routed INT8 decode does not support slot class {slot_class} "
+                         f"({A8S_REFUSED_CLASSES[slot_class]} has no INT8 decode body); use the A16 decode")
     if slot_class not in A8S_CLASSES:
         raise ValueError(f"routed INT8 decode slots: unknown class {slot_class!r} (expected one of {A8S_CLASS_ORDER})")
     return tuple(a8s_marker(k) for k in A8S_CLASSES[slot_class])

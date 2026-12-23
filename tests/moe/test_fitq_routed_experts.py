@@ -49,10 +49,10 @@ from tests.moe.test_mul1_routed_experts import (
 
 CODES = {2020: "fitq_fq2", 2030: "fitq_fq3",
          10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5",
-         4: "fitq_t4", 1046: "fitq_q4k6"}
+         10355: "fitq_q3k5p5", 4: "fitq_t4", 1046: "fitq_q4k6"}
 FITQ2_NAMES = {
     2020: "fq2", 10325: "fq2p5", 2030: "fq3", 10235: "fq3p5",
-    4: "fq4", 10345: "fq4p5", 1035: "fq5", 1046: "fq6",
+    4: "fq4", 10345: "fq4p5", 1035: "fq5", 10355: "fq5p5", 1046: "fq6",
 }
 # Codes below 2 bits (#1052): markers 20000 + 100K (FORMAT_2_DEV.md section 2), decoded by tests/_reference/fitq2_lowbit.py.
 LOW_MARKERS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75"}

@@ -1,0 +1,222 @@
+"""Compile the FITQ 2.0 slot programs of the Hy4-flash and GLM-5.3-Flash expert shapes offline and audit the binaries.
+
+No GPU is needed (``CUDA_VISIBLE_DEVICES=""``, ``cuobjdump`` in PATH). The shapes are the slot exports CuteAFD's
+packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121), plus GLM-5.3-Flash at width 256.
+
+    # every class X program of one chip: registers, STACK, LOCAL, LDL / STL, code hashes
+    python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes X --workers 8 --out x_sm121.json
+
+    # the same classes on two trees, then the comparison (exit 1 if a program differs)
+    PYTHONPATH=<base tree> python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out base.json
+    PYTHONPATH=<new tree>  python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out new.json
+    python scripts/fitq2_slot_programs.py diff base.json new.json
+
+``tests/moe/test_fitq2_slots_x_resources.py`` runs the audit for class X.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+DECODE_CAPS = (1, 16, 80, 128)
+PREFILL_CAPS = (256, 1024, 2048, 2752, 4096)
+# family: (hidden, experts, top-k), RTX expert widths, Spark expert widths, Spark 16-bit prefill capacities with
+# dynamic tile claims.
+FAMILIES = {
+    "hy4f": ((1536, 512, 16), (1536, 768), (1536, 768, 384), ()),
+    "glmf": ((4096, 288, 8), (2048, 1024), (1024, 512, 256), (2048, 2752)),
+}
+SWIGLU_LIMIT = 10.0
+SMS = {"sm_120a": 188, "sm_121a": 48}
+PATHS = ("a16_decode", "a16_prefill", "a8_prefill")
+_RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)")
+_INS = re.compile(r"^\s+/\*[0-9a-f]{4,}\*/\s+(.*?);", re.M)
+
+
+def programs(arch: str) -> list[dict]:
+    """Every slot program shape of ``arch``."""
+    spark = arch == "sm_121a"
+    out = []
+    for family, ((hidden, experts, top_k), rtx, sparks, dynamic) in FAMILIES.items():
+        for width in sparks if spark else rtx:
+            shape = dict(family=family, arch=arch, hidden=hidden, width=width, experts=experts, top_k=top_k)
+            out += [dict(shape, path="a16_decode", cap=c) for c in DECODE_CAPS]
+            for cap in PREFILL_CAPS:
+                out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=not spark or cap in dynamic))
+                out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
+    return out
+
+
+def name(p: dict) -> str:
+    return f"{p['arch']} {p['family']} {p['hidden']}x{p['width']} {p['path']} cap={p['cap']} class {p['cls']}"
+
+
+def work(arch: str, classes, match: str = "") -> list[dict]:
+    """The programs of ``classes`` whose name holds the regular expression ``match``."""
+    return [q for c in classes for p in programs(arch) if re.search(match, name(q := dict(p, cls=c)))]
+
+
+def compile_program(p: dict, slot_class: str, target):
+    """The packager's compile call of one slot program."""
+    import torch
+
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+    from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+    from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
+
+    spark, prefill, a8 = p["arch"] == "sm_121a", p["path"] != "a16_decode", p["path"] == "a8_prefill"
+    cap, experts, top_k = p["cap"], p["experts"], p["top_k"]
+    block, sms = 64 if prefill else 8, SMS[p["arch"]]
+    slots = route_pack_capacity(cap * top_k, block, experts, topk=top_k)[1]
+    tile_n = 256 if p["width"] % 256 == 0 else 128
+    tile = _projection_mixed_tile_config(
+        None if prefill else (64, tile_n, 64, tile_n), hidden_size=p["hidden"], intermediate_size=p["width"],
+        token_count=cap, direct_topk_routes=False)
+    form = dict(activations="a8" if a8 else "a16", a8_decode=False)
+    if prefill:
+        form.update(warp_specialized=True, ws_dynamic_tiles=p["dynamic"])
+    else:
+        form.update(slot_kernel="generic")
+    if a8:
+        form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
+    return fs.compile_fitq2_slots(
+        size_m=cap, hidden_size=p["hidden"], intermediate_size=p["width"], top_k=top_k, route_num_experts=experts,
+        max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
+        max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile, slot_class=slot_class,
+        trellis_codebook="fitq", tile_order="input_major", swiglu_limit=SWIGLU_LIMIT, activation="silu",
+        moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if spark else "fp32",
+        route_ids_dtype=torch.int32, **form)
+
+
+def _audit_cubins(dump: str) -> list[dict]:
+    """Resources and code hashes of every function compiled since the last call. The top-k sum helper is left out: it
+    does not depend on the slot class and a process compiles it once."""
+    out = []
+    for cubin in sorted(glob.glob(os.path.join(dump, "**", "*.cubin"), recursive=True)):
+        res, sass = (subprocess.run(["cuobjdump", flag, cubin], capture_output=True, text=True, check=True).stdout
+                     for flag in ("-res-usage", "-sass"))
+        text = {b.split("\n", 1)[0].strip(): b for b in re.split(r"\n\s+Function : ", sass)[1:]}
+        digest = hashlib.sha256(Path(cubin).read_bytes()).hexdigest()
+        for fn, reg, stack, _, local in _RES.findall(res):
+            if "topk_sum" in fn:
+                continue
+            code = _INS.findall(text[fn])
+            assert code, f"no SASS for {fn}"
+            out.append(dict(fn=fn, reg=int(reg), stack=int(stack), local=int(local), instructions=len(code),
+                            ldl=len(re.findall(r"\bLDL\b", text[fn])), stl=len(re.findall(r"\bSTL\b", text[fn])),
+                            traps=len(re.findall(r"\bBPT\.TRAP\b", text[fn])),
+                            sass=hashlib.sha256("\n".join(code).encode()).hexdigest(), cubin=digest))
+        os.unlink(cubin)
+    return out
+
+
+def _worker(arch: str, classes: list[str], match: str, index: int, count: int, out: str) -> None:
+    from b12x._lib.aot_target import describe_target
+
+    target = describe_target(arch)
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host
+
+    records = []
+    for p in work(arch, classes, match)[index::count]:
+        for module in (fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host):
+            module._CACHE.clear()
+        start = time.time()
+        try:
+            launch = compile_program(p, p["cls"], target)
+            p.update(menu=len(launch.code_menu), shared_bytes=int(launch.shared_memory_bytes),
+                     functions=_audit_cubins(os.environ["CUTE_DSL_DUMP_DIR"]))
+        except Exception as e:
+            traceback.print_exc()
+            p["error"] = f"{type(e).__name__}: {str(e)[:500]}"
+        records.append(p)
+        print(name(p), p.get("error") or [(f["reg"], f["stack"], f["ldl"] + f["stl"]) for f in p["functions"]],
+              f"{time.time() - start:.0f} s", flush=True)
+    Path(out).write_text(json.dumps(records))
+
+
+def audit(arch: str, classes, workers: int, match: str = "") -> list[dict]:
+    """The audited programs of ``classes`` on ``arch``, compiled in ``workers`` processes from the tree on
+    ``sys.path``."""
+    import b12x
+
+    tree = str(Path(b12x.__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory(prefix="fitq2_slot_programs_") as tmp:
+        running = []
+        for i in range(workers):
+            dump = os.path.join(tmp, f"dump{i}")
+            os.makedirs(dump)
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTE_DSL_KEEP="cubin", CUTE_DSL_DUMP_DIR=dump,
+                       B12X_COMPILE_DISK_CACHE="0", B12X_COMPILE_MEMORY_CACHE="0", PYTHONDONTWRITEBYTECODE="1",
+                       OMP_NUM_THREADS="1", PYTHONPATH=tree)
+            running.append(subprocess.Popen(
+                [sys.executable, __file__, "worker", arch, ",".join(classes), match, str(i),
+                 str(workers), os.path.join(tmp, f"{i}.json")], env=env, cwd=tree))
+        codes = [p.wait() for p in running]
+        assert not any(codes), f"audit workers failed: {codes}"
+        records = [r for i in range(workers) for r in json.loads(Path(tmp, f"{i}.json").read_text())]
+    want = {name(p) for p in work(arch, classes, match)}
+    assert {name(r) for r in records} == want and len(records) == len(want)
+    return sorted(records, key=name)
+
+
+def spills(records) -> list[str]:
+    """What is wrong with each program: a compile error, no function, a stack, local memory or LDL / STL."""
+    bad = [f"{name(r)}: {r.get('error') or 'no function'}" for r in records if not r.get("functions")]
+    return bad + [f"{name(r)}: {f['fn'][-40:]} REG {f['reg']} STACK {f['stack']} LOCAL {f['local']} LDL {f['ldl']} "
+                  f"STL {f['stl']}" for r in records for f in r.get("functions", ())
+                  if f["stack"] or f["local"] or f["ldl"] or f["stl"]]
+
+
+def differences(base, new) -> list[str]:
+    """Programs of ``base`` whose functions, instructions or binaries are not exactly those of ``new``."""
+    def key(r):
+        functions = r.get("functions")
+        return functions and (r["shared_bytes"], sorted(
+            (re.sub(r"[0-9a-f]{16,}|\d{6,}", "#", f["fn"]), f["sass"], f["cubin"]) for f in functions))
+
+    a, b = ({name(r): r for r in records} for records in (base, new))
+    bad = [f"{n}: only on one side" for n in sorted(set(a) ^ set(b))]
+    return bad + [f"{n}: differs" for n in sorted(set(a) & set(b)) if not key(a[n]) or key(a[n]) != key(b[n])]
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["worker"]:
+        arch, classes, match, index, count, out = sys.argv[2:]
+        _worker(arch, classes.split(","), match, int(index), int(count), out)
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    a = sub.add_parser("audit")
+    a.add_argument("--arch", required=True, choices=sorted(SMS))
+    a.add_argument("--classes", required=True, help="comma-separated slot classes")
+    a.add_argument("--match", default="", help="only programs whose name holds this regular expression")
+    a.add_argument("--workers", type=int, default=4)
+    a.add_argument("--out", required=True)
+    d = sub.add_parser("diff")
+    d.add_argument("base")
+    d.add_argument("new")
+    args = parser.parse_args()
+    if args.command == "audit":
+        records = audit(args.arch, args.classes.split(","), args.workers, args.match)
+        Path(args.out).write_text(json.dumps(records, indent=1))
+        bad = spills(records)
+        print(f"{len(records)} programs, {len(bad)} with a stack, local memory or LDL / STL", *bad, sep="\n")
+        return int(any("error" in r for r in records))
+    base, new = (json.loads(Path(p).read_text()) for p in (args.base, args.new))
+    bad = differences(base, new)
+    print(f"{len(base)} programs, {len(bad)} different", *bad, sep="\n")
+    return int(bool(bad))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

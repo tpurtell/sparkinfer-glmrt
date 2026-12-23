@@ -59,6 +59,7 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ_Q_WIDTHS,
     FITQ_A16_LAYOUTS,
     FITQ_LOW_LAYOUTS,
+    FITQ_SLOT_ONLY_KEYS,
     FITQ_Q4K6_KEY,
     FITQ_Q_STREAM_BITS,
     fitq2_routed_layout_tag,
@@ -274,6 +275,10 @@ def _normalize_mixed_trellis_format(
     tiers = tuple(int(value) for value in bits)
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
+    for key in tiers:
+        if normalized == FITQ and key in FITQ_SLOT_ONLY_KEYS:
+            raise ValueError(f"{FITQ_SLOT_ONLY_KEYS[key]} (marker {key}) has no flat or paired routed program; "
+                             "run it on the slot kernels (tier_bits=[...], class X)")
     if normalized == FITQ and len(tiers) != 2 and any(key in FITQ_A16_LAYOUTS for key in tiers):
         raise ValueError("extended FITQ markers require two A16 tiers")
     # A uniform FITQ plan reserves the second slot for the empty projection.
@@ -5364,6 +5369,7 @@ def fitq_q_default_unit(code: str) -> float:
         "fitq_fq2": 0x3E004030, "fitq_fq3": 0x3E18A01C,
         "fitq_q3k2p5": 0x3E05617A, "fitq_q2k3p5": 0x3E14F4B8,
         "fitq_q3k4p5": 0x3DFCE181, "fitq_q3k5": 0x3D073D59,
+        "fitq_q3k5p5": 0x3D1DDC2B,
         # Codes below 2 bits (#1052), FORMAT_2_DEV section 2.
         "fitq_fq0p5": 0x3F40BFF2, "fitq_fq0p75": 0x3FA43882, "fitq_fq1": 0x3E56958A,
         "fitq_fq1p25": 0x3E18AD25, "fitq_fq1p5": 0x3E19EED5, "fitq_fq1p75": 0x3E24ED9B,
