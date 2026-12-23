@@ -212,6 +212,7 @@ kw = dict(size_m=16, hidden_size=1536, intermediate_size=768, top_k=8, route_num
 for codes, want in ((dict(tier_bits=[1035]), "X"), (dict(tier_bits=[2020, 10355]), "X"),
                     (dict(tier_bits=[2020], slot_class="X"), "X"), (dict(tier_bits=[2020, 1046]), "H"),
                     (dict(slot_class="L"), "L")):
+    fs._CACHE.clear()
     launch = fs.compile_fitq2_slots(**kw, **codes)
     kernel = seen.pop()
     assert launch.slot_class == want == kernel.slot_class and kernel._factored_asc == (want == "X"), codes
