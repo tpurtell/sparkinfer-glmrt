@@ -136,3 +136,38 @@ def compile_bf16_projection_aot(*, input_features: int, output_features: int, ou
         scalars=(Scalar("rows"),), key=key + (("live_rows",) if live_rows else ()),
         geometry=dict(width=k, outputs=n, output_dtype=str(dtype), reduction="ordered_k16",
                       tiles_by_rows=tiles, **({"live_rows": True} if live_rows else {})))
+
+
+def compile_bf16_joined_projection_aot(*, input_features: int, output_features: tuple[int, int],
+                                       outputs: tuple[str, str] = ("bf16", "bf16"), reduction: str = "ordered_k16"):
+    """Two BF16 projections of one input in one launch, each weight and output behind its own pointer.
+
+    ``ordered_k16``: the bits of two ``compile_bf16_projection_aot`` programs at every row count. ``split_k``: K
+    split over threads, other bits than the chain. Up to ``decode_rows`` rows one kernel with one tile runs, a row's
+    bits do not depend on the batch, and ``x`` must hold at least ``rows`` rounded up to ``x_tile_rows``, whatever
+    stands behind the live rows: 32 for ``ordered_k16``, which reads whole tiles, 1 for ``split_k``.
+
+    ``decode_rows`` is no row limit: this program also serves prefill. For more rows it launches the two single
+    kernels it contains, which read ``rows`` rows of ``x``."""
+    from b12x.gemm.bf16_gemv._joined import JoinedBf16Projection, JoinedSkinnyBf16Projection, MAX_DECODE_ROWS
+
+    k, widths = int(input_features), tuple(int(n) for n in output_features)
+    dtypes = [_output_types(output) for output in outputs]
+    cute_dtypes = tuple(cute_dtype for _, cute_dtype in dtypes)
+    if reduction == "ordered_k16":
+        launch = JoinedBf16Projection(widths, k, out_dtypes=cute_dtypes)
+        detail = dict()
+    elif reduction == "split_k":
+        launch = JoinedSkinnyBf16Projection(widths, k, out_dtypes=cute_dtypes)
+        detail = dict(threads=launch.threads)
+    else:
+        raise ValueError("reduction is ordered_k16 or split_k")
+    x_rows = "rows" if launch.tile_rows == 1 else f"ceil(rows/{launch.tile_rows})*{launch.tile_rows}"
+    return compile_program(launch, name="bf16_joined_projection", operands=(
+        Operand("x", torch.bfloat16, f"[{x_rows},{k}]", note=f"above {MAX_DECODE_ROWS} rows: [rows,{k}]"),
+        *(Operand(f"w{i}", torch.bfloat16, f"[{n},{k}]") for i, n in enumerate(widths)),
+        *(Operand(f"out{i}", dtype, f"[rows,{n}]", "out") for i, (n, (dtype, _)) in enumerate(zip(widths, dtypes)))),
+        scalars=(Scalar("rows"),), key=launch.key(),
+        geometry=dict(width=k, outputs=list(widths), output_dtypes=[str(dtype) for dtype, _ in dtypes],
+                      reduction=reduction, decode_rows=MAX_DECODE_ROWS, tile=launch.tile,
+                      x_tile_rows=launch.tile_rows, **detail))
