@@ -437,8 +437,12 @@ def a8r_paired_launch_shape(
     splits = (int(k) + 1023) // 1024
     cta_threads = 32 * int(nt) * splits * int(b_sub)
     smem_bytes = a8r_gemm_smem_bytes(int(k), int(nt), int(b_sub), max_tw)
-    # Split-K: match a8r_route_min_blocks_per_mp (80-reg / SMEM occupancy model) across all codes & shapes.
-    mb = a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
+    # Split-K: match a8r_route_min_blocks_per_mp (80-reg / SMEM occupancy model) across all codes & shapes,
+    # except max_tw in (12, 14) (fq1p5, fq1p75, and pairs whose widest code is fq1p5/fq1p75 such as
+    # fq1+fq1p5 and fq1p25+fq1p75), where the 80-reg launch bound lifts register use (72->76 / 77->78)
+    # and slows 1-row SM120 FC1 by 3.5-8% vs min_blocks_per_mp=1 while narrower codes (fq0p5/fq0p75)
+    # gain +7.5%..+12% and wider codes keep full occupancy.
+    mb = 1 if max_tw in (12, 14) else a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
     return cta_threads, mb, smem_bytes
 
 

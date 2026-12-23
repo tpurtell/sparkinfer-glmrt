@@ -537,8 +537,9 @@ def _make_cpu_kernel_fixture(hidden: int = 2048, inter: int = 512, activation: s
 
 
 def test_paired_launch_shape_splitk_and_n128_bounds():
-    """Review #4301 regression guard (a): catches 1-row split-K launch bound undone (dropping to 1 or
-    drifting from master's 3 on fq2p5/fq3/fq3p5) and catches N128 losing R1's 99 KiB // smem_bytes bound."""
+    """Review #4301 + #1054 landing regression guard (a): pins split-K launch bounds (min_blocks_per_mp=1
+    for max_tw in (12, 14) i.e. fq1p5/fq1p75 and pairs capped by them; a8r_route_min_blocks_per_mp elsewhere,
+    preserving 3 CTAs/SM on fq0p5/fq0p75/fq2p5/fq3/fq3p5 and unaffected pairs) and N128's 99 KiB // smem_bytes bound."""
     from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 
     tw = {c: int(trellis_tile_u32(MARKERS[c])) for c in a8r.A8R_CODES}
@@ -549,34 +550,63 @@ def test_paired_launch_shape_splitk_and_n128_bounds():
         ("fq1", "fq2p5"), ("fq1p25", "fq3"), ("fq1p5", "fq4"), ("fq4", "fq6"),
     ]
     combos = [(c, c) for c in a8r.A8R_CODES] + pairs
-    shapes = [(2048, 512), (1536, 384), (6144, 1024), (4096, 1408), (4096, 2048), (768, 4096)]
+    shapes = [(2048, 512), (2048, 256), (4096, 1024), (1536, 384), (6144, 1024), (4096, 1408), (4096, 2048), (768, 4096)]
 
-    # 1. Every split-K route matches master's exact a8r_route_min_blocks_per_mp (never 1 on qwen 1-row).
+    # 1. Every split-K route uses mb=1 for max_tw in (12, 14) and a8r_route_min_blocks_per_mp elsewhere.
     for sm121 in (False, True):
         for h, inter in shapes:
             for c0, c1 in combos:
                 tws = (tw[c0], tw[c1])
-                routes = a8r.a8r_routes(h, inter, max_rows=64, sm121=sm121, tile_words=max(tws))
+                max_tw = max(tws)
+                routes = a8r.a8r_routes(h, inter, max_rows=64, sm121=sm121, tile_words=max_tw)
                 for is_fc1, idx in ((True, 1), (False, 2)):
                     k = h if is_fc1 else inter
                     for _, (nt, b_sub) in a8r.W4A16MixedTrellisFitqA8Decode._dedup_gemm_routes(routes, idx=idx):
                         thr, mb, smem = a8r.a8r_paired_launch_shape(k, nt, b_sub, tws, sm121=sm121)
                         if b_sub > 0:
-                            want = a8r.a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
+                            want = 1 if max_tw in (12, 14) else a8r.a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
                             assert mb == want, (sm121, h, inter, is_fc1, c0, c1, nt, b_sub, mb, want)
                             assert thr == 32 * nt * ((k + 1023) // 1024) * b_sub
-                            if not sm121 and is_fc1 and (h, inter) == (2048, 512):
-                                assert mb == (3 if max(tws) <= 28 else 2), (c0, c1, mb)
+                            if not sm121 and is_fc1 and (h, inter) in ((2048, 512), (2048, 256)):
+                                exp_qwen = 1 if max_tw in (12, 14) else (3 if max_tw <= 28 else 2)
+                                assert mb == exp_qwen, (h, inter, c0, c1, mb, exp_qwen)
+                            if not sm121 and is_fc1 and (h, inter) == (4096, 1024):
+                                exp_glmf2 = 1 if max_tw in (12, 14) else (3 if max_tw <= 36 else 2)
+                                assert mb == exp_glmf2, (c0, c1, mb, exp_glmf2)
                             if not sm121 and is_fc1 and (h, inter) == (6144, 1024):
-                                assert mb == (2 if max(tws) <= 36 else 3), (c0, c1, mb)
+                                exp_6k = 1 if max_tw in (12, 14) else (2 if max_tw <= 36 else 3)
+                                assert mb == exp_6k, (c0, c1, mb, exp_6k)
 
-    # 2. Specific 2.5/3/3.5 single codes and pairs restore master's bound = 3 on RTX 1-row FC1.
+    # 2a. #1054 landing split-K fix: fq1p5, fq1p75, fq1+fq1p5, fq1p25+fq1p75 get mb=1 on qwen/qwen2/glmf2.
+    for k, nt, b_sub in ((2048, 2, 2), (4096, 2, 1)):
+        for c0, c1 in (
+            ("fq1p5", "fq1p5"), ("fq1p75", "fq1p75"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75"),
+        ):
+            thr, mb, _ = a8r.a8r_paired_launch_shape(k, nt, b_sub, (tw[c0], tw[c1]), sm121=False)
+            assert (thr, mb) == (256, 1), (k, c0, c1, thr, mb)
+
+    # 2b. Preserved split-K bound=3 on fq0p5, fq0p75 (+7.5% gain), fq1, fq1p25, fq2, fq2p5/fq3/fq3p5,
+    # and all unaffected pairs (including fq1p5+fq2, fq1p75+fq2, fq1p75+fq2p5, fq2+fq3, etc.).
     for c0, c1 in (
-        ("fq2p5", "fq2p5"), ("fq3", "fq3"), ("fq3p5", "fq3p5"),
+        ("fq0p5", "fq0p5"), ("fq0p75", "fq0p75"), ("fq1", "fq1"), ("fq1p25", "fq1p25"),
+        ("fq2", "fq2"), ("fq2p5", "fq2p5"), ("fq3", "fq3"), ("fq3p5", "fq3p5"),
+        ("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1p5", "fq2"), ("fq1p75", "fq2"),
         ("fq1p75", "fq2p5"), ("fq2", "fq3"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"),
     ):
         _, mb, _ = a8r.a8r_paired_launch_shape(2048, 2, 2, (tw[c0], tw[c1]), sm121=False)
         assert mb == 3, (c0, c1, mb)
+        # Slots helper a8r_route_min_blocks_per_mp itself stays untouched (3 for max_tw <= 28).
+        assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw[c0], tw[c1])) == 3
+
+    # Slots helper stays 3 even on fq1p5/fq1p75/fq1+fq1p5/fq1p25+fq1p75 (only paired launch shape uses mb=1).
+    for c0, c1 in (("fq1p5", "fq1p5"), ("fq1p75", "fq1p75"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75")):
+        assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw[c0], tw[c1])) == 3
+
+    # Spark (sm121=True) never routes qwen/qwen2/glmf/glmf2 to split-K.
+    for h, inter in ((2048, 512), (2048, 256), (4096, 2048), (4096, 1024)):
+        for c0, c1 in combos:
+            routes = a8r.a8r_routes(h, inter, max_rows=64, sm121=True, tile_words=max(tw[c0], tw[c1]))
+            assert all(f1[1] == a8r.A8R_COOP_BSUB and f2[1] == a8r.A8R_COOP_BSUB for _, f1, f2 in routes)
 
     # 3. N128 coop restores Round 1's 99 KiB // smem_bytes bound (5 CTAs/SM -> 96-reg cap on fq1, fq1p75, etc.).
     for c0, c1 in (("fq1", "fq1"), ("fq1p75", "fq1p75"), ("fq0p5", "fq1"), ("fq1", "fq1p5")):
