@@ -34,8 +34,10 @@ via :func:`a8s_route_ctas`), independent of the paired class's own :func:`a8r_pa
 
 fq5 and fq5p5 (:data:`A8S_ROW_SUM_CODES`, class X only): ``2q - 2*centre`` reaches 229 and 195, too much for an INT8
 weight. Their bodies multiply the raw code, ``u8`` times the INT8 activations, and add ``2 * dot - 2*centre * sum_a``
-per K128 block, the exact integer the contract of :mod:`.fitq2_routed_a8_decode` asks for (at most
-``128 * 127 * 229 = 3722624``, below the ``2^22`` the FP32 conversion holds, for every ``K``). ``sum_a``, the block's
+per K128 block, the exact integer the contract of :mod:`.fitq2_routed_a8_decode` asks for. It is at most
+``128 * 127 * 229 = 3722624``, below the ``2^22`` the FP32 conversion holds, for every ``K``: the quantiser gives
+``|a| <= 127`` (``|x| <= amax`` and ``inv = fl(127 / amax)``, so ``fl(x * inv)`` rounds to 127 at most), and 128 would
+fit too (3751936). ``sum_a``, the block's
 row sum, is computed once per route and block while the activations are quantised and stored beside the block scale, so
 it depends on nothing but the row. Class X stores 8 B per block for that; classes L, M and H keep the 4 B scale.
 
@@ -321,7 +323,12 @@ def _a8s_trap(*, loc=None, ip=None):
 
 @dsl_user_op
 def _imma_m16n8k32_u8s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, *, loc=None, ip=None):
-    """``mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32``: raw codes ``q <= 255`` times INT8 activations."""
+    """``mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32``: raw codes ``q <= 255`` times INT8 activations.
+
+    PTX ISA 9.5, section 9.7.16.5.14 (``mma``), integer type: for ``.m16n8k32``, ``.atype`` and ``.btype`` are each
+    ``.u8`` or ``.s8``; only ``.m16n8k8`` asks for equal types. ``.s32`` accumulators, which wrap without
+    ``.satfinite``. sm_80 or higher, so SM120 and SM121. The register fragments (section 9.7.16.5.10) are those of
+    ``imma_m16n8k32_s8``."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1, c0, c1, c2, c3)],

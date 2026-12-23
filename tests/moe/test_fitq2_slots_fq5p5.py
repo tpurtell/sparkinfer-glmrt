@@ -453,6 +453,57 @@ def test_dense_fq5p5_kernels_read_the_same_weights_from_the_same_bytes(int8):
     assert torch.equal(weights.round(), want) and int(want.min()) < -150 and int(want.max()) > 150
 
 
+# ------------------------------------------------------------------------------------- u8 x s8 multiply
+def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
+    """``mma.m16n8k32`` with ``u8`` A and ``s8`` B on this chip: all 256 x 256 byte pairs and the constant extremes,
+    against INT32 arithmetic, from non-zero accumulators."""
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.intrinsics import get_ptr_as_int64, ld_global_nc_u32, st_global_u32
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import _imma_m16n8k32_u8s8
+
+    # Row 0 times column 0 of a batch runs through 32 of the 65536 pairs; the last three batches are constant.
+    rng, batches = np.random.default_rng(1193), 2048 + 3
+    a, b = rng.integers(0, 256, (batches, 16, 32)), rng.integers(-128, 128, (batches, 8, 32))
+    pairs = rng.permutation(256 * 256).reshape(-1, 32)
+    a[:-3, 0], b[:-3, 0] = pairs // 256, pairs % 256 - 128
+    a[-3:], b[-3:] = np.reshape([255, 255, 0], (3, 1, 1)), np.reshape([-128, 127, -128], (3, 1, 1))
+    start = rng.integers(-2 ** 24, 2 ** 24, (batches, 16, 8))
+    g, c = np.arange(32) >> 2, np.arange(32) & 3
+    # Fragments (PTX ISA 9.5, section 9.7.16.5.10): A registers are (row g, K 4c), (g + 8, 4c), (g, 4c + 16) and
+    # (g + 8, 4c + 16), B registers column g at K 4c and 4c + 16.
+    part = lambda m, rows, first: np.stack([m[:, rows, first + i] for i in range(4)], -1)      # noqa: E731
+    lanes_a = np.stack([part(a, g + 8 * r, 4 * c + 16 * h) for h in range(2) for r in range(2)], 2)
+    lanes_b = np.stack([part(b, g, 4 * c + 16 * h) for h in range(2)], 2)
+    lanes_c = np.stack([start[:, g + 8 * r, 2 * c + n] for r in range(2) for n in range(2)], 2)
+    device = torch.device("cuda", torch.cuda.current_device())
+    words = lambda m, t: torch.from_numpy(m.astype(t).copy().view(np.int32).reshape(-1)).to(device)  # noqa: E731
+    ta, tb, tc = words(lanes_a, np.uint8), words(lanes_b, np.int8), words(lanes_c, np.int32)
+    out = torch.zeros_like(tc)
+
+    @cute.kernel
+    def one(a_t: cute.Tensor, b_t: cute.Tensor, c_t: cute.Tensor, d_t: cute.Tensor):
+        at = Int32(cute.arch.block_idx()[0]) * Int32(32) + Int32(cute.arch.thread_idx()[0])
+        load = lambda t, i: ld_global_nc_u32(get_ptr_as_int64(t, Int64(i)))                    # noqa: E731
+        res = _imma_m16n8k32_u8s8(*(load(c_t, at * Int32(4) + Int32(i)) for i in range(4)),
+                                  *(load(a_t, at * Int32(4) + Int32(i)) for i in range(4)),
+                                  *(load(b_t, at * Int32(2) + Int32(i)) for i in range(2)))
+        for i in range(4):
+            st_global_u32(get_ptr_as_int64(d_t, Int64(at * Int32(4) + Int32(i))), Uint32(res[i]))
+
+    @cute.jit
+    def launch(a_t, b_t, c_t, d_t):
+        one(a_t, b_t, c_t, d_t).launch(grid=(batches, 1, 1), block=(32, 1, 1))
+
+    launch(*(from_dlpack(t, assumed_align=16) for t in (ta, tb, tc, out)))
+    torch.cuda.synchronize()
+    want = start + np.einsum("bmk,bnk->bmn", a.astype(np.int64), b.astype(np.int64))
+    want = np.stack([want[:, g + 8 * r, 2 * c + n] for r in range(2) for n in range(2)], 2)
+    assert np.array_equal(out.cpu().numpy().reshape(want.shape), want)
+
+
 # ------------------------------------------------------------------------------------------- INT8 worst case
 @pytest.mark.parametrize("signs", [(1, 1), (1, -1), (-1, 1), (-1, -1)], ids=lambda s: "x{:+d}-act{:+d}".format(*s))
 @pytest.mark.parametrize("shape", SHAPES)

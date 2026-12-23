@@ -239,23 +239,36 @@ def test_the_int8_decode_plans_class_x_and_leaves_class_h_without_row_sums(arch)
 @pytest.mark.parametrize("kind", ["fq5", "fq5p5"])
 def test_raw_codes_with_the_row_sum_are_the_reference_fragments_and_stay_in_range(kind):
     """``2 * dot(a, q) - centre2 * sum(a)`` is the reference's ``dot(a, 2q - centre2)`` for the largest block sums and
-    random ones, inside the ``2^22`` of the kernel's FP32 conversion and far inside INT32 before the subtraction."""
+    random ones, inside the ``2^22`` of the kernel's FP32 conversion, and no INT32 step on the way overflows. -128 is in
+    range as well, though the quantiser never gives it (next test)."""
     code = ref.CODES[kind]
-    q_max = code.centre2                       # q is symmetric around the centre: 0 .. 2 * centre
-    codes = ref.decode_codes(np.random.default_rng(5).bytes(4 * code.words * 64), kind)
+    q_max = code.centre2                       # the codes are symmetric around the centre: 0 .. 2 * centre
+    codes = ref.decode_codes(np.random.default_rng(5).bytes(4 * code.words * 256), kind)
     assert 0 <= int(codes.min()) and int(codes.max()) <= q_max <= 255
     rng = np.random.default_rng(1193)
-    blocks = [(np.full(128, s * 127), np.full(128, q)) for s in (1, -1) for q in (0, q_max)]
-    blocks += [(np.where(rng.random(128) < 0.5, 127, -127), rng.integers(0, 2, 128) * q_max) for _ in range(50)]
-    blocks += [(rng.integers(-127, 128, 128), rng.integers(0, q_max + 1, 128)) for _ in range(50)]
-    largest = 0
+    blocks = [(np.full(128, a), np.full(128, q)) for a in (-128, -127, 127) for q in (0, q_max)]
+    blocks += [(np.where(rng.random(128) < 0.5, 127, -128), rng.integers(0, 2, 128) * q_max) for _ in range(50)]
+    blocks += [(rng.integers(-128, 128, 128), rng.integers(0, q_max + 1, 128)) for _ in range(50)]
+    largest = {}
     for a, q in blocks:
         dot, total = int(a @ q), int(a.sum())
         got = 2 * dot - code.centre2 * total
-        assert got == int(a @ (2 * q - code.centre2)) and abs(got) < 2 ** 22
-        assert max(abs(2 * dot), abs(code.centre2 * total), abs(dot)) + 0x4B400000 < 2 ** 31
-        largest = max(largest, abs(got))
-    assert largest == 128 * 127 * code.centre2
+        assert got == int(a @ (2 * q - code.centre2))
+        assert max(abs(2 * dot), abs(code.centre2 * total)) + 0x4B400000 < 2 ** 31
+        kernel = np.uint32((0x4B400000 + got) & 0xFFFFFFFF).view(np.float32) - np.float32(12582912.0)
+        assert float(kernel) == got            # the magic-number conversion is exact
+        largest[bool((a == -128).any())] = max(largest.get(bool((a == -128).any()), 0), abs(got))
+    assert largest == {False: 128 * 127 * code.centre2, True: 128 * 128 * code.centre2} and largest[True] < 2 ** 22
+
+
+def test_the_quantiser_never_gives_minus_128():
+    """Every FP16 magnitude as a block's largest, and the smaller ones nearest to it: ``rne(fl(x * fl(127 / amax)))`` is
+    at most 127 in magnitude. The activations are FP16 (contract of ``fitq2_routed_a8_decode``)."""
+    amax = np.arange(0x7C00, dtype=np.uint16).view(np.float16).astype(np.float32)
+    amax = np.maximum(amax, np.float32(1e-8))
+    inv = np.float32(127.0) / amax
+    assert np.isfinite(inv).all() and np.rint(amax * inv).max() == 127 and np.rint(-amax * inv).min() == -127
+    assert float((amax.astype(np.float64) * inv).max()) < 127 * (1 + 2.0 ** -23)
 
 
 # ---------------------------------------------------------------------------------- X and H never share a name
