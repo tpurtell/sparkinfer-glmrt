@@ -1,7 +1,7 @@
 """Offline cubin goldens of the #1053 (b) slot INT8 decode class binaries (CPU only, both arches).
 
 Compiles the L / M / H class binaries for Qwen4 (H2048 I512), GLM Flash (H4096 I2048) and NemoChonk (H768 I4096,
-ungated), and class X's for GLM Flash (I2048, I1024) and Hy4-flash (H1536, I1536 and I768), both tile orders, with ``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM
+ungated) and class X for GLM Flash (I2048, I1024) and Hy4-flash (H1536, I1536 and I768), both tile orders, with ``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM
 function with ``cuobjdump``:
 - STACK == LOCAL == 0 and no LDL / STL;
 - the CTAs/SM the registers, threads and shared bytes allow equal the GOLDEN of the route exactly (review #3874 I4):
@@ -57,7 +57,8 @@ GEOMS = {"q4": (2048, 512, 256, 8, "silu"), "glmf": (4096, 2048, 288, 8, "silu")
 CASES = [("q4", c, o) for c in "LMH" for o in ("input_major", "n64_major")] + [
     ("glmf", "L", "input_major"), ("glmf", "M", "n64_major"), ("glmf", "H", "input_major"),
     ("nemo", "L", "n64_major"), ("nemo", "M", "input_major"), ("nemo", "H", "n64_major"),
-    ("glmf", "X", "input_major"), ("glmf2", "X", "n64_major"), ("hy4f", "X", "n64_major"), ("hy4f2", "X", "input_major")]
+    ("glmf", "X", "input_major"), ("glmf2", "X", "n64_major"),
+    ("hy4f", "X", "n64_major"), ("hy4f2", "X", "input_major")]
 dump = os.environ["CUTE_DSL_DUMP_DIR"]
 records = []
 for geom, cls, order in CASES:
