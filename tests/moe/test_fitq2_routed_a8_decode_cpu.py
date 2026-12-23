@@ -209,14 +209,17 @@ def test_routes_tile_each_gemm_by_its_own_n16_when_hidden_equals_intermediate():
         a8r.a8r_check_routes(128, 128, ((64, (1, 0), (4, 0)),), 32)
 
 
-def test_coop_smem_bounds_all_codes_and_widths():
-    """Cooperative contiguous-N routes fit cleanly inside SMEM for every code fq0p5..fq6."""
+@pytest.mark.parametrize("sm121", [False, True])
+def test_coop_smem_bounds_all_codes_and_widths(sm121):
+    """Cooperative contiguous-N routes (including 4w x 2 N16 + K256) fit cleanly inside SMEM for every code fq0p5..fq6."""
     for nt in (2, 4, 8):
         for words in (4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 48):
-            a_off, asc_off, b_off, stages, total = a8r.a8r_coop_smem_layout(nt, words)
-            assert a_off == 128 and stages in (2, 3, 4)
-            assert asc_off >= a_off + stages * 8 * a8r.A8R_STAGE_STRIDE
-            assert b_off % 128 == 0 and b_off >= asc_off + stages * 32
+            npw, n_warps, k_step, cfg_stages = a8r.a8r_coop_config(nt, words, sm121=sm121)
+            a_off, asc_off, b_off, stages, total = a8r.a8r_coop_smem_layout(nt, words, sm121=sm121)
+            assert n_warps == nt // npw and stages == cfg_stages and stages in (2, 3, 4)
+            assert a_off == (640 if npw == 2 else 128)
+            assert asc_off >= a_off + stages * k_step * 8 * a8r.A8R_STAGE_STRIDE
+            assert b_off % 128 == 0 and b_off >= asc_off + stages * k_step * 64
             assert total <= A8D_SMEM_LIMIT
             assert (nt * words) % 4 == 0  # 16-byte aligned K16 slab for every even tile width
 
@@ -451,6 +454,47 @@ def test_a8_decode_n64_major_coop_and_split_slab_indexing_exact(code, k, n):
                         for t in range(8):
                             off = warp * tb + t * (2 * tb)
                             assert np.array_equal(smem[off : off + tb], raw_bytes[8 * kb + t, group * 2 + warp])
+
+    # 1b. Cooperative nt=8 4w x 2 N16 (128 threads, 64 threads/N64-group) with K128 (k_step=1) and K256 (k_step=2).
+    if n_tiles % 8 == 0:
+        for k_step in (1, 2):
+            if (k // 128) % k_step != 0:
+                continue
+            k16_rows = 8 * k_step
+            group_slab_bytes = k16_rows * 4 * tb
+            group_chunks = group_slab_bytes // 16
+            group_passes = (group_chunks + 63) // 64
+            ng_stride = k_tiles * 4 * tb
+            for group in (0, n_tiles // 8 - 1):
+                g0_base = fitq2_n64_major_tile_offset(0, group * 8, k_tiles, n_tiles, tb)
+                for step in (0, (k // 128) // k_step - 1):
+                    smem = np.zeros(2 * group_slab_bytes, dtype=np.uint8)
+                    for tid in range(128):
+                        g_idx = tid >> 6
+                        g_tid = tid & 63
+                        b_group_s = g0_base + g_idx * ng_stride + g_tid * 16 + step * group_slab_bytes
+                        smem_g = g_idx * group_slab_bytes + g_tid * 16
+                        for p in range(group_passes):
+                            if p * 64 + g_tid < group_chunks:
+                                off = p * 64 * 16
+                                smem[smem_g + off : smem_g + off + 16] = staged_bytes[
+                                    b_group_s + off : b_group_s + off + 16
+                                ]
+                    row_stride = 4 * tb
+                    for warp in range(4):
+                        b_warp_off = (warp >> 1) * group_slab_bytes + (warp & 1) * (2 * tb)
+                        for sub_k in range(k_step):
+                            for t in range(8):
+                                base_off = b_warp_off + (sub_k * 8 + t) * row_stride
+                                k16_idx = (step * k_step + sub_k) * 8 + t
+                                assert np.array_equal(
+                                    smem[base_off : base_off + tb],
+                                    raw_bytes[k16_idx, group * 8 + warp * 2],
+                                )
+                                assert np.array_equal(
+                                    smem[base_off + tb : base_off + 2 * tb],
+                                    raw_bytes[k16_idx, group * 8 + warp * 2 + 1],
+                                )
 
     # 2. Split-K per-warp N16 staging (_stage_block_split_n64).
     for n16 in (0, 3, 4, n_tiles - 1):
