@@ -61,6 +61,8 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     ld_global_nc_f32,
     ld_shared_i32,
+    ld_shared_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     pack_f32x2_to_f16x2,
     shared_ptr_to_u32,
@@ -70,7 +72,8 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x._lib.live_rows import load_live_rows
-from b12x.gemm.trellis_linear._fitq2 import FITQ2_CODES, fitq2_lane_codes, fitq2_lane_states
+from b12x.gemm.trellis_linear._fitq import FITQ_K0, FITQ_K1, _shfl_idx
+from b12x.gemm.trellis_linear._fitq2 import FITQ2_CODES, _sel4, fitq2_lane_codes, fitq2_lane_states
 from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_SMEM_LIMIT, _f32_bits, _ld_dep_v4, _mul_rn_f32
 from b12x.gemm.trellis_linear._fitq_srow import load_srow_pair
 from b12x.gemm.trellis_linear._native import add_rn_f32, ld_shared_v2_f32_offset
@@ -341,9 +344,63 @@ def _imma_m16n8k32_u8s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, *, loc=None, ip=
     return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
-def _decode_u8(tile_base: Int32, lane: Int32, kind: str):
+# fq5's fine fields. The fine words of lane group ``g`` are ``u0, u1, u2 = F[3g .. 3g+2]``: 3-bit field ``i < 6`` sits at
+# bit ``3 * (i & 1)`` of each byte of ``u[i >> 1]``, fields 6 and 7 in the bytes' top bits. A lane of phase ``c`` needs the
+# fields ``c`` and ``4 + c``, so two of the three words: ``wa = u[c >> 1]`` and ``wb = u0`` (c = 2) or ``u2``. By ``c``,
+# the rotations to the right, one byte each: ``wb`` for field ``4 + c``, ``wa`` for it, ``wa`` for field ``c``.
+_FQ5_ROT = (0x000000, 0x030003, 0x000406, 0x030705)
+# Which bits of field ``4 + c`` come from ``wb``; the others come from ``wa``.
+_FQ5_FROM_WB = (0x07070707, 0x07070707, 0x03030303, 0x06060606)
+
+
+def _fq5_lane_consts(lane: Int32):
+    """Lane constants of :func:`_fq5_u8`: byte offsets of ``C[2g]``, ``wa`` and ``wb`` in a tile, the lane holding
+    ``C[2g-1]``, both multipliers, the coarse funnel shift, the packed rotations and the field mask."""
+    g, c = lane >> Int32(2), lane & Int32(3)
+    fine = Int32(64) + g * Int32(12)
+    return (g * Int32(8), fine + (c >> Int32(1)) * Int32(4),
+            fine + cutlass.select_(c == Int32(2), Int32(0), Int32(8)), (lane + Int32(28)) & Int32(31),
+            _sel4(c, FITQ_K0), _sel4(c, FITQ_K1), Int32(24) - c * Int32(8), _sel4(c, _FQ5_ROT),
+            _sel4(c, _FQ5_FROM_WB))
+
+
+@dsl_user_op
+def _fq5_u8(prev, c0, c1, wa, wb, k0, k1, sh, rot, from_wb, *, loc=None, ip=None):
+    """Raw ``q = 4 * (hi(x * K0) + lo(x * K0) + lo(x * K1)) + 7 * f`` per byte of the lane's two steps (``hi`` / ``lo``:
+    the bytes' nibbles; no carry between bytes, ``q <= 229``): :func:`fitq2_lane_codes` of fq5.
+
+    PTX ISA 9.5: ``shf.r.wrap`` (9.7.9.7) shifts ``[b, a]`` by the low five bits of its count, so ``rot`` needs no masks;
+    ``lop3`` table ``0xe4`` (9.7.9.6) is ``(a & c) | (b & ~c)``."""
+    lines = ["{ .reg .b32 x, A, t, B, f0, f1, y, s;",
+             "shr.u32 s, $10, 16;", "shf.r.wrap.b32 f0, $5, $5, s;", "and.b32 f0, f0, 0x07070707;",
+             "shf.r.wrap.b32 f1, $6, $6, $10;", "shr.u32 s, $10, 8;", "shf.r.wrap.b32 y, $5, $5, s;",
+             "lop3.b32 f1, f1, y, $11, 0xe4;", "and.b32 f1, f1, 0x07070707;"]
+    for step, (coarse, before) in enumerate((("$3", "$2"), ("$4", "$3"))):
+        lines += [f"shf.r.wrap.b32 x, {coarse}, {before}, $9;", "mul.lo.u32 A, x, $7;", "mul.lo.u32 B, x, $8;",
+                  "shr.u32 t, A, 4;", "and.b32 t, t, 0x0f0f0f0f;", "mad.lo.u32 A, t, 0xfffffff1, A;",
+                  "and.b32 B, B, 0x0f0f0f0f;", "add.u32 A, A, B;", "shl.b32 A, A, 2;",
+                  f"mad.lo.u32 ${step}, f{step}, 7, A;"]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (prev, c0, c1, wa, wb, k0, k1, sh, rot, from_wb)],
+        "\n".join(lines + ["}"]), "=&r,=&r" + ",r" * 10, has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+def _u8_lane_consts(lane: Int32, kind: str):
+    return _fq5_lane_consts(lane) if kind == "fq5" else None
+
+
+def _decode_u8(tile_base: Int32, lane: Int32, consts, kind: str):
     """Raw ``q`` registers (u8x4) of the lane's two steps of the shared tile at ``tile_base``."""
-    return fitq2_lane_codes(*fitq2_lane_states(tile_base, lane, kind, global_tile=False), lane, kind)
+    if kind != "fq5":
+        return fitq2_lane_codes(*fitq2_lane_states(tile_base, lane, kind, global_tile=False), lane, kind)
+    off_c, off_a, off_b, prev_lane, k0, k1, sh, rot, from_wb = consts
+    c0, c1 = ld_shared_v2_u32(tile_base + off_c)
+    wa, wb = ld_shared_u32(tile_base + off_a), ld_shared_u32(tile_base + off_b)
+    return _fq5_u8(_shfl_idx(c1, prev_lane), c0, c1, wa, wb, k0, k1, sh, rot, from_wb)
 
 
 # --------------------------------------------------------------------------------------------- kernel
@@ -693,7 +750,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                     else:
                         b_hoisted_offs[p] = Int64(0)
 
-        consts = _lane_consts(lane, kind)
+        consts = _u8_lane_consts(lane, kind) if row_sum_code else _lane_consts(lane, kind)
 
         # Stage-0 cold weight fetch starts BEFORE griddepcontrol_wait (overlaps with rot_quant / act_quant).
         if cutlass.const_expr(use_n64_group_slab):
@@ -809,8 +866,8 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             if cutlass.const_expr(row_sum_code):
                 acc0, acc1, acc2, acc3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 for jj in cutlass.range_constexpr(4):
-                    w0_0, w0_1 = _decode_u8(b_warp_base + Int32((2 * jj) * b_row_stride), lane, kind)
-                    w1_0, w1_1 = _decode_u8(b_warp_base + Int32((2 * jj + 1) * b_row_stride), lane, kind)
+                    w0_0, w0_1 = _decode_u8(b_warp_base + Int32((2 * jj) * b_row_stride), lane, consts, kind)
+                    w1_0, w1_1 = _decode_u8(b_warp_base + Int32((2 * jj + 1) * b_row_stride), lane, consts, kind)
                     acc0, acc1, acc2, acc3 = _imma_m16n8k32_u8s8(
                         acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, xs[2 * jj], xs[2 * jj + 1],
                     )
@@ -1107,7 +1164,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         n16 = group * Int32(nt) + j
         smem_lane = smem_base + lane * Int32(16)
         ring = smem_base + Int32(ring_off) + warp * Int32(stages * blk_bytes)
-        consts = _lane_consts(lane, kind)
+        consts = _u8_lane_consts(lane, kind) if row_sum_code else _lane_consts(lane, kind)
 
         col = n16 * Int32(16) + g * Int32(2)
         if cutlass.const_expr(is_fc1):
@@ -1164,8 +1221,8 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 if cutlass.const_expr(row_sum_code):
                     acc0, acc1, acc2, acc3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     for jj in cutlass.range_constexpr(4):
-                        w0_0, w0_1 = _decode_u8(slot + Int32((2 * jj) * 4 * tile_words), lane, kind)
-                        w1_0, w1_1 = _decode_u8(slot + Int32((2 * jj + 1) * 4 * tile_words), lane, kind)
+                        w0_0, w0_1 = _decode_u8(slot + Int32((2 * jj) * 4 * tile_words), lane, consts, kind)
+                        w1_0, w1_1 = _decode_u8(slot + Int32((2 * jj + 1) * 4 * tile_words), lane, consts, kind)
                         acc0, acc1, acc2, acc3 = _imma_m16n8k32_u8s8(
                             acc0, acc1, acc2, acc3, w0_0, w0_1, w1_0, w1_1, xs[2 * jj], xs[2 * jj + 1]
                         )
