@@ -499,8 +499,9 @@ def a16s_c6_eligible(*, arch, activation: str, size_m: int, moe_block_size: int,
 
 def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, slot_kernel: str | None = None,
               c6_ok: bool = True) -> tuple[str, str]:
-    """``(slot_kernel, slot_class)`` of an A16 decode layer: the SM120 C6 class binary when every code has a C6 body
-    and the geometry is C6's (``c6_ok``), else the generic class binary; the smallest class holding the codes."""
+    """``(slot_kernel, slot_class)`` of an A16 decode layer: the SM120 C6 class binary when every code has a C6 body,
+    C6 has the requested class and the geometry is C6's (``c6_ok``), else the generic class binary; without
+    ``slot_class`` the smallest class holding the codes."""
     from .fitq2_slots_c6_decode import C6S_CLASSES, c6s_class_for_kinds
 
     if slot_kernel not in (None, *SLOT_KERNELS):
@@ -511,9 +512,9 @@ def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, s
         if not 1 <= len(kinds) <= SLOT_COUNT or len(set(kinds)) != len(kinds):
             raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} distinct codes per layer, got {tuple(markers)}")
     if slot_kernel is None:
-        c6_class = c6s_class_for_kinds(kinds) if kinds is not None else (slot_class if slot_class in C6S_CLASSES
-                                                                         else None)
-        slot_kernel = "c6" if c6_ok and c6_class is not None else "generic"
+        codes_ok = slot_class is not None if kinds is None else c6s_class_for_kinds(kinds) is not None
+        class_ok = slot_class is None or slot_class in C6S_CLASSES
+        slot_kernel = "c6" if c6_ok and codes_ok and class_ok else "generic"
     if slot_kernel == "c6":
         classes, a16g_class_for = C6S_CLASSES, None
     else:

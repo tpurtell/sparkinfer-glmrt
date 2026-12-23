@@ -92,6 +92,35 @@ def test_a16_planner_sends_every_layer_with_fq5p5_to_the_generic_class_x():
         fs.a16s_plan([FQ5P5], slot_class="H", slot_kernel="generic")
 
 
+def test_a16_planner_respects_the_requested_class_when_it_picks_the_kernel():
+    """Codes and class together: C6 takes the layer only when it has the class, and no class still means C6."""
+    for kinds in (("fq2",), ("fq0p5", "fq4"), ("fq1p25", "fq2", "fq3", "fq6")):
+        markers, smallest = [M[k] for k in kinds], c6s.c6s_class_for_kinds(kinds)
+        assert fs.a16s_plan(markers, slot_class="X") == ("generic", "X")
+        assert fs.a16s_plan(markers) == ("c6", smallest)
+        for name in c6s.C6S_CLASS_ORDER[c6s.C6S_CLASS_ORDER.index(smallest):]:
+            assert fs.a16s_plan(markers, slot_class=name) == ("c6", name)
+        assert fs.a16s_plan(markers, slot_class="H", c6_ok=False) == ("generic", "H")
+        with pytest.raises(ValueError, match="c6 A16 decode slots: unknown class 'X'"):
+            fs.a16s_plan(markers, slot_class="X", slot_kernel="c6")
+    assert fs.a16s_plan([M["fq2"], M["fq5"]], slot_class="H") == ("generic", "H")
+    assert fs.a16s_plan(None, slot_class="X") == ("generic", "X")
+    assert fs.a16s_plan(None, slot_class="H") == ("c6", "H")
+    with pytest.raises(ValueError, match="not all in c6 class L"):
+        fs.a16s_plan([M["fq3"]], slot_class="L")
+
+
+def test_the_int8_planners_take_a_smaller_layer_on_a_requested_class():
+    assert ws8_host.ws8s_plan([M["fq2"]], slot_class="X") == "X"
+    assert ws8_host.ws8s_plan([M["fq2"]], slot_class="H") == "H"
+    assert ws8_host.ws8s_plan([M["fq2"]]) == "L"
+    with pytest.raises(ValueError, match="fq5p5"):      # the INT8 decode has no class X, whatever the codes
+        fs.compile_fitq2_slots(
+            size_m=16, hidden_size=1536, intermediate_size=768, top_k=8, route_num_experts=16, max_m_blocks=32,
+            sms=188, max_shared_mem=101376, force_tile_config=(64, 256, 64, 256), trellis_codebook="fitq",
+            tier_bits=(M["fq2"],), slot_class="X")
+
+
 def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
     counts, rows = ((2, 2, 2),), [[0, 1]] * 3
     kw = dict(gated=True, descriptor_bits=9, experts=2)
