@@ -194,6 +194,23 @@ def test_route_ctas_follow_the_paired_programs_of_the_class():
                 assert got >= a8r_route_min_blocks_per_mp(2048, nt, b_sub, (a8s._tile_words(kind),))
 
 
+@pytest.mark.parametrize("sm121", [False, True])
+def test_class_x_routes_are_class_hs_with_the_same_blocks_per_sm(sm121):
+    """A layer without fq5 and fq5p5 loses no residency on class X: same routes, same CTAs/SM, and its codes keep their
+    rings (the row sums' 128 B come out of the slack)."""
+    for hidden, inter in ((4096, 2048), (4096, 1024), (4096, 512), (4096, 256), (1536, 1536), (1536, 768), (1536, 384)):
+        routes = {c: a8s.a8s_routes(hidden, inter, c, max_rows=64, sm121=sm121) for c in "HX"}
+        assert routes["H"] == routes["X"]
+        for _, fc1, fc2 in routes["H"]:
+            for is_fc1, (nt, b_sub) in ((True, fc1), (False, fc2)):
+                k, n16 = (hidden, inter // 16) if is_fc1 else (inter, hidden // 16)
+                h, x = (a8s.a8s_plan_route(c, a8s.A8S_CLASSES[c], k=k, n16=n16, nt=nt, b_sub=b_sub, sm121=sm121,
+                                           gated=True, is_fc1=is_fc1) for c in "HX")
+                assert (x.ctas, x.threads, x.budget) == (h.ctas, h.threads, h.budget), (hidden, inter, h, x)
+                stages = dict(zip(a8s.A8S_CLASSES["X"], x.stages))
+                assert tuple(stages[kind] for kind in a8s.A8S_CLASSES["H"]) == h.stages, (hidden, inter, h, x)
+
+
 def test_sentinel_guard_cpu():
     g = fs.slot_sentinel(torch.device("cpu"))
     assert g.numel() * 4 == fs.SENTINEL_BYTES and g.data_ptr() % 128 == 0

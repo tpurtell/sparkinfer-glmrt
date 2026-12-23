@@ -173,8 +173,9 @@ def _tile_words(kind: str) -> int:
 
 
 def _class_own_codes(slot_class: str) -> tuple[str, ...]:
-    """Codes that put a layer into this class and no smaller one (the widest code of the layers it serves)."""
-    i = A8S_CLASS_ORDER.index(slot_class)
+    """Codes that put a layer into this class and no smaller one (the widest code of the layers it serves). Class X also
+    counts class H's: a package with fq5 or fq5p5 anywhere runs all its layers on X, and they keep H's residency."""
+    i = A8S_CLASS_ORDER.index("H" if slot_class == "X" else slot_class)
     smaller = set(A8S_CLASSES[A8S_CLASS_ORDER[i - 1]]) if i else set()
     return tuple(k for k in A8S_CLASSES[slot_class] if k not in smaller)
 
