@@ -57,13 +57,23 @@ def programs(arch: str) -> list[dict]:
     return out
 
 
+def other_programs(arch: str) -> list[dict]:
+    """Decode programs of the same shapes on the kernels class X does not have: the SM120 C6 and the INT8 decode."""
+    shapes = [{k: v for k, v in p.items() if k not in ("path", "cap")} for p in programs(arch)
+              if p["path"] == "a16_decode" and p["cap"] == 1]
+    c6 = [dict(s, path="c6_decode", cap=c) for s in shapes for c in (1, 16, 80)] if arch == "sm_120a" else []
+    return c6 + [dict(s, path="a8_decode", cap=c) for s in shapes for c in (1, 16, 64)]
+
+
 def name(p: dict) -> str:
     return f"{p['arch']} {p['family']} {p['hidden']}x{p['width']} {p['path']} cap={p['cap']} class {p['cls']}"
 
 
-def work(arch: str, classes, match: str = "") -> list[dict]:
-    """The programs of ``classes`` whose name holds the regular expression ``match``."""
-    return [q for c in classes for p in programs(arch) if re.search(match, name(q := dict(p, cls=c)))]
+def work(arch: str, classes, match: str = "", other: bool = False) -> list[dict]:
+    """The programs of ``classes`` whose name holds the regular expression ``match``; ``other``: those of
+    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers."""
+    source = other_programs(arch) if other else programs(arch)
+    return [q for c in classes for p in source if re.search(match, name(q := dict(p, cls=c)))]
 
 
 def compile_program(p: dict, slot_class: str, target):
@@ -72,9 +82,10 @@ def compile_program(p: dict, slot_class: str, target):
 
     from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
     from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
 
-    spark, prefill, a8 = p["arch"] == "sm_121a", p["path"] != "a16_decode", p["path"] == "a8_prefill"
+    spark, prefill, a8 = p["arch"] == "sm_121a", p["path"].endswith("prefill"), p["path"].startswith("a8")
     cap, experts, top_k = p["cap"], p["experts"], p["top_k"]
     block, sms = 64 if prefill else 8, SMS[p["arch"]]
     slots = route_pack_capacity(cap * top_k, block, experts, topk=top_k)[1]
@@ -82,17 +93,24 @@ def compile_program(p: dict, slot_class: str, target):
     tile = _projection_mixed_tile_config(
         None if prefill else (64, tile_n, 64, tile_n), hidden_size=p["hidden"], intermediate_size=p["width"],
         token_count=cap, direct_topk_routes=False)
-    form = dict(activations="a8" if a8 else "a16", a8_decode=False)
+    form = dict(activations="a8" if a8 else "a16", a8_decode=p["path"] == "a8_decode")
     if prefill:
         form.update(warp_specialized=True, ws_dynamic_tiles=p["dynamic"])
+        if a8:
+            form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
+    compile_call = fs.compile_fitq2_slots
+    if "+" in slot_class:
+        tier0, tier1 = map(int, slot_class.split("+"))
+        form.update(tier0_bits=tier0, tier1_bits=tier1, tier0_num_experts=experts, tier1_num_experts=experts)
+        compile_call = compile_mixed_trellis
     else:
-        form.update(slot_kernel="generic")
-    if a8:
-        form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
-    return fs.compile_fitq2_slots(
+        form.update(slot_class=slot_class)
+        if not prefill and not a8:
+            form.update(slot_kernel="c6" if p["path"] == "c6_decode" else "generic")
+    return compile_call(
         size_m=cap, hidden_size=p["hidden"], intermediate_size=p["width"], top_k=top_k, route_num_experts=experts,
         max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
-        max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile, slot_class=slot_class,
+        max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile,
         trellis_codebook="fitq", tile_order="input_major", swiglu_limit=SWIGLU_LIMIT, activation="silu",
         moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if spark else "fp32",
         route_ids_dtype=torch.int32, **form)
@@ -120,20 +138,26 @@ def _audit_cubins(dump: str) -> list[dict]:
     return out
 
 
-def _worker(arch: str, classes: list[str], match: str, index: int, count: int, out: str) -> None:
+def _worker(arch: str, classes: list[str], match: str, other: bool, index: int, count: int,
+            out: str) -> None:
     from b12x._lib.aot_target import describe_target
 
     target = describe_target(arch)
-    from b12x.moe._shared.kernels.w4a16 import fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host
+    from b12x.moe._shared.kernels.w4a16 import (
+        fitq2_slots,
+        fitq2_slots_ws_a8_host,
+        fitq2_slots_ws_a16_host,
+        mixed_trellis,
+    )
 
     records = []
-    for p in work(arch, classes, match)[index::count]:
-        for module in (fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host):
+    for p in work(arch, classes, match, other)[index::count]:
+        for module in (fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host, mixed_trellis):
             module._CACHE.clear()
         start = time.time()
         try:
             launch = compile_program(p, p["cls"], target)
-            p.update(menu=len(launch.code_menu), shared_bytes=int(launch.shared_memory_bytes),
+            p.update(menu=len(getattr(launch, "code_menu", ())), shared_bytes=int(launch.shared_memory_bytes),
                      functions=_audit_cubins(os.environ["CUTE_DSL_DUMP_DIR"]))
         except Exception as e:
             traceback.print_exc()
@@ -144,7 +168,7 @@ def _worker(arch: str, classes: list[str], match: str, index: int, count: int, o
     Path(out).write_text(json.dumps(records))
 
 
-def audit(arch: str, classes, workers: int, match: str = "") -> list[dict]:
+def audit(arch: str, classes, workers: int, match: str = "", other: bool = False) -> list[dict]:
     """The audited programs of ``classes`` on ``arch``, compiled in ``workers`` processes from the tree on
     ``sys.path``."""
     import b12x
@@ -159,12 +183,12 @@ def audit(arch: str, classes, workers: int, match: str = "") -> list[dict]:
                        B12X_COMPILE_DISK_CACHE="0", B12X_COMPILE_MEMORY_CACHE="0", PYTHONDONTWRITEBYTECODE="1",
                        OMP_NUM_THREADS="1", PYTHONPATH=tree)
             running.append(subprocess.Popen(
-                [sys.executable, __file__, "worker", arch, ",".join(classes), match, str(i),
-                 str(workers), os.path.join(tmp, f"{i}.json")], env=env, cwd=tree))
+                [sys.executable, __file__, "worker", arch, ",".join(classes), match, str(int(other)),
+                 str(i), str(workers), os.path.join(tmp, f"{i}.json")], env=env, cwd=tree))
         codes = [p.wait() for p in running]
         assert not any(codes), f"audit workers failed: {codes}"
         records = [r for i in range(workers) for r in json.loads(Path(tmp, f"{i}.json").read_text())]
-    want = {name(p) for p in work(arch, classes, match)}
+    want = {name(p) for p in work(arch, classes, match, other)}
     assert {name(r) for r in records} == want and len(records) == len(want)
     return sorted(records, key=name)
 
@@ -191,15 +215,16 @@ def differences(base, new) -> list[str]:
 
 def main() -> int:
     if sys.argv[1:2] == ["worker"]:
-        arch, classes, match, index, count, out = sys.argv[2:]
-        _worker(arch, classes.split(","), match, int(index), int(count), out)
+        arch, classes, match, other, index, count, out = sys.argv[2:]
+        _worker(arch, classes.split(","), match, bool(int(other)), int(index), int(count), out)
         return 0
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     a = sub.add_parser("audit")
     a.add_argument("--arch", required=True, choices=sorted(SMS))
-    a.add_argument("--classes", required=True, help="comma-separated slot classes")
+    a.add_argument("--classes", required=True, help="comma-separated slot classes, or marker pairs as 4+1035")
     a.add_argument("--match", default="", help="only programs whose name holds this regular expression")
+    a.add_argument("--other", action="store_true", help="the C6 and INT8 decode programs instead")
     a.add_argument("--workers", type=int, default=4)
     a.add_argument("--out", required=True)
     d = sub.add_parser("diff")
@@ -207,7 +232,7 @@ def main() -> int:
     d.add_argument("new")
     args = parser.parse_args()
     if args.command == "audit":
-        records = audit(args.arch, args.classes.split(","), args.workers, args.match)
+        records = audit(args.arch, args.classes.split(","), args.workers, args.match, args.other)
         Path(args.out).write_text(json.dumps(records, indent=1))
         bad = spills(records)
         print(f"{len(records)} programs, {len(bad)} with a stack, local memory or LDL / STL", *bad, sep="\n")
