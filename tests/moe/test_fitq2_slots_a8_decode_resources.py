@@ -1,8 +1,8 @@
 """Offline cubin goldens of the #1053 (b) slot INT8 decode class binaries (CPU only, both arches).
 
 Compiles the L / M / H class binaries for Qwen4 (H2048 I512), GLM Flash (H4096 I2048) and NemoChonk (H768 I4096,
-ungated) and class X for GLM Flash (I2048, I1024) and Hy4-flash (H1536, I1536 and I768), both tile orders, with ``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM
-function with ``cuobjdump``:
+ungated) and class X for GLM Flash (I2048, I1024) and Hy4-flash (H1536, I1536 and I768), both tile orders, with
+``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM function with ``cuobjdump``:
 - STACK == LOCAL == 0 and no LDL / STL;
 - the CTAs/SM the registers, threads and shared bytes allow equal the GOLDEN of the route exactly (review #3874 I4):
   each golden is the best paired residency among the layers the class serves (the paired pinned launch bounds), so a
