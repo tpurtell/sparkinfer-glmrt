@@ -455,24 +455,47 @@ def compile_qwen4moe_shared_act_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_row
 
 class _SharedActJoined(_SharedAct):
     @cute.jit
+    def body_joined(self, x: cute.Pointer, gate_up: cute.Pointer, w_gate: cute.Pointer, hidden: cute.Pointer,
+                    logit: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                    live_rows_ptr: cute.Pointer | None = None):
+        self.swiglu._launch(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.dot(x, w_gate, logit, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, gate_up: cute.Pointer, w_gate: cute.Pointer, hidden: cute.Pointer,
                  logit: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.swiglu._launch(gate_up, hidden, rows, stream)
-        self.dot(x, w_gate, logit, rows, stream)
+        self.body_joined(x, gate_up, w_gate, hidden, logit, rows, stream)
 
 
-def compile_qwen4moe_shared_act_joined_aot(g: Qwen4MoeGeometry = QWEN4_MOE):
-    """``qwen4moe_shared_act`` on gate and up rows that already lie side by side (one stacked launch wrote both)."""
+class _SharedActJoinedLive:
+    def __init__(self, inner: _SharedActJoined):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, gate_up: cute.Pointer, w_gate: cute.Pointer, hidden: cute.Pointer,
+                 logit: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body_joined(x, gate_up, w_gate, hidden, logit, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_qwen4moe_shared_act_joined_aot(g: Qwen4MoeGeometry = QWEN4_MOE, *, live_rows: bool = False):
+    """``qwen4moe_shared_act`` on gate and up rows that already lie side by side (one stacked launch wrote both).
+
+    ``live_rows=True`` appends ``live_rows_ptr`` (clamped to ``[0, rows]``: ``< 0`` -> ``0``, ``> rows`` or ``NULL`` ->
+    full bucket ``rows``), bounding active rows so padded rows are neither read nor written; ``*live_rows_ptr`` must
+    not change between ``ingress`` and the consuming prequant/stacked/output GEMMs."""
     _check(g)
     h, i = g.hidden, g.shared_inter
-    return compile_program(_SharedActJoined(g), name="qwen4moe_shared_act_joined",
-        operands=(
-            Operand("x", torch.bfloat16, f"[rows,{h}]"),
-            Operand("gate_up", torch.bfloat16, f"[rows,{2 * i}]", note="shared_expert gate_proj | up_proj rows"),
-            Operand("w_gate", torch.bfloat16, f"[1,{h}]", note="shared_expert_gate"),
-            Operand("hidden", torch.bfloat16, f"[rows,{i}]", "out", note="down_proj input"),
-            Operand("logit", torch.bfloat16, "[rows]", "out", align=2)),
-        scalars=(Scalar("rows"),), key=(g,), geometry={"hidden": h, "inter": i},
+    operands = with_live_rows((
+        Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        Operand("gate_up", torch.bfloat16, f"[rows,{2 * i}]", note="shared_expert gate_proj | up_proj rows"),
+        Operand("w_gate", torch.bfloat16, f"[1,{h}]", note="shared_expert_gate"),
+        Operand("hidden", torch.bfloat16, f"[rows,{i}]", "out", note="down_proj input"),
+        Operand("logit", torch.bfloat16, "[rows]", "out", align=2)), live_rows)
+    launch = _SharedActJoined(g)
+    return compile_program(_SharedActJoinedLive(launch) if live_rows else launch, name="qwen4moe_shared_act_joined",
+        operands=operands,
+        scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "inter": i, **({"live_rows": True} if live_rows else {})},
         doc=compile_qwen4moe_shared_act_joined_aot.__doc__)
 
 
