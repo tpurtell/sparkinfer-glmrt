@@ -144,13 +144,16 @@ def _smem_allocator():
 
 
 # --------------------------------------------------------------------------------------------- host contract
-def a8r_kind(code) -> str:
-    """Canonical FITQ 2.0 name of a routed tier code (``fitq_fq1`` -> ``fq1``, ``fitq_t4`` -> ``fq4``); refuses the
-    wide half-centre codes and anything without an exact INT8 routed decoder."""
+def a8r_kind(code, *, half_unit: bool = False) -> str:
+    """Canonical FITQ 2.0 name of a routed tier code (``fitq_fq1`` -> ``fq1``, ``fitq_t4`` -> ``fq4``); refuses
+    anything without an exact INT8 routed decoder, and the half-centre codes :data:`A8R_REFUSED` unless ``half_unit``
+    (the slot kernels of class X decode them)."""
     try:
         kind = fitq2_kind(code)
     except ValueError:
         raise ValueError(f"routed INT8 decode: unknown FITQ code {code!r}") from None
+    if half_unit and kind in A8R_REFUSED:
+        return kind
     if kind in A8R_REFUSED:
         raise ValueError(f"routed INT8 decode does not support {kind} (q - floor(centre) fragments need a half-unit "
                          "correction); use the A16 decode")
@@ -173,7 +176,7 @@ def a8r_fragment_bound(kind: str) -> int:
     return max(off, mul * qmax - off)
 
 
-def a8r_tier_kinds(tier_keys) -> tuple[str, str]:
+def a8r_tier_kinds(tier_keys, *, half_unit: bool = False) -> tuple[str, ...]:
     """Kinds of FITQ width keys (planner markers e.g. 20050, 2020, 4, 1046 or stored widths 2, 3, 4, 6) for the
     planner's refusals."""
     from b12x.moe._shared.trellis_codebooks import FITQ_CODES, fitq_stored_width
@@ -184,7 +187,7 @@ def a8r_tier_kinds(tier_keys) -> tuple[str, str]:
         code = by_width.get(fitq_stored_width(int(key)))
         if code is None:
             raise ValueError(f"routed INT8 decode: width key {key!r} is not a FITQ 2.0 code")
-        out.append(a8r_kind(code))
+        out.append(a8r_kind(code, half_unit=half_unit))
     return tuple(out)
 
 
@@ -599,7 +602,8 @@ def a8r_validate_plan(
     trellis_codebook,
     tier_bits,
     options,
-) -> tuple[str, str]:
+    half_unit: bool = False,
+) -> tuple[str, ...]:
     """The planner's opt-in refusals (``compile_mixed_trellis(a8_decode=True)``), before any device work.
     Returns the tier kinds."""
     from b12x.moe._shared.kernels.activations import normalize_moe_activation
@@ -654,7 +658,7 @@ def a8r_validate_plan(
     for name, value in options.items():
         if name in defaults and value != defaults[name]:
             raise ValueError(f"a8_decode does not support {name}={value!r}")
-    return a8r_tier_kinds(tier_bits)
+    return a8r_tier_kinds(tier_bits, half_unit=half_unit)
 
 
 # --------------------------------------------------------------------------------------------- device helpers
@@ -1445,6 +1449,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         live_rows: bool = False,
         tile_order: str | None = None,
         fitq_n64_major: bool | None = None,
+        row_sums: bool = True,
     ):
         super().__init__(
             driver=driver,
@@ -1459,9 +1464,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         )
         self.live_rows = bool(live_rows)
         self.is_gated = bool(self.driver.activation_is_gated)
-        # Paired decode uses 8B (scale, sum_a) per K128 block for factored centre2; subclasses
-        # (W4A16MixedTrellisFitqA8DecodeSlots) inherit the 4B scale format untouched.
-        self._factored_asc = type(self) is W4A16MixedTrellisFitqA8Decode
+        # ``row_sums``: 8B (scale, sum_a) per K128 block instead of the 4B scale. The paired decode and slot class X
+        # take the centre out with sum_a; slot classes L, M and H keep the 4B scale.
+        self._factored_asc = bool(row_sums)
         if (
             self.driver.trellis_codebook != "fitq"
             or str(self.driver.activation) not in A8R_ACTIVATIONS

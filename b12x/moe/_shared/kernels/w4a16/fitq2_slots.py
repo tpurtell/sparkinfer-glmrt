@@ -180,7 +180,7 @@ def _validate_slot_plan(**kw) -> None:
     """The routed INT8 decode's refusals (:func:`a8r_validate_plan`) for a slot plan."""
     from .fitq2_routed_a8_decode import a8r_validate_plan
 
-    a8r_validate_plan(**kw)
+    a8r_validate_plan(half_unit=True, **kw)
 
 
 def canonical_slot_marker(code: int, where: str) -> str:
