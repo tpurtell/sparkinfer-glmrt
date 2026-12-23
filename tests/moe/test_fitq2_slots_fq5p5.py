@@ -1,0 +1,563 @@
+"""fq5p5 (5.5 bits per weight) on the FITQ 2.0 slot kernels, class X: 16-bit decode, 16-bit prefill and INT8 prefill,
+bitwise on the GPU.
+
+Expert shapes are those Hy4-flash and GLM-5.3-Flash use per chip (one and two RTX cards; 1, 2 and 4 or 2 and 4 Spark
+ranks), with their SwiGLU limit, output type and tiles; width 384 is the one with 128-wide tiles. The layers
+(:data:`LAYERS`) hold fq5p5 alone, with one, two and three other codes (fq0p5 has the smallest tile, fq6 the largest),
+and with FC1 and FC2 in different codes, which leaves slots without gate / up or without down experts.
+
+Oracles: the independent 16-bit routed oracle and the independent CPU emulation of the INT8 prefill, both on
+``tests._reference.fitq2_trellis``; and the dense fq5p5 kernels on the same weight bytes.
+
+Scratch buffers and output rows a run must not touch hold ordinary numbers: NaN would hide a wrong write that a later
+NaN-propagating read turns into the same NaN. The guard-page tests put an unmapped page right behind every weight,
+input, scratch and output buffer, which finds reads through TMA that memcheck does not see."""
+from __future__ import annotations
+
+import copy
+import functools
+import os
+import subprocess
+import sys
+from dataclasses import fields, replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a8_host as h8
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a16_host as h16
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots, route_pack_capacity
+from tests._reference import fitq2_trellis as ref2
+from tests.moe import test_fitq2_slots_a8_decode as a8t
+from tests.moe import test_fitq2_slots_ws_a8 as ws8
+from tests.moe import test_fitq_q_routed_experts as q
+from tests.moe import test_fitq_routed_experts as base
+from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
+
+pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
+
+FQ5P5 = 10355
+SPARK = _sm12x_available() and torch.cuda.get_device_capability()[1] == 1
+SWIGLU_LIMIT = 10.0
+# id: (hidden, width, experts, top-k). Fewer experts than the models have; every expert gets routes.
+SHAPES = {
+    True: {"hy4-1536": (1536, 1536, 20, 16), "hy4-768": (1536, 768, 20, 16), "hy4-384": (1536, 384, 20, 16),
+           "glm-1024": (4096, 1024, 12, 8), "glm-512": (4096, 512, 12, 8)},
+    False: {"hy4-1536": (1536, 1536, 20, 16), "hy4-768": (1536, 768, 20, 16),
+            "glm-2048": (4096, 2048, 12, 8), "glm-1024": (4096, 1024, 12, 8)},
+}[SPARK]
+SMALLEST = "hy4-384" if SPARK else "hy4-768"
+# name: (codes of gate and up, codes of down), dealt to the experts in a shuffled, separate order per side.
+LAYERS = {
+    "only": (("fq5p5",), ("fq5p5",)),
+    "with-fq0p5": (("fq0p5", "fq5p5"),) * 2,
+    "with-fq6": (("fq5p5", "fq6"),) * 2,
+    "with-fq0p5-fq6": (("fq0p5", "fq5p5", "fq6"),) * 2,
+    "with-fq0p5-fq5-fq6": (("fq0p5", "fq5", "fq5p5", "fq6"),) * 2,
+    "fc1-only": (("fq5p5",), ("fq0p5", "fq6")),
+    "fc2-only": (("fq0p5", "fq6"), ("fq5p5",)),
+}
+DECODE_CAPS, PREFILL_CAPS = (1, 16, 80, 128), (256, 1024, 2048, 2752, 4096)
+PATHS = ("a16_decode", "a16_prefill", "a8_prefill")
+# FP16 bit patterns the scratch buffers hold before a run (1.60 and -4.69), and an output value no run gives.
+FILLS, UNTOUCHED = (0x3E66, -0x3B4F), 7.25
+SCRATCH = ("rotation_gate", "rotation_up", "fc1", "activated", "fc2")
+
+for _table in (a8t.MARKERS, ws8.MARKERS):
+    _table.update(fq5=1035, fq5p5=FQ5P5)
+ws8._PROJ = a8t._PROJ       # the same projections, built once
+
+
+@functools.lru_cache(maxsize=400)
+def _decoded(decode, streams, code):
+    return decode(streams, code).to(torch.uint8)
+
+
+@pytest.fixture(autouse=True)
+def _cached_reference_decoder(monkeypatch):
+    """The reference decoder reads each projection several times; remember its codes."""
+    for module in (ref2, base.lowref):
+        real = module.decode_codes
+        monkeypatch.setattr(module, "decode_codes", lambda streams, code, real=real: (
+            _decoded(real, streams, code).to(torch.int64) if isinstance(streams, bytes) else real(streams, code)))
+
+
+_SHAPE_IN_USE = [None]
+
+
+def _keep_one_shape(shape):
+    """Projections, programs and buffers of one shape at a time stay in memory."""
+    if _SHAPE_IN_USE[0] != shape:
+        _SHAPE_IN_USE[0] = shape
+        a8t._PROJ.clear()
+        _LAUNCH.clear()
+        _layer.cache_clear()
+        torch.cuda.empty_cache()
+
+
+def _tile(width):
+    n = 256 if width % 256 == 0 else 128
+    return (64, n, 64, n)
+
+
+def _deal(codes, experts, seed):
+    """``experts`` codes, each of ``codes`` about equally often, shuffled."""
+    order = torch.randperm(experts, generator=torch.Generator().manual_seed(seed)).tolist()
+    out = [None] * experts
+    for i, e in enumerate(order):
+        out[e] = codes[i % len(codes)]
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _layer(shape, name, a8, order="input_major"):
+    """``(bindable layer, (gate, up, down) projections, full rotations)``."""
+    hidden, width, experts, _ = SHAPES[shape]
+    fc1, fc2 = (_deal(codes, experts, 1160 + side) for side, codes in enumerate(LAYERS[name]))
+    codes = a8t.by_bytes(fc1 + fc2)
+    slots = [tuple(codes.index(c) for c in side) for side in (fc1, fc2)]
+    if a8:
+        ws8.PREP_TILE = _tile(width)
+        layer, projections = ws8.build_layer((hidden, width), codes, *slots, order=order)
+        return layer, projections, layer.full_rotations
+    layer, (*projections, rotations) = a8t.build_layer((hidden, width, _tile(width)), codes, *slots, order=order)
+    return layer, tuple(projections), rotations
+
+
+_LAUNCH: dict = {}
+
+
+def _launch(shape, path, cap, *, order="input_major", slot_class="X", dynamic=None):
+    """``(program, buffers)`` with the options CuteAFD's packager compiles for this chip."""
+    key = (path, cap, order, slot_class, dynamic)
+    if key in _LAUNCH:
+        return _LAUNCH[key]
+    hidden, width, experts, top_k = SHAPES[shape]
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    sms, prefill, a8 = int(props.multi_processor_count), path != "a16_decode", path == "a8_prefill"
+    block = 64 if prefill else 8
+    slots = max(max_packed_route_slots(cap * top_k, block, experts),
+                route_pack_capacity(cap * top_k, block, experts, topk=top_k)[1])
+    form = dict(activations="a8" if a8 else "a16", a8_decode=False)
+    if prefill:
+        form.update(warp_specialized=True, ws_dynamic_tiles=(a8 or not SPARK) if dynamic is None else dynamic)
+    else:
+        form.update(slot_kernel="generic")
+    if a8:
+        form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=SPARK)
+    launch = fs.compile_fitq2_slots(
+        size_m=cap, hidden_size=hidden, intermediate_size=width, top_k=top_k, route_num_experts=experts,
+        max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
+        max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=_tile(width),
+        slot_class=slot_class, trellis_codebook="fitq", tile_order=order, swiglu_limit=SWIGLU_LIMIT, activation="silu",
+        moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if SPARK else "fp32",
+        **form)
+    assert (launch.path, launch.slot_class) == (path, slot_class)
+    make = {"a16_decode": fs.make_slot_buffers, "a16_prefill": h16.make_ws_a16_slot_buffers,
+            "a8_prefill": h8.make_fitq2_slots_ws_a8_buffers}[path]
+    _LAUNCH[key] = launch, make(launch, device=torch.device("cuda", torch.cuda.current_device()), sms=sms)
+    return _LAUNCH[key]
+
+
+def _bind(path, layer, launch):
+    bind = {"a16_decode": fs.bind_mixed_trellis_slots, "a16_prefill": h16.bind_ws_a16_slots,
+            "a8_prefill": h8.bind_fitq2_slots_ws_a8}[path]
+    return bind(layer.tiers, layer.codes, layer.mapping, layer.descriptor, layer.rotations, launch,
+                counts=layer.counts)
+
+
+def _run(path, x, ids, w, bound, buffers, *, fill=FILLS[0]):
+    """One run over ordinary scratch contents; the output rows it must leave alone still hold ``UNTOUCHED``."""
+    run = {"a16_decode": fs.run_bound_mixed_trellis_slots, "a16_prefill": h16.run_bound_ws_a16_slots,
+           "a8_prefill": h8.run_fitq2_slots_ws_a8}[path]
+    for field in SCRATCH:
+        getattr(buffers, field).view(torch.int16).fill_(fill)
+    buffers.output.fill_(UNTOUCHED)
+    run(x, w, ids, bound, buffers)
+    rows = x.shape[0]
+    assert bool((buffers.output[rows:] == UNTOUCHED).all()), f"{path} rows={rows}: wrote behind its rows"
+    return buffers.output[:rows].clone()
+
+
+def _inputs(shape, rows, seed=1160):
+    hidden, _, experts, top_k = SHAPES[shape]
+    return a8t.inputs(hidden, seed, experts=experts, top_k=top_k, rows=rows)
+
+
+def _oracle(shape, name, x, ids, w):
+    _, (gate, up, down), rotations = _layer(shape, name, False)
+    return base.reference_fitq_routed_moe(
+        x, ids, w, gate, up, down, rotations, activation="silu", swiglu_limit=SWIGLU_LIMIT,
+        output_dtype=torch.bfloat16 if SPARK else torch.float32, tile_k=64)
+
+
+def _emulate(shape, name, launch, buffers, bound, x, ids, w, got, label, monkeypatch):
+    layer, (gate, up, down), _ = _layer(shape, name, True)
+    ws8.emulator_check(layer, launch, buffers, bound, gate, up, down, x, ids, w, got.to(torch.bfloat16), label,
+                       monkeypatch)
+
+
+def _replay(path, x, ids, w, bound, buffers, want, label):
+    """The same bits from a captured graph over other scratch contents, without an allocation."""
+    run = {"a16_decode": fs.run_bound_mixed_trellis_slots, "a16_prefill": h16.run_bound_ws_a16_slots,
+           "a8_prefill": h8.run_fitq2_slots_ws_a8}[path]
+    with kernel_resolution_guard(label):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(x, w, ids, bound, buffers)
+        for fill in FILLS:
+            for field in SCRATCH:
+                getattr(buffers, field).view(torch.int16).fill_(fill)
+            buffers.output.fill_(UNTOUCHED)
+            before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+            assert_bitwise_equal(buffers.output[:len(want)], want, f"{label} replay")
+            assert bool((buffers.output[len(want):] == UNTOUCHED).all()), f"{label} replay: wrote behind its rows"
+
+
+# ------------------------------------------------------------------------------------------------ 16-bit decode
+@pytest.mark.parametrize("name", LAYERS)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_decode_gives_the_oracles_bits_for_every_row_count(shape, name):
+    """Every row count from 1 to 128 on every capacity that holds it, and every row alone, equal the oracle."""
+    _keep_one_shape(shape)
+    x, ids, w = _inputs(shape, max(DECODE_CAPS))
+    want = _oracle(shape, name, x, ids, w)
+    layer = _layer(shape, name, False)[0]
+    for cap in DECODE_CAPS:
+        launch, buffers = _launch(shape, "a16_decode", cap)
+        bound = _bind("a16_decode", layer, launch)
+        spans = [(r, r + 1) for r in range(len(x))] if cap == 1 else [(0, rows) for rows in range(1, cap + 1)]
+        for a, b in spans:
+            got = _run("a16_decode", x[a:b], ids[a:b], w[a:b], bound, buffers, fill=FILLS[b % 2])
+            assert_bitwise_equal(got, want[a:b], f"{shape} {name} cap={cap} rows {a}..{b}")
+        _replay("a16_decode", x[:cap], ids[:cap], w[:cap], bound, buffers, want[:cap], f"{shape} {name} cap={cap}")
+
+
+# ------------------------------------------------------------------------------------------------ both prefills
+def _batch_positions(path, x, ids, w, bound, buffers, want, label):
+    """Row counts, rows alone, and the same rows at other batch positions: the same bits per row."""
+    n = len(x)
+    for rows in (1, 63, 64, 65, n // 3, n - 1):
+        got = _run(path, x[:rows], ids[:rows], w[:rows], bound, buffers, fill=FILLS[1])
+        assert_bitwise_equal(got, want[:rows], f"{label} rows={rows}")
+    for r in (0, 1, 63, 64, n // 2, n - 1):
+        got = _run(path, x[r:r + 1], ids[r:r + 1], w[r:r + 1], bound, buffers)
+        assert_bitwise_equal(got, want[r:r + 1], f"{label} row {r} alone")
+    shuffled = torch.randperm(n, generator=torch.Generator().manual_seed(7)).to(x.device)
+    for order in (torch.arange(n, device=x.device).flip(0), torch.arange(n, device=x.device).roll(37), shuffled):
+        got = _run(path, x[order], ids[order], w[order], bound, buffers)
+        assert_bitwise_equal(got, want[order], f"{label} rows in another order")
+
+
+@pytest.mark.parametrize("name", LAYERS)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_16_bit_prefill_gives_the_oracles_bits_at_every_batch_position(shape, name):
+    _keep_one_shape(shape)
+    x, ids, w = _inputs(shape, 1024)
+    want = _oracle(shape, name, x, ids, w)
+    launch, buffers = _launch(shape, "a16_prefill", 1024)
+    bound = _bind("a16_prefill", _layer(shape, name, False)[0], launch)
+    label = f"{shape} {name} 16-bit prefill"
+    assert_bitwise_equal(_run("a16_prefill", x, ids, w, bound, buffers), want, label)
+    _batch_positions("a16_prefill", x, ids, w, bound, buffers, want, label)
+    _replay("a16_prefill", x[:777], ids[:777], w[:777], bound, buffers, want[:777], label)
+
+
+@pytest.mark.parametrize("name", LAYERS)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_int8_prefill_matches_the_emulator_at_every_batch_position(shape, name, monkeypatch):
+    """64 rows against the CPU emulation (FC2 bitwise from the GPU's own INT8 activations, no output difference on a
+    row whose FC1 is exact); the other rows by :func:`_batch_positions`."""
+    _keep_one_shape(shape)
+    x, ids, w = _inputs(shape, 1024)
+    launch, buffers = _launch(shape, "a8_prefill", 1024)
+    bound = _bind("a8_prefill", _layer(shape, name, True)[0], launch)
+    label = f"{shape} {name} INT8 prefill"
+    head = _run("a8_prefill", x[:64], ids[:64], w[:64], bound, buffers)
+    _emulate(shape, name, launch, buffers, bound, x[:64], ids[:64], w[:64], head, label, monkeypatch)
+    want = _run("a8_prefill", x, ids, w, bound, buffers)
+    assert_bitwise_equal(want[:64], head, f"{label}: 64 rows alone and in 1024")
+    _batch_positions("a8_prefill", x, ids, w, bound, buffers, want, label)
+    _replay("a8_prefill", x[:777], ids[:777], w[:777], bound, buffers, want[:777], label)
+
+
+@pytest.mark.parametrize("cap", PREFILL_CAPS)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_every_prefill_capacity(shape, cap, monkeypatch):
+    """The four-code layer on each capacity the packager exports, full and one row short of full."""
+    _keep_one_shape(shape)
+    name = "with-fq0p5-fq5-fq6"
+    x, ids, w = _inputs(shape, cap)
+    want = _oracle(shape, name, x, ids, w)
+    for path in ("a16_prefill", "a8_prefill"):
+        launch, buffers = _launch(shape, path, cap)
+        bound = _bind(path, _layer(shape, name, path == "a8_prefill")[0], launch)
+        label = f"{shape} {path} cap={cap}"
+        if path == "a8_prefill":
+            head = _run(path, x[:64], ids[:64], w[:64], bound, buffers)
+            _emulate(shape, name, launch, buffers, bound, x[:64], ids[:64], w[:64], head, label, monkeypatch)
+            want = _run(path, x, ids, w, bound, buffers)
+            assert_bitwise_equal(want[:64], head, label)
+        for rows in (cap, cap - 1):
+            got = _run(path, x[:rows], ids[:rows], w[:rows], bound, buffers, fill=FILLS[rows % 2])
+            assert_bitwise_equal(got, want[:rows], f"{label} rows={rows}")
+        _LAUNCH.pop((path, cap, "input_major", "X", None))
+
+
+# --------------------------------------------------------------------------------- tile order, class, dense kernel
+@pytest.mark.parametrize("name", ["only", "with-fq0p5-fq5-fq6"])
+def test_n64_major_tiles_give_the_input_major_bits(name):
+    shape = SMALLEST
+    _keep_one_shape(shape)
+    for path in PATHS:
+        a8, cap = path == "a8_prefill", 128 if path == "a16_decode" else 1024
+        x, ids, w = _inputs(shape, cap)
+        outs = []
+        for order in ("input_major", "n64_major"):
+            launch, buffers = _launch(shape, path, cap, order=order)
+            outs.append(_run(path, x, ids, w, _bind(path, _layer(shape, name, a8, order)[0], launch), buffers))
+        assert_bitwise_equal(outs[1], outs[0], f"{path} n64_major")
+
+
+def test_a_layer_without_fq5p5_gives_the_same_bits_on_classes_h_and_x(monkeypatch):
+    shape = SMALLEST
+    _keep_one_shape(shape)
+    monkeypatch.setitem(LAYERS, "class-h", (("fq0p5", "fq5", "fq6"),) * 2)
+    for path in PATHS:
+        a8, cap = path == "a8_prefill", 128 if path == "a16_decode" else 1024
+        x, ids, w = _inputs(shape, cap)
+        outs = []
+        for slot_class in "HX":
+            launch, buffers = _launch(shape, path, cap, slot_class=slot_class)
+            outs.append(_run(path, x, ids, w, _bind(path, _layer(shape, "class-h", a8)[0], launch), buffers))
+        assert_bitwise_equal(outs[1], outs[0], f"{path} class X against H")
+
+
+@pytest.mark.parametrize("int8", [False, True], ids=["16-bit", "int8"])
+def test_dense_fq5p5_kernels_read_the_same_weights_from_the_same_bytes(int8):
+    """One-hot rows through the dense fq5p5 linear on a routed projection's own tile bytes give back every weight as the
+    integer ``2q - 195`` the routed oracles above multiply with."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_aot, compile_trellis_linear_aot
+
+    k, n = 1536, 768
+    proj = a8t._proj(k, n, "fq5p5", 1, 0, torch.float32)
+    # Routed tiles are [K/16][N/16]; the dense payload holds 128-wide output shards of [K/16][8].
+    tiles = proj.trellis.reshape(k // 16, n // 128, 8, -1).permute(1, 0, 2, 3).contiguous()
+    payload = torch.cat([tiles.view(torch.uint8).flatten(), proj.srow.contiguous().view(torch.uint8)])
+    make = compile_trellis_linear_a8_aot if int8 else compile_trellis_linear_aot
+    program = make(input_features=k, output_features=n, sharded_side=1, bits=FQ5P5, codebook="fitq_q3k5p5",
+                   rotation_count=1, max_rows=512, input_dtype="bf16")
+    ones = torch.ones(k // 128, dtype=torch.float16, device="cuda")
+    index = ref2.a16_perm_index(k).to("cuda")
+    limit = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    weights = []
+    for first in range(0, k, 512):
+        x = torch.eye(k, device="cuda", dtype=torch.bfloat16)[first:first + 512].index_select(1, index)
+        inputs = torch.tensor([x.data_ptr()], dtype=torch.int64, device="cuda")
+        out = torch.full((512, n), UNTOUCHED, dtype=torch.float32, device="cuda")
+        scratch = (torch.empty(program.scratch["scratch"](512), dtype=torch.uint8, device="cuda") if int8 else
+                   torch.empty(512 * ((k + 1023) // 1024) * n, dtype=torch.float32, device="cuda"))
+        program.launch(inputs, payload, ones, scratch, out.flatten(), scalars=(512, 0, limit))
+        torch.cuda.synchronize()
+        weights.append(out.double() / proj.scale.double()[None, :])
+    weights = torch.cat(weights).cpu()
+    want = proj.fragments.double()
+    assert float((weights - want).abs().max()) < 1e-3
+    assert torch.equal(weights.round(), want) and int(want.min()) < -150 and int(want.max()) > 150
+
+
+# ------------------------------------------------------------------------------------------- INT8 worst case
+@pytest.mark.parametrize("signs", [(1, 1), (1, -1), (-1, 1), (-1, -1)], ids=lambda s: "x{:+d}-act{:+d}".format(*s))
+@pytest.mark.parametrize("shape", SHAPES)
+def test_int8_prefill_at_the_largest_block_sums(shape, signs, monkeypatch):
+    """Gate, up and down at the largest sum a K128 block can reach: every weight is ``2q - 195 = -195`` (q = 0, which an
+    all-zero tile decodes to), every INT8 activation is +127 or every one is -127, so each block sums to
+    ``128 * 127 * 195 = 3169920`` of the 2^22 the FP32 conversion holds. The other end, q = 195, is no worse: 2q - 195
+    is then +195, and random bits cannot hold it in every weight anyway.
+
+    A row that is zero except at each block's first input is constant after the Hadamard. Equal weights and row scales
+    then give equal FC1 columns, whose Hadamard is zero except at the first, so the activation is constant again."""
+    _keep_one_shape(shape)
+    x_sign, act_sign = signs
+    hidden, width, experts, _ = SHAPES[shape]
+    kept = {}
+    fc1, fc2 = (hidden, width), (width, hidden)
+    for role, (k, n) in enumerate((fc1, fc1, fc2, fc1, fc2)):
+        p = copy.copy(a8t._proj(k, n, "fq5p5", role, 0, torch.float32))
+        p.trellis = torch.zeros_like(p.trellis)
+        p.suh, p.svh, p.srow = (torch.ones_like(t) for t in (p.suh, p.svh, p.srow))
+        # FC1's sums have the sign of -x: make the gate positive and give up the wanted sign.
+        if role < 2:
+            p.svh *= -x_sign * (act_sign if role == 1 else 1)
+        p.fragments = torch.full_like(p.fragments, -195)
+        p.scale = ref2.engine_scale(p.srow.cpu(), "fq5p5").to(p.srow.device)
+        kept.update({(k, n, "fq5p5", role, e, torch.float32): p for e in range(experts)})
+    assert set(ref2.decode_codes(p.trellis.cpu().numpy().tobytes(), "fq5p5").flatten().tolist()) == {0}
+    monkeypatch.setattr(ws8, "_PROJ", kept)
+    monkeypatch.setattr(ws8, "PREP_TILE", _tile(width))
+    layer, (gate, up, down) = ws8.build_layer((hidden, width), ("fq5p5",), (0,) * experts, (0,) * experts)
+    launch, buffers = _launch(shape, "a8_prefill", 1024)
+    bound = _bind("a8_prefill", layer, launch)
+    x, ids, w = _inputs(shape, 64)
+    first = x_sign * (0.01 + x[:, ::128].abs())
+    x = torch.zeros_like(x)
+    x[:, ::128] = first
+    quantized, _ = q._cpu_a8_rot_h128_quant(x.cpu(), gate[0].suh, rot16_mode=bool(launch.fitq_ws_a8_shared_rotation))
+    assert set(np.unique(quantized)) == {127 * x_sign}
+    got = _run("a8_prefill", x, ids, w, bound, buffers)
+    row = (width + width // 16 + 15) & ~15
+    act = buffers.activated.view(torch.uint8).flatten()[:64 * launch.top_k * row].view(-1, row)[:, :width]
+    assert set(act.view(torch.int8).unique().tolist()) == {127 * act_sign}
+    assert bool(torch.isfinite(got).all()) and int(got.count_nonzero()) > 0
+    ws8.emulator_check(layer, launch, buffers, bound, gate, up, down, x, ids, w, got.to(torch.bfloat16),
+                       f"{shape} largest sums {signs}", monkeypatch)
+
+
+# --------------------------------------------------------------------------------------------- guard pages
+def _guarded(tensor, missing=0):
+    """A copy of ``tensor`` that ends where an unmapped page begins; ``missing`` bytes of its end lie on that page."""
+    if not tensor.numel():
+        return tensor
+    import cuda.bindings.driver as d
+
+    def ok(result):
+        assert result[0] == d.CUresult.CUDA_SUCCESS, result
+        return result[1] if len(result) == 2 else None
+
+    prop = d.CUmemAllocationProp()
+    prop.type = d.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = d.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = torch.cuda.current_device()
+    smallest = d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    page = ok(d.cuMemGetAllocationGranularity(prop, smallest))
+    tensor = tensor.contiguous()
+    size = tensor.nbytes - missing
+    held = -(-size // page) * page
+    start = ok(d.cuMemAddressReserve(held + page, 0, 0, 0))
+    ok(d.cuMemMap(start, held, 0, ok(d.cuMemCreate(held, prop, 0)), 0))
+    access = d.CUmemAccessDesc()
+    access.location = prop.location
+    access.flags = d.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    ok(d.cuMemSetAccess(start, held, [access], 1))
+    address = int(start) + held - size
+    ok(d.cuMemcpyDtoD(address, tensor.data_ptr(), size))
+    storage = torch._C._construct_storage_from_data_pointer(address, tensor.device, tensor.nbytes)
+    return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(storage, 0, tensor.shape)
+
+
+def _guard_layer(layer, missing):
+    """Every weight, row-scale and rotation table on guard pages. ``missing``: which FC2 weights of the fq5p5 slot lack
+    how many bytes at their end."""
+    tiers = []
+    for tier, code in zip(layer.tiers, layer.codes):
+        tiers.append(replace(tier, w13=_guarded(tier.w13), w2=_guarded(tier.w2, missing if code == FQ5P5 else 0),
+                             w13_global_scale=_guarded(tier.w13_global_scale),
+                             w2_global_scale=_guarded(tier.w2_global_scale)))
+    r = layer.rotations
+    gate = _guarded(r.gate_suh)
+    layer.tiers = tuple(tiers)
+    layer.rotations = replace(r, intermediate=_guarded(r.intermediate), gate_suh=gate,
+                              up_suh=gate if r.up_suh is r.gate_suh else _guarded(r.up_suh),
+                              down_svh=_guarded(r.down_svh))
+    layer.descriptor, layer.mapping = _guarded(layer.descriptor), _guarded(layer.mapping)
+    return layer
+
+
+def _guard_buffers(buffers, rows):
+    """The output with exactly ``rows`` rows and every scratch buffer on guard pages (shared ones stay shared)."""
+    done, new = {}, {}
+    for f in fields(buffers):
+        t = getattr(buffers, f.name)
+        if isinstance(t, torch.Tensor) and t.numel():
+            key = (t.data_ptr(), t.nbytes)
+            if key not in done:
+                done[key] = _guarded(t[:rows] if f.name == "output" else t)
+            new[f.name] = done[key]
+    return replace(buffers, **new)
+
+
+def _guarded_case(path, name, missing):
+    real = mt.fitq_q_bound_row_scales
+
+    def row_scales(rows, unit):
+        # The table with its 16-byte header in front, as the kernels read it.
+        table = real(rows, unit)
+        whole = torch.empty(0, dtype=torch.float32, device=table.device).set_(table.untyped_storage())
+        return _guarded(whole)[4:4 + table.numel()]
+
+    cap = 128 if path == "a16_decode" else 1024
+    x, ids, w = _inputs(SMALLEST, cap)
+    launch, buffers = _launch(SMALLEST, path, cap)
+    layer = _layer(SMALLEST, name, path == "a8_prefill")[0]
+    want = _run(path, x, ids, w, _bind(path, layer, launch), buffers)
+    mt.fitq_q_bound_row_scales = row_scales
+    bound = _bind(path, _guard_layer(layer, missing), launch)
+    print("guarded launch", flush=True)
+    for rows in (cap, 1, 17, cap - 1):
+        got = _run(path, *(_guarded(t[:rows]) for t in (x, ids, w)), bound, _guard_buffers(buffers, rows))
+        torch.cuda.synchronize()
+        assert_bitwise_equal(got, want[:rows], f"{path} {name} rows={rows} on guard pages")
+
+
+def _run_guarded(path, name, missing=0):
+    return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing)], capture_output=True, text=True,
+                          timeout=1800, cwd=Path(__file__).resolve().parents[2])
+
+
+@pytest.mark.parametrize("name", LAYERS)
+@pytest.mark.parametrize("path", PATHS)
+def test_nothing_behind_weights_inputs_or_outputs_is_touched(path, name):
+    done = _run_guarded(path, name)
+    assert done.returncode == 0 and "guarded ok" in done.stdout, done.stdout[-500:] + done.stderr[-2500:]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_the_guard_page_catches_16_missing_bytes(path):
+    """Positive control: with the last 16 bytes of the last fq5p5 tile unmapped, the same test faults. A read of 48
+    words where the tile has 44 reaches equally far behind a complete one."""
+    done = _run_guarded(path, "with-fq0p5-fq6", missing=16)
+    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
+    assert "CUDA" in done.stderr, done.stderr[-2500:]
+
+
+# --------------------------------------------------------------------------------------------------- load
+@pytest.mark.parametrize("path", PATHS)
+def test_repeated_launches_beside_other_work_give_the_same_bits(path):
+    """``B12X_LOWBIT_STRESS`` launches (default 2000) while a second stream runs another layer on the same card."""
+    shape, a8, cap = SMALLEST, path == "a8_prefill", 80 if path == "a16_decode" else 1024
+    _keep_one_shape(shape)
+    launch, buffers = _launch(shape, path, cap)
+    other = replace(buffers, **{f.name: t.clone() for f in fields(buffers)
+                                if isinstance(t := getattr(buffers, f.name), torch.Tensor)})
+    other = replace(other, rotation_up=other.rotation_gate) if buffers.rotation_up is buffers.rotation_gate else other
+    x, ids, w = _inputs(shape, cap)
+    bound, load = (_bind(path, _layer(shape, n, a8)[0], launch) for n in ("with-fq0p5-fq6", "with-fq0p5-fq5-fq6"))
+    run = {"a16_decode": fs.run_bound_mixed_trellis_slots, "a16_prefill": h16.run_bound_ws_a16_slots,
+           "a8_prefill": h8.run_fitq2_slots_ws_a8}[path]
+    first = _run(path, x, ids, w, bound, buffers)
+    torch.cuda.synchronize()
+    main, side = torch.cuda.Stream(), torch.cuda.Stream()
+    bits = torch.int16 if first.dtype == torch.bfloat16 else torch.int32
+    bad = torch.zeros((), dtype=torch.int64, device=x.device)
+    launches = int(os.environ.get("B12X_LOWBIT_STRESS", "2000"))
+    for _ in range(launches):
+        with torch.cuda.stream(side):
+            run(x, w, ids, load, other)
+        with torch.cuda.stream(main):
+            run(x, w, ids, bound, buffers)
+            bad += (buffers.output.view(bits) != first.view(bits)).any()
+    torch.cuda.synchronize()
+    assert int(bad) == 0, f"{path}: {int(bad)} of {launches} launches differ from the first"
+
+
+if __name__ == "__main__":
+    _guarded_case(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    print("guarded ok", flush=True)
