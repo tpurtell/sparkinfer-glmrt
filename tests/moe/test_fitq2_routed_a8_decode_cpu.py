@@ -209,14 +209,17 @@ def test_routes_tile_each_gemm_by_its_own_n16_when_hidden_equals_intermediate():
         a8r.a8r_check_routes(128, 128, ((64, (1, 0), (4, 0)),), 32)
 
 
-def test_coop_smem_bounds_all_codes_and_widths():
-    """Cooperative contiguous-N routes fit cleanly inside SMEM for every code fq0p5..fq6."""
+@pytest.mark.parametrize("sm121", [False, True])
+def test_coop_smem_bounds_all_codes_and_widths(sm121):
+    """Cooperative contiguous-N routes (including 4w x 2 N16 + K256) fit cleanly inside SMEM for every code fq0p5..fq6."""
     for nt in (2, 4, 8):
         for words in (4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 48):
-            a_off, asc_off, b_off, stages, total = a8r.a8r_coop_smem_layout(nt, words)
-            assert a_off == 128 and stages in (2, 3, 4)
-            assert asc_off >= a_off + stages * 8 * a8r.A8R_STAGE_STRIDE
-            assert b_off % 128 == 0 and b_off >= asc_off + stages * 32
+            npw, n_warps, k_step, cfg_stages = a8r.a8r_coop_config(nt, words, sm121=sm121)
+            a_off, asc_off, b_off, stages, total = a8r.a8r_coop_smem_layout(nt, words, sm121=sm121)
+            assert n_warps == nt // npw and stages == cfg_stages and stages in (2, 3, 4)
+            assert a_off == (640 if npw == 2 else 128)
+            assert asc_off >= a_off + stages * k_step * 8 * a8r.A8R_STAGE_STRIDE
+            assert b_off % 128 == 0 and b_off >= asc_off + stages * k_step * 64
             assert total <= A8D_SMEM_LIMIT
             assert (nt * words) % 4 == 0  # 16-byte aligned K16 slab for every even tile width
 
@@ -452,6 +455,47 @@ def test_a8_decode_n64_major_coop_and_split_slab_indexing_exact(code, k, n):
                             off = warp * tb + t * (2 * tb)
                             assert np.array_equal(smem[off : off + tb], raw_bytes[8 * kb + t, group * 2 + warp])
 
+    # 1b. Cooperative nt=8 4w x 2 N16 (128 threads, 64 threads/N64-group) with K128 (k_step=1) and K256 (k_step=2).
+    if n_tiles % 8 == 0:
+        for k_step in (1, 2):
+            if (k // 128) % k_step != 0:
+                continue
+            k16_rows = 8 * k_step
+            group_slab_bytes = k16_rows * 4 * tb
+            group_chunks = group_slab_bytes // 16
+            group_passes = (group_chunks + 63) // 64
+            ng_stride = k_tiles * 4 * tb
+            for group in (0, n_tiles // 8 - 1):
+                g0_base = fitq2_n64_major_tile_offset(0, group * 8, k_tiles, n_tiles, tb)
+                for step in (0, (k // 128) // k_step - 1):
+                    smem = np.zeros(2 * group_slab_bytes, dtype=np.uint8)
+                    for tid in range(128):
+                        g_idx = tid >> 6
+                        g_tid = tid & 63
+                        b_group_s = g0_base + g_idx * ng_stride + g_tid * 16 + step * group_slab_bytes
+                        smem_g = g_idx * group_slab_bytes + g_tid * 16
+                        for p in range(group_passes):
+                            if p * 64 + g_tid < group_chunks:
+                                off = p * 64 * 16
+                                smem[smem_g + off : smem_g + off + 16] = staged_bytes[
+                                    b_group_s + off : b_group_s + off + 16
+                                ]
+                    row_stride = 4 * tb
+                    for warp in range(4):
+                        b_warp_off = (warp >> 1) * group_slab_bytes + (warp & 1) * (2 * tb)
+                        for sub_k in range(k_step):
+                            for t in range(8):
+                                base_off = b_warp_off + (sub_k * 8 + t) * row_stride
+                                k16_idx = (step * k_step + sub_k) * 8 + t
+                                assert np.array_equal(
+                                    smem[base_off : base_off + tb],
+                                    raw_bytes[k16_idx, group * 8 + warp * 2],
+                                )
+                                assert np.array_equal(
+                                    smem[base_off + tb : base_off + 2 * tb],
+                                    raw_bytes[k16_idx, group * 8 + warp * 2 + 1],
+                                )
+
     # 2. Split-K per-warp N16 staging (_stage_block_split_n64).
     for n16 in (0, 3, 4, n_tiles - 1):
         n16_base = fitq2_n64_major_tile_offset(0, n16, k_tiles, n_tiles, tb)
@@ -472,3 +516,245 @@ def test_a8_decode_n64_major_coop_and_split_slab_indexing_exact(code, k, n):
                         slot[dst : dst + chunk_b] = staged_bytes[src : src + chunk_b]
             for t in range(8):
                 assert np.array_equal(slot[t * tb : (t + 1) * tb], raw_bytes[8 * kb + t, n16])
+
+
+# ------------------------------------------------------------------------------------------------- Review #4301 CPU guards
+def _make_cpu_kernel_fixture(hidden: int = 2048, inter: int = 512, activation: str = "silu"):
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
+
+    def _mk(n_exp: int, bits: int):
+        return W4A16FusedMoeKernel(
+            size_m=64, hidden_size=hidden, intermediate_size=inter, num_experts=n_exp, top_k=8,
+            activation=activation, apply_router_weight_on_input=False, zero_fc2_output=False,
+            fc1_tile_n=256, fc1_tile_k=64, fc2_tile_n=256, fc2_tile_k=64,
+            moe_block_size=8, max_m_blocks=64, element_dtype="fp16", weight_layout="trellis_t256",
+            scale_format="e4m3_k32", w13_layout="trellis_t256_proj", trellis_bits=bits,
+            trellis_codebook="fitq", mixed_fitq_row_scales=True, intermediate_rotation=True,
+            full_rotation=True, rotation_input_dtype="bf16", schedule_whole_tiles=True,
+        )
+
+    return _mk
+
+
+def test_paired_launch_shape_splitk_and_n128_bounds():
+    """Review #4301 + #1054 landing regression guard (a): pins split-K launch bounds (min_blocks_per_mp=1
+    for max_tw in (12, 14) i.e. fq1p5/fq1p75 and pairs capped by them; a8r_route_min_blocks_per_mp elsewhere,
+    preserving 3 CTAs/SM on fq0p5/fq0p75/fq2p5/fq3/fq3p5 and unaffected pairs) and N128's 99 KiB // smem_bytes bound."""
+    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+
+    tw = {c: int(trellis_tile_u32(MARKERS[c])) for c in a8r.A8R_CODES}
+    pairs = [
+        ("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75"),
+        ("fq1p5", "fq2"), ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq2", "fq3"),
+        ("fq3", "fq4"), ("fq3p5", "fq4p5"), ("fq0p5", "fq2"), ("fq0p75", "fq3"),
+        ("fq1", "fq2p5"), ("fq1p25", "fq3"), ("fq1p5", "fq4"), ("fq4", "fq6"),
+    ]
+    combos = [(c, c) for c in a8r.A8R_CODES] + pairs
+    shapes = [(2048, 512), (2048, 256), (4096, 1024), (1536, 384), (6144, 1024), (4096, 1408), (4096, 2048), (768, 4096)]
+
+    # 1. Every split-K route uses mb=1 for max_tw in (12, 14) and a8r_route_min_blocks_per_mp elsewhere.
+    for sm121 in (False, True):
+        for h, inter in shapes:
+            for c0, c1 in combos:
+                tws = (tw[c0], tw[c1])
+                max_tw = max(tws)
+                routes = a8r.a8r_routes(h, inter, max_rows=64, sm121=sm121, tile_words=max_tw)
+                for is_fc1, idx in ((True, 1), (False, 2)):
+                    k = h if is_fc1 else inter
+                    for _, (nt, b_sub) in a8r.W4A16MixedTrellisFitqA8Decode._dedup_gemm_routes(routes, idx=idx):
+                        thr, mb, smem = a8r.a8r_paired_launch_shape(k, nt, b_sub, tws, sm121=sm121)
+                        if b_sub > 0:
+                            want = 1 if max_tw in (12, 14) else a8r.a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
+                            assert mb == want, (sm121, h, inter, is_fc1, c0, c1, nt, b_sub, mb, want)
+                            assert thr == 32 * nt * ((k + 1023) // 1024) * b_sub
+                            if not sm121 and is_fc1 and (h, inter) in ((2048, 512), (2048, 256)):
+                                exp_qwen = 1 if max_tw in (12, 14) else (3 if max_tw <= 28 else 2)
+                                assert mb == exp_qwen, (h, inter, c0, c1, mb, exp_qwen)
+                            if not sm121 and is_fc1 and (h, inter) == (4096, 1024):
+                                exp_glmf2 = 1 if max_tw in (12, 14) else (3 if max_tw <= 36 else 2)
+                                assert mb == exp_glmf2, (c0, c1, mb, exp_glmf2)
+                            if not sm121 and is_fc1 and (h, inter) == (6144, 1024):
+                                exp_6k = 1 if max_tw in (12, 14) else (2 if max_tw <= 36 else 3)
+                                assert mb == exp_6k, (c0, c1, mb, exp_6k)
+
+    # 2a. #1054 landing split-K fix: fq1p5, fq1p75, fq1+fq1p5, fq1p25+fq1p75 get mb=1 on qwen/qwen2/glmf2.
+    for k, nt, b_sub in ((2048, 2, 2), (4096, 2, 1)):
+        for c0, c1 in (
+            ("fq1p5", "fq1p5"), ("fq1p75", "fq1p75"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75"),
+        ):
+            thr, mb, _ = a8r.a8r_paired_launch_shape(k, nt, b_sub, (tw[c0], tw[c1]), sm121=False)
+            assert (thr, mb) == (256, 1), (k, c0, c1, thr, mb)
+
+    # 2b. Preserved split-K bound=3 on fq0p5, fq0p75 (+7.5% gain), fq1, fq1p25, fq2, fq2p5/fq3/fq3p5,
+    # and all unaffected pairs (including fq1p5+fq2, fq1p75+fq2, fq1p75+fq2p5, fq2+fq3, etc.).
+    for c0, c1 in (
+        ("fq0p5", "fq0p5"), ("fq0p75", "fq0p75"), ("fq1", "fq1"), ("fq1p25", "fq1p25"),
+        ("fq2", "fq2"), ("fq2p5", "fq2p5"), ("fq3", "fq3"), ("fq3p5", "fq3p5"),
+        ("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1p5", "fq2"), ("fq1p75", "fq2"),
+        ("fq1p75", "fq2p5"), ("fq2", "fq3"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"),
+    ):
+        _, mb, _ = a8r.a8r_paired_launch_shape(2048, 2, 2, (tw[c0], tw[c1]), sm121=False)
+        assert mb == 3, (c0, c1, mb)
+        # Slots helper a8r_route_min_blocks_per_mp itself stays untouched (3 for max_tw <= 28).
+        assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw[c0], tw[c1])) == 3
+
+    # Slots helper stays 3 even on fq1p5/fq1p75/fq1+fq1p5/fq1p25+fq1p75 (only paired launch shape uses mb=1).
+    for c0, c1 in (("fq1p5", "fq1p5"), ("fq1p75", "fq1p75"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75")):
+        assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw[c0], tw[c1])) == 3
+
+    # Spark (sm121=True) never routes qwen/qwen2/glmf/glmf2 to split-K.
+    for h, inter in ((2048, 512), (2048, 256), (4096, 2048), (4096, 1024)):
+        for c0, c1 in combos:
+            routes = a8r.a8r_routes(h, inter, max_rows=64, sm121=True, tile_words=max(tw[c0], tw[c1]))
+            assert all(f1[1] == a8r.A8R_COOP_BSUB and f2[1] == a8r.A8R_COOP_BSUB for _, f1, f2 in routes)
+
+    # 3. N128 coop restores Round 1's 99 KiB // smem_bytes bound (5 CTAs/SM -> 96-reg cap on fq1, fq1p75, etc.).
+    for c0, c1 in (("fq1", "fq1"), ("fq1p75", "fq1p75"), ("fq0p5", "fq1"), ("fq1", "fq1p5")):
+        thr, mb, smem = a8r.a8r_paired_launch_shape(2048, 8, a8r.A8R_COOP_BSUB, (tw[c0], tw[c1]), sm121=False)
+        assert (thr, mb) == (128, 5) and a8r.a8r_route_reg_cap(mb, thr) == 96, (c0, c1, thr, mb, smem)
+    for c0, c1 in (("fq1", "fq1"), ("fq0p5", "fq1")):
+        thr, mb, smem = a8r.a8r_paired_launch_shape(2048, 8, a8r.A8R_COOP_BSUB, (tw[c0], tw[c1]), sm121=True)
+        assert (thr, mb) == (128, 5) and a8r.a8r_route_reg_cap(mb, thr) == 96, (c0, c1, thr, mb, smem)
+    # Odd-nkb FC2 (I=384, nkb=3 -> k_step=1) for fq1p25+fq1p75 restores 5 CTAs/SM too.
+    thr, mb, _ = a8r.a8r_paired_launch_shape(384, 8, a8r.A8R_COOP_BSUB, (tw["fq1p25"], tw["fq1p75"]), sm121=False)
+    assert (thr, mb) == (128, 5)
+
+    # 4. _launch_one_gemm wires a8r_paired_launch_shape for both coop and split-K (never hardcodes min_blocks=1).
+    launch_src = inspect.getsource(a8r.W4A16MixedTrellisFitqA8Decode._launch_one_gemm)
+    assert "a8r_paired_launch_shape" in launch_src
+    assert "min_blocks_per_mp=min_blocks" in launch_src
+    assert "min_blocks_per_mp=1" not in launch_src
+
+
+def test_slot_bounds_stay_isolated_from_paired_layout():
+    """Review #4301 regression guard (b): slot bounds & SMEM layouts come strictly from the 1-warp-per-N16
+    4-byte-scale slot model, never from the paired 4w x 2 N16 / 8-byte factored-centre layout."""
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
+    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+
+    _mk = _make_cpu_kernel_fixture(2048, 512)
+    paired = a8r.W4A16MixedTrellisFitqA8Decode(driver=_mk(8, 20050), tier0=_mk(4, 20050), tier1=_mk(4, 20100))
+    assert paired._factored_asc is True
+    assert paired.layout["asc_up"] - paired.layout["asc_gate"] == paired.capacity_routes * paired.nkb_h * 8
+
+    for cls in a8s.A8S_CLASS_ORDER:
+        menu_tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES[cls])
+        slots = a8s.W4A16MixedTrellisFitqA8DecodeSlots(
+            driver=_mk(8, MARKERS[a8s.A8S_CLASSES[cls][-1]]),
+            menu_tiers=menu_tiers,
+            slot_class=cls,
+            sm121=False,
+        )
+        assert slots._factored_asc is False
+        assert slots.layout["asc_up"] - slots.layout["asc_gate"] == slots.capacity_routes * slots.nkb_h * 4
+        # Every cooperative slot route uses 32 * nt threads (1 warp/N16) and the 1-warp-per-N16 launch bound.
+        for (is_fc1, nt, b_sub), plan in slots.route_plans.items():
+            if b_sub == a8r.A8R_COOP_BSUB:
+                assert plan.threads == 32 * nt
+            expected_ctas = a8s.a8s_route_ctas(
+                cls, 2048 if is_fc1 else 512, nt, b_sub, sm121=False, gated=True, is_fc1=is_fc1
+            )
+            assert plan.ctas == expected_ctas
+
+    # Exact equality between a8s_coop_layout and _a8r_legacy_coop_smem_bytes, and divergence from paired layout.
+    for c in a8r.A8R_CODES:
+        tw = int(trellis_tile_u32(MARKERS[c]))
+        for nt in (2, 4, 8):
+            st = a8r.a8r_coop_stages(nt, tw)
+            assert a8s.a8s_coop_layout(nt, tw, st)[4] == a8r._a8r_legacy_coop_smem_bytes(nt, tw)
+        # Paired coop nt=8 uses 128 threads (4w x 2 N16) & mb in (3, 4, 5), while slots stays at 256 thr & mb=3.
+        p_thr, p_mb, p_smem = a8r.a8r_paired_launch_shape(2048, 8, a8r.A8R_COOP_BSUB, (tw, tw), sm121=False)
+        s_mb = a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (tw, tw))
+        assert p_thr == 128 and s_mb == 3 and p_smem != a8r._a8r_legacy_coop_smem_bytes(8, tw)
+        # On <= fq2 coop nt=4, slots keeps the 7-CTA (72-reg) bound while paired keeps R1's 6-CTA bound.
+        if tw <= 16:
+            assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (tw, tw)) == 7
+            assert a8r.a8r_paired_launch_shape(2048, 4, a8r.A8R_COOP_BSUB, (tw, tw), sm121=False)[1] == 6
+
+
+def test_cache_key_includes_code_constants(monkeypatch):
+    """Review #4301 regression guard (c): mutating FITQ_K0, FITQ_K1, FITQ2_LOW_CODES, or FITQ2_CODES
+    changes __cache_key__ on both paired and slot decode kernels."""
+    from b12x.gemm.trellis_linear import _fitq as fitq_mod
+    from b12x.gemm.trellis_linear import _fitq2 as fitq2_mod
+    from b12x.moe._shared.kernels.w4a16 import fitq2_lowbit as lb
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
+
+    _mk = _make_cpu_kernel_fixture(2048, 512)
+
+    def _paired_key(b0: int, b1: int):
+        return a8r.W4A16MixedTrellisFitqA8Decode(
+            driver=_mk(8, b0), tier0=_mk(4, b0), tier1=_mk(4, b1)
+        ).__cache_key__
+
+    def _slot_key():
+        tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES["L"])
+        return a8s.W4A16MixedTrellisFitqA8DecodeSlots(
+            driver=_mk(8, MARKERS["fq2p5"]), menu_tiers=tiers, slot_class="L", sm121=False
+        ).__cache_key__
+
+    base_low = _paired_key(20050, 20100)  # fq0p5 + fq1
+    base_hi = _paired_key(2020, 2030)     # fq2 + fq3
+    base_slot = _slot_key()
+
+    # 1. Mutate _fitq.FITQ_K0 -> key changes for paired (low & high) and slots.
+    monkeypatch.setattr(fitq_mod, "FITQ_K0", tuple(v ^ 1 for v in fitq_mod.FITQ_K0))
+    assert _paired_key(20050, 20100) != base_low
+    assert _paired_key(2020, 2030) != base_hi
+    assert _slot_key() != base_slot
+    monkeypatch.undo()
+
+    # 2. Mutate _fitq.FITQ_K1 -> key changes for paired and slots.
+    monkeypatch.setattr(fitq_mod, "FITQ_K1", tuple(v ^ 1 for v in fitq_mod.FITQ_K1))
+    assert _paired_key(20050, 20100) != base_low
+    assert _paired_key(2020, 2030) != base_hi
+    assert _slot_key() != base_slot
+    monkeypatch.undo()
+
+    # 3. Mutate FITQ2_LOW_CODES[kind] (centre2 and unit_bits) -> key changes for affected code.
+    orig_fq0p5 = lb.FITQ2_LOW_CODES["fq0p5"]
+    monkeypatch.setitem(lb.FITQ2_LOW_CODES, "fq0p5", orig_fq0p5._replace(centre2=orig_fq0p5.centre2 + 1))
+    assert _paired_key(20050, 20100) != base_low
+    assert _slot_key() != base_slot
+    monkeypatch.setitem(lb.FITQ2_LOW_CODES, "fq0p5", orig_fq0p5._replace(unit_bits=orig_fq0p5.unit_bits ^ 1))
+    assert _paired_key(20050, 20100) != base_low
+    assert _slot_key() != base_slot
+    monkeypatch.undo()
+
+    # 4. Mutate FITQ2_CODES["fq2"] centre2 -> key changes via a8r_fragment.
+    orig_fq2 = fitq2_mod.FITQ2_CODES["fq2"]
+    monkeypatch.setitem(
+        fitq2_mod.FITQ2_CODES,
+        "fq2",
+        type(orig_fq2)(*(orig_fq2._asdict() | {"centre2": orig_fq2.centre2 + 2}).values()),
+    )
+    assert _paired_key(2020, 2030) != base_hi
+    monkeypatch.undo()
+
+    # 5. _lane_consts_a8r reads _fitq_mod.FITQ_K0/K1 dynamically even on the low_std fallback (fq0p5, fq1).
+    lane_src = inspect.getsource(a8r._lane_consts_a8r)
+    assert "_fitq_mod.FITQ_K0" in lane_src and "_fitq_mod.FITQ_K1" in lane_src
+    assert 'return ("low_std", fitq2_low_lane_consts' not in lane_src
+
+
+def test_guard_page_illegal_address_matcher_rejects_generic_cuda_traceback():
+    """Review #4301 I3 CPU guard: negative guard-page matcher accepts real CUDA illegal-memory-access
+    diagnostics and rejects generic Python tracebacks that merely mention 'cuda'."""
+    from tests.test_fitq2_routed_a8_decode_guard_pages import _is_cuda_illegal_address_fault
+
+    for real_fault in (
+        "torch.AcceleratorError: CUDA error: an illegal memory access was encountered\n",
+        "RuntimeError: CUDA error: an illegal memory access was encountered",
+        "RuntimeError: CUDA driver call failed: CUresult.CUDA_ERROR_ILLEGAL_ADDRESS",
+        "cudaErrorIllegalAddress: illegal memory access",
+    ):
+        assert _is_cuda_illegal_address_fault(real_fault), real_fault
+
+    for non_fault in (
+        'Traceback (most recent call last):\n  File "/usr/lib/python/torch/cuda/__init__.py", line 10\nValueError: bad',
+        "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB",
+        "ModuleNotFoundError: No module named 'cuda.bindings'",
+        "RuntimeError: cuda runtime failure unrelated to addressing",
+        "",
+    ):
+        assert not _is_cuda_illegal_address_fault(non_fault), non_fault

@@ -28,112 +28,120 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Exact measured golden CTAs/SM per (arch, label) -> {(gemm, mode, threads): golden_ctas_per_sm}.
+# Exact measured golden CTAs/SM per (arch, label) -> {(gemm, mode, threads, npw): golden_ctas_per_sm}.
 # Dropping even 1 CTA/SM on any route fails the test (e.g. fq0p5+fq1 & fq1p75+fq2 coop4 = 7 CTAs/SM).
-_ALL_ROUTES_GOLDEN: dict[tuple[str, str, int], int] = {
-    ("FC1", "split", 256): 3,
-    ("FC1", "coop", 64): 9,
-    ("FC1", "coop", 128): 6,
-    ("FC2", "split", 64): 12,
-    ("FC2", "coop", 128): 6,
-    ("FC2", "coop", 256): 3,
+_ALL_ROUTES_GOLDEN_SM120: dict[tuple[str, str, int, int], int] = {
+    ("FC1", "split", 256, 1): 3,
+    ("FC1", "coop", 64, 1): 9,
+    ("FC1", "coop", 128, 1): 6,
+    ("FC2", "split", 64, 1): 12,
+    ("FC2", "coop", 128, 1): 6,
+    ("FC2", "coop", 128, 2): 4,
+}
+_ALL_ROUTES_GOLDEN_SM121: dict[tuple[str, str, int, int], int] = {
+    ("FC1", "split", 256, 1): 3,
+    ("FC1", "coop", 64, 1): 9,
+    ("FC1", "coop", 128, 1): 6,
+    ("FC2", "split", 64, 1): 12,
+    ("FC2", "coop", 128, 1): 6,
+    ("FC2", "coop", 256, 1): 3,
 }
 
-GOLDEN_CTAS_PER_SM: dict[tuple[str, str], dict[tuple[str, str, int], int]] = {
+GOLDEN_CTAS_PER_SM: dict[tuple[str, str], dict[tuple[str, str, int, int], int]] = {
     # ------------------------------------------------------------------ sm_120a
     ("sm_120a", "fq0p5+fq1"): {
-        ("FC1", "split", 256): 3,
-        ("FC1", "coop", 128): 7,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 7,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 3,
+        ("FC1", "coop", 128, 1): 7,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 9,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq1p75+fq2"): {
-        ("FC1", "split", 256): 3,
-        ("FC1", "coop", 128): 7,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 7,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 3,
+        ("FC1", "coop", 128, 1): 7,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 7,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq1p75+fq2p5"): {
-        ("FC1", "split", 256): 3,
-        ("FC1", "coop", 128): 6,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 6,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 3,
+        ("FC1", "coop", 128, 1): 6,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 6,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq2+fq3"): {
-        ("FC1", "split", 256): 3,
-        ("FC1", "coop", 128): 5,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 5,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 3,
+        ("FC1", "coop", 128, 1): 5,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 5,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq4+fq6"): {
-        ("FC1", "split", 256): 2,
-        ("FC1", "coop", 128): 4,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 4,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 2,
+        ("FC1", "coop", 128, 1): 4,
+        ("FC1", "coop", 128, 2): 3,
+        ("FC2", "coop", 128, 1): 4,
+        ("FC2", "coop", 128, 2): 3,
     },
     ("sm_120a", "fq3p5+fq4p5"): {
-        ("FC1", "split", 256): 2,
-        ("FC1", "coop", 128): 5,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 5,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "split", 256, 1): 2,
+        ("FC1", "coop", 128, 1): 5,
+        ("FC1", "coop", 128, 2): 3,
+        ("FC2", "coop", 128, 1): 5,
+        ("FC2", "coop", 128, 2): 3,
     },
     ("sm_120a", "fq1p75+fq2p5_h5120_i1152"): {
-        ("FC1", "coop", 128): 6,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 6,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 6,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 6,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq2+fq3_nemo_ungated"): {
-        ("FC1", "coop", 128): 5,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 128): 5,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 5,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 1): 5,
+        ("FC2", "coop", 128, 2): 4,
     },
-    ("sm_120a", "fq1p75+fq2p5_split_and_coop"): _ALL_ROUTES_GOLDEN,
+    ("sm_120a", "fq1p75+fq2p5_split_and_coop"): _ALL_ROUTES_GOLDEN_SM120,
     # ------------------------------------------------------------------ sm_121a
     ("sm_121a", "fq0p5+fq1"): {
-        ("FC1", "coop", 128): 7,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 7,
+        ("FC1", "coop", 128, 2): 4,
+        ("FC2", "coop", 128, 2): 4,
     },
     ("sm_121a", "fq1p75+fq2"): {
-        ("FC1", "coop", 128): 7,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 7,
+        ("FC1", "coop", 256, 1): 3,
+        ("FC2", "coop", 256, 1): 4,
     },
     ("sm_121a", "fq1p75+fq2p5"): {
-        ("FC1", "coop", 128): 6,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 6,
+        ("FC1", "coop", 256, 1): 3,
+        ("FC2", "coop", 256, 1): 3,
     },
     ("sm_121a", "fq2+fq3"): {
-        ("FC1", "coop", 128): 5,
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 128, 1): 5,
+        ("FC1", "coop", 256, 1): 3,
+        ("FC2", "coop", 256, 1): 3,
     },
     ("sm_121a", "fq4+fq6"): {
-        ("FC1", "coop", 128): 4,
-        ("FC2", "coop", 128): 4,
+        ("FC1", "coop", 128, 1): 4,
+        ("FC2", "coop", 128, 1): 4,
     },
     ("sm_121a", "fq3p5+fq4p5"): {
-        ("FC1", "coop", 128): 5,
-        ("FC2", "coop", 128): 5,
+        ("FC1", "coop", 128, 1): 5,
+        ("FC2", "coop", 128, 1): 5,
     },
     ("sm_121a", "fq1p75+fq2p5_h5120_i1152"): {
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 256, 1): 3,
+        ("FC2", "coop", 256, 1): 3,
     },
     ("sm_121a", "fq2+fq3_nemo_ungated"): {
-        ("FC1", "coop", 256): 3,
-        ("FC2", "coop", 256): 3,
+        ("FC1", "coop", 256, 1): 3,
+        ("FC2", "coop", 256, 1): 3,
     },
-    ("sm_121a", "fq1p75+fq2p5_split_and_coop"): _ALL_ROUTES_GOLDEN,
+    ("sm_121a", "fq1p75+fq2p5_split_and_coop"): _ALL_ROUTES_GOLDEN_SM121,
 }
 
 _WORKER_CODE = r'''
@@ -199,7 +207,7 @@ def _parse_elf_info(elf: str) -> dict[str, dict]:
     return info
 
 
-def _parse_gemm_signature(fn: str, elf_threads: int | None) -> tuple[str, str, int]:
+def _parse_gemm_signature(fn: str, elf_threads: int | None, sass_body: str) -> tuple[str, str, int, int]:
     if "gemm_coop_kernel" in fn:
         mode = "coop"
     elif "gemm_split_kernel" in fn:
@@ -214,7 +222,9 @@ def _parse_gemm_signature(fn: str, elf_threads: int | None) -> tuple[str, str, i
         raise AssertionError(f"Could not parse is_fc1 from GEMM kernel name: {fn}")
     if elf_threads is None or elf_threads <= 0:
         raise AssertionError(f"Missing ELF EIATTR_REQNTID for GEMM kernel: {fn}")
-    return (gemm, mode, int(elf_threads))
+    # Cooperative 4w x 2 N16 (npw == 2) is the only coop kernel that stashes srow*unit via STS.128.
+    npw = 2 if (mode == "coop" and re.search(r"\bSTS\.128\b", sass_body)) else 1
+    return (gemm, mode, int(elf_threads), npw)
 
 
 def _audit_cubins(dump_dir: str) -> list[dict]:
@@ -242,6 +252,7 @@ def _audit_cubins(dump_dir: str) -> list[dict]:
                     "sass_ins": len(re.findall(r"/\*[0-9a-f]+\*/", body)),
                     "elf_threads": einfo.get("elf_threads"),
                     "elf_maxreg": einfo.get("elf_maxreg"),
+                    "has_sts128": bool(re.search(r"\bSTS\.128\b", body)),
                 }
             )
         os.unlink(cub)
@@ -311,22 +322,20 @@ def _run_case(
     )
     fc1_routes = a8r.W4A16MixedTrellisFitqA8Decode._dedup_gemm_routes(routes, idx=1)
     fc2_routes = a8r.W4A16MixedTrellisFitqA8Decode._dedup_gemm_routes(routes, idx=2)
-    expected_by_sig: dict[tuple[str, str, int], dict] = {}
+    expected_by_sig: dict[tuple[str, str, int, int], dict] = {}
     for is_fc1, rlist in ((True, fc1_routes), (False, fc2_routes)):
         gemm = "FC1" if is_fc1 else "FC2"
         k = hidden if is_fc1 else inter
-        splits = (k + 1023) // 1024
         for rows_max, (nt, b_sub) in rlist:
             mode = "coop" if b_sub == 0 else "split"
-            threads = 32 * nt if b_sub == 0 else 32 * nt * splits * b_sub
-            smem = (
-                max(a8r.a8r_coop_smem_layout(nt, w)[4] for w in tws)
+            threads, mb, smem = a8r.a8r_paired_launch_shape(k, nt, b_sub, tws, sm121=sm121)
+            npw = (
+                a8r.a8r_coop_config(nt, max(tws), k // 128, sm121=sm121, max_tile_words=max(tws))[0]
                 if b_sub == 0
-                else a8r.a8r_gemm_smem_bytes(k, nt, b_sub, max(tws))
+                else 1
             )
-            mb = a8r.a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
             cap = a8r.a8r_route_reg_cap(mb, threads)
-            sig = (gemm, mode, threads)
+            sig = (gemm, mode, threads, npw)
             assert sig not in expected_by_sig, (label, f"duplicate expected route signature {sig}")
             expected_by_sig[sig] = {
                 "gemm": gemm,
@@ -334,6 +343,7 @@ def _run_case(
                 "rows_max": rows_max,
                 "nt": nt,
                 "b_sub": b_sub,
+                "npw": npw,
                 "threads": threads,
                 "smem": smem,
                 "min_blocks": mb,
@@ -341,9 +351,11 @@ def _run_case(
             }
 
     gemm_fns = [f for f in funcs if "gemm_" in f["fn"]]
-    matched_sigs: set[tuple[str, str, int]] = set()
+    matched_sigs: set[tuple[str, str, int, int]] = set()
     for fn_rec in gemm_fns:
-        sig = _parse_gemm_signature(fn_rec["fn"], fn_rec["elf_threads"])
+        sig = _parse_gemm_signature(
+            fn_rec["fn"], fn_rec["elf_threads"], "STS.128" if fn_rec.get("has_sts128") else ""
+        )
         assert sig in expected_by_sig, (
             label, order, f"unmatched GEMM kernel sig {sig} (expected {sorted(expected_by_sig)})"
         )
@@ -459,8 +471,10 @@ def test_a8_decode_offline_cubin_resources_zero_spills_and_full_occupancy(arch):
                     f"{tag} ({sig} nt={fn['nt']} b_sub={fn['b_sub']} mb={fn['min_blocks']}): "
                     f"REG={fn['reg']} > cap={fn['reg_cap']}"
                 )
-                assert fn["ctas_per_sm"] >= fn["min_blocks"], (
-                    f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < min_blocks={fn['min_blocks']}"
+                hw_smem_ctas = 102400 // (((fn["smem"] + 1024 + 127) // 128) * 128)
+                assert fn["ctas_per_sm"] >= min(fn["min_blocks"], hw_smem_ctas), (
+                    f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < min(min_blocks={fn['min_blocks']}, "
+                    f"hw_smem_ctas={hw_smem_ctas})"
                 )
                 assert fn["ctas_per_sm"] >= golden_ctas, (
                     f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < golden={golden_ctas} "

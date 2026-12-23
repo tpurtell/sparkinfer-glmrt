@@ -13,13 +13,14 @@ Per work item (route block, N tile, projection) the GEMM kernels:
   4 levels for 13 codes) to that code's K-loop body; the default leaf (a code outside the menu, including the
   absent-slot code 0) executes ``trap``. Host validation (:mod:`.fitq2_slots`) makes it unreachable.
 
-Each body is #1064's per-tier body (:meth:`W4A16MixedTrellisFitqA8Decode._coop_tier_tile` /
-``_split_tier_tile``) keyed by a menu index instead of a tier, so the bits of an expert equal the paired kernel's
-(the FP32 order depends only on K) and the per-code instructions are the paired ones. Two things differ from the
-paired bodies, both shared-memory only:
+Each body is the 1-warp-per-N16 4-byte-scale routed INT8 body (``_decode_s8`` + ``a8_rescale``) keyed by a menu
+index instead of a tier, so the bits of an expert equal the paired kernel's (the FP32 K1024 order and quantiser
+math are identical) while keeping the slot ABI's shared-memory layout independent of the paired class's 8-byte
+factored-centre / ``4w x 2 N16`` specialization:
 
-- cooperative routes: a body's ring depth drops (never below 2) until its layout fits the class budget
-  ``(100 KiB // CTAs) - 1 KiB`` of the route's pinned CTAs/SM (the widest bodies only; C6's ``_native_rings``);
+- cooperative routes: a body's ring depth drops (never below 2) until its 1-warp-per-N16 layout fits the class
+  budget ``(100 KiB // CTAs) - 1 KiB`` of the route's pinned CTAs/SM (the widest bodies only; C6's
+  ``_native_rings``);
 - split-K routes: the ring stride is the body's own tile (the paired kernel strides by the pair's widest tile)
   and the ring depth is per code under the same budget.
 
@@ -27,11 +28,12 @@ Width classes (#1053 ticket (p), RESULTS.md section 5, signed off by agy and cod
 ``M`` = L + fq3, fq3p5, ``H`` = M + fq4, fq4p5, fq6. A layer runs the smallest class holding all its codes.
 Routes come from the class's widest tile (:func:`a8r_routes`), and every route is checked for every code of the
 menu, so a graph captured for one layer's slots stays valid for any layer the binary serves (DESIGN section 5.2).
-Launch bounds are pinned per route at the best paired residency among the layers the class serves
-(:func:`a8s_route_ctas`).
+Launch bounds are pinned per route from the 1-warp-per-N16 occupancy model (:func:`a8r_route_min_blocks_per_mp`,
+via :func:`a8s_route_ctas`), independent of the paired class's own :func:`a8r_paired_launch_shape`.
 
-The paired class :class:`W4A16MixedTrellisFitqA8Decode` is untouched: it stays the comparator and the fallback
-until the switch-over (DESIGN-1053 D7).
+The paired class :class:`W4A16MixedTrellisFitqA8Decode` carries the 1- and 2-code fast path (factored-centre 8B
+scales, ``4w x 2 N16`` + K256 cooperative slabs, and :func:`a8r_paired_launch_shape`), while this subclass keeps
+the 4-byte-scale slot bodies and 1-warp-per-N16 bounds intact (DESIGN-1053 D7).
 """
 from __future__ import annotations
 
@@ -161,8 +163,8 @@ def _class_own_codes(slot_class: str) -> tuple[str, ...]:
 
 # ------------------------------------------------------------------------------------- shared memory per route
 def a8s_coop_layout(nt: int, tile_words: int, stages: int) -> tuple[int, int, int, int, int]:
-    """``(a_off, asc_off, b_off, stages, total_bytes)`` of a cooperative CTA at a given ring depth (the layout of
-    :func:`a8r_coop_smem_layout`, whose depth is :func:`a8r_coop_stages`)."""
+    """``(a_off, asc_off, b_off, stages, total_bytes)`` of a 1-warp-per-N16 4B-scale cooperative slot CTA at a
+    given ring depth (matches ``_a8r_legacy_coop_smem_bytes`` when ``stages == a8r_coop_stages(nt, tile_words)``)."""
     a_off = 128
     asc_off = a_off + stages * (8 * A8R_STAGE_STRIDE)
     b_off = ((asc_off + stages * 32 + 127) // 128) * 128
@@ -226,16 +228,16 @@ def _route_threads(k: int, nt: int, b_sub: int) -> int:
 def a8s_paired_route_ctas(
     k: int, nt: int, b_sub: int, kind: str, *, sm121: bool, gated: bool, is_fc1: bool,
 ) -> int:
-    """CTAs/SM of the paired flat program of ``kind`` on one GEMM route: its pinned launch bound (72-register cap on
-    the cooperative N64 route, review #3874 I4)."""
+    """CTAs/SM of ``kind`` on one 1-warp-per-N16 slot GEMM route via :func:`a8r_route_min_blocks_per_mp` (72-register
+    cap on the cooperative N64 route, review #3874 I4; independent of paired's :func:`a8r_paired_launch_shape`)."""
     return a8r_route_min_blocks_per_mp(k, nt, b_sub, (_tile_words(kind),))
 
 
 def a8s_route_ctas(
     slot_class: str, k: int, nt: int, b_sub: int, *, sm121: bool, gated: bool, is_fc1: bool,
 ) -> int:
-    """Pinned CTAs/SM of one GEMM route of a class binary: the best paired residency among the layers the class
-    serves (layers whose widest code is one of the class's own codes; ticket (p) section 1, corrected gate)."""
+    """Pinned CTAs/SM of one GEMM route of a class binary: the best 1-warp-per-N16 residency among the layers the
+    class serves (layers whose widest code is one of the class's own codes; ticket (p) section 1, corrected gate)."""
     return max(
         a8s_paired_route_ctas(k, nt, b_sub, kind, sm121=sm121, gated=gated, is_fc1=is_fc1)
         for kind in _class_own_codes(slot_class)
