@@ -4,6 +4,7 @@ fq5p5 has no flat, paired or INT8 decode program: those paths refuse it by name,
 holding it (alone too) to the slot kernels."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import struct
@@ -65,6 +66,19 @@ def test_class_x_is_h_plus_fq5p5_and_only_fq5p5_layers_need_it(path):
         assert (class_for([marker]) == "X") == (kind == "fq5p5")
         assert class_for([marker, FQ5P5]) == "X"
     assert class_for([m for k, m in M.items() if k != "fq5p5"]) == "H"
+
+
+def test_class_tables_are_slices_and_sums_of_the_names_the_exporter_knows():
+    """The CuteAFD exporter evaluates the tables from the source text, with these names and no builtins."""
+    names = {"A8R_CODES": tuple(a8s.A8R_CODES),
+             "A16G_CODES": a16g.A16G_CODES, "_LOW_KINDS": c6s._LOW_KINDS}
+    for module, table in ((a16g, "A16G_CLASSES"), (ws16, "WS16S_CLASSES"), (ws8, "WS8S_CLASSES"),
+                          (a8s, "A8S_CLASSES"), (c6s, "C6S_CLASSES")):
+        value = next(node.value for node in ast.parse(Path(module.__file__).read_text(encoding="utf-8")).body
+                     if isinstance(node, (ast.Assign, ast.AnnAssign))
+                     and getattr(getattr(node, "target", None) or node.targets[0], "id", None) == table)
+        read = eval(compile(ast.Expression(value), module.__file__, "eval"), {"__builtins__": {}}, names)
+        assert read == getattr(module, table), table
 
 
 def test_a16_planner_sends_every_layer_with_fq5p5_to_the_generic_class_x():

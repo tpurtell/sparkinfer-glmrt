@@ -63,12 +63,12 @@ A16G_MARKERS: dict[str, int] = {
     "fq5p5": 10355, "fq6": 1046,
 }
 A16G_CODES: tuple[str, ...] = tuple(A16G_MARKERS)
-A16G_X_CODES = ("fq5p5",)  # class X only
-# Width classes of the generic A16 decode: nested menus in width order (ticket (d) compile census).
+# Width classes of the generic A16 decode: nested menus in width order (ticket (d) compile census). Written as slices
+# and sums: the CuteAFD exporter reads the class tables without importing the module.
 A16G_CLASSES: dict[str, tuple[str, ...]] = {
     "L": A16G_CODES[:8],    # fq0p5 .. fq2p5 (<= 20 words)
     "M": A16G_CODES[:10],   # + fq3, fq3p5 (<= 28 words)
-    "H": tuple(c for c in A16G_CODES if c not in A16G_X_CODES),  # + fq4, fq4p5, fq5, fq6 (<= 48 words)
+    "H": A16G_CODES[:13] + A16G_CODES[14:],  # + fq4, fq4p5, fq5, fq6 (<= 48 words)
     "X": A16G_CODES,        # + fq5p5 (44 words)
 }
 A16G_CLASS_ORDER = ("L", "M", "H", "X")
