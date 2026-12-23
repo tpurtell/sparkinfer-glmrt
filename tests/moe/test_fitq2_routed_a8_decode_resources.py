@@ -64,7 +64,7 @@ GOLDEN_CTAS_PER_SM: dict[tuple[str, str], dict[tuple[str, str, int, int], int]] 
         ("FC2", "coop", 128, 2): 4,
     },
     ("sm_120a", "fq1p75+fq2p5"): {
-        ("FC1", "split", 256, 1): 2,
+        ("FC1", "split", 256, 1): 3,
         ("FC1", "coop", 128, 1): 6,
         ("FC1", "coop", 128, 2): 4,
         ("FC2", "coop", 128, 1): 6,
@@ -471,8 +471,10 @@ def test_a8_decode_offline_cubin_resources_zero_spills_and_full_occupancy(arch):
                     f"{tag} ({sig} nt={fn['nt']} b_sub={fn['b_sub']} mb={fn['min_blocks']}): "
                     f"REG={fn['reg']} > cap={fn['reg_cap']}"
                 )
-                assert fn["ctas_per_sm"] >= fn["min_blocks"], (
-                    f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < min_blocks={fn['min_blocks']}"
+                hw_smem_ctas = 102400 // (((fn["smem"] + 1024 + 127) // 128) * 128)
+                assert fn["ctas_per_sm"] >= min(fn["min_blocks"], hw_smem_ctas), (
+                    f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < min(min_blocks={fn['min_blocks']}, "
+                    f"hw_smem_ctas={hw_smem_ctas})"
                 )
                 assert fn["ctas_per_sm"] >= golden_ctas, (
                     f"{tag} ({sig}): ctas_per_sm={fn['ctas_per_sm']} < golden={golden_ctas} "

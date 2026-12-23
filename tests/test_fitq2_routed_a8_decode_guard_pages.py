@@ -31,6 +31,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -42,6 +43,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint8
 from cutlass.cute.runtime import make_ptr
+import numpy as np
 import pytest
 import torch
 
@@ -49,19 +51,29 @@ from b12x._lib.intrinsics import get_ptr_as_int64, ld_global_nc_u8, st_global_u3
 from b12x.moe._shared.kernels.w4a16.fitq2_routed import (
     FITQ2_ROUTED_LAYOUT_INPUT_MAJOR,
     FITQ2_ROUTED_LAYOUT_N64_MAJOR,
+    fitq2_stage_routed_words,
+    restage_fitq2_expert_n64_major,
 )
 from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import (
     A8R_COOP_BSUB,
     a8r_route_override,
 )
+from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     MixedTrellisBinding,
     MixedTrellisBuffers,
     MixedTrellisRotations,
     _mixed_trellis_tier_pointers,
+    bind_mixed_trellis,
+    compile_mixed_trellis,
+    fitq_row_scale_table,
+    make_mixed_trellis_buffers,
     run_bound_mixed_trellis,
 )
+from b12x.moe._shared.trellis_codebooks import FITQ, trellis_tile_u32
+from tests._reference import fitq2_trellis as ref2
 from tests.moe import test_fitq2_routed_a8_decode as a8t
+from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
@@ -252,7 +264,7 @@ class VmmGuardArena:
                 )
             )
         )
-        self._records: list[tuple[int, int, int, int, object]] = []
+        self._records: list[tuple[int, int, list[tuple[int, int, object]]]] = []
         self._keepalive: list[object] = []
 
     def alloc_right_aligned(
@@ -285,11 +297,72 @@ class VmmGuardArena:
         access.location = self.prop.location
         access.flags = cuda_drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
         _cu_ok(cuda_drv.cuMemSetAccess(map_base, held, [access], 1))
-        self._records.append((base, total_va, map_base, held, handle))
+        self._records.append((base, total_va, [(map_base, held, handle)]))
         mapped_end = map_base + held
         aligned_span = _align_up(mapped_bytes, align)
         start_addr = mapped_end - aligned_span
         assert start_addr >= map_base and start_addr % align == 0
+        return start_addr, mapped_end
+
+    def alloc_sparse_guarded(
+        self,
+        total_bytes: int,
+        mapped_ranges: list[tuple[int, int]],
+        *,
+        align: int = 16,
+    ) -> tuple[int, int]:
+        """Reserve a large sparse VA pool of ``total_bytes`` (with a strictly unmapped trailing guard page) and
+        physically map ONLY the page-aligned intervals covering ``mapped_ranges``. Every unmapped hole and the
+        trailing guard page trigger an immediate hardware ``CUDA_ERROR_ILLEGAL_ADDRESS`` on any out-of-range
+        or 32-bit-overflowed access."""
+        total_bytes = int(total_bytes)
+        align = int(align)
+        held_span = _align_up(max(total_bytes, 1), self.gran)
+        trail = self.gran
+        total_va = held_span + trail
+        base = int(_cu_ok(cuda_drv.cuMemAddressReserve(total_va, self.gran, 0, 0)))
+        mapped_end = base + held_span
+        aligned_span = _align_up(total_bytes, align)
+        start_addr = mapped_end - aligned_span
+        assert start_addr >= base and start_addr % align == 0
+
+        # Merge page-aligned physical intervals inside [base, mapped_end).
+        raw_intervals: list[tuple[int, int]] = []
+        for lo, hi in mapped_ranges:
+            if hi <= lo:
+                continue
+            p_lo = ((start_addr + int(lo) - base) // self.gran) * self.gran + base
+            p_hi = _align_up(start_addr + int(hi) - base, self.gran) + base
+            assert base <= p_lo < p_hi <= mapped_end
+            raw_intervals.append((p_lo, p_hi))
+        raw_intervals.sort()
+        merged: list[tuple[int, int]] = []
+        for p_lo, p_hi in raw_intervals:
+            if merged and p_lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], p_hi))
+            else:
+                merged.append((p_lo, p_hi))
+
+        access = cuda_drv.CUmemAccessDesc()
+        access.location = self.prop.location
+        access.flags = cuda_drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        mappings: list[tuple[int, int, object]] = []
+        try:
+            for p_lo, p_hi in merged:
+                sz = p_hi - p_lo
+                handle = _cu_ok(cuda_drv.cuMemCreate(sz, self.prop, 0))
+                _cu_ok(cuda_drv.cuMemMap(p_lo, sz, 0, handle, 0))
+                _cu_ok(cuda_drv.cuMemSetAccess(p_lo, sz, [access], 1))
+                mappings.append((p_lo, sz, handle))
+        except Exception:
+            for p_lo, sz, handle in reversed(mappings):
+                try:
+                    cuda_drv.cuMemUnmap(p_lo, sz)
+                finally:
+                    cuda_drv.cuMemRelease(handle)
+            cuda_drv.cuMemAddressFree(base, total_va)
+            raise
+        self._records.append((base, total_va, mappings))
         return start_addr, mapped_end
 
     def wrap_tensor(
@@ -371,14 +444,15 @@ class VmmGuardArena:
 
     def close(self) -> None:
         self._keepalive.clear()
-        for base, total_va, map_base, held, handle in reversed(self._records):
+        for base, total_va, mappings in reversed(self._records):
             try:
-                cuda_drv.cuMemUnmap(map_base, held)
+                for map_base, held, handle in reversed(mappings):
+                    try:
+                        cuda_drv.cuMemUnmap(map_base, held)
+                    finally:
+                        cuda_drv.cuMemRelease(handle)
             finally:
-                try:
-                    cuda_drv.cuMemRelease(handle)
-                finally:
-                    cuda_drv.cuMemAddressFree(base, total_va)
+                cuda_drv.cuMemAddressFree(base, total_va)
         self._records.clear()
 
 
@@ -778,6 +852,338 @@ def test_guard_pages_64bit_high_va_offset():
     )
 
 
+_BIG_OFFSET_BASE_PROJS: dict[tuple[int, int, int, int], base.FitqProjection] = {}
+
+
+def _get_big_offset_base_proj(k: int, n: int, bits: int, role: int, device: torch.device) -> base.FitqProjection:
+    key = (k, n, bits, role)
+    if key not in _BIG_OFFSET_BASE_PROJS:
+        _BIG_OFFSET_BASE_PROJS[key] = base.FitqProjection(k, n, bits, 2_054_512 + role * 37 + bits, device)
+    return _BIG_OFFSET_BASE_PROJS[key]
+
+
+def _make_rolled_projection(
+    base_proj: base.FitqProjection,
+    bits: int,
+    shift_k16: int,
+    seed: int,
+    device: torch.device,
+) -> SimpleNamespace:
+    """Bit-exact K16-rolled copy of ``base_proj`` with distinct weights, suh, svh, and srow (avoids re-decoding)."""
+    k = int(base_proj.fragments.shape[0])
+    n = int(base_proj.fragments.shape[1])
+    code2 = base.FITQ2_NAMES[bits]
+    rng = np.random.default_rng(seed)
+    trellis = torch.roll(base_proj.trellis, shifts=int(shift_k16), dims=0).contiguous()
+    fragments = torch.roll(base_proj.fragments, shifts=16 * int(shift_k16), dims=0).contiguous()
+    suh = torch.from_numpy(rng.choice([-1.0, 1.0], k).astype(np.float16)).to(device)
+    svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
+    srow = torch.from_numpy(rng.uniform(0.05, 0.25, n)).to(device=device, dtype=torch.float32)
+    scale = ref2.engine_scale(srow.cpu(), code2).to(device)
+    return SimpleNamespace(trellis=trellis, fragments=fragments, suh=suh, svh=svh, srow=srow, scale=scale)
+
+
+def _stage_one_expert_plane(trellis: torch.Tensor, bits: int, *, is_n64: bool) -> torch.Tensor:
+    staged = fitq2_stage_routed_words(trellis.contiguous().view(torch.int32), base.CODES[bits]).contiguous()
+    if is_n64:
+        staged = restage_fitq2_expert_n64_major(staged)
+    return staged.reshape(-1).contiguous()
+
+
+@pytest.mark.parametrize(
+    "tile_order",
+    [FITQ2_ROUTED_LAYOUT_INPUT_MAJOR, FITQ2_ROUTED_LAYOUT_N64_MAJOR],
+    ids=["input_major", "n64_major"],
+)
+def test_guard_pages_512_experts_top16_over_4gib_offsets(tile_order):
+    """Genuine >4 GiB (2^32) expert-offset test (512 experts, top-16, H=6144, I=2048, tier0=510 fq6, tier1=2 fq4).
+
+    Each tier-0 expert plane is 9 MiB (384 * 128 * 48 * 4 B), so:
+    - tier-0 FC1 gate expert 509 sits at offset 509 * 9 MiB = 4.474 GiB (> 2^32 B),
+    - tier-0 FC1 up   expert 509 sits at offset 1019 * 9 MiB = 8.956 GiB (> 2^33 B, > 2^31 U32 elements),
+    - tier-0 FC2 down expert 509 sits at offset 509 * 9 MiB = 4.474 GiB (> 2^32 B).
+
+    The 9.18 GiB ``w13`` and 4.59 GiB ``w2`` virtual pools are sparsely mapped via CUDA VMM so ONLY the 14 active
+    tier-0 experts (0..5 and 502..509) are backed by physical memory (~420 MiB total), while >8.6 GiB of unused
+    expert slots in the middle and the trailing guard pages remain strictly unmapped. Any 32-bit offset truncation
+    or sign overflow immediately traps with a hardware illegal-address fault; outputs are checked bit-for-bit
+    against the CPU oracle across coop nt=4 (M=1), coop nt=8 (M=17), and split-K (forced M=1)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, tile_cfg = 6144, 2048, (64, 256, 64, 256)
+    experts, top_k = 512, 16
+    t0_n, t1_n = 510, 2
+    b0, b1 = 1046, 4  # fq6 (48 u32/tile = 9 MiB/plane) + fq4 (32 u32/tile = 6 MiB/plane)
+    is_n64 = "n64" in tile_order.lower()
+    tw0 = int(trellis_tile_u32(b0))
+    tw1 = int(trellis_tile_u32(b1))
+    plane_u32_0 = (hidden // 16) * (inter // 16) * tw0
+    plane_bytes_0 = plane_u32_0 * 4
+    plane_u32_1 = (hidden // 16) * (inter // 16) * tw1
+    assert plane_bytes_0 == 9 * 1024 * 1024
+
+    active_t0 = [0, 1, 2, 3, 4, 5, 502, 503, 504, 505, 506, 507, 508, 509]
+    active_t1 = [510, 511]
+    active_all = active_t0 + active_t1
+    assert len(active_all) == top_k
+    # Verify live expert byte offsets genuinely cross both 2^31 and 2^32 (and 2^31 U32 elements in FC1 up).
+    assert 502 * plane_bytes_0 > (1 << 32)
+    assert 509 * plane_bytes_0 > (1 << 32)
+    assert (t0_n + 509) * plane_u32_0 > (1 << 31)
+    assert (t0_n + 509) * plane_bytes_0 > (1 << 33)
+
+    # Build distinct K16-rolled projections ONLY for the 16 active experts.
+    base_t0_g = _get_big_offset_base_proj(hidden, inter, b0, 0, device)
+    base_t0_u = _get_big_offset_base_proj(hidden, inter, b0, 1, device)
+    base_t0_d = _get_big_offset_base_proj(inter, hidden, b0, 2, device)
+    base_t1_g = _get_big_offset_base_proj(hidden, inter, b1, 3, device)
+    base_t1_u = _get_big_offset_base_proj(hidden, inter, b1, 4, device)
+    base_t1_d = _get_big_offset_base_proj(inter, hidden, b1, 5, device)
+
+    gate_map: dict[int, SimpleNamespace] = {}
+    up_map: dict[int, SimpleNamespace] = {}
+    down_map: dict[int, SimpleNamespace] = {}
+    for idx, e in enumerate(active_all):
+        if e < t0_n:
+            gate_map[e] = _make_rolled_projection(base_t0_g, b0, idx * 3 + 1, 2_054_600 + e * 3, device)
+            up_map[e] = _make_rolled_projection(base_t0_u, b0, idx * 3 + 2, 2_054_600 + e * 3 + 1, device)
+            down_map[e] = _make_rolled_projection(base_t0_d, b0, idx * 3 + 3, 2_054_600 + e * 3 + 2, device)
+        else:
+            gate_map[e] = _make_rolled_projection(base_t1_g, b1, idx * 3 + 1, 2_054_600 + e * 3, device)
+            up_map[e] = _make_rolled_projection(base_t1_u, b1, idx * 3 + 2, 2_054_600 + e * 3 + 1, device)
+            down_map[e] = _make_rolled_projection(base_t1_d, b1, idx * 3 + 3, 2_054_600 + e * 3 + 2, device)
+
+    arena = VmmGuardArena(device.index)
+    try:
+        # Sparsely map ONLY the 14 active tier-0 experts in 9.18 GiB w13 and 4.59 GiB w2 pools.
+        w13_ranges = []
+        w2_ranges = []
+        for local in active_t0:
+            w13_ranges.append((local * plane_bytes_0, (local + 1) * plane_bytes_0))
+            w13_ranges.append(((t0_n + local) * plane_bytes_0, (t0_n + local + 1) * plane_bytes_0))
+            w2_ranges.append((local * plane_bytes_0, (local + 1) * plane_bytes_0))
+        w13_total_bytes = 2 * t0_n * plane_bytes_0
+        w2_total_bytes = t0_n * plane_bytes_0
+        w13_start, w13_end = arena.alloc_sparse_guarded(w13_total_bytes, w13_ranges, align=16)
+        w2_start, w2_end = arena.alloc_sparse_guarded(w2_total_bytes, w2_ranges, align=16)
+        assert w13_end - w13_start == w13_total_bytes and w2_end - w2_start == w2_total_bytes
+
+        for local in active_t0:
+            g_plane = _stage_one_expert_plane(gate_map[local].trellis, b0, is_n64=is_n64)
+            u_plane = _stage_one_expert_plane(up_map[local].trellis, b0, is_n64=is_n64)
+            d_plane = _stage_one_expert_plane(down_map[local].trellis, b0, is_n64=is_n64)
+            torch.cuda.synchronize()
+            _cu_ok(cuda_drv.cuMemcpyDtoD(w13_start + local * plane_bytes_0, int(g_plane.data_ptr()), plane_bytes_0))
+            _cu_ok(
+                cuda_drv.cuMemcpyDtoD(
+                    w13_start + (t0_n + local) * plane_bytes_0, int(u_plane.data_ptr()), plane_bytes_0
+                )
+            )
+            _cu_ok(cuda_drv.cuMemcpyDtoD(w2_start + local * plane_bytes_0, int(d_plane.data_ptr()), plane_bytes_0))
+
+        t0_w13 = _tensor_from_dev_ptr(w13_start, (2 * t0_n * plane_u32_0,), torch.int32, device.index)
+        t0_w2 = _tensor_from_dev_ptr(w2_start, (t0_n * plane_u32_0,), torch.int32, device.index)
+        arena._keepalive.extend([t0_w13, t0_w2])
+
+        # Guard tier-1 weights (2 experts) right-aligned against unmapped trailing guard pages.
+        t1_w13_src = torch.cat(
+            [_stage_one_expert_plane(gate_map[e].trellis, b1, is_n64=is_n64) for e in active_t1]
+            + [_stage_one_expert_plane(up_map[e].trellis, b1, is_n64=is_n64) for e in active_t1]
+        ).contiguous()
+        t1_w2_src = torch.cat(
+            [_stage_one_expert_plane(down_map[e].trellis, b1, is_n64=is_n64) for e in active_t1]
+        ).contiguous()
+        assert int(t1_w13_src.numel()) == 2 * t1_n * plane_u32_1 and int(t1_w2_src.numel()) == t1_n * plane_u32_1
+        t1_w13, _ = arena.wrap_tensor(t1_w13_src, align=16)
+        t1_w2, _ = arena.wrap_tensor(t1_w2_src, align=16)
+
+        # Row scales & rotations: NaN for all 496 inactive experts so any wrong expert index fails loudly.
+        t0_g13_raw = torch.full((2 * t0_n, inter), float("nan"), dtype=torch.float32, device=device)
+        t0_g2_raw = torch.full((t0_n, hidden), float("nan"), dtype=torch.float32, device=device)
+        for local in active_t0:
+            t0_g13_raw[local].copy_(gate_map[local].srow)
+            t0_g13_raw[t0_n + local].copy_(up_map[local].srow)
+            t0_g2_raw[local].copy_(down_map[local].srow)
+        t0_g13, _ = arena.wrap_tensor(t0_g13_raw.reshape(-1), align=16)
+        t0_g2, _ = arena.wrap_tensor(t0_g2_raw.reshape(-1), align=16)
+        t1_g13, _ = arena.wrap_tensor(
+            fitq_row_scale_table(
+                [gate_map[e].srow for e in active_t1] + [up_map[e].srow for e in active_t1],
+                device=device,
+                dtype=torch.float32,
+            ),
+            align=16,
+        )
+        t1_g2, _ = arena.wrap_tensor(
+            fitq_row_scale_table([down_map[e].srow for e in active_t1], device=device, dtype=torch.float32),
+            align=16,
+        )
+        dummy_scale, _ = arena.wrap_tensor(torch.zeros(4, dtype=torch.uint8, device=device), align=16)
+
+        inter_rot = torch.full((experts, 3 * inter), float("nan"), dtype=torch.float16, device=device)
+        gate_suh = torch.full((experts, hidden), float("nan"), dtype=torch.float16, device=device)
+        up_suh = torch.full((experts, hidden), float("nan"), dtype=torch.float16, device=device)
+        down_svh = torch.full((experts, hidden), float("nan"), dtype=torch.float16, device=device)
+        for e in active_all:
+            inter_rot[e, :inter].copy_(gate_map[e].svh)
+            inter_rot[e, inter : 2 * inter].copy_(up_map[e].svh)
+            inter_rot[e, 2 * inter :].copy_(down_map[e].suh)
+            gate_suh[e].copy_(gate_map[e].suh)
+            up_suh[e].copy_(up_map[e].suh)
+            down_svh[e].copy_(down_map[e].svh)
+        rotations = MixedTrellisRotations(
+            intermediate=arena.wrap_tensor(inter_rot, align=16)[0],
+            gate_suh=arena.wrap_tensor(gate_suh, align=16)[0],
+            up_suh=arena.wrap_tensor(up_suh, align=16)[0],
+            down_svh=arena.wrap_tensor(down_svh, align=16)[0],
+        )
+
+        # Descriptor map: 9-bit local id (0..509 in tier 0, 0..1 in tier 1).
+        desc_row = [e if e < t0_n else ((1 << 9) | (e - t0_n)) for e in range(experts)]
+        descriptor, _ = arena.wrap_tensor(
+            torch.tensor(desc_row * 3, dtype=torch.int32, device=device), align=4
+        )
+        mapping, _ = arena.wrap_tensor(torch.arange(experts, dtype=torch.int32, device=device), align=4)
+
+        order_name = "n64_major" if is_n64 else "input_major"
+        tier0 = SimpleNamespace(
+            num_experts=t0_n,
+            trellis_codebook=FITQ,
+            tile_order=order_name,
+            w13=t0_w13,
+            w2=t0_w2,
+            w13_scale=dummy_scale,
+            w2_scale=dummy_scale,
+            w13_global_scale=t0_g13,
+            w2_global_scale=t0_g2,
+        )
+        tier1 = SimpleNamespace(
+            num_experts=t1_n,
+            trellis_codebook=FITQ,
+            tile_order=order_name,
+            w13=t1_w13,
+            w2=t1_w2,
+            w13_scale=dummy_scale,
+            w2_scale=dummy_scale,
+            w13_global_scale=t1_g13,
+            w2_global_scale=t1_g2,
+        )
+
+        # Inputs for M=17 tokens, each routing to all 16 active experts (top-16, permuted per token).
+        capacity = 17
+        rng = torch.Generator(device="cpu").manual_seed(2054512)
+        x_full = (torch.randn((capacity, hidden), generator=rng) * 0.005).to(device=device, dtype=torch.bfloat16)
+        active_t = torch.tensor(active_all, dtype=torch.int32)
+        ids_full = torch.stack([active_t[torch.randperm(top_k, generator=rng)] for _ in range(capacity)]).to(device)
+        w_full = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+
+        # Reference oracle dicts indexed by expert id (only active experts are read by reference_a8_routed_moe).
+        gate_list = [gate_map.get(e) for e in range(experts)]
+        up_list = [up_map.get(e) for e in range(experts)]
+        down_list = [down_map.get(e) for e in range(experts)]
+
+        # 1. Default routes with live_rows=True across M=1 (coop nt=4) and M=17 (coop nt=8).
+        slots = max_packed_route_slots(capacity * top_k, 8, experts)
+        launch = compile_mixed_trellis(
+            size_m=capacity,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            tier0_num_experts=t0_n,
+            tier1_num_experts=t1_n,
+            route_num_experts=experts,
+            top_k=top_k,
+            max_m_blocks=(slots + 7) // 8,
+            sms=int(props.multi_processor_count),
+            max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=tile_cfg,
+            tier0_bits=b0,
+            tier1_bits=b1,
+            trellis_codebook="fitq",
+            moe_block_size=8,
+            activation="silu",
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+            direct_topk_routes=False,
+            activations="a8",
+            a8_decode=True,
+            live_rows=True,
+            tile_order=tile_order,
+        )
+        binding = bind_mixed_trellis(tier0, tier1, mapping, descriptor, rotations, launch)
+        buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
+        for m in (1, 17):
+            call_arena = VmmGuardArena(device.index)
+            try:
+                gx, gids, gw = _setup_guarded_inputs(
+                    call_arena, x_full, ids_full, w_full, mapped_rows=m, logical_rows=capacity
+                )
+                glive, _ = call_arena.wrap_tensor(torch.tensor([m], dtype=torch.int32, device=device), align=4)
+                gbuffers = _guard_buffers(call_arena, buffers, mapped_output_rows=m)
+                gbuffers.output[:m].fill_(float("nan"))
+                out = run_bound_mixed_trellis(gx, gw, gids, binding, gbuffers, live_rows_ptr=glive)
+                torch.cuda.synchronize()
+                got = out[:m].clone()
+                assert torch.isfinite(got.float()).all(), (tile_order, m)
+                want = a8t.reference_a8_routed_moe(
+                    x_full[:m], ids_full[:m], w_full[:m], gate_list, up_list, down_list, rotations
+                )
+                assert_bitwise_equal(got, want, f"512-expert top-16 >4GiB coop {tile_order} m={m}")
+            finally:
+                torch.cuda.synchronize()
+                call_arena.close()
+
+        # 2. Forced split-K route at M=1 (exercises gemm_split_kernel on >4 GiB gate/FC2 and >8 GiB up).
+        slots_1 = max_packed_route_slots(1 * top_k, 8, experts)
+        with a8r_route_override(((1, (1, 1), (2, 1)),)):
+            launch_sp = compile_mixed_trellis(
+                size_m=1,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                tier0_num_experts=t0_n,
+                tier1_num_experts=t1_n,
+                route_num_experts=experts,
+                top_k=top_k,
+                max_m_blocks=(slots_1 + 7) // 8,
+                sms=int(props.multi_processor_count),
+                max_shared_mem=int(props.shared_memory_per_block_optin),
+                force_tile_config=tile_cfg,
+                tier0_bits=b0,
+                tier1_bits=b1,
+                trellis_codebook="fitq",
+                moe_block_size=8,
+                activation="silu",
+                rotation_input_dtype="bf16",
+                full_rotation_output_dtype="bf16",
+                direct_topk_routes=False,
+                activations="a8",
+                a8_decode=True,
+                live_rows=False,
+                tile_order=tile_order,
+            )
+        binding_sp = bind_mixed_trellis(tier0, tier1, mapping, descriptor, rotations, launch_sp)
+        buffers_sp = make_mixed_trellis_buffers(launch_sp, device=device, sms=int(props.multi_processor_count))
+        call_arena = VmmGuardArena(device.index)
+        try:
+            gx, gids, gw = _setup_guarded_inputs(
+                call_arena, x_full, ids_full, w_full, mapped_rows=1, logical_rows=1
+            )
+            gbuffers = _guard_buffers(call_arena, buffers_sp)
+            gbuffers.output.fill_(float("nan"))
+            got_sp = run_bound_mixed_trellis(gx, gw, gids, binding_sp, gbuffers)
+            torch.cuda.synchronize()
+            assert torch.isfinite(got_sp.float()).all(), (tile_order, "split-K")
+            want_1 = a8t.reference_a8_routed_moe(
+                x_full[:1], ids_full[:1], w_full[:1], gate_list, up_list, down_list, rotations
+            )
+            assert_bitwise_equal(got_sp, want_1, f"512-expert top-16 >4GiB split-K {tile_order} m=1")
+        finally:
+            torch.cuda.synchronize()
+            call_arena.close()
+    finally:
+        torch.cuda.synchronize()
+        arena.close()
+
+
 # ------------------------------------------------------------------------------------------------- negative self-tests
 def _probe_read_one_byte_oob() -> None:
     """CuTe kernel that reads exactly 1 byte past ``mapped_end`` -> MUST trigger hardware illegal address."""
@@ -874,6 +1280,18 @@ def _negative_kernel_fault(mode: str) -> None:
     print("UNEXPECTED_PASS", flush=True)
 
 
+_ILLEGAL_ADDRESS_RE = re.compile(
+    r"an illegal memory access was encountered|illegal memory access|"
+    r"cuda_error_illegal_address|cudaerrorillegaladdress",
+    re.IGNORECASE,
+)
+
+
+def _is_cuda_illegal_address_fault(stderr: str) -> bool:
+    """True iff ``stderr`` contains an actual CUDA illegal-memory-access / address-fault diagnostic."""
+    return bool(_ILLEGAL_ADDRESS_RE.search(stderr))
+
+
 @pytest.mark.parametrize(
     "mode",
     ["probe_1byte", "x_shift", "w13_shift", "srow_shift", "live_rows_overrun"],
@@ -895,7 +1313,9 @@ def test_guard_pages_negative_hardware_trap_self_test(mode):
     assert "UNEXPECTED_PASS" not in proc.stdout, f"OOB read did NOT fault for {mode}!\n{combined}"
     if mode == "probe_1byte":
         assert "last_byte_ok" in proc.stdout, f"last mapped byte failed before OOB probe!\n{combined}"
-    assert "illegal memory access" in proc.stderr.lower() or "cuda" in proc.stderr.lower(), combined
+    assert _is_cuda_illegal_address_fault(proc.stderr), (
+        f"expected CUDA illegal-memory-access fault for {mode}, got:\n{combined}"
+    )
 
 
 def _one_source_mutation_probe(kind: str) -> None:
@@ -905,7 +1325,7 @@ def _one_source_mutation_probe(kind: str) -> None:
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
     from tests._reference import fitq2_lowbit as lowref
 
-    markers = {"fq0p5": 20050, "fq0p75": 20075, "fq1p25": 20125}
+    markers = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125}
     b = markers[kind]
     bits = (b, b)
     shape = (256, 256, (64, 128, 64, 128))
@@ -946,7 +1366,7 @@ def _one_source_mutation_probe(kind: str) -> None:
     print(f"one_source_ok:{kind}", flush=True)
 
 
-@pytest.mark.parametrize("kind", ["fq0p5", "fq0p75", "fq1p25"])
+@pytest.mark.parametrize("kind", ["fq0p5", "fq0p75", "fq1", "fq1p25"])
 def test_one_source_low_code_constants_mutation(kind):
     """One-source contract (#38368): mutating ``FITQ2_LOW_CODES[kind]`` alone updates the compiled kernel bit-for-bit."""
     env = dict(os.environ, PYTHONPATH=str(_REPO_ROOT), B12X_COMPILE_DISK_CACHE="0")
