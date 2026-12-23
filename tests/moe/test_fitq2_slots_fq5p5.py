@@ -12,8 +12,8 @@ Oracles: the independent 16-bit routed oracle, the same with the NumPy INT8 deco
 ``tests._reference.fitq2_trellis``; and the dense fq5p5 kernels on the same weight bytes.
 
 Scratch buffers and output rows a run must not touch hold ordinary numbers: NaN would hide a wrong write that a later
-NaN-propagating read turns into the same NaN. The guard-page tests put an unmapped page right behind every weight,
-input, scratch and output buffer, which finds reads through TMA that memcheck does not see."""
+NaN-propagating read turns into the same NaN. The guard-page tests put an unmapped page right behind, or right in
+front of, every weight, input, scratch and output buffer, which finds reads through TMA that memcheck does not see."""
 from __future__ import annotations
 
 import copy
@@ -552,8 +552,12 @@ def test_int8_decode_at_the_largest_block_sums(shape, code, signs, monkeypatch):
 
 
 # --------------------------------------------------------------------------------------------- guard pages
+_GUARD_SIDE = ["behind"]
+
+
 def _guarded(tensor, missing=0):
-    """A copy of ``tensor`` that ends where an unmapped page begins; ``missing`` bytes of its end lie on that page."""
+    """A copy of ``tensor`` between two unmapped pages. It ends where the second begins, with ``missing`` bytes of its
+    end on that page; or, with :data:`_GUARD_SIDE` ``"front"``, it starts where the first ends."""
     if not tensor.numel():
         return tensor
     import cuda.bindings.driver as d
@@ -571,13 +575,13 @@ def _guarded(tensor, missing=0):
     tensor = tensor.contiguous()
     size = tensor.nbytes - missing
     held = -(-size // page) * page
-    start = ok(d.cuMemAddressReserve(held + page, 0, 0, 0))
+    start = int(ok(d.cuMemAddressReserve(held + 2 * page, 0, 0, 0))) + page
     ok(d.cuMemMap(start, held, 0, ok(d.cuMemCreate(held, prop, 0)), 0))
     access = d.CUmemAccessDesc()
     access.location = prop.location
     access.flags = d.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
     ok(d.cuMemSetAccess(start, held, [access], 1))
-    address = int(start) + held - size
+    address = start if _GUARD_SIDE[0] == "front" else start + held - size
     ok(d.cuMemcpyDtoD(address, tensor.data_ptr(), size))
     storage = torch._C._construct_storage_from_data_pointer(address, tensor.device, tensor.nbytes)
     return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(storage, 0, tensor.shape)
@@ -641,14 +645,15 @@ def _guarded_case(path, name, missing):
         assert_bitwise_equal(got, want[:rows], f"{path} {name} rows={rows} on guard pages")
 
 
-def _run_guarded(path, name, missing=0):
-    return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing)], capture_output=True, text=True,
-                          timeout=1800, cwd=Path(__file__).resolve().parents[2])
+def _run_guarded(path, name, missing=0, side="behind"):
+    return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing), side], capture_output=True,
+                          text=True, timeout=1800, cwd=Path(__file__).resolve().parents[2])
 
 
 @pytest.mark.parametrize("path,name", [(p, n) for p in PATHS for n in (LAYERS if p == "a8_decode" else SHARED_LAYERS)])
-def test_nothing_behind_weights_inputs_or_outputs_is_touched(path, name):
-    done = _run_guarded(path, name)
+@pytest.mark.parametrize("side", ["behind", "front"])
+def test_nothing_around_weights_inputs_or_outputs_is_touched(path, name, side):
+    done = _run_guarded(path, name, side=side)
     assert done.returncode == 0 and "guarded ok" in done.stdout, done.stdout[-500:] + done.stderr[-2500:]
 
 
@@ -692,5 +697,6 @@ def test_repeated_launches_beside_other_work_give_the_same_bits(path):
 
 
 if __name__ == "__main__":
+    _GUARD_SIDE[0] = sys.argv[4]
     _guarded_case(sys.argv[1], sys.argv[2], int(sys.argv[3]))
     print("guarded ok", flush=True)
