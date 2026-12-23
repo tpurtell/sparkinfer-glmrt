@@ -11,7 +11,8 @@ packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121),
     PYTHONPATH=<new tree>  python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out new.json
     python scripts/fitq2_slot_programs.py diff base.json new.json
 
-``tests/moe/test_fitq2_slots_x_resources.py`` runs the audit for class X.
+The C6 and INT8 decode programs are listed with ``--other``. ``tests/moe/test_fitq2_slots_x_resources.py`` runs the
+audit for class X, INT8 decode included.
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ def programs(arch: str) -> list[dict]:
 
 
 def other_programs(arch: str) -> list[dict]:
-    """Decode programs of the same shapes on the kernels class X does not have: the SM120 C6 and the INT8 decode."""
+    """The other decode programs of the same shapes: the SM120 C6 (which has no class X) and the INT8 decode."""
     shapes = [{k: v for k, v in p.items() if k not in ("path", "cap")} for p in programs(arch)
               if p["path"] == "a16_decode" and p["cap"] == 1]
     c6 = [dict(s, path="c6_decode", cap=c) for s in shapes for c in (1, 16, 80)] if arch == "sm_120a" else []
