@@ -104,6 +104,7 @@ from ._native import (
     _kernel_rows,
     _ld_l2_v2_off_pf,
     _ld_ring_v4_u32_offset,
+    _store_rows,
     add_rn_f32,
     fma_rn_f32,
     ld_global_nc_u32_offset,
@@ -759,7 +760,12 @@ class Fitq2A8Decode:
     def ingress(self, inputs: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32,
                 live_rows_ptr: cute.Pointer | None = None):
         """INT8 decode ingress (replaces ``trellis_input`` + the quantizer): normalized BF16 ``X[rows, K]`` to the INT8
-        scratch, block scales 1 (``trellis_input``'s). The GEMM then launches with ``quantize=False``."""
+        scratch, block scales 1 (``trellis_input``'s). The GEMM then launches with ``quantize=False``.
+
+        When ``live_rows_ptr`` is set, ``*live_rows_ptr`` is clamped to ``[0, rows]`` (``< 0`` -> ``0``; ``> rows`` or
+        ``NULL`` -> full bucket ``rows``). Arrival counters are zeroed before the live-row exit, only active rows
+        ``0..live-1`` are read and quantised, and ``*live_rows_ptr`` must not change between ``ingress`` and the
+        consuming prequant/stacked/output GEMMs."""
         cute.arch.griddepcontrol_launch_dependents()
         self._zero_counters(scratch)
         rows = _kernel_rows(rows, live_rows_ptr)
@@ -768,7 +774,11 @@ class Fitq2A8Decode:
     @cute.kernel
     def quantize(self, inputs: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor, rows: Int32,
                  rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
-        """Rotated BF16 ``X[rows, K]`` in the A16 producer order (the A16 decode ABI) to the INT8 scratch."""
+        """Rotated BF16 ``X[rows, K]`` in the A16 producer order (the A16 decode ABI) to the INT8 scratch.
+
+        ``live_rows_ptr`` follows the ``[0, rows]`` clamp rules (``< 0`` -> ``0``; ``> rows`` or ``NULL`` -> full
+        bucket ``rows``), zeroes arrival counters before exiting on ``live == 0``, and must not change before the
+        consuming GEMM completes."""
         # The GEMM may launch now: it streams weights until its griddepcontrol.wait (full completion of this grid).
         cute.arch.griddepcontrol_launch_dependents()
         self._zero_counters(scratch)
@@ -1102,7 +1112,21 @@ class Fitq2A8Decode:
     def gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,
              output: cute.Tensor, rows: Int32, rotation_id: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr,
              spw: cutlass.Constexpr, fused: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None, stack=None):
-        rows = _kernel_rows(rows, live_rows_ptr)
+        """N16 INT8 decode GEMM (fused ``"f"`` or quantizer-scratch ``"q"`` routes).
+
+        ``live_rows_ptr`` clamps ``*live_rows_ptr`` to ``[0, rows]`` (``< 0`` -> ``0``; ``> rows`` or ``NULL`` -> full
+        bucket ``rows``) and must not change between ``ingress``/``quantize`` and this kernel. On SM120's non-fused
+        N16 route all bucket rows are computed from scratch (keeping register-capped K loops on constant-bank
+        ``bucket_rows``) and only epilogue sums and output stores are limited to ``live_rows`` via ``_store_rows``;
+        fused routes and SM121 bound both compute and stores to ``live_rows``."""
+        bucket_rows = rows
+        live_rows = _kernel_rows(rows, live_rows_ptr)
+        # Non-fused SM120 live programs read quantized scratch (`aq`), which covers all `rows_pad` bucket rows:
+        # keep the K loop on constant-bank `bucket_rows` and reload the live bound at the epilogue via
+        # `_store_rows` so `live_rows=True` adds zero register pressure across register-capped K loops.
+        # On SM121, multi-tile persistent CTAs keep `live_rows_ptr` dead after entry instead.
+        reload_live = live_rows_ptr is not None and not fused and not self.sm121
+        rows = bucket_rows if cutlass.const_expr(reload_live) else live_rows
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
         first_task = Int32(cute.arch.block_idx()[0])
@@ -1258,9 +1282,10 @@ class Fitq2A8Decode:
                             for tb in cutlass.range_constexpr(tb_n):
                                 rsc[b_rem, tb, 0], rsc[b_rem, tb, 1] = self._block_scales(asc_ptr, kb_rem, tb, lane)
                 sv = cute.make_rmem_tensor((tb_n, 2), Float32)
+                ep_rows = _store_rows(bucket_rows, live_rows_ptr) if cutlass.const_expr(reload_live) else rows
                 if cutlass.const_expr(self.centre != 0.0 and not fused):
                     # Ordered before the epilogue's reads (also later tiles' on GB10) by the barriers below.
-                    self._epilogue_sums(ch_ptr, sm_sums, rows, tid, task, first_task, 32 * warps, 8 * tb_n)
+                    self._epilogue_sums(ch_ptr, sm_sums, ep_rows, tid, task, first_task, 32 * warps, 8 * tb_n)
 
                 if cutlass.const_expr(b_sub > 1):
                     cute.arch.sync_threads()
@@ -1339,10 +1364,10 @@ class Fitq2A8Decode:
                             sums[1] = fma_rn_f32(negc, sv[tb, 1], sums[1])
                             sums[2] = fma_rn_f32(negc, sv[tb, 0], sums[2])
                             sums[3] = fma_rn_f32(negc, sv[tb, 1], sums[3])
-                        if t0 < rows:
+                        if t0 < ep_rows:
                             self._st_out(o_col + t0.to(Int64) * Int64(self.n * 4),
                                          _mul_rn_f32(sums[0], fa), _mul_rn_f32(sums[2], fb))
-                        if t0 + Int32(1) < rows:
+                        if t0 + Int32(1) < ep_rows:
                             self._st_out(o_col + (t0 + Int32(1)).to(Int64) * Int64(self.n * 4),
                                          _mul_rn_f32(sums[1], fa), _mul_rn_f32(sums[3], fb))
 
@@ -1426,7 +1451,11 @@ class Fitq2A8Decode:
         two cp.async stages (one barrier per K128) and each keeps its N16 tile's split totals ``T`` (the N16 kernel's
         chain). Cross-CTA (task = tile * splits + split): ``T`` goes to the scratch and the CTA that arrives last on
         the tile's counter reduces in split order. Serial: one CTA runs every split of its tile in order and adds
-        ``((0 + T_0) + T_1) + ..`` in registers (no scratch round trip)."""
+        ``((0 + T_0) + T_1) + ..`` in registers (no scratch round trip).
+
+        ``live_rows_ptr`` clamps ``*live_rows_ptr`` to ``[0, rows]`` (``< 0`` -> ``0``; ``> rows`` or ``NULL`` -> full
+        bucket ``rows``), exits immediately on ``live == 0``, bounds partials and output stores to ``live_rows``, and
+        must not change between ``ingress``/``quantize`` and this kernel."""
         rows = _kernel_rows(rows, live_rows_ptr)
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
@@ -1662,22 +1691,34 @@ class Fitq2A8Decode:
 
     @cute.jit
     def call_ingress(self, x: cute.Tensor, suh: cute.Tensor, scratch: cute.Tensor, rows: Int32, cta_limit: Int32,
-                     stream: cuda.CUstream):
+                     stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        """Launch ``ingress`` for bucket ``rows``; ``live_rows_ptr`` (clamped ``< 0`` -> ``0``, ``> rows`` or ``NULL``
+        -> full ``rows``) must not change between this call and the consuming prequant/stacked/output GEMMs."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self.launch_ingress(x, suh, scratch, rows, cta_limit, stream)
+            self.launch_ingress(x, suh, scratch, rows, cta_limit, stream, live_rows_ptr)
 
     @cute.jit
     def call_prequant(self, payload: cute.Tensor, scratch: cute.Tensor, output: cute.Tensor, rows: Int32,
-                      cta_limit: Int32, stream: cuda.CUstream, stack=None):
-        """The GEMM on the scratch an ingress of the same K, row capacity and ``rows`` wrote."""
+                      cta_limit: Int32, stream: cuda.CUstream, stack=None,
+                      live_rows_ptr: cute.Pointer | None = None):
+        """The GEMM on the scratch an ingress of the same K, row capacity and ``rows`` wrote.
+
+        ``live_rows_ptr`` clamps ``*live_rows_ptr`` to ``[0, rows]`` (``< 0`` -> ``0``; ``> rows`` or ``NULL`` -> full
+        bucket ``rows``) and must not change between ``ingress`` and the consuming prequant/stacked/output GEMMs. On
+        SM120's N16 route all bucket rows are computed from scratch and only stores are limited to ``live_rows``."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self.launch_gemm(None, None, scratch, payload, output, rows, Int32(0), cta_limit, stream, None, 0, False, stack)
+            self.launch_gemm(None, None, scratch, payload, output, rows, Int32(0), cta_limit, stream, live_rows_ptr, 0,
+                             False, stack)
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor, scales: cute.Tensor, scratch: cute.Tensor,
                  output: cute.Tensor, rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                  rotations: cutlass.Constexpr = 1, live_rows_ptr: cute.Pointer | None = None):
-        """A16 decode ABI with ``scratch`` in place of ``partial``: rotated producer-order BF16 inputs."""
+        """A16 decode ABI with ``scratch`` in place of ``partial``: rotated producer-order BF16 inputs.
+
+        ``live_rows_ptr`` clamps ``*live_rows_ptr`` to ``[0, rows]`` (``< 0`` -> ``0``; ``> rows`` or ``NULL`` -> full
+        bucket ``rows``) and must not change between ``quantize`` and the consuming GEMM. On SM120's non-fused N16
+        route all bucket rows are computed from scratch and only stores are limited to ``live_rows``."""
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) \
                 and rotation_id < Int32(rotations) and cta_limit > Int32(0):
             self.launch_gemm(inputs, scales, scratch, payload, output, rows, rotation_id, cta_limit, stream,
