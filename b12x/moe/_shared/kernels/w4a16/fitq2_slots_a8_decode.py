@@ -25,11 +25,19 @@ factored-centre / ``4w x 2 N16`` specialization:
   and the ring depth is per code under the same budget.
 
 Width classes (#1053 ticket (p), RESULTS.md section 5, signed off by agy and codex): ``L`` = fq0p5..fq2p5,
-``M`` = L + fq3, fq3p5, ``H`` = M + fq4, fq4p5, fq6. A layer runs the smallest class holding all its codes.
+``M`` = L + fq3, fq3p5, ``H`` = M + fq4, fq4p5, fq6, ``X`` = H + fq5, fq5p5 (#1193; the other paths have fq5 in class
+H already). A layer runs the smallest class holding all its codes.
 Routes come from the class's widest tile (:func:`a8r_routes`), and every route is checked for every code of the
 menu, so a graph captured for one layer's slots stays valid for any layer the binary serves (DESIGN section 5.2).
 Launch bounds are pinned per route from the 1-warp-per-N16 occupancy model (:func:`a8r_route_min_blocks_per_mp`,
 via :func:`a8s_route_ctas`), independent of the paired class's own :func:`a8r_paired_launch_shape`.
+
+fq5 and fq5p5 (:data:`A8S_ROW_SUM_CODES`, class X only): ``2q - 2*centre`` reaches 229 and 195, too much for an INT8
+weight. Their bodies multiply the raw code, ``u8`` times the INT8 activations, and add ``2 * dot - 2*centre * sum_a``
+per K128 block, the exact integer the contract of :mod:`.fitq2_routed_a8_decode` asks for (at most
+``128 * 127 * 229 = 3722624``, below the ``2^22`` the FP32 conversion holds, for every ``K``). ``sum_a``, the block's
+row sum, is computed once per route and block while the activations are quantised and stored beside the block scale, so
+it depends on nothing but the row. Class X stores 8 B per block for that; classes L, M and H keep the 4 B scale.
 
 The paired class :class:`W4A16MixedTrellisFitqA8Decode` carries the 1- and 2-code fast path (factored-centre 8B
 scales, ``4w x 2 N16`` + K256 cooperative slabs, and :func:`a8r_paired_launch_shape`), while this subclass keeps
@@ -97,7 +105,7 @@ A8S_CLASSES: dict[str, tuple[str, ...]] = {
     "L": A8R_CODES[:8],    # fq0p5 .. fq2p5 (<= 20 words)
     "M": A8R_CODES[:10],   # + fq3, fq3p5
     "H": A8R_CODES,        # + fq4, fq4p5, fq6
-    "X": A8R_CODES[:12] + A8R_REFUSED + A8R_CODES[12:],   # + fq5, fq5p5
+    "X": A8R_CODES[:12] + ("fq5", "fq5p5") + A8R_CODES[12:],   # + fq5, fq5p5
 }
 A8S_CLASS_ORDER = ("L", "M", "H", "X")
 # Codes whose centre is half a unit off an integer and whose doubled fragment does not fit a byte: their bodies

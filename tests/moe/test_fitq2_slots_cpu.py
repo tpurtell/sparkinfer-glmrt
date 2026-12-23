@@ -114,8 +114,9 @@ def test_duplicate_and_foreign_markers():
         _check(("fq2", "fq2"), fc1, fc2)
     with pytest.raises(ValueError, match="not in the binary's menu"):
         _check(("fq1p5", "fq4"), fc1, fc2, menu=a8s.a8s_class_menu("M"))
-    with pytest.raises(ValueError, match="fq5"):
+    with pytest.raises(ValueError, match="not in the binary's menu"):
         _check(("fq2", "fq5"), fc1, fc2)
+    _check(("fq2", "fq5"), fc1, fc2, menu=a8s.a8s_class_menu("X"))
     with pytest.raises(ValueError, match="absent code 0"):
         fs.validate_slot_layer([0, 2020], _counts(2, list(fc1), list(fc2)), _rows(2, fc1, fc2), menu=MENU_H,
                                gated=True, descriptor_bits=9, experts=8)
@@ -151,13 +152,15 @@ def test_class_choice_and_menu_mask():
     assert len(a8s.a8s_class_menu("L")) == 8 and len(a8s.a8s_class_menu("M")) == 10 and len(MENU_H) == 13
     assert fs.fitq2_code_menu_mask(a8s.a8s_class_menu("L")) == 0xFF
     assert fs.fitq2_code_menu_mask(MENU_H) == (0xFFF | (1 << 14))
-    with pytest.raises(ValueError, match="fq5"):
-        a8s.a8s_class_for([M["fq5"]])
+    assert a8s.a8s_class_for([M["fq5"]]) == a8s.a8s_class_for([M["fq4"], M["fq5"]]) == "X"
+    assert a8s.a8s_class_for([M[c] for c in M if c != "fq5"]) == "H"
 
 
 @pytest.mark.parametrize("sm121", [False, True])
-@pytest.mark.parametrize("geom", [(2048, 512, True), (4096, 2048, True), (768, 4096, False)], ids=["q4", "glmf", "nemo"])
-@pytest.mark.parametrize("cls", ["L", "M", "H"])
+@pytest.mark.parametrize("geom", [(2048, 512, True), (4096, 2048, True), (4096, 1024, True), (4096, 512, True),
+                                  (1536, 1536, True), (1536, 768, True), (1536, 384, True), (768, 4096, False)],
+                         ids=["q4", "glmf", "glmf-1024", "glmf-512", "hy4f", "hy4f-768", "hy4f-384", "nemo"])
+@pytest.mark.parametrize("cls", ["L", "M", "H", "X"])
 def test_route_plans_fit_every_menu_code(cls, geom, sm121):
     """Every route of a class binary fits its pinned CTAs for every menu code, rings trimmed only below their own
     depth and never below 2; the class region is the largest trimmed layout."""
@@ -173,7 +176,7 @@ def test_route_plans_fit_every_menu_code(cls, geom, sm121):
                 tw = a8s._tile_words(kind)
                 if b_sub == A8R_COOP_BSUB:
                     assert 2 <= stages <= a8r_coop_stages(nt, tw)
-                    assert a8s.a8s_coop_layout(nt, tw, stages)[4] <= plan.smem
+                    assert a8s.a8s_coop_layout(nt, tw, stages, cls == "X")[4] <= plan.smem
                 else:
                     assert 1 <= stages <= 3
                     assert a8s.a8s_split_bytes(k, nt, b_sub, tw, stages) <= plan.smem
@@ -184,7 +187,7 @@ def test_route_ctas_follow_the_paired_programs_of_the_class():
     of its own codes' paired launch bound."""
     from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import a8r_route_min_blocks_per_mp
 
-    for cls in ("L", "M", "H"):
+    for cls in ("L", "M", "H", "X"):
         for nt, b_sub in ((4, 0), (8, 0), (2, 2)):
             got = a8s.a8s_route_ctas(cls, 2048, nt, b_sub, sm121=False, gated=True, is_fc1=True)
             for kind in a8s._class_own_codes(cls):
@@ -413,8 +416,10 @@ def test_dispatch_refusals():
         fs.fitq2_slots_dispatch("sm_120", [M["fq2"]], *Q4, 8, path="a8d")
     with pytest.raises(ValueError, match="stored-width alias"):
         fs.fitq2_slots_dispatch("sm_120", [6], *Q4, 8)
-    with pytest.raises(ValueError, match="does not support fq5"):
-        fs.fitq2_slots_dispatch("sm_120", [M["fq5"]], *Q4, 8)
+    for kinds in (("fq5",), ("fq4", "fq5")):          # no flat or paired INT8 decode of fq5
+        assert fs.fitq2_slots_dispatch("sm_120", [M[c] for c in kinds], *Q4, 8) == "general"
+        with pytest.raises(ValueError, match="fq5 .slot kernels only"):
+            fs.fitq2_slots_dispatch("sm_120", [M[c] for c in kinds], *Q4, 8, force=("flat", "paired")[len(kinds) - 1])
     for markers in ([], [M[c] for c in ("fq0p5", "fq1", "fq2", "fq3", "fq4")]):
         with pytest.raises(ValueError, match="holds 1..4 distinct codes"):
             fs.fitq2_slots_dispatch("sm_120", markers, *Q4, 8)

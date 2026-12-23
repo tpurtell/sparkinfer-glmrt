@@ -61,6 +61,7 @@ from b12x.moe._shared.trellis_codebooks import (
 from .fitq2_slots_a8_decode import (
     A8S_ABSENT_CODE,
     A8S_CLASSES,
+    A8S_ROW_SUM_CODES,
     A8S_SLOTS,
     A8S_VERSION,
     W4A16MixedTrellisFitqA8DecodeSlots,
@@ -226,7 +227,7 @@ def compile_fitq2_slots(
     """Compile the routed INT8 decode class binary serving layers with up to four codes of one class menu.
 
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
-    ``"H"``; ``"X"`` on every path but the INT8 decode) names it directly; given both, the codes must lie in
+    ``"H"``, ``"X"``) names it directly; given both, the codes must lie in
     that class. ``route_num_experts`` is the layer's ``E`` (the descriptor and rotation stride, D10). Other planner
     options must keep the routed INT8 decode's defaults (:func:`a8r_validate_plan`). ``a8_decode`` defaults to
     ``not warp_specialized``: ``warp_specialized=True`` is the WS prefill, INT8
@@ -283,7 +284,7 @@ def compile_fitq2_slots(
         need = a8s_class_for(tier_bits)
         if slot_class is None:
             slot_class = need
-        a8s_class_menu(slot_class)              # refuses an unknown class, and X by name
+        a8s_class_menu(slot_class)              # refuses an unknown class
         if set(kinds) - set(A8S_CLASSES[slot_class]):
             raise ValueError(f"codes {tier_bits} are not all in class {slot_class} {A8S_CLASSES[slot_class]}")
     elif slot_class is None:
@@ -741,6 +742,8 @@ _DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canoni
 # ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
 # #1053 (b)'s runs confirm none.
 FITQ2_SLOTS_FASTER_CELLS: dict[tuple[str, str, tuple[str, ...], tuple[int, int], int], str] = {}
+# Codes that only the slot kernels decode on a path, beyond FITQ_SLOT_ONLY_KEYS: the paired INT8 decode refuses fq5.
+_SLOT_ONLY_KINDS = {"a8_decode": A8S_ROW_SUM_CODES}
 
 
 def _dispatch_arch(arch) -> str:
@@ -760,10 +763,10 @@ def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, interme
     two-code program) or ``"general"`` (the slot class binary).
 
     Default: the old program for one or two codes unless :data:`FITQ2_SLOTS_FASTER_CELLS` holds the cell, the slot
-    kernel for three or four and for a layer holding a slot-only code (fq5p5). ``slot_package``: the layer
-    belongs to a slot-class package, which binds slot programs only, so it is always ``"general"``. ``force`` names the
-    program outright (benches, duels) and is refused where that program cannot serve the layer. A path whose
-    slot kernel this tree does not have is refused."""
+    kernel for three or four and for a layer holding a slot-only code (fq5p5, and fq5 on the INT8 decode).
+    ``slot_package``: the layer belongs to a slot-class package, which binds slot programs only, so it is always
+    ``"general"``. ``force`` names the program outright (benches, duels) and is refused where that program cannot
+    serve the layer. A path whose slot kernel this tree does not have is refused."""
     where = "fitq2_slots_dispatch"
     if path not in SLOT_DISPATCH_PATHS:
         raise ValueError(f"{where}: unknown path {path!r} (expected one of {SLOT_DISPATCH_PATHS})")
@@ -772,7 +775,7 @@ def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, interme
     kinds = tuple(sorted({_DISPATCH_KINDS[path](m, where) for m in markers}, key=FITQ2_CODE_LADDER.index))
     if not 1 <= len(kinds) <= SLOT_COUNT:
         raise ValueError(f"{where}: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
-    slot_only = sorted(set(kinds) & set(FITQ_SLOT_ONLY_KEYS.values()))
+    slot_only = sorted(set(kinds) & {*FITQ_SLOT_ONLY_KEYS.values(), *_SLOT_ONLY_KINDS.get(path, ())})
     old = None if slot_only else {1: "flat", 2: "paired"}.get(len(kinds))
     if force is not None:
         if force not in ("flat", "paired", "general"):

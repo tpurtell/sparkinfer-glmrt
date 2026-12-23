@@ -20,8 +20,8 @@ Numeric contract (FORMAT_2_DEV sections 2.2 and 4; bit-exact to ``tests/_referen
   ``2q - 2*centre`` (``mul = 2``) for ``fq0p5 .. fq4p5`` (accumulated directly on raw unsigned ``q`` via factored
   epilogue rescale ``2 * acc_q - centre2 * sum_a``), ``q - 120`` for ``fq6``. Row factor is the A16 factor
   ``fl(fl(s_row) * u)`` (runtime header ``unit / 2`` for Q codes, static unit for ``fitq_t4`` / ``fitq_q4k6``).
-- ``fq5`` / ``fq5p5`` hold ``q - floor(centre)`` and would need a half-unit ``-0.5 * S`` correction: refused (fail
-  closed).
+- ``fq5`` / ``fq5p5`` hold ``q - floor(centre)`` and would need a half-unit ``-0.5 * S`` correction: refused here (fail
+  closed). Slot class X decodes them (:mod:`.fitq2_slots_a8_decode`).
 - FP32 order (the bitwise contract; depends only on shape ``K``, never on live rows, routes, or kernel mode): per
   output ``(route, n)`` and K1024 split ``p`` (K128 blocks ``8p .. 8p + 7``), ``T_p = fma(fl(acc_kb), s_kb, T_p)``
   ascending from 0; ``v = ((0 + T_0) + T_1) + ...``; ``y = fp16(v * fl(fl(s_row) * u))``.
@@ -156,7 +156,7 @@ def a8r_kind(code, *, half_unit: bool = False) -> str:
         return kind
     if kind in A8R_REFUSED:
         raise ValueError(f"routed INT8 decode does not support {kind} (q - floor(centre) fragments need a half-unit "
-                         "correction); use the A16 decode")
+                         "correction); use slot class X or the A16 decode")
     if kind not in A8R_CODES:
         raise ValueError(f"routed INT8 decode: no INT8 decoder for FITQ code {code!r}")
     return kind
