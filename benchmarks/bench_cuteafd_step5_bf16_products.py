@@ -52,6 +52,7 @@ GROUPS = {  # layers with the group, launches per step, ((tensor, rows of card 0
 }
 TORCH = {"bf16": torch.bfloat16, "f32": torch.float32, "half": torch.float32}
 CUTE = {"bf16": BFloat16, "f32": Float32, "half": Float32}
+WIDE = {"router": ((4, 8), (8, 8))}  # further split tiles (columns, rows): two columns are too few at 64 rows
 BUCKETS = (1, 4, 8, 16, 32, 48, 64, 96, 128)
 STEP_US = {4: 37970.0, 64: 134540.0}  # one cycle on the card of 2026-12-16, 2 RTX + 6 Sparks, 1 and 16 requests
 
@@ -279,6 +280,8 @@ def programs(names):
         else:
             result["chain", name] = candidate(Chain(widths, kinds))
             result["split", name] = candidate(Split(widths, kinds))
+            for tile in WIDE.get(name, ()):
+                result["split" + "x".join(map(str, tile)), name] = candidate(Split(widths, kinds, tile))
     print(f"{len(result)} programs ready in {time.time() - start:.0f} s", flush=True)
     return result
 
@@ -348,7 +351,7 @@ class Group:
     def arms(self, timing=False):
         base = {"control": self.today, "today": self.today} if timing else {"today": self.today}
         if self.name != "csa":
-            return base | {arm: self.joined((arm, self.name)) for arm in ("chain", "split")}
+            return base | {arm: self.joined((arm, self.name)) for arm in ("chain", "split", *("split" + "x".join(map(str, t)) for t in WIDE.get(self.name, ())))}
         small = [0, 2, 3, 4]
         return base | {"chain4": self.joined("chain4", small), "split4": self.joined("split4", small),
                        "chain5": self.joined("chain5")} | ({"pairs": self.pairs} if timing else {})
