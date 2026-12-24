@@ -54,6 +54,7 @@ from b12x.attention._shared.kv_int_quant import (
     store_mla_rope_and_pad,
 )
 from b12x.attention._shared.mla.bms import MLA_BMS_CHANNELS, zero_mla_bms_headers
+from b12x.attention._shared.rht128 import RHT_SCALE, _mul_rn, rht128_warp_fwht
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 from ._live_rows import exit_thread, load_live_rows
@@ -608,6 +609,8 @@ class GlmIndexPost:
     ``max(amax, floor)/448`` up to a power of two while retaining FP32 scale
     slots. K3.1 uses query/key floors 1e-10/1e-4; the default FP32 route
     preserves GLM's original zero-block and unrounded-scale arithmetic.
+    ``hadamard`` (GLM 5.4) applies the orthonormal natural-order H_128 to the rotated BF16
+    query and key: seven FP32 butterflies, ``* 128^-0.5``, one BF16 round, then E4M3.
 
     One warp per (row, head) plus one warp for the key; lane ``l`` owns the
     four outputs ``4l..4l+3``.
@@ -615,7 +618,7 @@ class GlmIndexPost:
 
     def __init__(self, *, heads: int, eps: float, weight_scale: float, page_rows: int = 64,
                  rope: bool = True, scale_format: str = "fp32", query_amax_floor: float = 0.0,
-                 key_amax_floor: float = 0.0):
+                 key_amax_floor: float = 0.0, hadamard: bool = False):
         if scale_format not in ("fp32", "ue8m0"):
             raise ValueError("index scale format must be fp32 or ue8m0")
         import math
@@ -636,6 +639,7 @@ class GlmIndexPost:
         self.key_amax_floor = float(key_amax_floor)
         # NoPE layers (Mistral Large 4 every fourth layer) skip the query/key RoPE.
         self.rope = bool(rope)
+        self.hadamard = bool(hadamard)
 
     @cute.jit
     def _launch(self, iq: cute.Pointer, kw: cute.Pointer, positions: cute.Pointer,
@@ -685,6 +689,10 @@ class GlmIndexPost:
         else:
             for e in cutlass.range_constexpr(4):
                 out[e] = src[e]
+        if cutlass.const_expr(self.hadamard):
+            rht128_warp_fwht(out, lane)
+            for e in cutlass.range_constexpr(4):
+                out[e] = _bf16(_mul_rn(out[e], Float32(RHT_SCALE)))
 
     @cute.kernel
     def kernel(self, iq: cute.Tensor, kw: cute.Tensor, positions: cute.Tensor, slots: cute.Tensor,
