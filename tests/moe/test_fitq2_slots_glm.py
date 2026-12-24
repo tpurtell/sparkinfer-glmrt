@@ -9,7 +9,7 @@ end every weight, table, input, scratch and output buffer at an unmapped page.""
 from __future__ import annotations
 
 import functools
-import re
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -20,7 +20,6 @@ import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
-from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 from tests.moe import test_fitq2_slots_a8_decode as a8t
 from tests.moe import test_fitq2_slots_fq5p5 as slots
 from tests.moe import test_fitq_routed_experts as base
@@ -236,14 +235,7 @@ def _guarded_decode(name, live, missing):
     x, ids, w = slots._inputs(shape, STRIPE)
     launch, buffers = _decode(shape, STRIPE, live, name=name)
     layer, want = _oracle(shape, name, x, ids, w)
-    real = mt.fitq_q_bound_row_scales
-
-    def row_scales(rows, unit):
-        table = real(rows, unit)  # the 16-byte header in front belongs to it
-        whole = torch.empty(0, dtype=torch.float32, device=table.device).set_(table.untyped_storage())
-        return slots._guarded(whole)[4:4 + table.numel()]
-
-    mt.fitq_q_bound_row_scales = row_scales
+    slots._guard_row_scales()
     bound = a8t.bind(slots._guard_layer(layer, missing), launch)
     print("guarded launch", flush=True)
     for rows in (64, 63, 17, 1):
@@ -255,14 +247,18 @@ def _guarded_decode(name, live, missing):
             count = slots._guarded(torch.tensor([0, 0, 0, rows], dtype=torch.int32, device=x.device))[3:]
         else:
             ends, held, count = [slots._guarded(t[:rows]) for t in (x, ids, w)], slots._guard_buffers(buffers, rows), None
-        got = fs.run_bound_mixed_trellis_slots(ends[0], ends[2], ends[1], bound, held, live_rows_ptr=count)
-        torch.cuda.synchronize()
-        assert_bitwise_equal(got[:rows], want[:rows], f"{name} live={live} rows={rows} on guard pages")
+        got = slots._launched(lambda: fs.run_bound_mixed_trellis_slots(
+            ends[0], ends[2], ends[1], bound, held, live_rows_ptr=count), missing)
+        if not missing:
+            assert_bitwise_equal(got[:rows], want[:rows], f"{name} live={live} rows={rows} on guard pages")
+    if missing:
+        slots._no_fault()
 
 
-def _run_guarded(path, name, missing=0):
+def _run_guarded(path, name, missing=0, noop=False):
     return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing)], capture_output=True, text=True,
-                          timeout=1800, cwd=Path(__file__).resolve().parents[2])
+                          timeout=1800, cwd=Path(__file__).resolve().parents[2],
+                          env={**os.environ, "B12X_GUARD_NOOP": "1" if noop else ""})
 
 
 GUARDED = ("decode", "live-decode", "a8_prefill")
@@ -277,10 +273,7 @@ def test_nothing_behind_any_buffer_is_touched(path, name):
 
 @pytest.mark.parametrize("path", GUARDED)
 def test_the_guard_page_catches_16_missing_bytes(path):
-    done = _run_guarded(path, MIXED, missing=16)
-    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
-    assert "ValueError" not in done.stderr, done.stderr[-2500:]
+    slots._assert_faulted(lambda noop: _run_guarded(path, MIXED, 16, noop))
 
 
 if __name__ == "__main__":

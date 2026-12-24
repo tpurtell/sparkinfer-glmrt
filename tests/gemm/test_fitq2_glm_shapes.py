@@ -10,7 +10,7 @@ runs end every buffer at an unmapped page."""
 from __future__ import annotations
 
 import functools
-import re
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -428,7 +428,7 @@ def test_kv_a_rows_do_not_depend_on_the_batch():
 
 # ------------------------------------------------------------------------------------------------ guard pages
 def _guarded_kv_a(short):
-    from tests.moe.test_fitq2_slots_fq5p5 import _guarded
+    from tests.moe.test_fitq2_slots_fq5p5 import _guarded, _launched, _no_fault
 
     program, x, w = _kv_a()
 
@@ -440,17 +440,19 @@ def _guarded_kv_a(short):
     for rows in ((4096,) if short else (4096, 4095, 777, 128, 65, 17, 1)):
         want = torch.empty((rows, 576), dtype=torch.bfloat16, device="cuda")
         program.launch(x, w, want, scalars=(rows,))
-        out = end("output", torch.empty_like(want))
-        program.launch(end("x", x[:rows]), weight, out, scalars=(rows,))
-        torch.cuda.synchronize()
-        assert torch.equal(out.view(torch.int16), want.view(torch.int16)), rows
+        held, out = end("x", x[:rows]), end("output", torch.empty_like(want))
+        _launched(lambda: program.launch(held, weight, out, scalars=(rows,)), short)
+        if not short:
+            assert torch.equal(out.view(torch.int16), want.view(torch.int16)), rows
+    if short:
+        _no_fault()
 
 
 def _guarded_case(path, shape, codebook, short):
     """``short``: the buffer that lacks its last 16 bytes."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import a8d_scratch_bytes
     from b12x.integration.cuteafd import trellis_linear as tl
-    from tests.moe.test_fitq2_slots_fq5p5 import _guarded
+    from tests.moe.test_fitq2_slots_fq5p5 import _guarded, _launched, _no_fault
 
     k, n, side = SHAPES[shape]
     cap = 4096 if path == "prefill" else 64
@@ -470,7 +472,6 @@ def _guarded_case(path, shape, codebook, short):
         else:
             step.launch(x, signs, scratch, scalars=(rows, _limit()))
             program.launch(payload, scratch, out, scalars=(rows, _limit()))
-        torch.cuda.synchronize()
 
     def end(name, t):
         return _guarded(t, 16 if name == short else 0)
@@ -480,14 +481,19 @@ def _guarded_case(path, shape, codebook, short):
     for rows in ((cap,) if short else (cap, cap - 1, 17, 1)):
         want = torch.empty((rows, n), device="cuda")
         run(rows, x, signs, weight, torch.empty(size, dtype=torch.uint8, device="cuda"), want)
-        out = end("output", torch.empty_like(want))
-        run(rows, end("x", x[:rows]), signs_, payload, end("scratch", torch.empty(size, dtype=torch.uint8, device="cuda")), out)
-        assert torch.equal(_bits(out), _bits(want)), rows
+        held, out = end("x", x[:rows]), end("output", torch.empty_like(want))
+        scratch = end("scratch", torch.empty(size, dtype=torch.uint8, device="cuda"))
+        _launched(lambda: run(rows, held, signs_, payload, scratch, out), short)
+        if not short:
+            assert torch.equal(_bits(out), _bits(want)), rows
+    if short:
+        _no_fault()
 
 
-def _run_guarded(*arguments):
+def _run_guarded(*arguments, noop=False):
     return subprocess.run([sys.executable, "-m", __name__, *arguments], capture_output=True, text=True, timeout=1800,
-                          cwd=Path(__file__).resolve().parents[2])
+                          cwd=Path(__file__).resolve().parents[2],
+                          env={**os.environ, "B12X_GUARD_NOOP": "1" if noop else ""})
 
 
 @pytest.mark.parametrize("codebook", CODES)
@@ -507,10 +513,10 @@ def test_nothing_behind_a_kv_a_buffer_is_touched():
                                          ("x", "signs", "payload", "output")] +
                          [("bf16", short) for short in ("x", "payload", "output")])
 def test_the_guard_page_catches_16_missing_bytes_of(path, short):
-    done = _run_guarded(path, "kv_a" if path == "bf16" else "shared_down", "fitq_q4k6", short)
-    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
-    assert "ValueError" not in done.stderr, done.stderr[-2500:]
+    from tests.moe.test_fitq2_slots_fq5p5 import _assert_faulted
+
+    shape = "kv_a" if path == "bf16" else "shared_down"
+    _assert_faulted(lambda noop: _run_guarded(path, shape, "fitq_q4k6", short, noop=noop))
 
 
 if __name__ == "__main__":
