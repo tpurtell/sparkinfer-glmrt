@@ -1,10 +1,10 @@
 """FITQ 2.0 slot programs at the expert shape of GLM-5.4 and GLM-5.3 (6144 wide, unclamped SwiGLU): INT8 decode and
 INT8 prefill, bitwise on the GPU.
 
-Slot class H, with layers of about four bits per weight. The oracles are those of the shared slot tests: the CPU INT8
-routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count from 1 to 128 the way the
-engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs end every weight, table,
-input, scratch and output buffer at an unmapped page."""
+Slot class H, with layers of about four bits per weight, and class M with fq3 alone. The oracles are those of the
+shared slot tests: the CPU INT8 routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count
+from 1 to 128 the way the engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs
+end every weight, table, input, scratch and output buffer at an unmapped page."""
 from __future__ import annotations
 
 import functools
@@ -22,6 +22,7 @@ from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 from tests.moe import test_fitq2_slots_a8_decode as a8t
 from tests.moe import test_fitq2_slots_fq5p5 as slots
+from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_fitq2_slots_fq5p5 import _cached_reference_decoder  # noqa: F401  (autouse here too)
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
@@ -33,28 +34,50 @@ LAYERS = {
     "about-4-bits": (("fq3", "fq4", "fq4p5", "fq6"),) * 2,
     "lowest-and-highest": (("fq0p5", "fq2p5", "fq6"),) * 2,
     "fc1-and-fc2-apart": (("fq3p5", "fq6"), ("fq3", "fq4")),
+    "fq3": (("fq3",),) * 2,
 }
 MIXED = "about-4-bits"
 CAPS, STRIPE = (1, 16, 64), 64
 
 
-def _patch(set_attribute):
+def _class(name):
+    """The smallest class that holds the layer's codes, as a build picks it."""
+    return "M" if name == "fq3" else "H"
+
+
+_SLOTS_LAUNCH = slots._launch
+
+
+class _Projection(base.FitqProjection):
+    """The shared random projection, with 1/8 of its row scale on the down projection. Every path stores FC2 in FP16,
+    and the unscaled sum over 2048 columns reaches 90000 there, past the largest FP16; the integer sums don't change."""
+
+    def __init__(self, k, n, *args, **kwargs):
+        super().__init__(k, n, *args, **kwargs)
+        if n == 6144:
+            self.srow *= 0.125
+            self.scale *= 0.125
+
+
+def _patch(set_attribute, name=MIXED):
+    set_attribute(base, "FitqProjection", _Projection)
     set_attribute(slots, "SHAPES", SHAPES)
     set_attribute(slots, "LAYERS", LAYERS)
     set_attribute(slots, "SMALLEST", f"glm-{WIDTHS[-1]}")
     set_attribute(slots, "SWIGLU_LIMIT", None)
-    set_attribute(slots, "_launch", functools.partial(slots._launch, slot_class="H"))
+    set_attribute(slots, "_launch", functools.partial(_SLOTS_LAUNCH, slot_class=_class(name)))
 
 
 @pytest.fixture(autouse=True)
-def _glm(monkeypatch):
-    _patch(monkeypatch.setattr)
+def _glm(request, monkeypatch):
+    callspec = getattr(request.node, "callspec", None)
+    _patch(monkeypatch.setattr, callspec.params.get("name", MIXED) if callspec else MIXED)
 
 
-def _decode(shape, cap, live, order="input_major"):
+def _decode(shape, cap, live, order="input_major", name=MIXED):
     hidden, width, experts, top_k = SHAPES[shape]
-    return a8t.launch_for("H", cap, (hidden, width, slots._tile(width)), order=order, live_rows=live, experts=experts,
-                          top_k=top_k)
+    return a8t.launch_for(_class(name), cap, (hidden, width, slots._tile(width)), order=order, live_rows=live,
+                          experts=experts, top_k=top_k)
 
 
 def _oracle(shape, name, x, ids, w, order="input_major"):
@@ -76,7 +99,7 @@ def test_decode_gives_the_oracles_bits_for_1_to_128_rows(shape, name):
     x, ids, w = slots._inputs(shape, 2 * STRIPE)
     layer, want = _oracle(shape, name, x, ids, w)
     for cap in CAPS:
-        launch, buffers = _decode(shape, cap, False)
+        launch, buffers = _decode(shape, cap, False, name=name)
         bound = a8t.bind(layer, launch)
         for rows in range(1, 2 * STRIPE + 1) if cap == STRIPE else (1, cap):
             for a in range(0, rows, cap):
@@ -90,16 +113,17 @@ def test_decode_gives_the_oracles_bits_for_1_to_128_rows(shape, name):
                 assert bool((buffers.output[b - a:] == slots.UNTOUCHED).all()), (cap, rows)
 
 
+@pytest.mark.parametrize("name", (MIXED, "fq3"))
 @pytest.mark.parametrize("shape", SHAPES)
-def test_live_rows_graph_gives_the_oracles_bits_for_1_to_128_rows(shape):
+def test_live_rows_graph_gives_the_oracles_bits_for_1_to_128_rows(shape, name):
     """One captured graph of two 64-row launches, each with its own live count, as a 128-row bucket runs."""
     slots._keep_one_shape(shape)
     a8t._LAUNCH.clear()
     x, ids, w = slots._inputs(shape, 2 * STRIPE)
-    layer, want = _oracle(shape, MIXED, x, ids, w)
-    a8t.live_rows_ladder(layer, "H", (*SHAPES[shape][:2], slots._tile(SHAPES[shape][1])), x, ids, w, want, shape,
-                         order="input_major", caps=CAPS[:2])
-    launch, buffers = _decode(shape, STRIPE, True)
+    layer, want = _oracle(shape, name, x, ids, w)
+    a8t.live_rows_ladder(layer, _class(name), (*SHAPES[shape][:2], slots._tile(SHAPES[shape][1])), x, ids, w, want,
+                         shape, order="input_major", caps=CAPS[:2])
+    launch, buffers = _decode(shape, STRIPE, True, name=name)
     bound = a8t.bind(layer, launch)
     live = torch.zeros((2, 4), dtype=torch.int32, device=x.device)
     outs = [torch.empty_like(buffers.output) for _ in range(2)]
@@ -181,11 +205,11 @@ def test_every_prefill_capacity(shape, cap, monkeypatch):
 
 # ------------------------------------------------------------------------------------------------ guard pages
 def _guarded_decode(name, live, missing):
-    """``missing`` bytes of the last fq6 down tile lie on the unmapped page. With live rows, so do the input, route
-    and output rows behind the live ones."""
+    """``missing`` bytes of the last down tile of the layer's largest code lie on the unmapped page. With live
+    rows, so do the input, route and output rows behind the live ones."""
     shape = slots.SMALLEST
     x, ids, w = slots._inputs(shape, STRIPE)
-    launch, buffers = _decode(shape, STRIPE, live)
+    launch, buffers = _decode(shape, STRIPE, live, name=name)
     layer, want = _oracle(shape, name, x, ids, w)
     real = mt.fitq_q_bound_row_scales
 
@@ -230,13 +254,14 @@ def test_nothing_behind_any_buffer_is_touched(path, name):
 def test_the_guard_page_catches_16_missing_bytes(path):
     done = _run_guarded(path, MIXED, missing=16)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
+    assert "ValueError" not in done.stderr, done.stderr[-2500:]
 
 
 if __name__ == "__main__":
-    _patch(setattr)
-    slots.FQ5P5 = a8t.MARKERS["fq6"]  # the code whose down weights _guard_layer cuts short
     path, name, missing = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    _patch(setattr, name)
+    slots.FQ5P5 = a8t.MARKERS[LAYERS[name][1][-1]]  # the code whose down weights _guard_layer cuts short
     if path == "a8_prefill":
         slots._guarded_case(path, name, missing)
     else:

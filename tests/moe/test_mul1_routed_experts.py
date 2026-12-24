@@ -699,7 +699,10 @@ def reference_exl3_routed_moe_bitwise(
 def assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor, label: str = "") -> None:
     assert actual.shape == expected.shape, f"{label}: shape {actual.shape} != {expected.shape}"
     assert actual.dtype == expected.dtype, f"{label}: dtype {actual.dtype} != {expected.dtype}"
-    assert bool(torch.isfinite(actual).all()), f"{label}: non-finite values in actual"
+    bad, bad_expected = ~torch.isfinite(actual), ~torch.isfinite(expected)
+    counts = f"{int(bad.sum())} in actual, {int(bad_expected.sum())} in expected"
+    assert torch.equal(bad, bad_expected), f"{label}: non-finite values in different places: {counts}"
+    assert not bool(bad.any()), f"{label}: non-finite values in the same places on both sides: {counts}"
     assert int(actual.count_nonzero().item()) > 0, f"{label}: all-zero output"
     bit_dtype = torch.uint16 if actual.element_size() == 2 else torch.uint32
     a_bits = actual.contiguous().view(bit_dtype)

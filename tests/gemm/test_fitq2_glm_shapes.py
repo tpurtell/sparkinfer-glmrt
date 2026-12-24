@@ -186,9 +186,13 @@ def test_prefill_against_fp64(shape, codebook):
         torch.cuda.synchronize()
         assert bool(torch.isnan(out[rows:]).all()), rows
         # The INT8 activations the kernel left in its scratch, times their scales: no quantisation error in between.
+        # The order is set by the quantiser that writes both, and nothing outside the kernel reads them. Activations go
+        # row by row. Scales go block by block, at kb * rows + row, so their stride is the rows of this launch, not the
+        # capacity: h128_quantize_a8_k128 in b12x/gemm/trellis_linear/_fitq_a8.py (line 581) on SM121 and
+        # h128_quantize_a8_k128_2d in _sm120_a8.py (line 388) on SM120. The offsets are asc_off, _fitq_a8.py line 354.
         aq = scratch[:rows * k].view(torch.int8).view(rows, k // 128, 128)
         at = (4096 * k + 255) // 256 * 256
-        scale = scratch[at:at + rows * (k // 128) * 4].view(torch.float32).view(rows, k // 128, 1)
+        scale = scratch[at:at + rows * (k // 128) * 4].view(torch.float32).view(k // 128, rows).T[..., None]
         for a in range(0, rows, 512):
             want = (aq[a:a + 512].double() * scale[a:a + 512].double()).reshape(-1, k) @ exact
             got = out[a:min(rows, a + 512)].double()
@@ -317,7 +321,8 @@ def test_nothing_behind_a_kv_a_buffer_is_touched():
 def test_the_guard_page_catches_16_missing_bytes_of(path, short):
     done = _run_guarded(path, "kv_a" if path == "bf16" else "shared_down", "fitq_q4k6", short)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
+    assert "ValueError" not in done.stderr, done.stderr[-2500:]
 
 
 if __name__ == "__main__":
