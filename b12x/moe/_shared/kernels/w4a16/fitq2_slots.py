@@ -69,6 +69,7 @@ from .fitq2_slots_a8_decode import (
     a8s_class_menu,
     a8s_marker,
     a8s_marker_kind,
+    a8s_spills,
 )
 from .fitq2_slots_ws_a16 import ws16s_canonical_kind
 from .fitq2_slots_ws_a8 import ws8s_canonical_kind
@@ -290,6 +291,12 @@ def compile_fitq2_slots(
     elif slot_class is None:
         raise ValueError("compile_fitq2_slots needs tier_bits or slot_class")
     menu = a8s_class_menu(slot_class)
+    from .fitq2_routed_a8_decode import _a8r_is_sm121
+
+    if a8s_spills(slot_class, hidden_size, intermediate_size, _a8r_is_sm121()):
+        raise ValueError(f"slot class {slot_class} (fq5, fq5p5) has no INT8 decode for experts of hidden size "
+                         f"{hidden_size} and width {intermediate_size} on this chip: it would spill registers. "
+                         "The 16-bit decode has a class X program for this shape")
     _validate_slot_plan(
         size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, moe_block_size=moe_block_size,
         activation=activation, activations=activations, warp_specialized=warp_specialized,

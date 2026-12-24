@@ -116,6 +116,9 @@ A8S_CLASS_ORDER = ("L", "M", "H", "X")
 # Codes whose centre is half a unit off an integer and whose doubled fragment does not fit a byte: their bodies
 # multiply the raw ``q`` (``u8``) and take the centre out per K128 block with the row sum of the activations.
 A8S_ROW_SUM_CODES = A8R_REFUSED
+# (SM121, hidden size, expert width) at which a class X program spills registers, by the offline audit
+# (scripts/fitq2_slot_programs.py): refused. GLM-5.4's experts on two RTX cards; they have no fq5 or fq5p5.
+A8S_X_SPILLS = frozenset({(False, 6144, 1024)})
 # SM120 / SM121 occupancy model (64K registers in 4 sub-partitions, 256-register warp unit, 100 KiB per SM with a
 # 1 KiB reserve per CTA and 128 B granularity, 1536 threads per SM).
 _SM_SMEM = 102400
@@ -167,6 +170,11 @@ def a8s_class_for(markers) -> str:
 def a8s_row_sums(slot_class: str) -> bool:
     """Whether the class stores the activations' row sum beside each block scale (8 B instead of 4 B)."""
     return bool(set(A8S_CLASSES[slot_class]) & set(A8S_ROW_SUM_CODES))
+
+
+def a8s_spills(slot_class: str, hidden: int, width: int, sm121: bool) -> bool:
+    """Whether the class is refused at this shape because its program would spill registers."""
+    return slot_class == "X" and (bool(sm121), int(hidden), int(width)) in A8S_X_SPILLS
 
 
 def _tile_words(kind: str) -> int:
