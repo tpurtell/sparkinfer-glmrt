@@ -33,7 +33,7 @@ from b12x.moe._shared.kernels.w4a16.fitq2_slots import (
     make_slot_buffers,
     run_bound_mixed_trellis_slots,
 )
-from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import A8S_CLASSES, a8s_class_for
+from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import A8S_CLASSES, a8s_class_for, a8s_class_menu
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     MixedTrellisRotations,
@@ -54,7 +54,7 @@ MARKERS = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p
            "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq6": 1046}
 TRIPLES = {"T1": ("fq1p25", "fq1p75", "fq2"), "T2": ("fq1", "fq1p5", "fq2p5"), "T3": ("fq1p5", "fq1p75", "fq2p5"),
            "T4": ("fq0p75", "fq2", "fq4"), "T5": ("fq0p5", "fq1p25", "fq2", "fq3"), "T6": ("fq1p75", "fq3", "fq6")}
-# #1054's scored pairs the INT8 decode runs (fq4+fq5 is refused: fq5 has no exact INT8 fragment).
+# #1054's scored pairs the INT8 decode runs (fq4+fq5 is class X's, tested in test_fitq2_slots_fq5p5.py).
 PAIRS = [("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75"), ("fq1p5", "fq2"),
          ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq2", "fq3"), ("fq3", "fq4"), ("fq3p5", "fq4p5")]
 SETS = {**TRIPLES, **{f"P:{a}+{b}": (a, b) for a, b in PAIRS}}
@@ -471,12 +471,10 @@ def test_slots_compile_mixed_trellis_tier_bits_entry():
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
                   trellis_codebook="fitq", moe_block_size=8, activations="a8", a8_decode=True)
     for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
-                       (("fq1p75", "fq3", "fq6"), "H"), (("fq2p5",), "L")):
-        launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)
+                       (("fq1p75", "fq3", "fq6"), "H"), (("fq2p5",), "L"), (("fq2", "fq5"), "X")):
+        launch = compile_mixed_trellis(tier_bits=[{**MARKERS, "fq5": 1035}[c] for c in codes], **common)
         assert launch.slot_class == cls and launch.slot_count == 4
-        assert launch.code_menu == tuple(MARKERS[c] for c in A8S_CLASSES[cls])
-    with pytest.raises(ValueError, match="fq5"):
-        compile_mixed_trellis(tier_bits=[2020, 1035], **common)
+        assert launch.code_menu == a8s_class_menu(cls)
     with pytest.raises(ValueError, match="1..4"):
         compile_mixed_trellis(tier_bits=[20050, 20075, 20100, 20125, 20150], **common)
 
