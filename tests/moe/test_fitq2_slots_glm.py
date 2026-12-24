@@ -22,6 +22,7 @@ from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 from tests.moe import test_fitq2_slots_a8_decode as a8t
 from tests.moe import test_fitq2_slots_fq5p5 as slots
+from tests.moe import test_fitq_routed_experts as base
 from tests.moe.test_fitq2_slots_fq5p5 import _cached_reference_decoder  # noqa: F401  (autouse here too)
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
@@ -47,7 +48,19 @@ def _class(name):
 _SLOTS_LAUNCH = slots._launch
 
 
+class _Projection(base.FitqProjection):
+    """The shared random projection, with 1/8 of its row scale on the down projection. Every path stores FC2 in FP16,
+    and the unscaled sum over 2048 columns reaches 90000 there, past the largest FP16; the integer sums don't change."""
+
+    def __init__(self, k, n, *args, **kwargs):
+        super().__init__(k, n, *args, **kwargs)
+        if n == 6144:
+            self.srow *= 0.125
+            self.scale *= 0.125
+
+
 def _patch(set_attribute, name=MIXED):
+    set_attribute(base, "FitqProjection", _Projection)
     set_attribute(slots, "SHAPES", SHAPES)
     set_attribute(slots, "LAYERS", LAYERS)
     set_attribute(slots, "SMALLEST", f"glm-{WIDTHS[-1]}")
