@@ -78,9 +78,18 @@ def name(p: dict) -> str:
 
 def work(arch: str, classes, match: str = "", other: bool = False) -> list[dict]:
     """The programs of ``classes`` whose name holds the regular expression ``match``; ``other``: those of
-    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers."""
+    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers. Without the
+    INT8 decode programs :func:`refused` names."""
     source = other_programs(arch) if other else programs(arch)
-    return [q for c in classes for p in source if re.search(match, name(q := dict(p, cls=c)))]
+    return [q for c in classes for p in source
+            if re.search(match, name(q := dict(p, cls=c))) and not refused(q)]
+
+
+def refused(p: dict) -> bool:
+    """Whether ``compile_fitq2_slots`` refuses this INT8 decode program because it would spill registers."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import a8s_spills
+
+    return p["path"].startswith("a8_decode") and a8s_spills(p["cls"], p["hidden"], p["width"], p["arch"] == "sm_121a")
 
 
 def compile_program(p: dict, slot_class: str, target):
