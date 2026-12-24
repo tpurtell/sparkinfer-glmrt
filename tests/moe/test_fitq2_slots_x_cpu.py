@@ -324,11 +324,38 @@ print("LISTED", not fsp.refused(p))
 """
 
 
+# Written out here, not read from the kernel's table: the one refused shape, GLM-5.4's experts on two RTX cards.
+SPILLING = {("sm_120a", "6144x1024")}
+
+
+def test_the_table_of_spilling_shapes_and_the_programs_it_takes_off_the_list():
+    assert a8s.A8S_X_SPILLS == {(False, 6144, 1024)}
+    listed = subprocess.run([sys.executable, "-c", _LISTED], capture_output=True, text=True, timeout=300, cwd=ROOT,
+                            env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
+    assert listed.returncode == 0, listed.stderr[-3000:]
+    assert set(listed.stdout.split("LEFT OUT", 1)[1].split("\n")) - {""} == {
+        f"sm_120a glm 6144x1024 {path} cap={cap} class X" for path in ("a8_decode", "a8_decode_live")
+        for cap in (1, 16, 64)}
+
+
+_LISTED = r"""
+import sys
+sys.path.insert(0, "scripts")
+import fitq2_slot_programs as fsp
+print("LEFT OUT")
+for arch in fsp.SMS:
+    for other, every in ((False, fsp.programs(arch)), (True, fsp.other_programs(arch))):
+        listed = {fsp.name(p) for p in fsp.work(arch, "LMHX", other=other)}
+        for name in sorted({fsp.name(dict(p, cls=c)) for p in every for c in "LMHX"} - listed):
+            print(name)
+"""
+
+
 @pytest.mark.parametrize("arch,hidden,width,path,slot_class,refused", [
-    *(("sm_121a" if sm121 else "sm_120a", hidden, width, "a8_decode", "X", True)
-      for sm121, hidden, width in sorted(a8s.A8S_X_SPILLS)),
-    ("sm_120a", 6144, 1024, "a8_decode", "H", False), ("sm_120a", 6144, 1024, "a16_decode", "X", False),
-    ("sm_120a", 4096, 1024, "a8_decode", "X", False)])
+    ("sm_120a", 6144, 1024, "a8_decode", "X", True), ("sm_120a", 6144, 1024, "a8_decode_live", "X", True),
+    ("sm_120a", 6144, 1024, "a8_decode", "H", False), ("sm_120a", 6144, 1024, "a8_decode_live", "H", False),
+    ("sm_120a", 6144, 1024, "a16_decode", "X", False), ("sm_121a", 6144, 1024, "a8_decode", "X", False),
+    ("sm_120a", 6144, 2048, "a8_decode", "X", False), ("sm_120a", 4096, 1024, "a8_decode_live", "X", False)])
 def test_class_x_refuses_the_shapes_it_would_spill_at(arch, hidden, width, path, slot_class, refused):
     """By name, before anything is compiled; class H and the 16-bit decode keep the shape."""
     proc = subprocess.run([sys.executable, "-c", _REFUSED, arch, str(hidden), str(width), path, slot_class],
@@ -339,8 +366,23 @@ def test_class_x_refuses_the_shapes_it_would_spill_at(arch, hidden, width, path,
     assert f"LISTED {not refused}" in said
     if refused:
         assert "spill registers" in said and f"hidden size {hidden} and width {width}" in said, said
+        assert "a16_decode" in said
     else:
         assert said.startswith("compiled"), said
+
+
+def test_dispatch_refuses_what_the_compile_entry_refuses():
+    def go(*kinds, arch="sm_120", shape=(6144, 1024), path="a8_decode", **kw):
+        return fs.fitq2_slots_dispatch(arch, [M[k] for k in kinds], *shape, 16, path=path, **kw)
+
+    for kinds in (("fq5",), ("fq4", "fq5p5"), ("fq3", "fq4", "fq5"), ("fq3", "fq4", "fq5", "fq5p5")):
+        for kw in ({}, dict(force="general"), dict(slot_package=True)):
+            with pytest.raises(ValueError, match="hidden size 6144 and width 1024.*a16_decode"):
+                go(*kinds, **kw)
+        assert go(*kinds, arch="sm_121") == go(*kinds, shape=(6144, 2048)) == "general"
+    assert go("fq3", "fq5p5", path="a16_decode") == go("fq3", "fq4", "fq4p5") == "general"
+    assert go("fq4", slot_package=True) == "general"
+    assert (go("fq4"), go("fq3", "fq4")) == ("flat", "paired")
 
 
 _IDENTITY = r"""
@@ -366,7 +408,6 @@ for p in fsp.programs(arch) + [p for p in fsp.other_programs(arch) if p["path"] 
                         menu=launch.code_menu, mask=launch.fitq_code_menu))
 print("RESULT" + json.dumps(out))
 """
-SPILLING = {(f"sm_12{int(sm121)}a", f"{hidden}x{width}") for sm121, hidden, width in a8s.A8S_X_SPILLS}
 
 
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])

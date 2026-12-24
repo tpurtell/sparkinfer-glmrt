@@ -375,6 +375,12 @@ def test_a8_decode_kernel_tile_order_axis_and_cache_keys(hidden, inter, activati
             tile_order="option_c_n64_major",
             fitq_n64_major=False,
         )
+    # Its bodies read (scale, row sum) pairs: the 4B entries are the slot classes' alone.
+    assert k_def._factored_asc
+    with pytest.raises(ValueError, match="row_sums=False"):
+        a8r.W4A16MixedTrellisFitqA8Decode(
+            driver=_mk(8, 20175), tier0=_mk(4, 20175), tier1=_mk(4, 10325), live_rows=live_rows, row_sums=False,
+        )
     with pytest.raises(ValueError, match="disagrees with driver tile_order"):
         a8r.W4A16MixedTrellisFitqA8Decode(
             driver=_mk(8, 20175, tile_order="option_c_n64_major"),

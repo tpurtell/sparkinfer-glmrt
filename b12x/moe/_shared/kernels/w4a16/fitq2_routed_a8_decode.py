@@ -1438,6 +1438,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
     """Routed INT8 decode of a two-tier FITQ 2.0 layer: rot+quant, FC1, act+quant, FC2 (see module docstring).
     The compiled entry has the mixed Trellis ABI (``W4A16MixedTrellisKernel.__call__`` [+ optional ``live_rows_ptr``])."""
 
+    # Whether a kernel may keep the 4B block scale alone (``row_sums=False``). This class's bodies read (scale, sum_a).
+    scale_only_entries = False
+
     def __init__(
         self,
         *,
@@ -1466,6 +1469,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         self.is_gated = bool(self.driver.activation_is_gated)
         # ``row_sums``: 8B (scale, sum_a) per K128 block instead of the 4B scale. The paired decode and slot class X
         # take the centre out with sum_a; slot classes L, M and H keep the 4B scale.
+        if not row_sums and not self.scale_only_entries:
+            raise ValueError("the paired INT8 decode reads the row sum of every block: row_sums=False is for the slot "
+                             "classes without fq5 and fq5p5 only")
         self._factored_asc = bool(row_sums)
         if (
             self.driver.trellis_codebook != "fitq"

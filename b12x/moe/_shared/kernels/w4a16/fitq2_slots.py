@@ -69,7 +69,7 @@ from .fitq2_slots_a8_decode import (
     a8s_class_menu,
     a8s_marker,
     a8s_marker_kind,
-    a8s_spills,
+    a8s_refuse_spills,
 )
 from .fitq2_slots_ws_a16 import ws16s_canonical_kind
 from .fitq2_slots_ws_a8 import ws8s_canonical_kind
@@ -293,10 +293,7 @@ def compile_fitq2_slots(
     menu = a8s_class_menu(slot_class)
     from .fitq2_routed_a8_decode import _a8r_is_sm121
 
-    if a8s_spills(slot_class, hidden_size, intermediate_size, _a8r_is_sm121()):
-        raise ValueError(f"slot class {slot_class} (fq5, fq5p5) has no INT8 decode for experts of hidden size "
-                         f"{hidden_size} and width {intermediate_size} on this chip: it would spill registers. "
-                         "The 16-bit decode has a class X program for this shape")
+    a8s_refuse_spills(slot_class, hidden_size, intermediate_size, _a8r_is_sm121(), "compile_fitq2_slots")
     _validate_slot_plan(
         size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, moe_block_size=moe_block_size,
         activation=activation, activations=activations, warp_specialized=warp_specialized,
@@ -773,7 +770,9 @@ def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, interme
     kernel for three or four and for a layer holding a slot-only code (fq5p5, and fq5 on the INT8 decode).
     ``slot_package``: the layer belongs to a slot-class package, which binds slot programs only, so it is always
     ``"general"``. ``force`` names the program outright (benches, duels) and is refused where that program cannot
-    serve the layer. A path whose slot kernel this tree does not have is refused."""
+    serve the layer. A path whose slot kernel this tree does not have is refused, and so is a layer whose INT8 slot
+    program ``compile_fitq2_slots`` refuses at this shape. The dispatch sees one layer: a smaller layer of a class X
+    package is refused when the package's program is compiled."""
     where = "fitq2_slots_dispatch"
     if path not in SLOT_DISPATCH_PATHS:
         raise ValueError(f"{where}: unknown path {path!r} (expected one of {SLOT_DISPATCH_PATHS})")
@@ -784,6 +783,9 @@ def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, interme
         raise ValueError(f"{where}: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
     slot_only = sorted(set(kinds) & {*FITQ_SLOT_ONLY_KEYS.values(), *_SLOT_ONLY_KINDS.get(path, ())})
     old = None if slot_only else {1: "flat", 2: "paired"}.get(len(kinds))
+    if path == "a8_decode" and (old is None or slot_package or force == "general"):
+        sm121 = _dispatch_arch(arch) == "sm_121"
+        a8s_refuse_spills(a8s_class_for(markers), hidden_size, intermediate_size, sm121, where)
     if force is not None:
         if force not in ("flat", "paired", "general"):
             raise ValueError(f"{where}: unknown program {force!r} (expected 'flat', 'paired' or 'general')")

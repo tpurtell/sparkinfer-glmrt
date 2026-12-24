@@ -177,6 +177,14 @@ def a8s_spills(slot_class: str, hidden: int, width: int, sm121: bool) -> bool:
     return slot_class == "X" and (bool(sm121), int(hidden), int(width)) in A8S_X_SPILLS
 
 
+def a8s_refuse_spills(slot_class: str, hidden: int, width: int, sm121: bool, where: str) -> None:
+    """The one refusal of such a shape, for the compile entry and the dispatch."""
+    if a8s_spills(slot_class, hidden, width, sm121):
+        raise ValueError(f"{where}: slot class {slot_class} (fq5, fq5p5) has no INT8 decode for experts of hidden size "
+                         f"{hidden} and width {width} on this chip: it would spill registers. The 16-bit decode "
+                         "(path 'a16_decode') has a class X program for this shape")
+
+
 def _tile_words(kind: str) -> int:
     from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 
@@ -418,6 +426,8 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
     The compiled entry has the slot ABI (``__call__``): per slot ``s`` the six tier pointers
     ``t{s}_{w13,w2,w13_scales,w2_scales,w13_global,w2_global}_ptr``, the counts
     ``tier{s}_{gate,up,fc2}_experts`` and the code ``tier{s}_code``; one ``total_experts = E``."""
+
+    scale_only_entries = True    # classes L, M and H: no body of theirs reads a row sum
 
     def __init__(
         self,
