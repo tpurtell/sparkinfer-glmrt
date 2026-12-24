@@ -155,7 +155,7 @@ def _query_rope(g: GLMGeometry, query_row: int):
 def _index_post(g: GLMGeometry):
     return GlmIndexPost(heads=g.index_heads, eps=g.index_norm_eps,
                         weight_scale=float(g.index_heads) ** -0.5 * 128.0 ** -0.5,
-                        page_rows=g.page_rows)
+                        page_rows=g.page_rows, hadamard=getattr(g, "index_hadamard", False))
 
 
 def _kv_projection(g: GLMGeometry, kind: str, query_row: int, *, fp8: bool = False,
