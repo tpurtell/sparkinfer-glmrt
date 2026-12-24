@@ -1588,6 +1588,16 @@ class CoopSM120M128A8Mixin:
         active_m: Int32,
         workspace,
     ):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._r2_m128_fc1_act_a8_body(
+                a_src, a_meta_src, t0_w13, t1_w13, t0_w13_global, t1_w13_global,
+                c_out, intermediate_rotations, topk_weights,
+                packed_route_indices, block_expert_ids, packed_route_count,
+                descriptor_map, tier0_num_experts, tier1_num_experts,
+                tier0_gate_experts, tier1_gate_experts, tier0_up_experts, tier1_up_experts,
+                active_m, workspace,
+            )
+            return
         from .fitq_ws_a8 import _warp_all_i32
 
         lay = self._m128_fc1_layout
@@ -2583,6 +2593,14 @@ class CoopSM120M128A8Mixin:
         workspace,
         accum_shift: Int32,
     ):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._r2_m128_fc2_dispatch(
+                a_src, t0_w, t1_w, t0_global, t1_global, down_svh, topk_weights,
+                packed_route_indices, block_expert_ids, packed_route_count,
+                descriptor_map, tier0_num_experts, tier1_num_experts,
+                tier0_fc2_experts, tier1_fc2_experts, active_m, workspace, accum_shift,
+            )
+            return
         from .fitq_ws_a8 import (
             _RS_H128,
             _f32_as_u32,

@@ -1151,10 +1151,10 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
             )
         return exc.value.args[0]
 
-    # SM120 Qwen4 (H=2048, I=512, E=256, K=8): avg_routes=128 at m=4096, 32 at m=1024.
+        # SM120 Qwen4 (H=2048, I=512, E=256, K=8): avg_routes=128 at m=4096, 32 at m=1024.
     for bcast in (False, True):
         q4_k23 = plan(inter=512, experts=256, topk=8, bits=(2020, 2030), capacity=4096, broadcast_suh=bcast)
-        assert (q4_k23.ws_m128_fc1, q4_k23.ws_m128_fc2) == (False, False)
+        assert (q4_k23.ws_m128_fc1, q4_k23.ws_m128_fc2) == (True, True)
         q4_k46 = plan(inter=512, experts=256, topk=8, bits=(4, 1046), capacity=4096, broadcast_suh=bcast)
         assert (q4_k46.ws_m128_fc1, q4_k46.ws_m128_fc2) == (True, True)
         for bits in ((2020, 2030), (4, 1046)):
@@ -1166,7 +1166,7 @@ def test_sm120_m128_a8_static_policy_and_cache_keys(monkeypatch):
             gm_4k = plan(inter=1536, experts=64, topk=4, bits=bits, capacity=4096, broadcast_suh=bcast)
             assert (gm_4k.ws_m128_fc1, gm_4k.ws_m128_fc2) == (True, True)
         gm_1k_23 = plan(inter=1536, experts=64, topk=4, bits=(2020, 2030), capacity=1024, broadcast_suh=bcast)
-        assert (gm_1k_23.ws_m128_fc1, gm_1k_23.ws_m128_fc2) == (False, False)
+        assert (gm_1k_23.ws_m128_fc1, gm_1k_23.ws_m128_fc2) == (True, True)
         gm_1k_46 = plan(inter=1536, experts=64, topk=4, bits=(4, 1046), capacity=1024, broadcast_suh=bcast)
         assert (gm_1k_46.ws_m128_fc1, gm_1k_46.ws_m128_fc2) == (False, True)
 
