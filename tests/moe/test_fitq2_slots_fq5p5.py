@@ -25,6 +25,7 @@ import sys
 from dataclasses import fields, replace
 from pathlib import Path
 
+import cutlass.cute as cute  # module level: CuTe resolves a kernel's annotations in the module's globals
 import numpy as np
 import pytest
 import torch
@@ -458,7 +459,6 @@ def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
     """``mma.m16n8k32`` with ``u8`` A and ``s8`` B on this chip: all 256 x 256 byte pairs and the constant extremes,
     against INT32 arithmetic, from non-zero accumulators."""
     import cuda.bindings.driver as cuda
-    import cutlass.cute as cute
     from cutlass import Int32, Int64, Uint32
     from cutlass.cute.runtime import from_dlpack
 
