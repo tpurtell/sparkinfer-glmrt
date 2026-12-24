@@ -248,13 +248,22 @@ def test_output_step_against_the_cpu(n):
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_aot
 
     y, svh, want = _output_rows(4096, n, n)
-    program, want = compile_trellis_output_aot(features=n), want.bfloat16().cuda().view(torch.int16)
+    program, live = (compile_trellis_output_aot(features=n, live_rows=v) for v in (False, True))
+    want, count = want.bfloat16().cuda().view(torch.int16), torch.zeros(4, dtype=torch.int32, device="cuda")
     out = torch.empty((4096, n), dtype=torch.bfloat16, device="cuda")
     for rows in (*range(1, 130), 777, 2048, 2752, 4095, 4096):
         out.fill_(float("nan"))
         program.launch(y, svh, out, scalars=(rows, _limit()))
         torch.cuda.synchronize()
         assert torch.equal(out[:rows].view(torch.int16), want[:rows]) and bool(torch.isnan(out[rows:]).all()), rows
+    for bucket in (8, 16, 32, 48, 64, 128):
+        for rows in range(1, bucket + 1):
+            out[:129].fill_(float("nan"))
+            count.fill_(rows)
+            live.launch(y, svh, out, count, scalars=(bucket, _limit()))
+            torch.cuda.synchronize()
+            assert torch.equal(out[:rows].view(torch.int16), want[:rows]), (bucket, rows)
+            assert bool(torch.isnan(out[rows:129]).all()), (bucket, rows)
 
 
 @pytest.mark.parametrize("stack", STACKS)
