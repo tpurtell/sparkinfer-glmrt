@@ -116,7 +116,7 @@ def run_attention(kv, skew=None):
 
 CASES = {"mrope": run_mrope, "boundary": run_boundary, "indices": run_indices, "index_post": run_index_post,
          **{f"attention_{kv}": (lambda skew=None, kv=kv: run_attention(kv, skew))
-            for kv in ("fp8", "bf16", "i8:i8", "i4m:i8")}}
+            for kv in ("fp8", "bf16", "i8:i8", "i4:i8", "i4m:i8")}}
 
 
 @pytest.mark.parametrize("case", CASES)
