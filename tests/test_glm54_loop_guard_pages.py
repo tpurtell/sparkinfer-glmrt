@@ -88,7 +88,7 @@ def run_index_post(skew=None):
                   (iq, kw, torch.arange(ROWS), torch.tensor([61, 62, 63]), rope, rand(128), rand(128),
                    torch.zeros(ROWS, heads, 128, dtype=torch.uint8), torch.zeros(ROWS, heads),
                    torch.zeros(1, 64 * 132, dtype=torch.uint8), LIVE), (CAPACITY,),
-                  per_row=("iq", "kw", "positions", "index_slots", "q_fp8", "head_weights"), skew=skew)
+                  per_row=("iq", "kw", "positions", "slots", "q_fp8", "head_weights"), skew=skew)
     want, _ = ref.e4m3(ref.hadamard128(ref.index_rotate(iq, rope)))
     assert torch.equal(got["q_fp8"], want.view(torch.uint8))
 
