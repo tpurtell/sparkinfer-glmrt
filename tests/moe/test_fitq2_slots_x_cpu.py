@@ -1,7 +1,8 @@
-"""FITQ 2.0 slot class X (= H + fq5p5) on the CPU: registration, menus, planning, refusals and program identity.
+"""FITQ 2.0 slot class X on the CPU: registration, menus, planning, refusals and program identity.
 
-fq5p5 has no flat, paired or INT8 decode program: those paths refuse it by name, and the default dispatch sends a layer
-holding it (alone too) to the slot kernels."""
+X is H + fq5p5, and on the INT8 decode H + fq5 + fq5p5: that path's class H has no fq5, so that its programs stay what
+they were (#1193). fq5p5 has no flat or paired program, fq5 none on the INT8 decode: those paths refuse the codes by
+name, and the default dispatch sends a layer holding one (alone too) to the slot kernels."""
 from __future__ import annotations
 
 import ast
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from b12x.gemm.trellis_linear import _fitq, _fitq2
@@ -32,12 +34,15 @@ from tests._reference import fitq2_trellis as ref
 ROOT = Path(__file__).resolve().parents[2]
 M = dict(fs.A16_MARKER_OF)
 FQ5P5 = 10355
-# (classes, class order, menu of a class, smallest class of the codes) of each path that has class X.
+# (classes, class order, menu of a class, smallest class of the codes) of each path.
 PATHS = {
     "a16_decode": (a16g.A16G_CLASSES, a16g.A16G_CLASS_ORDER, a16g.a16g_class_menu, a16g.a16g_class_for),
     "a16_prefill": (ws16.WS16S_CLASSES, ws16.WS16S_CLASS_ORDER, ws16.ws16s_class_menu, ws16.ws16s_class_for),
     "a8_prefill": (ws8.WS8S_CLASSES, ws8.WS8S_CLASS_ORDER, ws8.ws8s_class_menu, ws8.ws8s_class_for),
+    "a8_decode": (a8s.A8S_CLASSES, a8s.A8S_CLASS_ORDER, a8s.a8s_class_menu, a8s.a8s_class_for),
 }
+# What class X has and class H has not, by path.
+ONLY_X = {path: ("fq5", "fq5p5") if path == "a8_decode" else ("fq5p5",) for path in PATHS}
 
 
 def test_fq5p5_has_one_marker_and_the_reference_decoders_constants():
@@ -56,16 +61,17 @@ def test_fq5p5_has_one_marker_and_the_reference_decoders_constants():
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_class_x_is_h_plus_fq5p5_and_only_fq5p5_layers_need_it(path):
+def test_class_x_is_h_plus_its_own_codes_and_only_their_layers_need_it(path):
     classes, order, menu, class_for = PATHS[path]
+    own = ONLY_X[path]
     assert order == ("L", "M", "H", "X")
-    assert set(classes["X"]) == set(classes["H"]) | {"fq5p5"} and len(menu("X")) == 15 and len(menu("H")) == 14
+    assert set(classes["X"]) == set(classes["H"]) | set(own) and len(menu("X")) == 15 == len(menu("H")) + len(own)
     assert not any(FQ5P5 in menu(c) for c in "LMH")
-    assert [k for k in classes["X"] if k != "fq5p5"] == list(classes["H"])
+    assert [k for k in classes["X"] if k not in own] == list(classes["H"])
     for kind, marker in M.items():
-        assert (class_for([marker]) == "X") == (kind == "fq5p5")
+        assert (class_for([marker]) == "X") == (kind in own)
         assert class_for([marker, FQ5P5]) == "X"
-    assert class_for([m for k, m in M.items() if k != "fq5p5"]) == "H"
+    assert class_for([m for k, m in M.items() if k not in own]) == "H"
 
 
 def test_class_tables_are_slices_and_sums_of_the_names_the_exporter_knows():
@@ -114,11 +120,6 @@ def test_the_int8_planners_take_a_smaller_layer_on_a_requested_class():
     assert ws8_host.ws8s_plan([M["fq2"]], slot_class="X") == "X"
     assert ws8_host.ws8s_plan([M["fq2"]], slot_class="H") == "H"
     assert ws8_host.ws8s_plan([M["fq2"]]) == "L"
-    with pytest.raises(ValueError, match="fq5p5"):      # the INT8 decode has no class X, whatever the codes
-        fs.compile_fitq2_slots(
-            size_m=16, hidden_size=1536, intermediate_size=768, top_k=8, route_num_experts=16, max_m_blocks=32,
-            sms=188, max_shared_mem=101376, force_tile_config=(64, 256, 64, 256), trellis_codebook="fitq",
-            tier_bits=(M["fq2"],), slot_class="X")
 
 
 def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
@@ -126,6 +127,7 @@ def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
     kw = dict(gated=True, descriptor_bits=9, experts=2)
     checks = {
         "a16_decode": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a16_decode", **kw),
+        "a8_decode": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a8_decode", **kw),
         "a16_prefill": lambda menu: ws16_host.validate_ws_a16_slot_layer([FQ5P5], counts, rows, menu=menu, **kw),
         "a8_prefill": lambda menu: ws8_host.validate_ws8s_layer([FQ5P5], counts, rows, menu=menu, **kw),
     }
@@ -169,43 +171,112 @@ def test_three_tier_programs_and_the_int8_prefill_eligibility_refuse_fq5p5_by_na
         assert not supported and "fq5p5" in why
 
 
-@pytest.mark.parametrize("path", ["a16_decode", "a16_prefill", "a8_prefill"])
+@pytest.mark.parametrize("path", PATHS)
 def test_dispatch_runs_fq5p5_on_the_slot_kernels_only(path):
     def go(*kinds, **kw):
         return fs.fitq2_slots_dispatch("sm_121", [M[k] for k in kinds], 1536, 384, 1024, path=path, **kw)
 
     assert go("fq5p5") == go("fq5", "fq5p5") == go("fq0p5", "fq5p5", "fq6") == "general"
     assert go("fq5p5", force="general") == "general"
-    assert go("fq5") == "flat" and go("fq4", "fq5") == "paired"
-    for kinds, program in ((("fq5p5",), "flat"), (("fq5", "fq5p5"), "paired")):
+    old = ("general", "general") if path == "a8_decode" else ("flat", "paired")
+    assert (go("fq5"), go("fq4", "fq5")) == old and go("fq4") == "flat"
+    for kinds, program in ((("fq5p5",), "flat"), (("fq4", "fq5p5"), "paired")):
         with pytest.raises(ValueError, match="fq5p5"):
             go(*kinds, force=program)
 
 
-# ------------------------------------------------------------------------------------------- no INT8 decode
-def test_int8_decode_refuses_fq5p5_and_class_x_by_name():
-    for refuse in (lambda: a8r_kind("fq5p5"), lambda: a8r_kind("fitq_q3k5p5"), lambda: a8r_tier_kinds((FQ5P5, 4)),
-                   lambda: a8s.a8s_class_for([2020, FQ5P5]), lambda: a8s.a8s_class_menu("X"),
-                   lambda: fs.canonical_slot_marker(FQ5P5, "t"), lambda: fs.fitq2_code_menu_mask([FQ5P5]),
-                   lambda: fs.fitq2_slots_dispatch("sm_120", [FQ5P5], 1536, 768, 16, path="a8_decode")):
+# ------------------------------------------------------------------------------------------- INT8 decode
+def test_the_paired_int8_decode_refuses_the_half_unit_codes_by_name():
+    for refuse in (lambda: a8r_kind("fq5p5"), lambda: a8r_kind("fitq_q3k5p5"), lambda: a8r_tier_kinds((FQ5P5, 4))):
         with pytest.raises(ValueError, match="fq5p5"):
             refuse()
+    with pytest.raises(ValueError, match="fq5 "):
+        a8r_tier_kinds((4, 1035))
+    assert a8r_tier_kinds((1035, FQ5P5), half_unit=True) == ("fq5", "fq5p5") == a8s.A8S_ROW_SUM_CODES
 
 
-@pytest.mark.parametrize("codes", [dict(slot_class="X"), dict(tier_bits=[FQ5P5]), dict(tier_bits=[2020, FQ5P5]),
-                                   dict(tier_bits=[2020], slot_class="X")], ids=str)
-def test_int8_decode_compile_refuses_class_x_by_name(codes, monkeypatch):
-    monkeypatch.setattr(mt, "b12x_compile", lambda *a, **k: pytest.fail("compiled"))
-    kw = {k: v for k, v in _FLAT_OR_PAIRED.items() if not k.endswith("num_experts")}
-    with pytest.raises(ValueError, match="fq5p5"):
-        fs.compile_fitq2_slots(**kw, route_num_experts=16, activations="a8", a8_decode=True, **codes)
+_A8_PLANS = r"""
+import sys
+sys.path.insert(0, "scripts")
+from b12x._lib.aot_target import describe_target
+target = describe_target(sys.argv[1])
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+seen = []
+mt.b12x_compile = lambda kernel, *a, **k: seen.append(kernel)
+mt.compile_w4a16_topk_sum = lambda **k: None
+kw = dict(size_m=16, hidden_size=1536, intermediate_size=768, top_k=8, route_num_experts=16, max_m_blocks=32, sms=48,
+          max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=(64, 256, 64, 256),
+          trellis_codebook="fitq", activations="a8", a8_decode=True)
+for codes, want in ((dict(tier_bits=[1035]), "X"), (dict(tier_bits=[2020, 10355]), "X"),
+                    (dict(tier_bits=[2020], slot_class="X"), "X"), (dict(tier_bits=[2020, 1046]), "H"),
+                    (dict(slot_class="L"), "L")):
+    fs._CACHE.clear()
+    launch = fs.compile_fitq2_slots(**kw, **codes)
+    kernel = seen.pop()
+    assert launch.slot_class == want == kernel.slot_class and kernel._factored_asc == (want == "X"), codes
+    size = 8 if want == "X" else 4        # bytes per route and K128 block, FC1's gate and up tables back to back
+    assert kernel.layout["asc_up"] - kernel.layout["asc_gate"] == 16 * 8 * (1536 // 128) * size, codes
+try:
+    fs.compile_fitq2_slots(**kw, tier_bits=[1035], slot_class="H")
+except ValueError as e:
+    assert "not all in class H" in str(e), e
+else:
+    raise AssertionError("class H took fq5")
+print("plans ok")
+"""
+
+
+@pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
+def test_the_int8_decode_plans_class_x_and_leaves_class_h_without_row_sums(arch):
+    """fq5 and fq5p5 layers reach the compiler as class X; only X stores row sums beside the block scales."""
+    assert [a8s.a8s_row_sums(c) for c in "LMHX"] == [False, False, False, True]
+    proc = subprocess.run([sys.executable, "-c", _A8_PLANS, arch], capture_output=True, text=True, timeout=600,
+                          cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
+    assert proc.returncode == 0 and "plans ok" in proc.stdout, proc.stdout[-2000:] + proc.stderr[-4000:]
+
+
+@pytest.mark.parametrize("kind", ["fq5", "fq5p5"])
+def test_raw_codes_with_the_row_sum_are_the_reference_fragments_and_stay_in_range(kind):
+    """``2 * dot(a, q) - centre2 * sum(a)`` is the reference's ``dot(a, 2q - centre2)`` for the largest block sums and
+    random ones, inside the ``2^22`` of the kernel's FP32 conversion, and no INT32 step on the way overflows. -128 is in
+    range as well, though the quantiser never gives it (next test)."""
+    code = ref.CODES[kind]
+    q_max = code.centre2                       # the codes are symmetric around the centre: 0 .. 2 * centre
+    codes = ref.decode_codes(np.random.default_rng(5).bytes(4 * code.words * 256), kind)
+    assert 0 <= int(codes.min()) and int(codes.max()) <= q_max <= 255
+    rng = np.random.default_rng(1193)
+    blocks = [(np.full(128, a), np.full(128, q)) for a in (-128, -127, 127) for q in (0, q_max)]
+    blocks += [(np.where(rng.random(128) < 0.5, 127, -128), rng.integers(0, 2, 128) * q_max) for _ in range(50)]
+    blocks += [(rng.integers(-128, 128, 128), rng.integers(0, q_max + 1, 128)) for _ in range(50)]
+    largest = {}
+    for a, q in blocks:
+        dot, total = int(a @ q), int(a.sum())
+        got = 2 * dot - code.centre2 * total
+        assert got == int(a @ (2 * q - code.centre2))
+        assert max(abs(2 * dot), abs(code.centre2 * total)) + 0x4B400000 < 2 ** 31
+        kernel = np.uint32((0x4B400000 + got) & 0xFFFFFFFF).view(np.float32) - np.float32(12582912.0)
+        assert float(kernel) == got            # the magic-number conversion is exact
+        largest[bool((a == -128).any())] = max(largest.get(bool((a == -128).any()), 0), abs(got))
+    assert largest == {False: 128 * 127 * code.centre2, True: 128 * 128 * code.centre2} and largest[True] < 2 ** 22
+
+
+def test_the_quantiser_never_gives_minus_128():
+    """Every FP16 magnitude as a block's largest, and the smaller ones nearest to it: ``rne(fl(x * fl(127 / amax)))`` is
+    at most 127 in magnitude. The activations are FP16 (contract of ``fitq2_routed_a8_decode``)."""
+    amax = np.arange(0x7C00, dtype=np.uint16).view(np.float16).astype(np.float32)
+    amax = np.maximum(amax, np.float32(1e-8))
+    inv = np.float32(127.0) / amax
+    assert np.isfinite(inv).all() and np.rint(amax * inv).max() == 127 and np.rint(-amax * inv).min() == -127
+    assert float((amax.astype(np.float64) * inv).max()) < 127 * (1 + 2.0 ** -23)
 
 
 # ---------------------------------------------------------------------------------- X and H never share a name
-def test_menu_masks_of_x_and_h_differ_by_the_fq5p5_bit_alone():
-    bit = 1 << fs.FITQ2_CODE_LADDER.index("fq5p5")
+def test_menu_masks_of_x_and_h_differ_by_the_bits_of_their_codes_alone():
     masks = {"a16_decode": fs.fitq2_code_menu_mask_a16, "a16_prefill": ws16_host.fitq2_code_menu_mask_ws_a16}
     for path, (_, _, menu, _) in PATHS.items():
+        bit = sum(1 << fs.FITQ2_CODE_LADDER.index(kind) for kind in ONLY_X[path])
         mask = masks.get(path, fs.fitq2_code_menu_mask_a16)
         assert mask(menu("X")) == mask(menu("H")) | bit and not mask(menu("H")) & bit
 
@@ -222,7 +293,7 @@ specs = []
 mt.b12x_compile = lambda kernel, *a, compile_spec, **k: specs.append(compile_spec)
 mt.compile_w4a16_topk_sum = lambda **k: None
 out = []
-for p in fsp.programs(arch):
+for p in fsp.programs(arch) + [p for p in fsp.other_programs(arch) if p["path"] == "a8_decode"]:
     for cls in "LMHX":
         specs.clear()
         launch = fsp.compile_program(p, cls, target)
@@ -241,7 +312,7 @@ def test_no_two_classes_share_a_program_fingerprint(arch):
                           cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     records = json.loads(proc.stdout.split("RESULT", 1)[1])
-    assert len(records) == 4 * {"sm_120a": 56, "sm_121a": 84}[arch]
+    assert len(records) == 4 * {"sm_120a": 56 + 12, "sm_121a": 84 + 18}[arch]
     for field in ("hash", "spec"):
         assert len({r[field] for r in records}) == len(records), field
     by_program = {}
