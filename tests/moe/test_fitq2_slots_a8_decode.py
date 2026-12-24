@@ -245,8 +245,8 @@ _LAUNCH: dict = {}
 
 
 def launch_for(slot_class, capacity, shape, *, order="input_major", live_rows=True, gated=True, experts=EXPERTS,
-               top_k=TOP_K):
-    key = (slot_class, capacity, shape[:2], order, live_rows, gated, experts, top_k)
+               top_k=TOP_K, output_dtype="bf16"):
+    key = (slot_class, capacity, shape[:2], order, live_rows, gated, experts, top_k, output_dtype)
     if key not in _LAUNCH:
         device = torch.device("cuda", torch.cuda.current_device())
         props = torch.cuda.get_device_properties(device)
@@ -256,7 +256,7 @@ def launch_for(slot_class, capacity, shape, *, order="input_major", live_rows=Tr
                   top_k=top_k, max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
                   trellis_codebook="fitq", moe_block_size=8, rotation_input_dtype="bf16",
-                  full_rotation_output_dtype="bf16", direct_topk_routes=False, activations="a8", a8_decode=True,
+                  full_rotation_output_dtype=output_dtype, direct_topk_routes=False, activations="a8", a8_decode=True,
                   live_rows=live_rows, tile_order=order,
                   activation="silu" if gated else CLAMPED_RELU2, swiglu_limit=None if gated else 16.0)
         launch = compile_fitq2_slots(slot_class=slot_class, **kw)
@@ -298,11 +298,14 @@ def single_rows(layer, slot_class, shape, x, ids, w, *, order, gated=True):
     return torch.cat(out)
 
 
-def live_rows_ladder(layer, slot_class, shape, x, ids, w, want, label, *, order, gated=True, caps=CAPACITIES):
+def live_rows_ladder(layer, slot_class, shape, x, ids, w, want, label, *, order, gated=True, caps=CAPACITIES,
+                     output_dtype="bf16"):
     """One captured live-rows graph per capacity; every live count replayed bitwise against ``want``."""
+    bits = {"bf16": torch.int16, "fp32": torch.int32}[output_dtype]
     live = torch.ones(1, dtype=torch.int32, device=x.device)
     for cap in caps:
-        launch, buffers = launch_for(slot_class, cap, shape, order=order, live_rows=True, gated=gated)
+        launch, buffers = launch_for(slot_class, cap, shape, order=order, live_rows=True, gated=gated,
+                                     output_dtype=output_dtype)
         b = bind(layer, launch)
         xc, wc, ic = x[:cap].contiguous(), w[:cap].contiguous(), ids[:cap].contiguous()
         live.fill_(cap)
@@ -321,7 +324,7 @@ def live_rows_ladder(layer, slot_class, shape, x, ids, w, want, label, *, order,
                 torch.cuda.synchronize()
                 assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
                 got = buffers.output[:rows]
-                assert torch.equal(got.view(torch.int16), want[:rows].view(torch.int16)), \
+                assert got.dtype == want.dtype and torch.equal(got.view(bits), want[:rows].view(bits)), \
                     f"{label} cap={cap} rows={rows}: differs from the single-row runs"
                 if rows < cap:
                     assert torch.isnan(buffers.output[rows:cap]).all(), f"{label} cap={cap} rows={rows}: tail"

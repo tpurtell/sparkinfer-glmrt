@@ -3,11 +3,13 @@ two: INT8 decode and INT8 prefill.
 
 Decode is bitwise: every row count from 1 to 64 on every route equals the NumPy reference, and the engine's input step
 plus GEMM, exact and with live rows, gives the same bits; 65 to 128 rows run as 64 and the rest. The prefill equals
-the FP64 product of its own INT8 activations up to FP32 rounding. Its last bits may depend on the row count, by
-design of the shared kernel. ``kv_a`` (N 576) stays BF16 in the package: its projection gives a row the same bits at
-every row count. The guard-page runs end every buffer at an unmapped page."""
+the FP64 product of its own INT8 activations up to FP32 rounding, and those activations and their scales equal a CPU
+quantiser bit for bit. The last bits of the product may depend on the row count, by design of the shared kernel.
+``kv_a`` (N 576) stays BF16 in the package: its projection gives a row the same bits at every row count. The guard-page
+runs end every buffer at an unmapped page."""
 from __future__ import annotations
 
+import functools
 import re
 import subprocess
 import sys
@@ -52,6 +54,21 @@ def _signs_and_rows(k, rows, seed):
     x[min(3, rows - 1), 128:256] = 0  # a zero block meets the amax floor
     signs = (torch.randint(0, 2, (k,), device="cuda", generator=gen) * 2 - 1).to(torch.float16)
     return x.to(torch.bfloat16), signs
+
+
+def _quantised(x, signs):
+    """The prefill's INT8 activations ``[rows, blocks, 128]`` and FP32 scales ``[rows, blocks]``, computed on the CPU:
+    FP32 butterflies from the closest pair outwards, then ``round(v * fl(127 / amax))``, ties to even, and
+    ``amax * fl(1 / 127)``. Every step is one correctly rounded FP32 operation, so the bits are defined."""
+    one = functools.partial(torch.tensor, dtype=torch.float32)
+    h = x.cpu().float() * signs.cpu().float()
+    for bit in range(7):
+        low, high = h.reshape(-1, 2, 1 << bit).unbind(1)
+        h = torch.stack((low + high, low - high), 1)
+    h = h.reshape(len(x), -1, 128) * one(0.088388347648)
+    amax = h.abs().amax(-1)
+    inverse = torch.where(amax > 0, one(127.0) / amax, one(0.0))
+    return (h.double() * inverse.double()[..., None]).round().to(torch.int8), amax * one(1.0 / 127.0)
 
 
 # ------------------------------------------------------------------------------------------------ INT8 decode
@@ -179,27 +196,34 @@ def test_prefill_against_fp64(shape, codebook):
     scratch = torch.empty(program.scratch["scratch"](4096), dtype=torch.uint8, device="cuda")
     exact = weight.exact().cuda()
     out = torch.empty((4096, n), device="cuda")
+    want_q, want_scale = (torch.cat(part).cuda() for part in zip(*(_quantised(rows, signs) for rows in x.split(512))))
     for rows in (1, 65, 777, 2048, 2752, 4095, 4096):
         scratch.fill_(0xA5)
         out.fill_(float("nan"))
         program.launch(x, signs, weight.payload, scratch, out, scalars=(rows, _limit()))
         torch.cuda.synchronize()
         assert bool(torch.isnan(out[rows:]).all()), rows
-        # The INT8 activations the kernel left in its scratch, times their scales: no quantisation error in between.
-        # The order is set by the quantiser that writes both, and nothing outside the kernel reads them. Activations go
-        # row by row. Scales go block by block, at kb * rows + row, so their stride is the rows of this launch, not the
-        # capacity: h128_quantize_a8_k128 in b12x/gemm/trellis_linear/_fitq_a8.py (line 581) on SM121 and
+        # The INT8 activations and scales the kernel left in its scratch, checked against the CPU, then multiplied: no
+        # quantisation error in between. The quantiser that writes both sets their order. Activations go row by row.
+        # Scales go block by block, at kb * rows + row, so their stride is the rows of this launch, not the capacity:
+        # h128_quantize_a8_k128 in b12x/gemm/trellis_linear/_fitq_a8.py (line 581) on SM121 and
         # h128_quantize_a8_k128_2d in _sm120_a8.py (line 388) on SM120. The offsets are asc_off, _fitq_a8.py line 354.
         aq = scratch[:rows * k].view(torch.int8).view(rows, k // 128, 128)
         at = (4096 * k + 255) // 256 * 256
-        scale = scratch[at:at + rows * (k // 128) * 4].view(torch.float32).view(k // 128, rows).T[..., None]
+        scale = scratch[at:at + rows * (k // 128) * 4].view(torch.float32).view(k // 128, rows).T
+        off = (aq.short() - want_q[:rows].short()).abs()
+        assert int(off.max()) == 0, f"{rows} rows: {int((off > 0).sum())} INT8 activations differ, by up to {int(off.max())}"
+        assert torch.equal(_bits(scale), _bits(want_scale[:rows])), f"{rows} rows: scales differ"
         for a in range(0, rows, 512):
-            want = (aq[a:a + 512].double() * scale[a:a + 512].double()).reshape(-1, k) @ exact
+            want = (aq[a:a + 512].double() * scale[a:a + 512, :, None].double()).reshape(-1, k) @ exact
             got = out[a:min(rows, a + 512)].double()
             assert float((got - want).norm() / want.norm()) < 1e-5, (rows, a)
-        rotated = pre._had128_cpu_double(x[:min(rows, 256)].cpu().double() * signs.cpu().double()).cuda()
-        want = rotated @ exact
-        assert float((out[:len(want)].double() - want).norm() / want.norm()) < 8e-3, rows
+        # Without the kernel's activations: the first and last rows and both sides of every multiple of 128.
+        some = sorted({r for at in range(0, rows + 128, 128) for r in (at - 1, at) if 0 <= r < rows}
+                      | set(range(min(rows, 64))) | set(range(max(0, rows - 64), rows)))
+        want = pre._had128_cpu_double(x[some].cpu().double() * signs.cpu().double()).cuda() @ exact
+        off = (out[some].double() - want).norm(dim=1) / want.norm(dim=1)
+        assert float(off.max()) < 1e-2, (rows, some[int(off.argmax())])
 
 
 # ------------------------------------------------------------------------------------------------ kv_a in BF16
