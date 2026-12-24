@@ -303,8 +303,8 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, kind: str):
 
 # ------------------------------------------------------------------------------------------------- dense kernels
 # The dense kernels (#1037) read FITQ 2.0 tiles. Their program keys stay the codebook ids
-# (``fitq_t4`` = fq4, ``fitq_q4k6`` = fq6, ``fitq_plain8`` = plain8, the planar ``fitq_q3k4p5`` / ``fitq_q3k5`` /
-# ``fitq_q3k5p5`` = fq4p5 / fq5 / fq5p5); tile sizes and the outer tile order are unchanged.
+# (``fitq_t4`` = fq4, ``fitq_q4k6`` = fq6, ``fitq_plain8`` = plain8, the planar fq2 through fq3p5 and
+# fq4p5 through fq5p5); tile sizes and the outer tile order are unchanged.
 #
 # Operand order. Every A16 consumer reads activations in the m16n8k16 logical k order, which the activation producer
 # writes (:data:`FITQ2_A16_K_PERM` per 16-wide chunk), so A16 activation loads (ldmatrix or direct) are today's.
@@ -320,8 +320,11 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, kind: str):
 # group ``g`` the words ``C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]``, so a lane reads ``C[2g..2g+1]`` and
 # ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads (shared by both dense C5 and routed C6 under
 # ``fitq_q4k6``). plain8 tiles are the lane-order re-tile (staged word ``2l + h`` is 2.0 step word ``32h + l``).
-FITQ2_DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
-                    "fitq_q3k5p5": "fq5p5"}
+FITQ2_DENSE_CODE = {
+    "fitq_fq2": "fq2", "fitq_q3k2p5": "fq2p5", "fitq_fq3": "fq3", "fitq_q2k3p5": "fq3p5",
+    "fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
+    "fitq_q3k5p5": "fq5p5",
+}
 FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g,
                                                               17 + 4 * g, 19 + 4 * g))
 FITQ2_FQ4_STAGED_ORDER = tuple(w for g in range(8) for w in (2 * g, 2 * g + 1, 16 + 2 * g, 17 + 2 * g))
@@ -497,12 +500,10 @@ def fitq2_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
     """2.0-order replacement of ``_fitq.fitq_a16_codes`` for the planar dense codes: packed bytes of the lane's two
     steps, ``2q`` for Q3 codes whose doubled centre fits a byte, else ``q`` (the input of
     ``fitq_q_codes_to_half2x4``)."""
-    from ._fitq import FITQ_A16_CODES
-
     code = FITQ2_DENSE_CODE[kind]
     r0, r1 = fitq2_lane_codes(*fitq2_lane_states(base, lane, code, global_tile=global_tile), lane, code)
-    spec = FITQ_A16_CODES[kind]
-    if spec.q3 and spec.centre2 <= 127:
+    spec = FITQ2_CODES[code]
+    if spec.coarse == 3 and spec.centre2 <= 127:
         return r0 + r0, r1 + r1
     return r0, r1
 
@@ -510,11 +511,9 @@ def fitq2_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
 def fitq2_native_s8(base, lane: Int32, kind: str, *, global_tile: bool = False):
     """2.0-order replacement of ``_fitq.fitq_native_s8``: the two INT8 B registers (half 0, half 1) of a planar code
     (wide codes hold ``q - floor(centre)`` and need the per-block row correction, as today)."""
-    from ._fitq import FITQ_A16_CODES
-
-    spec = FITQ_A16_CODES[kind]
+    spec = FITQ2_CODES[FITQ2_DENSE_CODE[kind]]
     a, b = fitq2_a16_codes(base, lane, kind, global_tile=global_tile)
-    if not spec.q3:
+    if spec.coarse == 2:
         a, b = a + a, b + b
     centre = spec.centre2 if spec.centre2 <= 127 else spec.centre2 // 2
     bias = Uint32((128 - centre) * 0x01010101)

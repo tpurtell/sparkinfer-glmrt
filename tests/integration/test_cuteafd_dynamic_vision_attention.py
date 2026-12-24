@@ -11,7 +11,7 @@ def _l2():
     return size
 
 
-@pytest.mark.parametrize("heads,dim",[(12,128),(16,80),(16,128)])
+@pytest.mark.parametrize("heads,dim",[(12,128),(16,64),(16,80),(16,128)])
 def test_runtime_rows_tile_boundaries_and_legacy_exactness(heads,dim):
     require_b12x()
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
@@ -35,7 +35,7 @@ def test_runtime_rows_tile_boundaries_and_legacy_exactness(heads,dim):
         assert torch.equal(lse,legacy_lse[:,:rows]), (heads,dim,rows,"lse")
 
 
-@pytest.mark.parametrize("heads,dim",[(12,128),(16,80)])
+@pytest.mark.parametrize("heads,dim",[(12,128),(16,64),(16,80)])
 def test_official_maximum_65536_rows_without_new_compile_key(heads,dim):
     require_b12x()
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
@@ -55,9 +55,34 @@ def test_official_maximum_65536_rows_without_new_compile_key(heads,dim):
     assert torch.isfinite(lse).all()
 
 
-# 16x96 became the Hy4 vision geometry (6a8ed140); 16x64 stays unsupported.
-@pytest.mark.parametrize("heads,dim",[(0,128),(12,80),(16,64)])
+@pytest.mark.parametrize("heads,dim",[(0,128),(12,80),(16,48)])
 def test_invalid_dynamic_geometry(heads,dim):
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
     with pytest.raises(ValueError):
         compile_dynamic_vision_attention_aot(heads=heads,dim=dim)
+
+
+def test_glm54_largest_image_matches_float32():
+    """8000 image tokens are 32000 patches, past the 16384-row full-image program.
+
+    Nonzero Q/K make every row depend on all keys, so a clipped row extent or a
+    wrong LSE stride shows up here.
+    """
+    require_b12x()
+    from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    rows,heads,dim=32000,16,64
+    generator=torch.Generator().manual_seed(1208)
+    q,k,v=[torch.randn(rows,heads,dim,generator=generator).bfloat16().cuda() for _ in range(3)]
+    out=torch.empty_like(q)
+    lse=torch.empty(heads,rows,device="cuda")
+    cu=torch.tensor([0,rows],device="cuda",dtype=torch.int32)
+    program=compile_dynamic_vision_attention_aot(heads=heads,dim=dim)
+    with kernel_resolution_guard():
+        program.launch(q,k,v,out,lse,cu,scalars=[rows,dim**-.5,_l2()])
+    keys,values=k.float().permute(1,2,0),v.float().transpose(0,1)
+    for start in range(0,rows,1000):
+        scores=torch.bmm(q[start:start+1000].float().transpose(0,1),keys)*dim**-.5
+        expected=torch.bmm(scores.softmax(-1),values).transpose(0,1)
+        assert (out[start:start+1000].float()-expected).abs().max().item()<2e-3, start
+        assert (lse[:,start:start+1000]-scores.logsumexp(-1)).abs().max().item()<1e-3, start

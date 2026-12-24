@@ -375,6 +375,12 @@ def test_a8_decode_kernel_tile_order_axis_and_cache_keys(hidden, inter, activati
             tile_order="option_c_n64_major",
             fitq_n64_major=False,
         )
+    # Its bodies read (scale, row sum) pairs: the 4B entries are the slot classes' alone.
+    assert k_def._factored_asc
+    with pytest.raises(ValueError, match="row_sums=False"):
+        a8r.W4A16MixedTrellisFitqA8Decode(
+            driver=_mk(8, 20175), tier0=_mk(4, 20175), tier1=_mk(4, 10325), live_rows=live_rows, row_sums=False,
+        )
     with pytest.raises(ValueError, match="disagrees with driver tile_order"):
         a8r.W4A16MixedTrellisFitqA8Decode(
             driver=_mk(8, 20175, tile_order="option_c_n64_major"),
@@ -628,7 +634,8 @@ def test_paired_launch_shape_splitk_and_n128_bounds():
 
 def test_slot_bounds_stay_isolated_from_paired_layout():
     """Review #4301 regression guard (b): slot bounds & SMEM layouts come strictly from the 1-warp-per-N16
-    4-byte-scale slot model, never from the paired 4w x 2 N16 / 8-byte factored-centre layout."""
+    slot model, never from the paired 4w x 2 N16 layout. Classes L, M and H keep 4 B per block; class X has the row
+    sum of fq5 and fq5p5 beside the scale, 8 B."""
     from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
     from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 
@@ -638,15 +645,16 @@ def test_slot_bounds_stay_isolated_from_paired_layout():
     assert paired.layout["asc_up"] - paired.layout["asc_gate"] == paired.capacity_routes * paired.nkb_h * 8
 
     for cls in a8s.A8S_CLASS_ORDER:
-        menu_tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES[cls])
+        menu_tiers = tuple(_mk(4, m) for m in a8s.a8s_class_menu(cls))
         slots = a8s.W4A16MixedTrellisFitqA8DecodeSlots(
-            driver=_mk(8, MARKERS[a8s.A8S_CLASSES[cls][-1]]),
+            driver=_mk(8, a8s.a8s_class_menu(cls)[-1]),
             menu_tiers=menu_tiers,
             slot_class=cls,
             sm121=False,
         )
-        assert slots._factored_asc is False
-        assert slots.layout["asc_up"] - slots.layout["asc_gate"] == slots.capacity_routes * slots.nkb_h * 4
+        assert slots._factored_asc is (cls == "X")
+        entry = 8 if cls == "X" else 4
+        assert slots.layout["asc_up"] - slots.layout["asc_gate"] == slots.capacity_routes * slots.nkb_h * entry
         # Every cooperative slot route uses 32 * nt threads (1 warp/N16) and the 1-warp-per-N16 launch bound.
         for (is_fc1, nt, b_sub), plan in slots.route_plans.items():
             if b_sub == a8r.A8R_COOP_BSUB:

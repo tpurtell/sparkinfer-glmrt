@@ -1,8 +1,8 @@
 """Offline cubin goldens of the #1053 (b) slot INT8 decode class binaries (CPU only, both arches).
 
 Compiles the L / M / H class binaries for Qwen4 (H2048 I512), GLM Flash (H4096 I2048) and NemoChonk (H768 I4096,
-ungated), both tile orders, with ``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM
-function with ``cuobjdump``:
+ungated) and class X for GLM Flash (I2048, I1024) and Hy4-flash (H1536, I1536 and I768), both tile orders, with
+``CUDA_VISIBLE_DEVICES=""`` and ``CUTE_DSL_KEEP=cubin``, and audits every GEMM function with ``cuobjdump``:
 - STACK == LOCAL == 0 and no LDL / STL;
 - the CTAs/SM the registers, threads and shared bytes allow equal the GOLDEN of the route exactly (review #3874 I4):
   each golden is the best paired residency among the layers the class serves (the paired pinned launch bounds), so a
@@ -34,6 +34,11 @@ GOLDEN = {
     **{("sm_121a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LM" for fc in ("FC1", "FC2")},
     **{("sm_121a", g, "H", fc, 4, 0): 5 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
     ("sm_121a", "q4", "L", "FC1", 4, 0): 7, ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
+    # Class X (#1193): class H's residency on every route.
+    **{("sm_120a", g, "X", fc, nt, 0): n for g in ("glmf", "glmf2", "hy4f", "hy4f2") for fc in ("FC1", "FC2")
+       for nt, n in ((4, 5), (8, 3))},
+    ("sm_120a", "glmf2", "X", "FC1", 2, 1): 3, ("sm_120a", "hy4f2", "X", "FC1", 2, 2): 2,
+    **{("sm_121a", g, "X", fc, 4, 0): 5 for g in ("glmf", "glmf2", "hy4f", "hy4f2") for fc in ("FC1", "FC2")},
 }
 
 _WORKER = r'''
@@ -47,10 +52,13 @@ from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 
 RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)")
 GEOMS = {"q4": (2048, 512, 256, 8, "silu"), "glmf": (4096, 2048, 288, 8, "silu"),
-         "nemo": (768, 4096, 512, 10, "clamped_relu2")}
+         "nemo": (768, 4096, 512, 10, "clamped_relu2"), "glmf2": (4096, 1024, 288, 8, "silu"),
+         "hy4f": (1536, 1536, 512, 16, "silu"), "hy4f2": (1536, 768, 512, 16, "silu")}
 CASES = [("q4", c, o) for c in "LMH" for o in ("input_major", "n64_major")] + [
     ("glmf", "L", "input_major"), ("glmf", "M", "n64_major"), ("glmf", "H", "input_major"),
-    ("nemo", "L", "n64_major"), ("nemo", "M", "input_major"), ("nemo", "H", "n64_major")]
+    ("nemo", "L", "n64_major"), ("nemo", "M", "input_major"), ("nemo", "H", "n64_major"),
+    ("glmf", "X", "input_major"), ("glmf2", "X", "n64_major"),
+    ("hy4f", "X", "n64_major"), ("hy4f2", "X", "input_major")]
 dump = os.environ["CUTE_DSL_DUMP_DIR"]
 records = []
 for geom, cls, order in CASES:

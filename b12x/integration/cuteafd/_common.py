@@ -48,6 +48,9 @@ __all__ = [
     "DSV4Geometry",
     "FLASH",
     "GLM53",
+    "GLM54",
+    "GLM54_LOOP",
+    "GLM54Geometry",
     "GLM53_FLASH",
     "GLMFGeometry",
     "KDAGeometry",
@@ -199,6 +202,33 @@ class GLMGeometry:
 
 
 GLM53 = GLMGeometry()
+
+
+@dataclass(frozen=True)
+class GLM54Geometry(GLMGeometry):
+    """GLM 5.4 (``glm_loop``): GLM 5.3's widths with a Hadamard step in the DSA indexer.
+
+    ``loop_window > 0`` is the attention of the second loop cycle: one index row holds the
+    first cycle's top-k and then the ``loop_window`` newest rows of the cycle's own KV, both
+    in one record pool, so one softmax covers both.
+    """
+
+    name: str = "glm54"
+    index_hadamard: bool = True
+    loop_window: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.loop_window < 0 or self.loop_window % 64:
+            raise ValueError("loop_window must be a non-negative multiple of the 64-candidate tile")
+
+    @property
+    def sparse_topk(self) -> int:
+        return self.index_topk + self.loop_window
+
+
+GLM54 = GLM54Geometry()
+GLM54_LOOP = GLM54Geometry(name="glm54_loop", loop_window=128)
 
 
 @dataclass(frozen=True)

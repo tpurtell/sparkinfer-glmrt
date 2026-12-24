@@ -12,7 +12,8 @@ packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121),
     PYTHONPATH=<new tree>  python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out new.json
     python scripts/fitq2_slot_programs.py diff base.json new.json
 
-``tests/moe/test_fitq2_slots_x_resources.py`` runs the audit for class X.
+The C6 and INT8 decode programs are listed with ``--other``. ``tests/moe/test_fitq2_slots_x_resources.py`` runs the
+audit for class X, INT8 decode included.
 """
 from __future__ import annotations
 
@@ -61,8 +62,8 @@ def programs(arch: str) -> list[dict]:
 
 
 def other_programs(arch: str) -> list[dict]:
-    """Decode programs of the same shapes on the kernels class X does not have: the SM120 C6 and the INT8 decode
-    (exact and live rows)."""
+    """The other decode programs of the same shapes: the SM120 C6 (which has no class X) and the INT8 decode (exact and
+    live rows)."""
     shapes = [{k: v for k, v in p.items() if k not in ("path", "cap", "dynamic")} for p in programs(arch)
               if p["path"] == "a8_prefill" and p["cap"] == PREFILL_CAPS[0]]
     c6 = [dict(s, path="c6_decode", cap=c) for s in shapes if FAMILIES[s["family"]][-1]
@@ -77,9 +78,18 @@ def name(p: dict) -> str:
 
 def work(arch: str, classes, match: str = "", other: bool = False) -> list[dict]:
     """The programs of ``classes`` whose name holds the regular expression ``match``; ``other``: those of
-    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers."""
+    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers. Without the
+    INT8 decode programs :func:`refused` names."""
     source = other_programs(arch) if other else programs(arch)
-    return [q for c in classes for p in source if re.search(match, name(q := dict(p, cls=c)))]
+    return [q for c in classes for p in source
+            if re.search(match, name(q := dict(p, cls=c))) and not refused(q)]
+
+
+def refused(p: dict) -> bool:
+    """Whether ``compile_fitq2_slots`` refuses this INT8 decode program because it would spill registers."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import a8s_spills
+
+    return p["path"].startswith("a8_decode") and a8s_spills(p["cls"], p["hidden"], p["width"], p["arch"] == "sm_121a")
 
 
 def compile_program(p: dict, slot_class: str, target):

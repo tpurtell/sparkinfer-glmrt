@@ -155,7 +155,12 @@ def _query_rope(g: GLMGeometry, query_row: int):
 def _index_post(g: GLMGeometry):
     return GlmIndexPost(heads=g.index_heads, eps=g.index_norm_eps,
                         weight_scale=float(g.index_heads) ** -0.5 * 128.0 ** -0.5,
-                        page_rows=g.page_rows)
+                        page_rows=g.page_rows, hadamard=getattr(g, "index_hadamard", False))
+
+
+def _hadamard_geometry(g: GLMGeometry) -> dict:
+    """What the manifest says about the step, of the programs that run ``_index_post``."""
+    return {"index_hadamard": True} if getattr(g, "index_hadamard", False) else {}
 
 
 def _kv_projection(g: GLMGeometry, kind: str, query_row: int, *, fp8: bool = False,
@@ -886,7 +891,7 @@ def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: 
             Operand("scratch", torch.uint8, "[index_producer_scratch_bytes]", "scratch"),
         ), live_rows)
         name, geometry = "glm_index_producer", {"hidden": h, "q_lora_rank": q, "index_heads": i,
-                                                "eps": g.index_norm_eps}
+                                                "eps": g.index_norm_eps, **_hadamard_geometry(g)}
     else:
         launch = (_OutputW8Prefill if prefill else _OutputW8Decode)(g, rows_cap)
         program_launch = _OutputW8DecodeLive(launch) if live_rows else launch
@@ -1109,7 +1114,7 @@ def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_r
                     q_lora_rank=q, record_bytes=record_bytes, page_rows=g.page_rows,
                     norm_eps=g.norm_eps, index_norm_eps=g.index_norm_eps,
                     fp8_weights=fp8_only is not None, mode=fp8_only, query_row=pitch,
-                    **bms_geometry,
+                    **bms_geometry, **(_hadamard_geometry(g) if stage == "index_post" else {}),
                     **({"live_rows": True} if live_rows else {}))
     key = (g, stage, max_rows, fp8_only, pitch)
     if kv_tag is not None:
@@ -1233,7 +1238,7 @@ def compile_glm_index_producer_aot(g: GLMGeometry = GLM53, *, max_rows: int, fp8
         program_launch, name="glm_index_producer", operands=operands, scalars=(Scalar("rows"),),
         key=(max_rows, fp8, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "q_lora_rank": q, "index_heads": i, "max_rows": max_rows, "fp8_weights": fp8,
-                  "eps": g.index_norm_eps, **({"live_rows": True} if live_rows else {})},
+                  "eps": g.index_norm_eps, **_hadamard_geometry(g), **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: index_producer_scratch_bytes(g, rows)},
         doc=__doc__,
     )

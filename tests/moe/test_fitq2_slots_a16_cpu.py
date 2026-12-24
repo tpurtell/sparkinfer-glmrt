@@ -164,10 +164,9 @@ def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes(monkeypatch):
 
     assert go("fq2") == "flat" and go("fq1p25", "fq2") == "paired"
     assert go("fq1p25", "fq1p75", "fq2") == "general" and go("fq2", slot_package=True) == "general"
-    # fq5 has an A16 body but no INT8 one: the path picks the code check.
+    # fq5 has a paired A16 program but no paired INT8 one: the path picks the program.
     assert go("fq4", "fq5") == "paired" and go("fq3", "fq4", "fq5") == "general"
-    with pytest.raises(ValueError, match="fq5"):
-        fs.fitq2_slots_dispatch("sm_120", _markers("fq4", "fq5"), 2048, 512, 16, path="a8_decode")
+    assert fs.fitq2_slots_dispatch("sm_120", _markers("fq4", "fq5"), 2048, 512, 16, path="a8_decode") == "general"
     with pytest.raises(ValueError, match="stored-width alias"):
         fs.fitq2_slots_dispatch("sm_120", [2], 2048, 512, 16, path="a16_decode")
     # Every path has a slot kernel now, under the same policy; a path without one is still refused by name.
@@ -183,7 +182,7 @@ def test_bench_backend_serves_a16_decode():
     be = fs.bench_backend()
     assert be.refuse("a16d", _markers("fq1", "fq1p5", "fq2p5")) is None
     assert be.refuse("a16d", _markers("fq4", "fq5")) is None
-    assert be.refuse("a8d", _markers("fq4", "fq5")) is not None
+    assert be.refuse("a8d", _markers("fq4", "fq5")) is None
     assert be.refuse("a8p", _markers("fq4", "fq5")) is None
     assert be.refuse("a16p", _markers("fq4", "fq5")) is None
     assert "unknown path a32p" in be.refuse("a32p", _markers("fq2",))
