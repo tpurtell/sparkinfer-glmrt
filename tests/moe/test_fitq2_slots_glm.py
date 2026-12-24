@@ -204,20 +204,27 @@ def test_prefill_matches_the_emulator_at_every_batch_position(shape, name, monke
     slots.test_int8_prefill_matches_the_emulator_at_every_batch_position(shape, name, monkeypatch)
 
 
+@pytest.mark.parametrize("name", (MIXED, "fq3"))
 @pytest.mark.parametrize("cap", slots.PREFILL_CAPS)
 @pytest.mark.parametrize("shape", SHAPES)
-def test_every_prefill_capacity(shape, cap, monkeypatch):
-    """Full and one row short of full."""
+def test_every_prefill_capacity(shape, cap, name, monkeypatch):
+    """Full and one row short of full, for both classes a package ships. Class M gives class H's bits."""
     slots._keep_one_shape(shape)
     x, ids, w = slots._inputs(shape, cap)
     launch, buffers = slots._launch(shape, "a8_prefill", cap)
-    bound = slots._bind("a8_prefill", slots._layer(shape, MIXED, True)[0], launch)
+    assert launch.slot_class == _class(name) and launch.size_m == cap
+    layer = slots._layer(shape, name, True)[0]
+    bound = slots._bind("a8_prefill", layer, launch)
     head = slots._run("a8_prefill", x[:64], ids[:64], w[:64], bound, buffers)
-    slots._emulate(shape, MIXED, launch, buffers, bound, x[:64], ids[:64], w[:64], head, f"{shape} {cap}", monkeypatch)
+    slots._emulate(shape, name, launch, buffers, bound, x[:64], ids[:64], w[:64], head, f"{shape} {name} {cap}", monkeypatch)
     want = slots._run("a8_prefill", x, ids, w, bound, buffers, fill=slots.FILLS[1])
-    assert_bitwise_equal(want[:64], head, f"{shape} {cap}")
+    assert_bitwise_equal(want[:64], head, f"{shape} {name} {cap}")
     got = slots._run("a8_prefill", x[:-1], ids[:-1], w[:-1], bound, buffers)
-    assert_bitwise_equal(got, want[:-1], f"{shape} {cap} less one row")
+    assert_bitwise_equal(got, want[:-1], f"{shape} {name} {cap} less one row")
+    if launch.slot_class != "H":
+        launch, buffers = slots._launch(shape, "a8_prefill", cap, slot_class="H")
+        got = slots._run("a8_prefill", x, ids, w, slots._bind("a8_prefill", layer, launch), buffers)
+        assert_bitwise_equal(got, want, f"{shape} {name} {cap} class H against {_class(name)}")
     slots._LAUNCH.clear()
 
 
