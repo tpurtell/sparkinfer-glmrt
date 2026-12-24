@@ -1,10 +1,10 @@
-"""Every slot class X program (H + fq5p5) of the Hy4-flash and GLM-5.3-Flash expert shapes, compiled offline for both
+"""Every slot class X program (H + fq5p5) of every family in ``scripts/fitq2_slot_programs.py``, compiled offline for both
 chips and audited with ``cuobjdump`` (CPU only): no stack, no local memory, no LDL / STL.
 
 The tightest shape is the INT8 prefill of Hy4-flash at width 384 on Spark: it uses 252 registers, so the next value
 that lives across its K loop spills. This test is what notices.
 
-It compiles 84 SM121 and 56 SM120 programs; ``B12X_AUDIT_WORKERS`` sets the number of processes (default: half the
+It compiles 104 SM121 and 66 SM120 programs; ``B12X_AUDIT_WORKERS`` sets the number of processes (default: half the
 CPUs, at most 8; about 3 GB each)."""
 from __future__ import annotations
 
