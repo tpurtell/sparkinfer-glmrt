@@ -56,16 +56,21 @@ def _signs_and_rows(k, rows, seed):
     return x.to(torch.bfloat16), signs
 
 
-def _quantised(x, signs):
-    """The prefill's INT8 activations ``[rows, blocks, 128]`` and FP32 scales ``[rows, blocks]``, computed on the CPU:
-    FP32 butterflies from the closest pair outwards, then ``round(v * fl(127 / amax))``, ties to even, and
-    ``amax * fl(1 / 127)``. Every step is one correctly rounded FP32 operation, so the bits are defined."""
-    one = functools.partial(torch.tensor, dtype=torch.float32)
-    h = x.cpu().float() * signs.cpu().float()
+def _had128(rows):
+    """``H128`` of every 128 values of FP32 ``rows`` on the CPU: butterflies from the closest pair outwards, then the
+    scale. Every step is one correctly rounded FP32 operation, so the bits are defined."""
+    h = rows.cpu()
     for bit in range(7):
         low, high = h.reshape(-1, 2, 1 << bit).unbind(1)
         h = torch.stack((low + high, low - high), 1)
-    h = h.reshape(len(x), -1, 128) * one(0.088388347648)
+    return h.reshape(rows.shape) * torch.tensor(0.088388347648, dtype=torch.float32)
+
+
+def _quantised(x, signs):
+    """The prefill's INT8 activations ``[rows, blocks, 128]`` and FP32 scales ``[rows, blocks]``, computed on the CPU:
+    :func:`_had128`, then ``round(v * fl(127 / amax))``, ties to even, and ``amax * fl(1 / 127)``, bit for bit."""
+    one = functools.partial(torch.tensor, dtype=torch.float32)
+    h = _had128(x.float() * signs.float()).reshape(len(x), -1, 128)
     amax = h.abs().amax(-1)
     inverse = torch.where(amax > 0, one(127.0) / amax, one(0.0))
     return (h.double() * inverse.double()[..., None]).round().to(torch.int8), amax * one(1.0 / 127.0)
@@ -159,7 +164,8 @@ def test_gate_and_up_in_one_launch(stack, codebook):
     n = widths[0]
     x, signs = _signs_and_rows(k, 64, n)
     payloads = [pre._FitqWeight(np.random.default_rng(i), k, n, 1, codebook).payload for i in range(2)]
-    step = tl.compile_trellis_input_a8_decode_aot(input_features=k, output_features=2 * n, codebook=codebook)
+    step, live_step = (tl.compile_trellis_input_a8_decode_aot(
+        input_features=k, output_features=2 * n, codebook=codebook, live_rows=v) for v in (False, True))
     single = tl.compile_trellis_linear_a8_decode_prequant_aot(
         input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook], codebook=codebook)
     scratch = torch.empty(a8d_scratch_bytes(64, k, 2 * n), dtype=torch.uint8, device="cuda")
@@ -177,7 +183,8 @@ def test_gate_and_up_in_one_launch(stack, codebook):
             assert torch.equal(_bits(out[:rows]), _bits(torch.cat(want, 1))) and bool(torch.isnan(out[rows:]).all()), rows
             out.fill_(float("nan"))
             count.fill_(rows)
-            step.launch(x, signs, scratch, scalars=(64, _limit()))
+            scratch.fill_(0xA5)
+            live_step.launch(x, signs, scratch, count, scalars=(64, _limit()))
             live.launch(*payloads, scratch, out, count, scalars=(64, _limit()))
             assert torch.equal(_bits(out[:rows]), _bits(torch.cat(want, 1))) and bool(torch.isnan(out[rows:]).all()), rows
 
@@ -224,6 +231,120 @@ def test_prefill_against_fp64(shape, codebook):
         want = pre._had128_cpu_double(x[some].cpu().double() * signs.cpu().double()).cuda() @ exact
         off = (out[some].double() - want).norm(dim=1) / want.norm(dim=1)
         assert float(off.max()) < 1e-2, (rows, some[int(off.argmax())])
+
+
+# ------------------------------------------------------------------------------------------------ output step, LM head
+def _output_rows(rows, n, seed):
+    """FP32 partial rows, FP16 output scales with signs, and ``H128(row) * svh`` in FP32 from the CPU."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    y = torch.randn((rows, n), device="cuda", generator=gen) * torch.exp(torch.randn((rows, 1), device="cuda", generator=gen))
+    svh = (torch.randn(n, device="cuda", generator=gen) + 2).to(torch.float16)
+    svh[torch.rand(n, device="cuda", generator=gen) < 0.5] *= -1
+    return y, svh, _had128(y) * svh.cpu().float()
+
+
+@pytest.mark.parametrize("n", (1024, 2048, 6144, 8192, 12288, 16384))
+def test_output_step_against_the_cpu(n):
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_aot
+
+    y, svh, want = _output_rows(4096, n, n)
+    program, want = compile_trellis_output_aot(features=n), want.bfloat16().cuda().view(torch.int16)
+    out = torch.empty((4096, n), dtype=torch.bfloat16, device="cuda")
+    for rows in (*range(1, 130), 777, 2048, 2752, 4095, 4096):
+        out.fill_(float("nan"))
+        program.launch(y, svh, out, scalars=(rows, _limit()))
+        torch.cuda.synchronize()
+        assert torch.equal(out[:rows].view(torch.int16), want[:rows]) and bool(torch.isnan(out[rows:]).all()), rows
+
+
+@pytest.mark.parametrize("stack", STACKS)
+def test_output_step_of_gate_and_up_against_the_cpu(stack):
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot
+
+    widths = STACKS[stack]
+    y, svh, want = _output_rows(64, sum(widths), widths[0])
+    exact, live = (compile_trellis_output_stacked_aot(widths=widths, live_rows=v) for v in (False, True))
+    out, want = torch.empty_like(y).bfloat16(), want.bfloat16().cuda().view(torch.int16)
+    signs, count = svh.split(widths), torch.zeros(4, dtype=torch.int32, device="cuda")
+    for rows in range(1, 65):
+        out.fill_(float("nan"))
+        exact.launch(y, *signs, out, scalars=(rows, _limit()))
+        torch.cuda.synchronize()
+        assert torch.equal(out[:rows].view(torch.int16), want[:rows]) and bool(torch.isnan(out[rows:]).all()), rows
+        for bucket in {b for b in (8, 16, 32, 48, 64) if b >= rows}:
+            out.fill_(float("nan"))
+            count.fill_(rows)
+            live.launch(y, *signs, out, count, scalars=(bucket, _limit()))
+            torch.cuda.synchronize()
+            assert torch.equal(out[:rows].view(torch.int16), want[:rows]), (bucket, rows)
+            assert bool(torch.isnan(out[rows:]).all()), (bucket, rows)
+
+
+@pytest.mark.parametrize("codebook", CODES)
+def test_lm_head_of_1_to_129_rows(codebook):
+    """The 16-bit chain of the engine: rotation and output step bit for bit against the CPU, the product against FP64,
+    and every row count up to the program's exact cap with the same bits. The fused K8 program gives the chain's bits."""
+    from b12x.integration.cuteafd import trellis_linear as tl
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
+
+    k, n, cap = 6144, 154880, 129
+    x, signs = _signs_and_rows(k, cap, n)
+    program = tl.compile_trellis_linear_aot(input_features=k, output_features=n, bits=ref.DENSE_BITS[codebook],
+                                            codebook=codebook, rotation_count=1, input_dtype="bf16")
+    assert program.geometry["exact_row_cap"] == cap
+    rotate = compile_trellis_input_aot(features=k, output_dtype="bf16", fitq2_order=True)
+    finish = compile_trellis_output_aot(features=n, output_dtype="f32")
+    rotated, ones = torch.empty_like(x), torch.empty(k // 128, dtype=torch.float16, device="cuda")
+    rotate.launch(x, signs, rotated, ones, scalars=(cap, _limit()))
+    torch.cuda.synchronize()
+    h = _had128(x.float() * signs.float()).bfloat16()
+    assert torch.equal(rotated.cpu().view(torch.int16), ref.a16_permute(h.view(torch.int16))) and bool((ones == 1).all())
+    # Every place takes a tile from a random pool, because decoding 3.7 million different ones takes minutes. The tiles
+    # run through 128 outputs after another, then come all row scales.
+    rng = np.random.default_rng(n + k)
+    raw, q = ref.dense_tiles(rng, 1 << 15, codebook)
+    raw = torch.tensor(np.frombuffer(raw, dtype=np.uint8), device="cuda").view(1 << 15, -1)
+    values = ref.dense_engine_tiles(q, codebook).cuda().double()
+    srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float32)
+    scale, tiles, exact = ref.engine_scale(srow, ref.DENSE_CODE[codebook]).cuda().double(), [], []
+    for a in range(0, n, 128):
+        pick = torch.tensor(rng.integers(0, 1 << 15, k // 2), device="cuda")
+        tiles.append(raw[pick].flatten())
+        exact.append(h.double().cuda() @ (ref.unit_matrix(values[pick], "gate", k) * scale[a:a + 128]))
+    payload = torch.cat((*tiles, srow.view(torch.uint8).cuda()))
+    assert payload.numel() == tl.fitq_payload_bytes(k, n, codebook)
+    exact = torch.cat(exact, 1)
+    del tiles
+    table = torch.tensor([rotated.data_ptr()], dtype=torch.int64, device="cuda")
+    partial = torch.empty(program.scratch["partial"](cap) // 4, device="cuda")
+    want, out = torch.empty((cap, n), device="cuda"), torch.empty((cap, n), device="cuda")
+    program.launch(table, payload, ones, partial, want, scalars=(cap, 0, _limit()))
+    torch.cuda.synchronize()
+    off = (want.double() - exact).view(cap, -1, 128).norm(dim=2) / exact.view(cap, -1, 128).norm(dim=2)
+    assert float(off.max()) < 1e-5, (float(off.max()), int(off.argmax()))
+    for rows in range(1, cap + 1):
+        out.fill_(float("nan"))
+        partial.fill_(float("nan"))
+        program.launch(table, payload, ones, partial, out, scalars=(rows, 0, _limit()))
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(out[:rows]), _bits(want[:rows])) and bool(torch.isnan(out[rows:]).all()), rows
+    svh = _output_rows(1, n, 3)[1]
+    done = (_had128(want) * svh.cpu().float()).cuda()
+    for rows in (cap, 65, 64, 17, 1):
+        out.fill_(float("nan"))
+        finish.launch(want, svh, out, scalars=(rows, _limit()))
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(out[:rows]), _bits(done[:rows])) and bool(torch.isnan(out[rows:]).all()), rows
+    if codebook == "fitq_plain8":
+        fused = tl.compile_trellis_linear_fused_aot(
+            input_features=k, output_features=n, codebook=codebook, max_rows=cap, output_dtype="f32")
+        scratch = torch.empty(fused.scratch["scratch"](cap), dtype=torch.uint8, device="cuda")
+        for rows in range(1, cap + 1):
+            out.fill_(float("nan"))
+            scratch.fill_(0xA5)
+            fused.launch(x, payload, signs, svh, scratch, out, scalars=(rows, _limit()))
+            torch.cuda.synchronize()
+            assert torch.equal(_bits(out[:rows]), _bits(done[:rows])) and bool(torch.isnan(out[rows:]).all()), rows
 
 
 # ------------------------------------------------------------------------------------------------ kv_a in BF16
