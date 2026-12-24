@@ -1,5 +1,6 @@
-"""Streaming routed MXFP8 W8A8 experts (Inkling 2 Small: E4M3 weights with
-UE8M0 scales per row and 32-wide K group, MXFP8 K32 activations).
+"""Streaming routed MXFP8 W8A8 experts (E4M3 weights with UE8M0 scales per
+row and 32-wide K group, MXFP8 K32 activations): Inkling 2 (SiTU) and the
+GLM 5.4 shape (SwiGLU).
 
 Arithmetic follows the cuteafd Inkling 2 reference (``python/reference/
 families/inkling2/model.py::moe_forward``, #1915; the same rule as vLLM
@@ -13,6 +14,13 @@ families/inkling2/model.py::moe_forward``, #1915; the same rule as vLLM
 
 ``gamma_r`` is the row's routing weight (``route_scale * softmax(logsigmoid)``),
 applied before the FC2 quantization: the combine is an unweighted sum.
+
+``activation="silu_bf16_product"`` (GLM 5.4) is the other contract: no softcaps,
+and the route weight multiplies the FC2 output in the combine::
+
+    act       = bf16(bf16(silu(bf16(gate))) * bf16(up))
+    y         = bf16(mxfp8(act) . dequant(w2_e))
+    out[r]    = bf16(sum_k gamma[r, k] * y[r, k])
 
 Kernels, both on the ``stream`` route's 128-row expert chunks (``MoePrep``):
 
@@ -68,7 +76,7 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._decode_recipe import PLACEMENT, Stated, mxfp8_sum
 from ._fp8_moe_kernels import _i32_at, _round_bf16
-from ._fp8_moe_stream import STREAM_TILE_M, StreamFp8GateUp, _chunk, _u8_weight
+from ._fp8_moe_stream import STREAM_TILE_M, StreamFp8GateUp, _chunk, _swiglu, _u8_weight
 from ._mxfp4_down_a8_plan import mxfp4_scale_row_bytes, mxfp8_down_row_bytes
 
 __all__ = ["GroupedGamma", "StreamMxfp8Down", "StreamMxfp8GateUp", "SITU_GATE_CAP", "SITU_UP_CAP"]
@@ -81,7 +89,8 @@ SITU_UP_CAP = 25.0
 class StreamMxfp8GateUp(StreamFp8GateUp):
     """``act[p] = mxfp8(situ(x_p . gate_e, x_p . up_e) * gamma_p)`` over E4M3
     ``w1``/``w3`` ``[E, I, H]`` with UE8M0 ``s1``/``s3`` ``[E, I, H/32]``;
-    grid ``(I / 32, max_tiles)``, 256 threads, 128-K steps (see module docstring)."""
+    grid ``(I / 32, max_tiles)``, 256 threads, 128-K steps (see module docstring).
+    ``activation="silu_bf16_product"``: ``act[p] = mxfp8(swiglu(gate, up))``, no gamma."""
 
     inter_alignment = 32
     # Shared memory on SM120 (101,376 B max): A ring 3 x 16 KiB, weights 3 x 8 KiB,
@@ -91,10 +100,16 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
     a_ring = 3
 
     def __init__(self, *, inter: int, hidden: int, experts: int, gate_cap: float = SITU_GATE_CAP,
-                 up_cap: float = SITU_UP_CAP, row_addresses: bool = False, mini_prefill: bool = False):
+                 up_cap: float = SITU_UP_CAP, row_addresses: bool = False, mini_prefill: bool = False,
+                 activation: str = "situ"):
+        if activation not in ("situ", "silu_bf16_product"):
+            raise ValueError(f"MXFP8 stream gate/up has no activation {activation!r}")
         super().__init__(inter=inter, hidden=hidden, experts=experts, limit=0.0, qmma=True,
                          row_addresses=row_addresses)
         self.mini_prefill = bool(mini_prefill)
+        self.situ = activation == "situ"
+        if self.mini_prefill and not self.situ:
+            raise ValueError("the MXFP8 mini prefill kernel is SiTU only")
         self.gate_cap, self.up_cap = float(gate_cap), float(up_cap)
         if self.gate_cap <= 0 or self.up_cap <= 0:
             raise ValueError("SiTU caps must be positive")
@@ -114,17 +129,19 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
         base = ("stream_gate_up_mxfp8", 1, self.inter, self.hidden, self.experts, self.a_ring, self.w_ring,
                 self.gate_cap, self.up_cap, self.act_row_bytes) + (
                     ("row_addresses",) if self.row_addresses else ()) + (
-                    ("wire_align8",) if self.row_bytes % 16 else ())
+                    ("wire_align8",) if self.row_bytes % 16 else ()) + (
+                    () if self.situ else ("silu_bf16_product",))
         return base + ("mini_prefill", 3) if self.mini_prefill else base
 
     def decode_recipe(self, stages) -> dict:
         a = Stated(self)
         if a.mini_prefill:
             raise ValueError("the MXFP8 mini prefill kernel is not a decode kernel")
+        situ = {"function": "situ", "gate_cap": a.gate_cap, "up_cap": a.up_cap, "factor": "route weight",
+                "round": "bf16"}
         return a.recipe(stages, {
             "gate_up": mxfp8_sum(a.hidden),
-            "activation": {"function": "situ", "gate_cap": a.gate_cap, "up_cap": a.up_cap, "factor": "route weight",
-                           "round": "bf16"},
+            "activation": situ if a.situ else {"function": "silu_bf16_product", "round": "bf16"},
             "down_input": {"format": "mxfp8", "block": 32}}, schedule=(
                 "inter", "experts", "row_addresses", "row_bytes", "k_steps", "a_bytes", "half_bytes", "s_bytes",
                 "act_row_bytes", "act_stride", "scale_cols", "sc_stride", "threads", "cols", "inter_alignment",
@@ -149,8 +166,10 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
     def __call__(self, x: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, w1: cute.Pointer,
                  s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, act: cute.Pointer, max_tiles: Int32,
                  stream: cuda.CUstream, grouped_gamma: cute.Pointer = None):
-        if cutlass.const_expr(grouped_gamma is None):
-            raise ValueError("the MXFP8 stream gate/up applies the route weight before FC2: pass grouped_gamma")
+        if cutlass.const_expr(self.situ and grouped_gamma is None):
+            raise ValueError("the SiTU MXFP8 stream gate/up applies the route weight before FC2: pass grouped_gamma")
+        if cutlass.const_expr(not self.situ and grouped_gamma is not None):
+            raise ValueError("the SwiGLU MXFP8 stream weighs the routes in the combine: no grouped_gamma")
         if cutlass.const_expr(self.mini_prefill):
             from ._inkling2_mini_moe import (
                 MINI_EXPERTS, MINI_HIDDEN, MINI_INTER, MINI_MMA_THREADS,
@@ -252,7 +271,7 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
     def kernel(self, x: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, weight_g: cute.Tensor,
                weight_u: cute.Tensor, s1: cute.Pointer, s3: cute.Pointer, act: cute.Pointer,
                tma_g: cute.CopyAtom, tma_u: cute.CopyAtom, w_layout: cute.ComposedLayout,
-               Storage: cutlass.Constexpr, grouped_gamma: cute.Pointer):
+               Storage: cutlass.Constexpr, grouped_gamma: cute.Pointer = None):
         n_blk = Int32(cute.arch.block_idx()[0])
         tile = Int32(cute.arch.block_idx()[1])
         smem = cutlass_utils.SmemAllocator()
@@ -348,20 +367,27 @@ class StreamMxfp8GateUp(StreamFp8GateUp):
                     self._step_mx(step, slot, sa, sw, ss, sc, warp_m, warp_n, lane, g, acc)
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
-            # Epilogue: SiTU x gamma per (row, column) into the drained A ring as BF16 ...
-            gamma_t = cute.make_ptr(Float32, Int64(grouped_gamma.toint()), cute.AddressSpace.gmem, assumed_align=4)
+            # Epilogue: SiTU x gamma (or SwiGLU) per (row, column) into the drained A ring as BF16 ...
+            if cutlass.const_expr(self.situ):
+                gamma_t = cute.make_ptr(Float32, Int64(grouped_gamma.toint()), cute.AddressSpace.gmem,
+                                        assumed_align=4)
             if active:
                 for mt in cutlass.range_constexpr(2):
                     for half in cutlass.range_constexpr(2):
                         row = warp_m * Int32(32) + Int32(16 * mt + 8 * half) + g
                         if row < live:
-                            gamma = Float32(gamma_t[first + row])
+                            if cutlass.const_expr(self.situ):
+                                gamma = Float32(gamma_t[first + row])
                             for nt in cutlass.range_constexpr(2):
                                 fg = 4 * (4 * mt + nt) + 2 * half
                                 fu = 4 * (4 * mt + nt + 2) + 2 * half
                                 col = warp_n * Int32(16) + Int32(8 * nt) + Int32(2) * j
-                                v0 = self.activation(acc[fg], acc[fu], gamma)
-                                v1 = self.activation(acc[fg + 1], acc[fu + 1], gamma)
+                                if cutlass.const_expr(self.situ):
+                                    v0 = self.activation(acc[fg], acc[fu], gamma)
+                                    v1 = self.activation(acc[fg + 1], acc[fu + 1], gamma)
+                                else:
+                                    v0 = _swiglu(acc[fg], acc[fu], 0.0)
+                                    v1 = _swiglu(acc[fg + 1], acc[fu + 1], 0.0)
                                 st_shared_u32(sa + row * Int32(self.act_stride) + col * Int32(2),
                                               pack_f32x2_to_bfloat2(v0, v1))
             cute.arch.sync_threads()

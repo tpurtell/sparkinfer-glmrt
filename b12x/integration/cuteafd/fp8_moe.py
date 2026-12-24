@@ -322,7 +322,8 @@ class Fp8MoeGeometry:
     tp: int = 1
     swiglu_limit: float = 0.0
     # "fp8": E4M3 + FP32 128x128 scales; "mxfp4": packed E2M1 + UE8M0 per 32;
-    # "mxfp8": E4M3 + UE8M0 per 32 (Inkling 2; SiTU, route weight before FC2);
+    # "mxfp8": E4M3 + UE8M0 per 32 (Inkling 2: SiTU, route weight before FC2;
+    # GLM 5.4: unclamped SwiGLU, route weight in the combine);
     # "nvfp4": packed E2M1 + E4M3 per 16 + an FP32 alpha per expert.
     weights: str = "fp8"
     # NVFP4 requires A4 at every row count; a16 remains for other weight formats.
@@ -343,15 +344,15 @@ class Fp8MoeGeometry:
         if self.activation not in ("silu_bf16_product", "silu_post_clamp_fp32_product", "swigluoai", "situ",
                                    "clamped_relu2", SILU_FP32_ONCE):
             raise ValueError("unknown expert activation contract")
-        # SiTU (route weight before FC2) is the Inkling contract: MXFP8 W8A8 experts always carry it,
-        # and NVFP4 carries it only as the dynamic-amax W4A4 route.
+        # SiTU (route weight before FC2) is the Inkling contract: MXFP8 W8A8 experts, and NVFP4 only as
+        # the dynamic-amax W4A4 route. MXFP8 experts take unclamped SwiGLU besides (GLM 5.4).
         if self.scale_convention not in ("multiplier", "divisor", "modelopt"):
             raise ValueError("NVFP4 scale convention must be multiplier, divisor or modelopt")
         if self.scale_convention != "multiplier" and (self.weights != "nvfp4" or self.activation == "situ"):
             raise ValueError("nondefault scale conventions require static NVFP4 W4A4 experts")
         situ = self.activation == "situ"
-        if self.weights == "mxfp8" and not situ:
-            raise ValueError("MXFP8 experts carry the SiTU contract (route weight before FC2)")
+        if self.weights == "mxfp8" and not situ and (self.activation != "silu_bf16_product" or self.swiglu_limit != 0):
+            raise ValueError("MXFP8 experts carry SiTU (route weight before FC2) or unclamped silu_bf16_product")
         if situ and not (self.weights == "mxfp8" or (self.weights == "nvfp4" and self.activations == "a4")):
             raise ValueError("SiTU is the Inkling contract: MXFP8 W8A8 or dynamic-amax NVFP4 W4A4 experts")
         if self.activation == "swigluoai":
@@ -427,6 +428,11 @@ class Fp8MoeGeometry:
         return self.weights == "nvfp4" and self.activation == "situ"
 
     @property
+    def gamma_before_fc2(self) -> bool:
+        """SiTU MXFP8: the route weight multiplies the activation, and the combine is a plain sum."""
+        return self.weights == "mxfp8" and self.activation == "situ"
+
+    @property
     def mxfp4_a8(self) -> bool:
         """Ungated MXFP4 W4A8 routed experts (NemoChonk / Mistral Large 5 clamped_relu2)."""
         return self.weights == "mxfp4" and self.activations == "a8"
@@ -492,6 +498,8 @@ GEOMETRIES = {
     "minimax_nvfp4a4": Fp8MoeGeometry("minimax_nvfp4a4", hidden=6144, experts=128, top_k=4, intermediate=3072,
                                      swiglu_limit=7.0, weights="nvfp4", activations="a4",
                                      activation="swigluoai", swiglu_alpha=1.702, swiglu_beta=1.0, scale_convention="divisor"),
+    # GLM 5.4 (glm_loop) MXFP8 W8A8 experts: GLM 5.3's shape and SwiGLU, UE8M0 scales per 32.
+    "glm_mxfp8": Fp8MoeGeometry("glm_mxfp8", hidden=6144, experts=256, top_k=8, intermediate=2048, weights="mxfp8"),
     # NVIDIA ModelOpt NVFP4 releases: native W4A4 at every row count.
     "glm_nvfp4": Fp8MoeGeometry("glm_nvfp4", hidden=6144, experts=256, top_k=8, intermediate=2048, weights="nvfp4", activations="a4"),
     "glmf_nvfp4": Fp8MoeGeometry("glmf_nvfp4", hidden=4096, experts=288, top_k=8, intermediate=2048,
@@ -605,7 +613,7 @@ def _regions(g: Fp8MoeGeometry, route: str, rows: int, wire: bool = True,
             pairs * 4,                                 # pair_pos
             stream_max_tiles(g.experts, pairs) * STREAM_TILE_M * act_bytes,  # SwiGLU, chunk-padded rows
             pairs * g.hidden * 2,                      # down output
-        ] + ([pairs * 4] if g.weights == "mxfp8" else []) \
+        ] + ([pairs * 4] if g.gamma_before_fc2 else []) \
           + ([] if wire or g.weights in ("mxfp4", "mxfp8") else [rows * (g.hidden + g.hidden // 32)])
     grouped = _grouped_rows(g, route, rows)
     act_rows = rows if route == "decode" else grouped
@@ -898,9 +906,11 @@ class _StreamRoute:
             if not wire:
                 raise ValueError("MXFP8 W8A8 experts take FP8 K32 wire rows")
             self.gate_up = StreamMxfp8GateUp(inter=i, hidden=h, experts=e, gate_cap=g.situ_gate_cap,
-                                             up_cap=g.situ_up_cap, row_addresses=row_addresses)
+                                             up_cap=g.situ_up_cap, row_addresses=row_addresses,
+                                             activation=g.activation)
             self.down = StreamMxfp8Down(hidden=h, inter=i, experts=e)
-            self.gamma = GroupedGamma(top_k=k)
+            if g.gamma_before_fc2:
+                self.gamma = GroupedGamma(top_k=k)
         elif g.weights == "mxfp4":
             self.gate_up = StreamMxfp4GateUp(inter=i, hidden=h, experts=e, limit=g.swiglu_limit,
                                              qmma=MXFP4_STREAM_QMMA and wire,
@@ -911,7 +921,7 @@ class _StreamRoute:
                                            qmma=FP8_STREAM_QMMA and prefill != "w8a16", row_addresses=row_addresses)
             self.down = StreamFp8Down(hidden=h, inter=i, experts=e)
         self.core_only = False
-        self.combine = MoeCombine(hidden=h, top_k=k, row_addresses=row_addresses, unit_weights=self.mxfp8)
+        self.combine = MoeCombine(hidden=h, top_k=k, row_addresses=row_addresses, unit_weights=g.gamma_before_fc2)
 
     def key(self) -> tuple:
         return ("stream", self.max_tiles, self.wire, self.gate_up.key(), self.down.key(), self.combine.key())
@@ -965,7 +975,7 @@ class _StreamRoute:
             self.gamma(pair_pos, weights, gamma, rows, stream)
             self.gate_up(rows_x, pair_row, meta, w1, s1, w3, s3, act, max_groups, stream, grouped_gamma=gamma)
             self.down(act, meta, w2, s2, y, max_tiles, stream, max_groups=max_groups)
-        elif cutlass.const_expr(self.mxfp8):
+        elif cutlass.const_expr(self.gamma is not None):
             gamma = ptr(cutlass.Float32, gamma_at)
             self.gamma(pair_pos, weights, gamma, rows, stream)
             self.gate_up(rows_x, pair_row, meta, w1, s1, w3, s3, act, max_tiles, stream, grouped_gamma=gamma)
@@ -1843,11 +1853,11 @@ def fp8_moe_segment_scratch_bytes(g: Fp8MoeGeometry, rows: int, maximum: int, pr
                                   mxfp4_down_a8: "bool | None" = None, wire: bool = True, *,
                                   input_kind: str | None = None) -> int:
     """Live extent with the compiled tile-table offset, not maximum-row allocation.
-    FP8/MXFP4 take FP8 wire rows; calibrated NVFP4 takes BF16 or exact NVFP4 rows."""
+    FP8/MXFP4/MXFP8 take FP8 wire rows; calibrated NVFP4 takes BF16 or exact NVFP4 rows."""
     kind = _input_kind(wire, input_kind, g.kind)
     wire = kind == "fp8"
     a4 = g.weights == "nvfp4" and g.activations == "a4" and not g.dynamic_nvfp4
-    if not 0 < rows <= maximum or not (g.weights in ("fp8", "mxfp4") and wire or a4 and not wire):
+    if not 0 < rows <= maximum or not (g.weights in ("fp8", "mxfp4", "mxfp8") and wire or a4 and not wire):
         raise ValueError("invalid segmented stream extent")
     a8 = _mxfp4_down_a8(wire, g.kind, prefill, mxfp4_down_a8)
     regions = _regions(g, "stream", rows, wire, a8)
