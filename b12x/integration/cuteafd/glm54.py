@@ -36,11 +36,12 @@ in both banks count twice, as in the reference.
     topk          i32 [rows,K]            in   slots of the first cycle's bank
     topk_lengths  i32 [rows]              in   valid leading entries
     positions     i64 [rows]              in   absolute token index (never a RoPE position)
-    window_pages  i32 [..,table_stride]   in   page of logical page L at column L % table_width;
+    window_pages  i32 [rows,table_stride] in   page of logical page L at column L % table_width;
                                                negative: not on this device
     indices       i32 [rows,K+W]          out  top-k, then the window ascending, then -1
     lengths       i32 [rows]              out  top-k length + min(position + 1, W)
-    rows, table_width, table_stride  int32     table_stride 0: one table for every row
+    rows, table_width, table_stride  int32     table_stride 0: window_pages is [table_width], one
+                                               table for every row; else at least table_width
 
 With ``live_rows=True`` a trailing ``live_rows_ptr`` follows the pointers; rows at or past it
 are neither read nor written. No program needs scratch.
@@ -321,6 +322,14 @@ def compile_glm54_loop_boundary_aot(g: GLM54Geometry = GLM54, *, head_split: boo
         doc=__doc__)
 
 
+def _check_window_table(scalars):
+    _, width, stride = (int(value) for value in scalars)
+    if width <= 0:
+        raise ValueError(f"glm54_loop_indices: table_width must be positive, not {width}")
+    if stride != 0 and stride < width:
+        raise ValueError(f"glm54_loop_indices: table_stride must be 0 or at least table_width {width}, not {stride}")
+
+
 def compile_glm54_loop_indices_aot(g: GLM54Geometry = GLM54_LOOP, *, live_rows: bool = False):
     """Index rows of the second cycle's attention; see the module docstring."""
     if g.loop_window <= 0:
@@ -331,7 +340,7 @@ def compile_glm54_loop_indices_aot(g: GLM54Geometry = GLM54_LOOP, *, live_rows: 
         Operand("topk", torch.int32, f"[rows,{g.index_topk}]", align=4),
         Operand("topk_lengths", torch.int32, "[rows]", align=4),
         Operand("positions", torch.int64, "[rows]", align=8),
-        Operand("window_pages", torch.int32, "[rows or 1,table_stride]", align=4),
+        Operand("window_pages", torch.int32, "[rows,table_stride], [table_width] at stride 0", align=4),
         Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
         Operand("lengths", torch.int32, "[rows]", "out", align=4),
     ), live_rows)
@@ -340,4 +349,4 @@ def compile_glm54_loop_indices_aot(g: GLM54Geometry = GLM54_LOOP, *, live_rows: 
         scalars=(Scalar("rows"), Scalar("table_width"), Scalar("table_stride")),
         key=(g.index_topk, g.loop_window, g.page_rows) + key,
         geometry={"topk": g.index_topk, "window": g.loop_window, "width": g.sparse_topk,
-                  "page_rows": g.page_rows, **extra}, doc=__doc__)
+                  "page_rows": g.page_rows, **extra}, doc=__doc__, validate_scalars=_check_window_table)

@@ -34,6 +34,16 @@ for name, build in cases.items():
         with exportable_compilation():
             program = build(live_rows=live)
         assert (program.operands[-1].name == "live_rows_ptr") is live
+        assert program.geometry.get("index_hadamard") is (True if name == "index_post" else None), stem
+        if name == "indices":
+            for scalars, refused in {(4, 5, 0): "", (4, 5, 5): "", (4, 5, 8): "", (4, 0, 0): "table_width", (4, -1, 0): "table_width",
+                                     (4, 5, 4): "table_stride", (4, 5, -5): "table_stride"}.items():
+                try:
+                    program.validate_scalars(scalars)
+                    reason = ""
+                except ValueError as error:
+                    reason = str(error)
+                assert refused in reason and bool(refused) == bool(reason), (scalars, reason)
         program.export_to_c(str(out), stem, stem)
         validate_exported_header(program, out / f"{stem}.h", stem)
         blob = (out / f"{stem}.o").read_bytes()

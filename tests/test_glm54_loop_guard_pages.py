@@ -64,17 +64,19 @@ def run_boundary(skew=None):
     assert torch.equal(got["residual"].float(), want) and torch.equal(got["cycle_input"].float(), want)
 
 
-def run_indices(skew=None):
+def run_indices(skew=None, shared=False):
     from b12x.integration.cuteafd.glm54 import compile_glm54_loop_indices_aot
 
     topk = torch.arange(ROWS * 2048, dtype=torch.int32).reshape(ROWS, 2048)
     lengths, positions = torch.tensor([1, 77, 2048], dtype=torch.int32), torch.tensor([0, 76, 9999])
-    tables = torch.randint(0, 1 << 20, (ROWS, 5), dtype=torch.int32)
+    # Position 9999 reads the last of the 5 columns. A shared table is those 5 entries and nothing behind them.
+    tables = torch.randint(0, 1 << 20, (5,) if shared else (ROWS, 5), dtype=torch.int32)
     got = _launch(compile_glm54_loop_indices_aot(live_rows=True),
                   (topk, lengths, positions, tables, torch.zeros(ROWS, 2176, dtype=torch.int32),
-                   torch.zeros(ROWS, dtype=torch.int32), LIVE), (CAPACITY, 5, 5),
-                  per_row=("topk", "topk_lengths", "positions", "window_pages", "indices", "lengths"), skew=skew)
-    want, total = ref.loop_indices(topk, lengths, positions, tables)
+                   torch.zeros(ROWS, dtype=torch.int32), LIVE), (CAPACITY, 5, 0 if shared else 5),
+                  per_row=("topk", "topk_lengths", "positions", *(() if shared else ("window_pages",)), "indices", "lengths"),
+                  skew=skew)
+    want, total = ref.loop_indices(topk, lengths, positions, tables[None] if shared else tables)
     assert torch.equal(got["indices"], want) and torch.equal(got["lengths"], total)
 
 
@@ -114,7 +116,8 @@ def run_attention(kv, skew=None):
     assert torch.equal(got, out.cpu())
 
 
-CASES = {"mrope": run_mrope, "boundary": run_boundary, "indices": run_indices, "index_post": run_index_post,
+CASES = {"mrope": run_mrope, "boundary": run_boundary, "indices": run_indices,
+         "indices_shared": lambda skew=None: run_indices(skew, shared=True), "index_post": run_index_post,
          **{f"attention_{kv}": (lambda skew=None, kv=kv: run_attention(kv, skew))
             for kv in ("fp8", "bf16", "i8:i8", "i4:i8", "i4m:i8")}}
 
@@ -125,7 +128,7 @@ def test_buffers_end_at_unmapped_memory(case):
 
 
 @pytest.mark.parametrize("case,operand", [
-    ("mrope", "cos_sin"), ("boundary", "gate_w"), ("indices", "window_pages"), ("index_post", "cos_sin"),
+    ("mrope", "cos_sin"), ("boundary", "gate_w"), ("indices", "window_pages"), ("indices_shared", "window_pages"), ("index_post", "cos_sin"),
     ("attention_fp8", "kv_cache")])
 def test_one_step_past_the_end_faults(case, operand):
     """The guard works: the same launch with one buffer shifted by its alignment must fault."""
