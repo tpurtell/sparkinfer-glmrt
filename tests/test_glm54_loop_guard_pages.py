@@ -15,11 +15,17 @@ from ._lib import glm54_reference as ref
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 ROWS, CAPACITY = 3, 64
+# How a counter-check's process ends: its launch or the synchronize after it faulted, or neither did.
+FAULTED, NO_FAULT = 42, 43
 
 
 def _launch(program, tensors, scalars, *, per_row=(), skew=None):
-    """Launch with each buffer right-aligned; ``per_row`` buffers map ROWS of CAPACITY rows."""
-    from .test_fitq2_routed_a8_decode_guard_pages import VmmGuardArena
+    """Launch with each buffer right-aligned; ``per_row`` buffers map ROWS of CAPACITY rows.
+
+    With ``skew`` that buffer lies one alignment step too far, and the process ends here: with FAULTED for an illegal
+    address from the launch or its synchronize, else with NO_FAULT. Nothing is read back, because reading the shifted
+    buffer faults too."""
+    from .test_fitq2_routed_a8_decode_guard_pages import _ILLEGAL_ADDRESS_RE, VmmGuardArena
 
     names = {operand.name for operand in program.operands}
     assert {*per_row, *([skew] if skew else [])} <= names, f"{per_row} and {skew} are not all operands: {names}"
@@ -30,8 +36,19 @@ def _launch(program, tensors, scalars, *, per_row=(), skew=None):
         shift = operand.align if operand.name == skew else 0
         guarded.append(arena.wrap_tensor(tensor.cuda(), align=operand.align, logical_shape=shape,
                                          ptr_shift_bytes=shift)[0])
-    program.launch(*guarded, scalars=scalars)
     torch.cuda.synchronize()
+    if skew:
+        print("guarded launch", flush=True)
+    try:
+        if not (skew and os.environ.get("GLM54_GUARD_NOOP")):
+            program.launch(*guarded, scalars=scalars)
+        torch.cuda.synchronize()
+    except Exception as error:
+        if skew and _ILLEGAL_ADDRESS_RE.search(str(error)):
+            os._exit(FAULTED)
+        raise
+    if skew:
+        os._exit(NO_FAULT)
     result = {o.name: t[:ROWS].cpu() if o.name in per_row else t.cpu() for o, t in zip(program.operands, guarded)}
     arena.close()
     return result
@@ -131,12 +148,10 @@ def test_buffers_end_at_unmapped_memory(case):
     ("mrope", "cos_sin"), ("boundary", "gate_w"), ("indices", "window_pages"), ("indices_shared", "window_pages"), ("index_post", "cos_sin"),
     ("attention_fp8", "kv_cache")])
 def test_one_step_past_the_end_faults(case, operand):
-    """The guard works: the same launch with one buffer shifted by its alignment must fault."""
+    """The guard works: the same launch with one buffer shifted by its alignment must fault, and only the launch."""
     root = Path(__file__).resolve().parents[1]
     code = f"from tests.test_glm54_loop_guard_pages import CASES; CASES[{case!r}](skew={operand!r})"
-    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=900,
-                          env={**os.environ, "PYTHONPATH": str(root)})
-    from .test_fitq2_routed_a8_decode_guard_pages import _ILLEGAL_ADDRESS_RE
-
-    assert "AssertionError" not in done.stderr, done.stderr[-2000:]
-    assert done.returncode != 0 and _ILLEGAL_ADDRESS_RE.search(done.stderr), done.stderr[-2000:]
+    for noop, end in (("", FAULTED), ("1", NO_FAULT)):
+        done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=900,
+                              env={**os.environ, "PYTHONPATH": str(root), "GLM54_GUARD_NOOP": noop})
+        assert done.returncode == end and "guarded launch" in done.stdout, (noop, done.returncode, done.stderr[-2000:])
