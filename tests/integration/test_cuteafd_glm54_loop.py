@@ -80,6 +80,7 @@ def _program(kind, **kw):
             "indices": glm54.compile_glm54_loop_indices_aot,
             "index_post": lambda **k: glm_attention.compile_glm_attention_stage_aot(GLM54, stage="index_post", **k),
             "mla": lambda **k: glm_sparse_mla.compile_glm_sparse_mla_aot(GLM54_LOOP, **k),
+            "one_bank": lambda **k: glm_sparse_mla.compile_glm_sparse_mla_aot(GLM54, **k),
             "partial": lambda **k: context_split.compile_sparse_mla_partial_aot(GLM54_LOOP, **k),
             "combine": context_split.compile_lse_combine2_aot}[kind](**kw)
 
@@ -286,13 +287,19 @@ def _indices(topk, lengths, positions, window):
     return out, total
 
 
-def _attend(q, pool, indices, lengths, kv, route="decode"):
-    program = _program("mla", route=route, max_rows=64, kv_cache=kv)
+def _attend(q, pool, indices, lengths, kv, route="decode", kind="mla", **precision):
+    program = _program(kind, route=route, max_rows=64, kv_cache=kv, **precision)
     out = torch.full((len(q), 64, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
     scratch = torch.empty(program.scratch_bytes(64)["scratch"], dtype=torch.uint8, device="cuda")
     program.launch(q, pool, indices, lengths, out, scratch, scalars=(len(q), 64) if route == "decode" else (len(q),))
     torch.cuda.synchronize()
     return out
+
+
+def _limit(kv):
+    """Relative error against FP32 on the stored records. FP8 records are attended in 8 bits: GLM 5.3's
+    own bar for that, a cosine of 0.9999."""
+    return 0.0141 if kv == "fp8" else 0.008
 
 
 def _error(got, want):
@@ -319,8 +326,31 @@ def test_loop_attention_is_one_softmax_over_both_banks(kv, route):
                                                    scale=GLM54.softmax_scale) for r, p in enumerate(positions)])
         print(f"loop attention {route} {kv} {positions[0]}..: relative error {error:.6f}, "
               f"counting shared positions once {_error(got, once):.6f}")
-        assert error < 0.008
+        assert error < _limit(kv)
         assert _error(got, once) > 4 * error, "the case must tell double counting apart"
+
+
+@pytest.mark.parametrize("route", ["decode", "prefill"])
+def test_fp8_error_is_the_8_bit_arithmetic_and_not_the_second_bank(route):
+    """GLM 5.3's width on the same data errs as much, and the same launch in 16 bits as little as the other records."""
+    require_b12x()
+    banks, positions = Banks("fp8"), [4095, 4094, 4065, 4033, 4032]
+    banks.ring(max(positions))
+    picks, topk, lengths = banks.topk(positions)
+    indices, total = _indices(topk, lengths, positions, banks.window)
+    q = (torch.randn(len(positions), 64, 576, generator=banks.gen) * 0.3).bfloat16().cuda()
+
+    def want(window):
+        return torch.stack([ref.two_bank_attention(q[r], banks.a.cuda(), banks.b.cuda(), picks[r].cuda(), p,
+                                                   scale=GLM54.softmax_scale, window=window)
+                            for r, p in enumerate(positions)])
+
+    both = _error(_attend(q, banks.pool, indices, total, "fp8", route), want(128))
+    one = _error(_attend(q, banks.pool, topk, lengths, "fp8", route, kind="one_bank"), want(0))
+    wide = _error(_attend(q, banks.pool, indices, total, "fp8", route, precision="bf16"), want(128))
+    print(f"fp8 records {route}: both banks {both:.6f}, one bank at GLM 5.3's width {one:.6f}, "
+          f"both banks in 16 bits {wide:.6f}")
+    assert both < 1.1 * one and wide < _limit("bf16")
 
 
 @pytest.mark.parametrize("kv", KV)
@@ -388,7 +418,7 @@ def test_loop_attention_across_two_gpus(kv, splits):
         torch.cuda.synchronize()
         error = _error(both, want[:, begin:begin + 32])
         print(f"loop attention tp2 {kv} heads {begin}: relative error {error:.6f}")
-        assert error < 0.008
+        assert error < _limit(kv)
 
 
 @pytest.mark.parametrize("kv", ["fp8", "i4m:i8"])

@@ -21,6 +21,8 @@ def _launch(program, tensors, scalars, *, per_row=(), skew=None):
     """Launch with each buffer right-aligned; ``per_row`` buffers map ROWS of CAPACITY rows."""
     from .test_fitq2_routed_a8_decode_guard_pages import VmmGuardArena
 
+    names = {operand.name for operand in program.operands}
+    assert {*per_row, *([skew] if skew else [])} <= names, f"{per_row} and {skew} are not all operands: {names}"
     arena = VmmGuardArena()
     guarded = []
     for operand, tensor in zip(program.operands, tensors, strict=True):
@@ -86,7 +88,7 @@ def run_index_post(skew=None):
                   (iq, kw, torch.arange(ROWS), torch.tensor([61, 62, 63]), rope, rand(128), rand(128),
                    torch.zeros(ROWS, heads, 128, dtype=torch.uint8), torch.zeros(ROWS, heads),
                    torch.zeros(1, 64 * 132, dtype=torch.uint8), LIVE), (CAPACITY,),
-                  per_row=("iq", "kw", "positions", "slots", "q_fp8", "head_weights"), skew=skew)
+                  per_row=("iq", "kw", "positions", "index_slots", "q_fp8", "head_weights"), skew=skew)
     want, _ = ref.e4m3(ref.hadamard128(ref.index_rotate(iq, rope)))
     assert torch.equal(got["q_fp8"], want.view(torch.uint8))
 
@@ -124,7 +126,7 @@ def test_buffers_end_at_unmapped_memory(case):
 
 @pytest.mark.parametrize("case,operand", [
     ("mrope", "cos_sin"), ("boundary", "gate_w"), ("indices", "window_pages"), ("index_post", "cos_sin"),
-    ("attention_fp8", "cache")])
+    ("attention_fp8", "kv_cache")])
 def test_one_step_past_the_end_faults(case, operand):
     """The guard works: the same launch with one buffer shifted by its alignment must fault."""
     root = Path(__file__).resolve().parents[1]
@@ -133,4 +135,5 @@ def test_one_step_past_the_end_faults(case, operand):
                           env={**os.environ, "PYTHONPATH": str(root)})
     from .test_fitq2_routed_a8_decode_guard_pages import _ILLEGAL_ADDRESS_RE
 
+    assert "AssertionError" not in done.stderr, done.stderr[-2000:]
     assert done.returncode != 0 and _ILLEGAL_ADDRESS_RE.search(done.stderr), done.stderr[-2000:]
