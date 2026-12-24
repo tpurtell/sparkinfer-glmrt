@@ -262,8 +262,10 @@ def a16_permute(x: torch.Tensor) -> torch.Tensor:
 # ------------------------------------------------------------------------------------- dense kernel payloads (#1037)
 # The dense kernels keep the codebook ids as program keys; their tiles are FITQ 2.0 tiles, staged by the loader.
 DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_plain8": PLAIN8,
+              "fitq_fq2": "fq2", "fitq_q3k2p5": "fq2p5", "fitq_fq3": "fq3", "fitq_q2k3p5": "fq3p5",
               "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5", "fitq_q3k5p5": "fq5p5"}
 DENSE_BITS = {"fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
+              "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
               "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 # Loader staging of fq6 tiles (#1036 ``c_il``, a whole-word interleave): per lane group g the words
 # C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]; of fq4 tiles (#1056): C[2g], C[2g+1], F[2g], F[2g+1]. The planar

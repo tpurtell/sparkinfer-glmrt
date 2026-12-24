@@ -22,6 +22,7 @@ FITQ_Q4K6 = "fitq_q4k6"
 # Planar keys are markers. Addressing always uses the physical tile size.
 FITQ_BITS = {
     FITQ_T4: 4, FITQ_PLAIN8: 8, FITQ_Q4K6: 6,
+    "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
     "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
 }
 FITQ_PLANAR = {name: key for name, key in FITQ_BITS.items() if key > 8}
@@ -39,7 +40,10 @@ FITQ_Q4K6_SC = 3
 FITQ_Q4K6_DELTA = 4
 FITQ_Q4K6_CENTRE = 120
 # Canonical FITQ 2.0 units divided by two for the 2*q - 2*centre fragments.
-FITQ_PLANAR_UNIT_BITS = {"fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B}
+FITQ_PLANAR_UNIT_BITS = {
+    "fitq_fq2": 0x3D804030, "fitq_q3k2p5": 0x3D85617A, "fitq_fq3": 0x3D98A01C, "fitq_q2k3p5": 0x3D94F4B8,
+    "fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B,
+}
 FITQ_OUTPUT_UNIT_BITS[FITQ_Q4K6] = 0x3D116618  # unit, not halved: fragments are q - centre
 
 
@@ -57,7 +61,7 @@ def is_fitq(codebook) -> bool:
 
 def fitq_tile_bytes(codebook: str) -> int:
     """Bytes of one native 16x16 FITQ 2.0 tile."""
-    if codebook in FITQ_PLANAR:
+    if codebook in FITQ_A16_CODES:
         return 4 * FITQ_A16_CODES[codebook].words
     if codebook in FITQ_Q_SPECS:
         return int(32 * FITQ_Q_SPECS[codebook][2])
@@ -213,10 +217,7 @@ def is_fitq_q(codebook) -> bool:
 @dsl_user_op
 def fitq_q_codes_to_half2x4(r0: Uint32, r1: Uint32, kind: str, *, loc=None, ip=None):
     """Packed u8x4 code words (from :func:`_fitq2.fitq2_a16_codes`) as four exact FP16 pairs of ``2q - 2*centre``."""
-    if kind in FITQ_PLANAR:
-        q3, centre2 = True, FITQ_A16_CODES[kind].centre2
-    else:
-        _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
+    _, q3, _, _, centre2 = FITQ_Q_SPECS[kind]
     doubled = q3 and centre2 <= 127
     if doubled:
         kexp, kneg = 0x64646464, _half_const(centre2)

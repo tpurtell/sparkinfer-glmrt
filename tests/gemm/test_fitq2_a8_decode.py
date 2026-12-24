@@ -10,7 +10,7 @@ import torch
 from tests._reference import fitq2_a8_decode as a8d
 from tests._reference import fitq2_trellis as ref
 
-DENSE = ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5")
+DENSE = tuple(ref.DENSE_CODE)
 OTHER = ("fq2", "fq2p5", "fq3", "fq3p5")
 DECODE_ROWS = (1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 40, 47, 48, 49, 56, 63, 64)
 
@@ -28,14 +28,11 @@ pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM12
 def _tiles(rng, count: int, code: str):
     """Staged payload bytes and unsigned codes ``[count, 256]`` (2.0 order) of random tiles of any code."""
     dense = {v: k for k, v in ref.DENSE_CODE.items()}
-    if code in dense:
-        words = None
-        if code == "fq6":
-            words = rng.integers(0, 1 << 32, (count, ref.CODES["fq6"].words), dtype=np.uint32)
-            words[0] = ref.fq6_max_tile()  # code 240 is too rare for random tiles
-        return ref.dense_tiles(rng, count, dense[code], words)
-    words = rng.integers(0, 1 << 32, (count, ref.CODES[code].words), dtype=np.uint32)
-    return words.astype("<u4").tobytes(), ref.decode_codes(words.astype(np.int64), code)
+    words = None
+    if code == "fq6":
+        words = rng.integers(0, 1 << 32, (count, ref.CODES["fq6"].words), dtype=np.uint32)
+        words[0] = ref.fq6_max_tile()  # code 240 is too rare for random tiles
+    return ref.dense_tiles(rng, count, dense[code], words)
 
 
 class _Case:
@@ -242,7 +239,7 @@ def _run_rows(prog, case, k: int, n: int, rows_list):
 
 @pytest.mark.parametrize("code", OTHER)
 def test_a8_decode_other_codes_bitwise(code: str):
-    """fq2 .. fq3p5 have no dense payload yet; the kernel takes them planar and must match the reference too."""
+    """Exercise the planar kernel directly with short code names as well as the dense API."""
     from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
 
     k, n = 2048, 1024
