@@ -72,7 +72,7 @@ def loop_indices(topk, lengths, positions, tables, *, window=128, page_rows=64):
     out = torch.full((rows, k + window), -1, dtype=torch.int32)
     total = torch.empty(rows, dtype=torch.int32)
     for r in range(rows):
-        n, p = int(lengths[r]), int(positions[r])
+        n, p = max(0, min(k, int(lengths[r]))), int(positions[r])
         table = tables[r % len(tables)]
         picks = topk[r, :n].tolist()
         for q in range(max(0, p - window + 1), p + 1):
@@ -133,10 +133,12 @@ def pack_pages(latent, rope, kv_cache):
 
 def two_bank_attention(query, bank_a, bank_b, picks, position, *, scale, window=128, dtype=torch.float32):
     """One row of the second cycle: masked logits over all of bank A and all of bank B,
-    concatenated, one softmax. ``picks`` are bank A positions."""
-    q, count = query.to(dtype), bank_a.shape[0]
-    at = torch.arange(count, device=q.device)
-    mask_a = torch.zeros(count, dtype=torch.bool, device=q.device)
+    concatenated, one softmax. ``picks`` are bank A positions. The banks may differ in length, but
+    bank B must hold ``position``."""
+    q = query.to(dtype)
+    assert position < len(bank_b), f"bank B ends before position {position}"
+    at = torch.arange(len(bank_b), device=q.device)
+    mask_a = torch.zeros(len(bank_a), dtype=torch.bool, device=q.device)
     mask_a[picks] = True
     mask_b = (at <= position) & (at > position - window)
     keys = torch.cat((bank_a, bank_b)).to(dtype)

@@ -185,7 +185,7 @@ def test_loop_indices(width, stride, live):
     rows = len(positions)
     topk = torch.randint(0, 1 << 20, (rows, 2048), generator=gen, dtype=torch.int32)
     lengths = torch.randint(0, 2049, (rows,), generator=gen, dtype=torch.int32)
-    lengths[:3] = torch.tensor([1, 2, 2048], dtype=torch.int32)
+    lengths[:6] = torch.tensor([1, 2, 2048, -5, 2049, -(1 << 31)], dtype=torch.int32)  # the kernel limits them to [0, K]
     tables = torch.full((rows if stride else 1, max(stride, width)), -7, dtype=torch.int32)
     tables[:, :width] = torch.randint(0, 1 << 25, (len(tables), width), generator=gen, dtype=torch.int32)
     tables[:, 1] = -1  # held by the other GPU
@@ -239,17 +239,18 @@ def test_index_post_applies_the_hadamard_step(live):
 # ---------------------------------------------------------------- attention over both banks
 
 class Banks:
-    """Two banks over ``count`` positions in one pool with scattered pages."""
+    """Two banks in one pool with scattered pages: ``count`` positions, or ``count_a`` of them in bank A."""
 
-    def __init__(self, kv, *, count=4096, width=5, high=0, seed=3):
+    def __init__(self, kv, *, count=4096, count_a=None, width=5, high=0, seed=3):
         gen = torch.Generator().manual_seed(seed)
         rand = lambda *shape: torch.randn(shape, generator=gen)
-        self.kv, self.count, self.width, pages = kv, count, width, count // 64
+        self.count_a = count_a or count
+        self.kv, self.width, pages = kv, width, self.count_a // 64
         # Cycle 1's records differ from cycle 0's at the same positions but point the same way.
-        base = rand(count, 576) * 0.5
+        base = rand(max(count, self.count_a), 576) * 0.5
         records = []
-        for _ in range(2):
-            x = (base + rand(count, 576) * 0.25).bfloat16()
+        for held in (self.count_a, count):
+            x = (base[:held] + rand(held, 576) * 0.25).bfloat16()
             records.append(ref.pack_pages(x[:, :512].contiguous(), x[:, 512:].contiguous(), kv))
         (raw_a, self.a), (raw_b, self.b) = records
         order = torch.randperm(pages + width + 3, generator=gen) + high
@@ -259,17 +260,18 @@ class Banks:
         self.raw_b = raw_b
         self.gen = gen
 
-    def ring(self, newest):
-        """The window pages after every position up to ``newest`` was written."""
-        for logical in range(max(0, newest // 64 - self.width + 1), newest // 64 + 1):
+    def ring(self, newest, pages=None):
+        """The window pages after every position up to ``newest`` was written, or only the last ``pages`` of them."""
+        for logical in range(max(0, newest // 64 - (pages or self.width) + 1), newest // 64 + 1):
             self.pool[int(self.window[logical % self.width])] = self.raw_b[logical].cuda()
 
     def picks(self, position):
         """Top-k stand-in: sorted, and always overlapping the window."""
         if position < 2048:
             return torch.arange(position + 1)
-        old = torch.randperm(position - 63, generator=self.gen)[:2048 - 64]
-        return torch.cat((old, torch.arange(position - 63, position + 1))).sort().values
+        last = min(position, self.count_a - 1)
+        old = torch.randperm(last - 63, generator=self.gen)[:2048 - 64]
+        return torch.cat((old, torch.arange(last - 63, last + 1))).sort().values
 
     def topk(self, positions):
         picks = [self.picks(p) for p in positions]
@@ -328,6 +330,24 @@ def test_loop_attention_is_one_softmax_over_both_banks(kv, route):
               f"counting shared positions once {_error(got, once):.6f}")
         assert error < _limit(kv)
         assert _error(got, once) > 4 * error, "the case must tell double counting apart"
+
+
+@pytest.mark.parametrize("route", ["decode", "prefill"])
+@pytest.mark.parametrize("count_a,count_b", [(2560, 4096), (4096, 3072)])
+@pytest.mark.parametrize("kv", KV)
+def test_loop_attention_with_banks_of_different_length(kv, count_a, count_b, route):
+    """The window as a prefix hit restores it: only the three pages of its last 128 rows, NaN in every other."""
+    require_b12x()
+    banks, positions = Banks(kv, count=count_b, count_a=count_a), [count_b - 1, count_b - 2, count_b - 40]
+    banks.ring(positions[0], pages=3)
+    picks, topk, lengths = banks.topk(positions)
+    indices, total = _indices(topk, lengths, positions, banks.window)
+    q = (torch.randn(len(positions), 64, 576, generator=banks.gen) * 0.3).bfloat16().cuda()
+    want = torch.stack([ref.two_bank_attention(q[r], banks.a.cuda(), banks.b.cuda(), picks[r].cuda(), p,
+                                               scale=GLM54.softmax_scale) for r, p in enumerate(positions)])
+    error = _error(_attend(q, banks.pool, indices, total, kv, route), want)
+    print(f"loop attention {route} {kv} banks of {count_a} and {count_b} rows: relative error {error:.6f}")
+    assert error < _limit(kv)
 
 
 @pytest.mark.parametrize("route", ["decode", "prefill"])
