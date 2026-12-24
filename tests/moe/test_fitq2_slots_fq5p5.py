@@ -704,6 +704,34 @@ def _guard_row_scales():
     mt.fitq_q_bound_row_scales = row_scales
 
 
+# How a counter-check's process ends: the fault came from the launch or its synchronize, or there was none.
+FAULTED, NO_FAULT = 42, 43
+
+
+def _launched(run, missing=0):
+    """``run()``, waited for. With ``missing`` bytes the launch has to fault, and only here: a fault ends the process
+    with ``FAULTED``. Nothing is read back afterwards (:func:`_no_fault`), because a read of a cut buffer faults too,
+    and any other error, such as one of the guard pages' own allocations, is no ``FAULTED``."""
+    torch.cuda.synchronize()
+    if missing and os.environ.get("B12X_GUARD_NOOP"):
+        return None
+    try:
+        got = run()
+        torch.cuda.synchronize()
+    except Exception as error:
+        if missing and re.search("illegal memory access|ILLEGAL_ADDRESS", str(error), re.IGNORECASE):
+            print(f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            os._exit(FAULTED)
+        raise
+    return got
+
+
+def _no_fault():
+    """The end of a counter-check whose launches all finished."""
+    print("no launch faulted", flush=True)
+    sys.exit(NO_FAULT)
+
+
 def _guarded_case(path, name, missing):
     cap = FULL_CAP[path]
     x, ids, w = _inputs(SMALLEST, cap)
@@ -714,9 +742,12 @@ def _guarded_case(path, name, missing):
     bound = _bind(path, _guard_layer(layer, missing), launch)
     print("guarded launch", flush=True)
     for rows in (cap, 1, 17, cap - 1):
-        got = _run(path, *(_guarded(t[:rows]) for t in (x, ids, w)), bound, _guard_buffers(buffers, rows))
-        torch.cuda.synchronize()
-        assert_bitwise_equal(got, want[:rows], f"{path} {name} rows={rows} on guard pages")
+        ends, held = [_guarded(t[:rows]) for t in (x, ids, w)], _guard_buffers(buffers, rows)
+        got = _launched(lambda: _run(path, *ends, bound, held), missing)
+        if not missing:
+            assert_bitwise_equal(got, want[:rows], f"{path} {name} rows={rows} on guard pages")
+    if missing:
+        _no_fault()
 
 
 def _guarded_int8_decode(shape, name, caps, live, missing=0, cut=None):
@@ -741,15 +772,26 @@ def _guarded_int8_decode(shape, name, caps, live, missing=0, cut=None):
             if live:
                 held = replace(held, output=_guarded(buffers.output, (n - rows) * buffers.output[0].nbytes))
                 kw["live_rows_ptr"] = _guarded(torch.tensor([0, 0, 0, rows], dtype=torch.int32, device=x.device))[3:]
-            got = RUN["a8_decode"](ends[0], ends[2], ends[1], bound, held, **kw)
-            torch.cuda.synchronize()
-            assert_bitwise_equal(got[:rows], want[first:first + rows],
-                                 f"{shape} {name} cap={cap} live={live} rows {first}+{rows} on guard pages")
+            got = _launched(lambda: RUN["a8_decode"](ends[0], ends[2], ends[1], bound, held, **kw), missing)
+            if not missing:
+                assert_bitwise_equal(got[:rows], want[first:first + rows],
+                                     f"{shape} {name} cap={cap} live={live} rows {first}+{rows} on guard pages")
+    if missing:
+        _no_fault()
 
 
-def _run_guarded(path, name, missing=0, side="behind", *more):
+def _run_guarded(path, name, missing=0, side="behind", *more, noop=False):
     return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing), side, *map(str, more)],
-                          capture_output=True, text=True, timeout=1800, cwd=Path(__file__).resolve().parents[2])
+                          capture_output=True, text=True, timeout=1800, cwd=Path(__file__).resolve().parents[2],
+                          env={**os.environ, "B12X_GUARD_NOOP": "1" if noop else ""})
+
+
+def _assert_faulted(run):
+    """The counter-check: ``run`` faults in a launch, and without the launches it ends in ``NO_FAULT``."""
+    for noop, code in ((False, FAULTED), (True, NO_FAULT)):
+        done = run(noop)
+        assert done.returncode == code and "guarded launch" in done.stdout, (
+            noop, done.returncode, done.stdout[-500:] + done.stderr[-2500:])
 
 
 @pytest.mark.parametrize("path,name", [(p, n) for p in PATHS for n in (LAYERS if p == "a8_decode" else SHARED_LAYERS)])
@@ -763,10 +805,7 @@ def test_nothing_around_weights_inputs_or_outputs_is_touched(path, name, side):
 def test_the_guard_page_catches_16_missing_bytes(path):
     """Positive control: with the last 16 bytes of the last fq5p5 tile unmapped, the same test faults. A read of 48
     words where the tile has 44 reaches equally far behind a complete one."""
-    done = _run_guarded(path, "with-fq0p5-fq6", missing=16)
-    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
-    print(done.stderr[-300:])
+    _assert_faulted(lambda noop: _run_guarded(path, "with-fq0p5-fq6", 16, noop=noop))
 
 
 @pytest.mark.parametrize("live", [False, True], ids=["exact", "live"])
@@ -782,9 +821,8 @@ def test_no_int8_decode_program_touches_anything_around_its_buffers(shape, live)
 @pytest.mark.parametrize("code", ["fq5", "fq5p5"])
 def test_the_guard_page_catches_16_missing_bytes_of_either_code(code, cap):
     """Positive control of the test above, on the split-K and on the cooperative kernel."""
-    done = _run_guarded("a8_decode", "with-fq0p5-fq5-fq6", 16, "behind", SMALLEST, cap, 0, a8t.MARKERS[code])
-    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    _assert_faulted(lambda noop: _run_guarded("a8_decode", "with-fq0p5-fq5-fq6", 16, "behind", SMALLEST, cap, 0,
+                                              a8t.MARKERS[code], noop=noop))
 
 
 # --------------------------------------------------------------------------------------------------- load
