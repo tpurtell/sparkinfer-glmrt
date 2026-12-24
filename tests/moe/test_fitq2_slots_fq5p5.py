@@ -503,8 +503,8 @@ def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
         res = _imma_m16n8k32_u8s8(*(load(c_t, at * Int32(4) + Int32(i)) for i in range(4)),
                                   *(load(a_t, at * Int32(4) + Int32(i)) for i in range(4)),
                                   *(load(b_t, at * Int32(2) + Int32(i)) for i in range(2)))
-        for i in range(4):
-            st_global_u32(get_ptr_as_int64(d_t, Int64(at * Int32(4) + Int32(i))), Uint32(res[i]))
+        # No loop statement: the DSL would stage it, and ``res`` is a Python tuple.
+        [st_global_u32(get_ptr_as_int64(d_t, Int64(at * Int32(4) + Int32(i))), Uint32(r)) for i, r in enumerate(res)]
 
     @cute.jit
     def launch(a_t: cute.Tensor, b_t: cute.Tensor, c_t: cute.Tensor, d_t: cute.Tensor, stream):
