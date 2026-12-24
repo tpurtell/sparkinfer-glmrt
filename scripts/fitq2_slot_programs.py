@@ -1,7 +1,8 @@
-"""Compile the FITQ 2.0 slot programs of the Hy4-flash and GLM-5.3-Flash expert shapes offline and audit the binaries.
+"""Compile the FITQ 2.0 slot programs of the Hy4-flash, GLM-5.3-Flash and GLM expert shapes offline and audit the binaries.
 
 No GPU is needed (``CUDA_VISIBLE_DEVICES=""``, ``cuobjdump`` in PATH). The shapes are the slot exports CuteAFD's
 packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121), plus GLM-5.3-Flash at width 256.
+``glm`` is the expert shape of GLM-5.3 and GLM-5.4 (unclamped SwiGLU, INT8 programs only); three Sparks take width 768.
 
     # every class X program of one chip: registers, STACK, LOCAL, LDL / STL, code hashes
     python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes X --workers 8 --out x_sm121.json
@@ -31,12 +32,12 @@ from pathlib import Path
 DECODE_CAPS = (1, 16, 80, 128)
 PREFILL_CAPS = (256, 1024, 2048, 2752, 4096)
 # family: (hidden, experts, top-k), RTX expert widths, Spark expert widths, Spark 16-bit prefill capacities with
-# dynamic tile claims.
+# dynamic tile claims, SwiGLU clamp, whether it runs the 16-bit programs.
 FAMILIES = {
-    "hy4f": ((1536, 512, 16), (1536, 768), (1536, 768, 384), ()),
-    "glmf": ((4096, 288, 8), (2048, 1024), (1024, 512, 256), (2048, 2752)),
+    "hy4f": ((1536, 512, 16), (1536, 768), (1536, 768, 384), (), 10.0, True),
+    "glmf": ((4096, 288, 8), (2048, 1024), (1024, 512, 256), (2048, 2752), 10.0, True),
+    "glm": ((6144, 256, 8), (2048, 1024), (1024, 768, 512, 256), (), None, False),
 }
-SWIGLU_LIMIT = 10.0
 SMS = {"sm_120a": 188, "sm_121a": 48}
 PATHS = ("a16_decode", "a16_prefill", "a8_prefill")
 _RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)")
@@ -47,22 +48,27 @@ def programs(arch: str) -> list[dict]:
     """Every slot program shape of ``arch``."""
     spark = arch == "sm_121a"
     out = []
-    for family, ((hidden, experts, top_k), rtx, sparks, dynamic) in FAMILIES.items():
+    for family, ((hidden, experts, top_k), rtx, sparks, dynamic, limit, a16) in FAMILIES.items():
         for width in sparks if spark else rtx:
-            shape = dict(family=family, arch=arch, hidden=hidden, width=width, experts=experts, top_k=top_k)
-            out += [dict(shape, path="a16_decode", cap=c) for c in DECODE_CAPS]
+            shape = dict(family=family, arch=arch, hidden=hidden, width=width, experts=experts, top_k=top_k,
+                         swiglu_limit=limit)
+            out += [dict(shape, path="a16_decode", cap=c) for c in DECODE_CAPS if a16]
             for cap in PREFILL_CAPS:
-                out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=not spark or cap in dynamic))
+                if a16:
+                    out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=not spark or cap in dynamic))
                 out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
     return out
 
 
 def other_programs(arch: str) -> list[dict]:
-    """Decode programs of the same shapes on the kernels class X does not have: the SM120 C6 and the INT8 decode."""
-    shapes = [{k: v for k, v in p.items() if k not in ("path", "cap")} for p in programs(arch)
-              if p["path"] == "a16_decode" and p["cap"] == 1]
-    c6 = [dict(s, path="c6_decode", cap=c) for s in shapes for c in (1, 16, 80)] if arch == "sm_120a" else []
-    return c6 + [dict(s, path="a8_decode", cap=c) for s in shapes for c in (1, 16, 64)]
+    """Decode programs of the same shapes on the kernels class X does not have: the SM120 C6 and the INT8 decode
+    (exact and live rows)."""
+    shapes = [{k: v for k, v in p.items() if k not in ("path", "cap", "dynamic")} for p in programs(arch)
+              if p["path"] == "a8_prefill" and p["cap"] == PREFILL_CAPS[0]]
+    c6 = [dict(s, path="c6_decode", cap=c) for s in shapes if FAMILIES[s["family"]][-1]
+          for c in (1, 16, 80)] if arch == "sm_120a" else []
+    return c6 + [dict(s, path=path, cap=c) for s in shapes for path in ("a8_decode", "a8_decode_live")
+                 for c in (1, 16, 64)]
 
 
 def name(p: dict) -> str:
@@ -93,7 +99,8 @@ def compile_program(p: dict, slot_class: str, target):
     tile = _projection_mixed_tile_config(
         None if prefill else (64, tile_n, 64, tile_n), hidden_size=p["hidden"], intermediate_size=p["width"],
         token_count=cap, direct_topk_routes=False)
-    form = dict(activations="a8" if a8 else "a16", a8_decode=p["path"] == "a8_decode")
+    form = dict(activations="a8" if a8 else "a16", a8_decode=p["path"].startswith("a8_decode"),
+                live_rows=p["path"] == "a8_decode_live")
     if prefill:
         form.update(warp_specialized=True, ws_dynamic_tiles=p["dynamic"])
         if a8:
@@ -111,7 +118,7 @@ def compile_program(p: dict, slot_class: str, target):
         size_m=cap, hidden_size=p["hidden"], intermediate_size=p["width"], top_k=top_k, route_num_experts=experts,
         max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
         max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile,
-        trellis_codebook="fitq", tile_order="input_major", swiglu_limit=SWIGLU_LIMIT, activation="silu",
+        trellis_codebook="fitq", tile_order="input_major", swiglu_limit=p["swiglu_limit"], activation="silu",
         moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if spark else "fp32",
         route_ids_dtype=torch.int32, **form)
 
