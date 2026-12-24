@@ -54,5 +54,17 @@ def test_no_other_cuda_error_counts(error, where, monkeypatch):
         _check(monkeypatch, **{where: error})
 
 
+def test_a_fault_from_before_the_launch_does_not_count(monkeypatch):
+    """The synchronize in front of the launch finds it: the error passes through and the launch does not run."""
+    def wait():
+        raise SYNCHRONIZE
+
+    monkeypatch.delenv("B12X_GUARD_NOOP", raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", wait)
+    monkeypatch.setattr(slots.os, "_exit", lambda code: pytest.fail(f"left with {code}"))
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        slots._launched(lambda: pytest.fail("launched"), 16)
+
+
 def test_a_launch_without_a_fault_returns(monkeypatch):
     assert _check(monkeypatch) == "output"
