@@ -223,7 +223,7 @@ def _core_program(core, payload_bytes: int, name: str):
                   Operand("scratch", torch.uint8, f"[{a8d_scratch_bytes(core.max_rows, core.k, core.n)}]", "scratch"),
                   Operand("output", torch.float32, f"[rows,{core.n}]", "out")),
         scalars=tuple(Scalar(s) for s in ("rows", "rotation_id", "cta_limit")),
-        key=(core.kind, core.k, core.n, core.routes))
+        key=(core.kind, core.k, core.n, core.input_units, core.routes))
 
 
 def _run_rows(prog, case, k: int, n: int, rows_list):
