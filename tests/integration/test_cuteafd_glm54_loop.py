@@ -16,7 +16,7 @@ from b12x.integration.cuteafd._common import GLM53, GLM54, GLM54_LOOP
 from .._lib import glm54_reference as ref
 from ..conftest import require_b12x
 
-KV = ["fp8", "bf16", "i8:bf16", "i8:i8", "i4m:bf16", "i4m:i8"]
+KV = ["fp8", "bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8", "i4m:bf16", "i4m:i8"]
 
 
 # ---------------------------------------------------------------- references and geometry (CPU)
