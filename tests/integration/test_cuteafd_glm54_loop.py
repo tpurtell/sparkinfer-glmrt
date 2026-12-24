@@ -202,6 +202,33 @@ def test_loop_indices(width, stride, live):
     assert (out[rows:] == 5).all() and (total[rows:] == 5).all()
 
 
+@pytest.mark.parametrize("width,stride,reason", [
+    (0, 0, "table_width must be positive, not 0"), (-3, 0, "table_width must be positive, not -3"),
+    (5, 4, "0 or at least table_width 5, not 4"), (5, -5, "0 or at least table_width 5, not -5")])
+def test_loop_indices_refuses_a_table_it_would_read_past(width, stride, reason):
+    from b12x.integration.cuteafd.glm54 import _check_window_table
+
+    for good in ((1, 5, 0), (64, 5, 5), (64, 4, 9)):
+        _check_window_table(good)
+    with pytest.raises(ValueError, match=reason):
+        _check_window_table((1, width, stride))
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("width,stride", [(5, 4), (0, 0)])
+def test_loop_indices_launch_stops_before_an_invalid_table(width, stride, live):
+    """Stride 4 at width 5: position 256 of the last of 3 rows would read entry 12 of the 12 there are."""
+    require_b12x()
+    rows, out = 3, torch.full((3, 2176), 5, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="table_stride" if width else "table_width"):
+        _program("indices", live_rows=live).launch(
+            torch.zeros(rows, 2048, dtype=torch.int32, device="cuda"), torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            torch.tensor([0, 128, 256], device="cuda"), torch.zeros(12, dtype=torch.int32, device="cuda"), out,
+            torch.zeros(rows, dtype=torch.int32, device="cuda"), *_live(rows, live), scalars=(rows, width, stride))
+    torch.cuda.synchronize()
+    assert (out == 5).all()
+
+
 @pytest.mark.parametrize("live", [False, True])
 def test_index_post_applies_the_hadamard_step(live):
     require_b12x()
