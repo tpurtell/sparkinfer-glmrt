@@ -657,12 +657,12 @@ def _guarded(tensor, missing=0):
     return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(storage, 0, tensor.shape)
 
 
-def _guard_layer(layer, missing):
+def _guard_layer(layer, missing, cut=None):
     """Every weight, row-scale and rotation table on guard pages. ``missing``: how many bytes the FC2 weights of the
-    fq5p5 slot lack at their end."""
-    tiers = []
+    ``cut`` slot (default fq5p5) lack at their end."""
+    tiers, cut = [], cut or FQ5P5
     for tier, code in zip(layer.tiers, layer.codes):
-        tiers.append(replace(tier, w13=_guarded(tier.w13), w2=_guarded(tier.w2, missing if code == FQ5P5 else 0),
+        tiers.append(replace(tier, w13=_guarded(tier.w13), w2=_guarded(tier.w2, missing if code == cut else 0),
                              w13_global_scale=_guarded(tier.w13_global_scale),
                              w2_global_scale=_guarded(tier.w2_global_scale)))
     r = layer.rotations
@@ -692,7 +692,7 @@ def _guard_buffers(buffers, rows):
     return replace(buffers, **new)
 
 
-def _guarded_case(path, name, missing):
+def _guard_row_scales():
     real = mt.fitq_q_bound_row_scales
 
     def row_scales(rows, unit):
@@ -701,12 +701,16 @@ def _guarded_case(path, name, missing):
         whole = torch.empty(0, dtype=torch.float32, device=table.device).set_(table.untyped_storage())
         return _guarded(whole)[4:4 + table.numel()]
 
+    mt.fitq_q_bound_row_scales = row_scales
+
+
+def _guarded_case(path, name, missing):
     cap = FULL_CAP[path]
     x, ids, w = _inputs(SMALLEST, cap)
     launch, buffers = _launch(SMALLEST, path, cap)
     layer = _layer(SMALLEST, name, path == "a8_prefill")[0]
     want = _run(path, x, ids, w, _bind(path, layer, launch), buffers)
-    mt.fitq_q_bound_row_scales = row_scales
+    _guard_row_scales()
     bound = _bind(path, _guard_layer(layer, missing), launch)
     print("guarded launch", flush=True)
     for rows in (cap, 1, 17, cap - 1):
@@ -715,9 +719,37 @@ def _guarded_case(path, name, missing):
         assert_bitwise_equal(got, want[:rows], f"{path} {name} rows={rows} on guard pages")
 
 
-def _run_guarded(path, name, missing=0, side="behind"):
-    return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing), side], capture_output=True,
-                          text=True, timeout=1800, cwd=Path(__file__).resolve().parents[2])
+def _guarded_int8_decode(shape, name, caps, live, missing=0, cut=None):
+    """The INT8 decode's other programs: every capacity (one row runs the split-K kernels), exact or live rows. With
+    live rows the input, route and output rows behind the live ones lie on the unmapped page too. At capacity 1 eight
+    rows run one by one, so the last expert of every slot, whose tile ends at the page, has routes."""
+    x, ids, w = _inputs(shape, 64)
+    layer = _layer(shape, name, False)[0]
+    launch, buffers = _launch(shape, "a8_decode", 64)
+    want = _run("a8_decode", x, ids, w, _bind("a8_decode", layer, launch), buffers)
+    torch.cuda.synchronize()
+    _guard_row_scales()
+    layer = _guard_layer(layer, missing, cut)
+    for cap in caps:
+        launch, buffers = _launch(shape, "a8_decode", cap, live=live)
+        bound = _bind("a8_decode", layer, launch)
+        print("guarded launch", flush=True)
+        for first, rows in [(r, 1) for r in range(8)] if cap == 1 else [(0, r) for r in (cap, cap - 1, cap // 3, 1)]:
+            n = cap if live else rows
+            ends = [_guarded(t[first:first + n], (n - rows) * t[0].nbytes) for t in (x, ids, w)]
+            held, kw = _guard_buffers(buffers, n), {}
+            if live:
+                held = replace(held, output=_guarded(buffers.output, (n - rows) * buffers.output[0].nbytes))
+                kw["live_rows_ptr"] = _guarded(torch.tensor([0, 0, 0, rows], dtype=torch.int32, device=x.device))[3:]
+            got = RUN["a8_decode"](ends[0], ends[2], ends[1], bound, held, **kw)
+            torch.cuda.synchronize()
+            assert_bitwise_equal(got[:rows], want[first:first + rows],
+                                 f"{shape} {name} cap={cap} live={live} rows {first}+{rows} on guard pages")
+
+
+def _run_guarded(path, name, missing=0, side="behind", *more):
+    return subprocess.run([sys.executable, "-m", __name__, path, name, str(missing), side, *map(str, more)],
+                          capture_output=True, text=True, timeout=1800, cwd=Path(__file__).resolve().parents[2])
 
 
 @pytest.mark.parametrize("path,name", [(p, n) for p in PATHS for n in (LAYERS if p == "a8_decode" else SHARED_LAYERS)])
@@ -735,6 +767,24 @@ def test_the_guard_page_catches_16_missing_bytes(path):
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
     assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
     print(done.stderr[-300:])
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["exact", "live"])
+@pytest.mark.parametrize("shape", [SMALLEST, "glm-1024"])
+def test_no_int8_decode_program_touches_anything_around_its_buffers(shape, live):
+    """All capacities, on a layer with fq5 and one with both codes."""
+    for name in ("fq5-with-fq2p5-fq3p5-fq4p5", "with-fq0p5-fq5-fq6"):
+        done = _run_guarded("a8_decode", name, 0, "behind", shape, "1,16,64", int(live))
+        assert done.returncode == 0 and "guarded ok" in done.stdout, done.stdout[-500:] + done.stderr[-2500:]
+
+
+@pytest.mark.parametrize("cap", [1, 64])
+@pytest.mark.parametrize("code", ["fq5", "fq5p5"])
+def test_the_guard_page_catches_16_missing_bytes_of_either_code(code, cap):
+    """Positive control of the test above, on the split-K and on the cooperative kernel."""
+    done = _run_guarded("a8_decode", "with-fq0p5-fq5-fq6", 16, "behind", SMALLEST, cap, 0, a8t.MARKERS[code])
+    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
+    assert re.search("CUDA error|CUDA_ERROR", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
 
 
 # --------------------------------------------------------------------------------------------------- load
@@ -768,5 +818,9 @@ def test_repeated_launches_beside_other_work_give_the_same_bits(path):
 
 if __name__ == "__main__":
     _GUARD_SIDE[0] = sys.argv[4]
-    _guarded_case(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    if len(sys.argv) > 5:
+        _, _, name, missing, _, shape, caps, live, *cut = sys.argv
+        _guarded_int8_decode(shape, name, [int(c) for c in caps.split(",")], live == "1", int(missing), *map(int, cut))
+    else:
+        _guarded_case(sys.argv[1], sys.argv[2], int(sys.argv[3]))
     print("guarded ok", flush=True)
