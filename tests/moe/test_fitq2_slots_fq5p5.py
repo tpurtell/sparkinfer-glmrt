@@ -719,7 +719,7 @@ def _launched(run, missing=0):
         got = run()
         torch.cuda.synchronize()
     except Exception as error:
-        if missing and re.search("illegal memory access|ILLEGAL_ADDRESS", str(error), re.IGNORECASE):
+        if missing and re.search("illegal memory access|ILLEGAL_?ADDRESS", str(error), re.IGNORECASE):
             print(f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
             os._exit(FAULTED)
         raise
