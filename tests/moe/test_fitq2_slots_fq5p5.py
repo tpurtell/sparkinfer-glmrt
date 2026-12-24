@@ -571,7 +571,10 @@ def test_int8_prefill_at_the_largest_block_sums(shape, signs, monkeypatch):
 def test_int8_decode_at_the_largest_block_sums(shape, code, signs, monkeypatch):
     """As above on the INT8 decode, for both codes it recovers with the row sum (229 and 195 per weight): 1 row (split-K
     on the narrow shapes) to 64 rows (cooperative), against the oracle, whose INT8 activations are all +127 or all -127
-    in FC1 and in FC2."""
+    in FC1 and in FC2.
+
+    The down projection's row scale is 1/8. It does not enter the integer sums, and with 1 the FC2 output of 2048 equal
+    terms, 2048 * 8.84 * 3.78 = 68400, is past the largest FP16, in which every routed path stores it."""
     _keep_one_shape(shape)
     x_sign, act_sign = signs
     hidden, width, experts, _ = SHAPES[shape]
@@ -582,6 +585,8 @@ def test_int8_decode_at_the_largest_block_sums(shape, code, signs, monkeypatch):
         p = copy.copy(a8t._proj(k, n, code, role, 0, torch.float32))
         p.trellis = torch.zeros_like(p.trellis)
         p.suh, p.svh, p.srow = (torch.ones_like(t) for t in (p.suh, p.svh, p.srow))
+        if (k, n) == fc2:
+            p.srow *= 0.125
         if role < 2:
             p.svh *= -x_sign * (act_sign if role == 1 else 1)
         p.fragments = torch.full_like(p.fragments, -centre2)
