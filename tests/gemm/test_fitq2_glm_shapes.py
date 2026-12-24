@@ -321,7 +321,8 @@ def test_nothing_behind_a_kv_a_buffer_is_touched():
 def test_the_guard_page_catches_16_missing_bytes_of(path, short):
     done = _run_guarded(path, "kv_a" if path == "bf16" else "shared_down", "fitq_q4k6", short)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
+    assert "ValueError" not in done.stderr, done.stderr[-2500:]
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 """FITQ 2.0 slot programs at the expert shape of GLM-5.4 and GLM-5.3 (6144 wide, unclamped SwiGLU): INT8 decode and
 INT8 prefill, bitwise on the GPU.
 
-Slot class H, with layers of about four bits per weight, and class M with fq3 alone. The oracles are those
-of the shared slot tests: the CPU INT8 routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count from 1 to 128 the way the
-engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs end every weight, table,
-input, scratch and output buffer at an unmapped page."""
+Slot class H, with layers of about four bits per weight, and class M with fq3 alone. The oracles are those of the
+shared slot tests: the CPU INT8 routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count
+from 1 to 128 the way the engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs
+end every weight, table, input, scratch and output buffer at an unmapped page."""
 from __future__ import annotations
 
 import functools
@@ -241,7 +241,8 @@ def test_nothing_behind_any_buffer_is_touched(path, name):
 def test_the_guard_page_catches_16_missing_bytes(path):
     done = _run_guarded(path, MIXED, missing=16)
     assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr) and "ValueError" not in done.stderr, done.stderr[-2500:]
+    assert re.search("CUDA error|CUDA_ERROR|cudaErrorIllegal", done.stderr), done.stderr[-2500:]
+    assert "ValueError" not in done.stderr, done.stderr[-2500:]
 
 
 if __name__ == "__main__":
