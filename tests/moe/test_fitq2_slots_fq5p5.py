@@ -273,6 +273,18 @@ def test_decode_gives_the_oracles_bits_for_every_row_count(shape, name):
 @pytest.mark.parametrize("name", LAYERS)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_int8_decode_gives_the_oracles_bits_for_every_row_count(shape, name):
+    _check_int8_decode_rows(shape, name, "X")
+
+
+@pytest.mark.parametrize("codes", [("fq3p5", "fq4", "fq4p5"), ("fq0p5", "fq3", "fq6")], ids="+".join)
+def test_int8_decode_of_class_h_gives_the_oracles_bits_at_the_width_of_two_cards(codes, monkeypatch):
+    """Class H on one of two cards of GLM-5.3-Flash; ``test_fitq2_slots_a8_decode.py`` has the width of one card."""
+    monkeypatch.setitem(LAYERS, "class-h", (codes,) * 2)
+    _layer.cache_clear()
+    _check_int8_decode_rows("glm-1024", "class-h", "H")
+
+
+def _check_int8_decode_rows(shape, name, slot_class):
     """Every row alone, and every row count from 1 to 64 on every capacity that holds it: on the exact-rows program, and
     as one captured graph of the live-rows program that reads its row count from memory."""
     _keep_one_shape(shape)
@@ -281,14 +293,14 @@ def test_int8_decode_gives_the_oracles_bits_for_every_row_count(shape, name):
     layer = _layer(shape, name, False)[0]
     counter = torch.ones(1, dtype=torch.int32, device=x.device)
     for cap in A8_DECODE_CAPS:
-        launch, buffers = _launch(shape, "a8_decode", cap)
+        launch, buffers = _launch(shape, "a8_decode", cap, slot_class=slot_class)
         bound = _bind("a8_decode", layer, launch)
         spans = [(r, r + 1) for r in range(len(x))] if cap == 1 else [(0, rows) for rows in range(1, cap + 1)]
         for a, b in spans:
             got = _run("a8_decode", x[a:b], ids[a:b], w[a:b], bound, buffers, fill=FILLS[b % 2])
             assert_bitwise_equal(got, want[a:b], f"{shape} {name} cap={cap} rows {a}..{b}")
         _replay("a8_decode", x[:cap], ids[:cap], w[:cap], bound, buffers, want[:cap], f"{shape} {name} cap={cap}")
-        launch, buffers = _launch(shape, "a8_decode", cap, live=True)
+        launch, buffers = _launch(shape, "a8_decode", cap, slot_class=slot_class, live=True)
         bound = _bind("a8_decode", layer, launch)
         with kernel_resolution_guard(f"{shape} {name} live rows cap={cap}"):
             graph = torch.cuda.CUDAGraph()
