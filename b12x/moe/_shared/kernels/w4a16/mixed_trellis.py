@@ -3630,7 +3630,7 @@ def compile_mixed_trellis(
                 if general_a8:
                     a8_kwargs["shared_fc1_rotation"] = ws_shared_fc1_rotation
                     a8_kwargs["row_addresses"] = row_addresses
-                if general_a8 or flat_t4:
+                if general_a8 or flat_t4 or tier0_bits != tier1_bits:
                     a8_kwargs["route_num_experts"] = route_num_experts
                 return _FitqWSA8Cls(**a8_kwargs)
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
