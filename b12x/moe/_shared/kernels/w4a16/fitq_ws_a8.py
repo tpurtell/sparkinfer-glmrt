@@ -141,6 +141,8 @@ from .fitq2_routed import (
     fitq2_s10_transpose_hi,
     fitq2_ws_transpose_4_f16x2,
 )
+from .fitq2_a8_r2_m128 import Fitq2A8R2M128Mixin
+from .fitq2_a8_r2_ws import Fitq2A8R2WSMixin, fitq2_r2_a8_opted_out
 from .fitq_sm120_a8_m128 import (
     CoopSM120M128A8Mixin,
     _SM120_M128_A8_OVERRIDE,
@@ -1821,7 +1823,12 @@ _SM120_SHARED_SUH_DECODE_SHAPES = ((2048, 512, 8), (4096, 2048, 8), (4096, 1024,
 _SM120_SHARED_SUH_DECODE_MIN_ROUTES = 64
 
 
-class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
+class FitqMixedTrellisWSA8Kernel(
+    Fitq2A8R2WSMixin,
+    Fitq2A8R2M128Mixin,
+    CoopSM120M128A8Mixin,
+    W4A16MixedTrellisKernel,
+):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
     ws_side_claim = 0
@@ -2059,6 +2066,29 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         self.ws_a_payload_bytes = block * 128
         self.ws_a_slot_bytes = block * 136  # 8704 B for block=64 (128B aligned)
         self.ws_tile_slot = 4 * (_FITQ_TILE_HEADER_WORDS + block)
+
+        self._fitq2_r2_a8 = (
+            (self.ws_q or self.ws_flat_t4)
+            and bool(d.activation_is_gated)
+            and self.ws_bits[0] != self.ws_bits[1]
+            and not self.row_addresses
+            and not self.fitq_n64_major
+            and not hasattr(self, "_slots_setup")
+            and not fitq2_r2_a8_opted_out(
+                cc,
+                hidden,
+                int(d.num_experts if route_num_experts is None else route_num_experts),
+                self.ws_codes,
+            )
+        )
+        if self._fitq2_r2_a8:
+            self._r2_init_layouts_and_plan(
+                driver=d,
+                max_shared_mem=int(max_shared_mem),
+                fc2_ep_rows=fc2_ep_rows,
+                route_num_experts=route_num_experts,
+            )
+            return
 
         def _build_layout(
             tile_n: int,
@@ -2299,28 +2329,32 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (
             ("row_addresses",) if self.row_addresses else ()
         ) + (("gather_routes_v2",) if self.ws_gather_routes else ()) + (
-            (
+            self._r2_cache_key_extra()
+            if getattr(self, "_fitq2_r2_a8", False)
+            else (
                 (
-                    "ws_m128_fc1_v8",
-                    self._m128_fc1_layout["tile_n"],
-                    self._m128_fc1_layout["a_stages"],
-                    self._m128_fc1_layout["bc_stages"],
-                    self._m128_fc1_layout["use_fp16_gate"],
-                ),
-            )
-            if self.ws_m128_fc1
-            else ()
-        ) + (
-            (
+                    (
+                        "ws_m128_fc1_v8",
+                        self._m128_fc1_layout["tile_n"],
+                        self._m128_fc1_layout["a_stages"],
+                        self._m128_fc1_layout["bc_stages"],
+                        self._m128_fc1_layout["use_fp16_gate"],
+                    ),
+                )
+                if self.ws_m128_fc1
+                else ()
+            ) + (
                 (
-                    "coop_m128_fc2_v8",
-                    self._m128_fc2_layout["tile_n"],
-                    self._m128_fc2_layout["ctas_per_sm"],
-                    self._m128_fc2_layout["ep_rows"],
-                ),
+                    (
+                        "coop_m128_fc2_v8",
+                        self._m128_fc2_layout["tile_n"],
+                        self._m128_fc2_layout["ctas_per_sm"],
+                        self._m128_fc2_layout["ep_rows"],
+                    ),
+                )
+                if self.ws_m128_fc2
+                else ()
             )
-            if self.ws_m128_fc2
-            else ()
         )
 
     # The host wrapper knows the planned capacity. Pass the geometry into
@@ -2668,7 +2702,10 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
                 )
             fc1_a_src = rotation_gate
 
-        workspace = self._ws_launch_args(workspace, workspace)
+        claims = workspace
+        if cutlass.const_expr(self.ws_side_claim != 0):
+            claims = fc2_scratch
+        workspace = self._ws_launch_args(workspace, claims)
         self._ws_set_phase(True)
         if cutlass.const_expr(self.ws_m128_fc1):
             fc1_lay = self._m128_fc1_layout
@@ -2748,7 +2785,16 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         fc2_experts = (
             descriptor_map, tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
         )
-        if cutlass.const_expr(self.ws_m128_fc2):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._r2_launch_fc2(
+                activated, t0_w2, t1_w2, t0_w2_global, t1_w2_global,
+                output_out, down_svh, topk_weights,
+                fc2_routes, fc2_blocks, fc2_count,
+                descriptor_map, tier0_num_experts, tier1_num_experts,
+                tier0_fc2_experts, tier1_fc2_experts, fc2_m,
+                workspace, accum_shift, grid_x, stream,
+            )
+        elif cutlass.const_expr(self.ws_m128_fc2):
             fc2_lay = self._m128_fc2_layout
             self.m128_fc2_a8_kernel(
                 activated, *fc2_weights, down_svh, topk_weights,
@@ -5846,6 +5892,12 @@ class FitqMixedTrellisWSA8Kernel(CoopSM120M128A8Mixin, W4A16MixedTrellisKernel):
         workspace,
         accum_shift: Int32,
     ):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._r2_ws_consumer_a8(
+                is_fc1, k_size, n_total, base, tid, cta, grid, active_m,
+                c_out, intermediate_rotations, down_svh, topk_weights, workspace, accum_shift,
+            )
+            return
         n_acc = self.ws_mb * 2 * 2 * 4
         iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
         acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]

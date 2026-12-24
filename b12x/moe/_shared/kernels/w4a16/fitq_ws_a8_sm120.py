@@ -264,6 +264,45 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         eff_nt_group = ovr.get("fc2_nt_group", fc2_nt_group)
         eff_ring_slots = ovr.get("fc2_ring_slots", fc2_ring_slots)
 
+        if (
+            tier0.trellis_bits != tier1.trellis_bits
+            and bool(driver.activation_is_gated)
+            and not hasattr(self, "_slots_setup")
+            and not bool(getattr(driver.fc1, "fitq_n64_major", False))
+        ):
+            from .fitq2_a8_r2_ws import fitq2_r2_a8_opted_out
+            from .fitq_ws_a8 import _resolve_target_cc, fitq_ws_a8_code
+
+            r2_codes = (
+                fitq_ws_a8_code(tier0.fc1.fitq_code, int(tier0.trellis_bits)),
+                fitq_ws_a8_code(tier1.fc1.fitq_code, int(tier1.trellis_bits)),
+            )
+            r2_route_experts = int(
+                driver.num_experts if route_num_experts is None else route_num_experts
+            )
+            if not fitq2_r2_a8_opted_out(_resolve_target_cc(), hidden, r2_route_experts, r2_codes):
+                super().__init__(
+                    driver=driver,
+                    tier0=tier0,
+                    tier1=tier1,
+                    max_shared_mem=max_shared_mem,
+                    descriptor_bits=descriptor_bits,
+                    ws_tile_n=eff_ws_tile_n,
+                    dynamic_tiles=eff_dynamic,
+                    prerotate=eff_prerotate,
+                    full_rotation_output_dtype=full_rotation_output_dtype,
+                    broadcast_svh=broadcast_svh,
+                    accum_bits=accum_bits,
+                    fc2_nt_group=eff_nt_group,
+                    fc2_ring_slots=eff_ring_slots,
+                    fc2_in_kernel_finalize=eff_in_kern,
+                    fc2_ep_rows=fc2_ep_rows,
+                    route_num_experts=route_num_experts,
+                )
+                if not (self.ws_native or self.ws_flat_t4 or self.ws_narrow_q):
+                    raise ValueError("FitqMixedTrellisSM120WSA8Kernel requires FITQ Q tiers")
+                return
+
         is_gated = bool(driver.activation_is_gated)
         self.ws_fp16_gate = bool(ovr.get("fp16_gate", True if not is_gated else (block >= 64)))
         self.ws_fc2_pingpong_ep8 = bool(ovr.get("fc2_pingpong_ep8", block >= 64))
@@ -544,6 +583,24 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         output_ptr: cute.Pointer,
         accum_shift: cutlass.Int32,
     ):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._launch(
+                rotation_input_ptr, rotation_gate, rotation_up,
+                t0_w13_ptr, t0_w2_ptr, t0_w13_scales_ptr, t0_w2_scales_ptr,
+                t0_w13_global_ptr, t0_w2_global_ptr,
+                t1_w13_ptr, t1_w2_ptr, t1_w13_scales_ptr, t1_w2_scales_ptr,
+                t1_w13_global_ptr, t1_w2_global_ptr,
+                fc1, activated, fc2,
+                packed_route_indices, raw_topk_ids, block_expert_ids, packed_route_count,
+                descriptor_map_ptr, global_to_combined_ptr, topk_weights_ptr,
+                fc1_scratch, fc2_scratch, workspace,
+                intermediate_rotations_ptr, gate_suh_ptr, up_suh_ptr, trellis_lut_ptr,
+                tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
+                active_m, grid_x, stream,
+                tier0_gate_experts, tier1_gate_experts, tier0_up_experts, tier1_up_experts,
+                route_num_experts, down_svh_ptr, output_ptr, accum_shift,
+            )
+            return
         tier0_experts = Int64(tier0_num_experts)
         tier1_experts = Int64(tier1_num_experts)
         tier0_fc2 = Int64(tier0_fc2_experts)
@@ -1781,6 +1838,12 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         workspace,
         accum_shift: Int32,
     ):
+        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
+            self._r2_ws_consumer_a8(
+                is_fc1, k_size, n_total, base, tid, cta, grid, active_m,
+                c_out, intermediate_rotations, down_svh, topk_weights, workspace, accum_shift,
+            )
+            return
         n_acc = self.ws_mb * 2 * 2 * 4
         iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
         acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]
