@@ -1102,10 +1102,11 @@ def _emulate_fitq2_ws_a8_cpu(
     omit_wide_row_sum: bool = False,
     act_override: tuple[np.ndarray, np.ndarray] | None = None,
     swiglu_limit: float | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Independent pure-CPU emulation of FITQ 2.0 WS A8 (using ``tests._reference.fitq2_trellis`` only).
 
-    Returns ``(act_q [M*top_k, I] int8, act_sc [M*top_k, I//128] f32, output_bf16 [M, H])``.
+    Returns ``(act_q [M*top_k, I] int8, act_sc [M*top_k, I//128] f32, output [M, H])``.
     """
     m, hidden = x_bf16.shape
     inter = gate[0].srow.shape[0]
@@ -1297,7 +1298,7 @@ def _emulate_fitq2_ws_a8_cpu(
         if q1_s != 0:
             f = np.float32(f * r1)
         out_f32[tok] = f
-    return act_q, act_sc, torch.from_numpy(out_f32).to(torch.bfloat16)
+    return act_q, act_sc, torch.from_numpy(out_f32).to(output_dtype)
 
 
 def test_cpu_rcp_approx_ftz_matches_the_gpu():

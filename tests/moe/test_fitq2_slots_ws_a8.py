@@ -401,8 +401,10 @@ def emulator_compare(record, monkeypatch):
     budget, which stay within ``WS8S_S10_SC_CAP`` (an S10 1-LSB rcp.approx tie on one column moves a block's post-H128
     amax by up to ~7e-4, C6's dc=1.0 bound). FC2 bitwise from the GPU activations and no unexplained output stay exact.
     Where a paired program of the same family exists, ``test_ws8s_activations_equal_paired_where_the_family_matches`` is
-    the stricter standard (bitwise)."""
-    label, inter, top_k, kw = record["label"], record["inter"], record["top_k"], record["kw"]
+    the stricter standard (bitwise). The output is compared in the format it was recorded in."""
+    label, inter, top_k = record["label"], record["inter"], record["top_k"]
+    kw = dict(record["kw"], output_dtype=record["got"].dtype)
+    bits = torch.int16 if record["got"].element_size() == 2 else torch.int32
     x, ids, w, codes = record["x"], record["ids"], record["w"], record["codes"]
     gate, up, down = ([SimpleNamespace(**p) for p in record[n]] for n in ("gate", "up", "down"))
     m = int(x.shape[0])
@@ -422,14 +424,12 @@ def emulator_compare(record, monkeypatch):
     assert sc_rel < WS8S_S10_SC_CAP and sc_off <= max_q_off, (
         f"{label}: act_sc rel err {sc_rel} (cap {WS8S_S10_SC_CAP}), {sc_off} blocks >= 2e-4 (max {max_q_off})")
     _, _, fc2_out = q._emulate_fitq2_ws_a8_cpu(x, ids, w, gate, up, down, codes, **kw, act_override=(gpu_q, gpu_sc))
-    got_u16 = record["got"].view(torch.uint16).to(torch.int32)
-    fc2_u16 = fc2_out.view(torch.uint16).to(torch.int32)
-    assert torch.equal(got_u16, fc2_u16), f"{label}: FC2 from the GPU activations: {int((got_u16 != fc2_u16).sum())} differ"
-    cpu_u16 = cpu_out.view(torch.uint16).to(torch.int32)
+    got_bits, fc2_bits, cpu_bits = (t.contiguous().view(bits) for t in (record["got"], fc2_out, cpu_out))
+    assert torch.equal(got_bits, fc2_bits), f"{label}: FC2 from the GPU activations: {int((got_bits != fc2_bits).sum())} differ"
     route_diff = ((gpu_q != cpu_q).any(axis=1) | (gpu_sc != cpu_sc).any(axis=1)).reshape(m, top_k)
     explained = torch.from_numpy(route_diff.any(axis=1))
-    unexplained = int((got_u16[~explained] != cpu_u16[~explained]).sum().item())
-    assert unexplained == 0, f"{label}: {unexplained} BF16 outputs differ on tokens whose FC1 routes are exact"
+    unexplained = int((got_bits[~explained] != cpu_bits[~explained]).sum().item())
+    assert unexplained == 0, f"{label}: {unexplained} outputs differ on tokens whose FC1 routes are exact"
 
 
 def single_rows(x, ids, w, b, buffers, rows):

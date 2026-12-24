@@ -77,8 +77,9 @@ def _a8_gemm(a16: torch.Tensor, proj) -> torch.Tensor:
 
 
 def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations,
-                            *, activation: str = "silu", swiglu_limit: float | None = None):
-    """``base.reference_fitq_routed_moe`` (gated or ungated, BF16 output) with the INT8 GEMM."""
+                            *, activation: str = "silu", swiglu_limit: float | None = None,
+                            output_dtype=torch.bfloat16):
+    """``base.reference_fitq_routed_moe`` (gated or ungated) with the INT8 GEMM."""
     m, hidden = x.shape
     top_k = topk_ids.shape[1]
     is_gated = activation not in ("relu2", CLAMPED_RELU2)
@@ -104,7 +105,7 @@ def reference_a8_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotations
     acc = torch.zeros((m, hidden), dtype=torch.float32, device=x.device)
     for s in range(top_k):
         acc = torch.addcmul(acc, routes[:, s], topk_weights[:, s : s + 1].float())
-    return acc.to(torch.bfloat16)
+    return acc.to(output_dtype)
 
 
 def _setup_fixture(shape, bits, seed, *, activation: str = "silu", assign=None):

@@ -218,9 +218,12 @@ def test_prefill_against_fp64(shape, codebook):
             want = (aq[a:a + 512].double() * scale[a:a + 512, :, None].double()).reshape(-1, k) @ exact
             got = out[a:min(rows, a + 512)].double()
             assert float((got - want).norm() / want.norm()) < 1e-5, (rows, a)
-        rotated = pre._had128_cpu_double(x[:min(rows, 256)].cpu().double() * signs.cpu().double()).cuda()
-        want = rotated @ exact
-        assert float((out[:len(want)].double() - want).norm() / want.norm()) < 8e-3, rows
+        # Without the kernel's activations: the first and last rows and both sides of every multiple of 128.
+        some = sorted({r for at in range(0, rows + 128, 128) for r in (at - 1, at) if 0 <= r < rows}
+                      | set(range(min(rows, 64))) | set(range(max(0, rows - 64), rows)))
+        want = pre._had128_cpu_double(x[some].cpu().double() * signs.cpu().double()).cuda() @ exact
+        off = (out[some].double() - want).norm(dim=1) / want.norm(dim=1)
+        assert float(off.max()) < 1e-2, (rows, some[int(off.argmax())])
 
 
 # ------------------------------------------------------------------------------------------------ kv_a in BF16
