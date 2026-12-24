@@ -274,7 +274,12 @@ def test_output_step_of_gate_and_up_against_the_cpu(stack):
     y, svh, want = _output_rows(64, sum(widths), widths[0])
     exact, live = (compile_trellis_output_stacked_aot(widths=widths, live_rows=v) for v in (False, True))
     out, want = torch.empty_like(y).bfloat16(), want.bfloat16().cuda().view(torch.int16)
-    signs, count = svh.split(widths), torch.zeros(4, dtype=torch.int32, device="cuda")
+    # NaN between the two sign vectors: side by side, a step past the first one's end would read the right signs.
+    spaced = torch.full((2 * sum(widths),), float("nan"), dtype=torch.float16, device="cuda")
+    signs = [spaced[2 * a:2 * a + w] for a, w in zip((0, widths[0]), widths)]
+    for got, part in zip(signs, svh.split(widths)):
+        got.copy_(part)
+    count = torch.zeros(4, dtype=torch.int32, device="cuda")
     for rows in range(1, 65):
         out.fill_(float("nan"))
         exact.launch(y, *signs, out, scalars=(rows, _limit()))
