@@ -16,8 +16,8 @@ Verifies:
    and ``counter_owner=False`` atomic-free PTX invariant across single prequant, 2-way stacked,
    and 4-way stacked live programs.
 3. Bit-identical (``torch.equal``) parity vs exact-row ``live_rows=False`` across all buckets
-   (8, 16, 32, 48, 64), all 6 dense FITQ 2.0 codebooks (``fq4``, ``fq4p5``, ``fq5``, ``fq5p5``,
-   ``fq6``, ``plain8``), ``counter_owner`` False/True, stacked 2/4-way + stacked output + joined
+   (8, 16, 32, 48, 64), all dense FITQ 2.0 codebooks
+   (``fq2`` through ``fq6`` and ``plain8``), ``counter_owner`` False/True, stacked 2/4-way + stacked output + joined
    shared act, forced split-K ``"s"``/``"q"`` routes, boundary counts (0, -1, >bucket, NULL ptr),
    and model shapes (Qwen4, Muse-Glimmer, NemoChonk), with finite-seeded padded scratch rows and
    distinct finite output sentinels verified bit-for-bit untouched on ``out[live:]``.
@@ -51,7 +51,7 @@ from tests._reference import fitq2_trellis as ref
 
 ROOT = Path(__file__).resolve().parents[2]
 
-DENSE_CODEBOOKS = ("fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8")
+DENSE_CODEBOOKS = tuple(ref.DENSE_CODE)
 BUCKETS = (8, 16, 32, 48, 64)
 LIVE_SWEEP = (0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64)
 GRAPH_REPLAY_SEQ = (64, 1, 17, 0, 48, 3, 64, 7, 32, 1, 64)
@@ -361,7 +361,7 @@ def wrapper_params(h_path: Path, sym: str) -> list[str]:
     assert m is not None, f"wrapper missing in {{h_path}}"
     return [p.strip() for p in m.group(1).split(",") if p.strip()]
 
-# Representative shapes across Qwen4, Muse-Glimmer, NemoChonk, and all 6 dense FITQ 2.0 codebooks.
+# Representative shapes across Qwen4, Muse-Glimmer, NemoChonk, and six dense FITQ 2.0 codebooks.
 cases = [
     ("input_qwen4_fq6", lambda live: tl.compile_trellis_input_a8_decode_aot(
         input_features=2048, output_features=8192, codebook="fitq_q4k6", max_rows=64, live_rows=live)),
@@ -446,7 +446,7 @@ with exportable_compilation():
 # Verify counter_owner=False live prequant & stacked (2-way and 4-way) programs emit zero atomics in PTX.
 ptx_dir = out_dir / "ptx"
 ptx_dir.mkdir(exist_ok=True)
-dense_codebooks = ("fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8")
+dense_codebooks = tuple(tl.FITQ_BITS)
 for codebook in dense_codebooks:
     bits = tl.FITQ_BITS[codebook]
     g1 = tl.geometry(2048, 8192, bits=bits, codebook=codebook, rotation_count=1, max_rows=64, input_dtype="bf16")
@@ -481,7 +481,7 @@ print(f"OK {{arch}} {{len(cases)}} pairs")
 @pytest.mark.parametrize("codebook", DENSE_CODEBOOKS)
 @pytest.mark.parametrize("counter_owner", (False, True))
 def test_a8_decode_prequant_live_all_codebooks_and_buckets(codebook: str, counter_owner: bool):
-    """All 6 dense FITQ 2.0 codebooks x counter_owner False/True x all 5 buckets x full live sweep,
+    """All dense FITQ 2.0 codebooks x counter_owner False/True x all 5 buckets x full live sweep,
     with finite-seeded padded scratch rows, distinct finite output sentinels (bit-for-bit preserved),
     NaN-scratch isolation checks, and boundary checks (0, -1, >bucket, NULL live_rows_ptr)."""
     _require_sm12x()

@@ -63,7 +63,7 @@ def test_fma32_subnormal_results():
     assert got[0] == f(2.0 ** -130) and got[3] == f(2.0 ** -148) and got[4] == f(2.0 ** -148)
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5"])
+@pytest.mark.parametrize("codebook", tuple(ref.DENSE_CODE))
 @pytest.mark.parametrize("k,n,side", [(1152, 256, 1), (2048, 384, 2)])
 def test_reference_matches_fp64_oracle(codebook, k, n, side):
     """The INT8 reference equals the FP64 product of its own quantised activations and the independent dense oracle's
@@ -249,3 +249,32 @@ def test_a8_decode_stack_routes_change_only_the_measured_buckets():
         assert a8d_stack_routes(2048, n, sm121=True, kind="fq6") == a8d_routes(2048, n, sm121=True, kind="fq6")
         assert a8d_stack_routes(4096, n, kind="fq6") == a8d_routes(4096, n, kind="fq6")
         Fitq2A8Decode(2048, n, "fitq_q4k6", widths=widths, routes=stack)
+
+
+@pytest.mark.parametrize("codebook", ("fitq_fq2", "fitq_q3k2p5", "fitq_fq3", "fitq_q2k3p5"))
+def test_dense_planar_geometry(codebook):
+    pytest.importorskip("cutlass")
+    from b12x.gemm.trellis_linear import _fitq
+    from b12x.gemm.trellis_linear._fitq_a8 import FitqPrefillA8
+    from b12x.gemm.trellis_linear._fitq_a8_decode import Fitq2A8Decode
+    from b12x.gemm.trellis_linear._fitq_linear import FitqTrellisLinear
+    from b12x.integration.cuteafd.trellis_linear import geometry
+    from b12x.moe._shared.trellis_codebooks import FITQ_CODES
+
+    code = ref.DENSE_CODE[codebook]
+    spec = ref.CODES[code]
+    assert FITQ_CODES[ref.DENSE_BITS[codebook]] == codebook
+    assert _fitq.FITQ_BITS[codebook] == ref.DENSE_BITS[codebook]
+    k, n = 2048, 1024
+    decode = Fitq2A8Decode(k, n, codebook)
+    prefill = FitqPrefillA8(k, n, codebook)
+    a16 = FitqTrellisLinear(geometry(k, n, codebook=codebook, bits=ref.DENSE_BITS[codebook], input_dtype="bf16"))
+    assert a16.planar and a16.output_unit_bits == prefill.output_unit_bits
+    assert a16.row_scale_offset == prefill.row_scale_offset
+    assert decode.kind == code and decode.centre == spec.centre
+    assert decode.tile_bytes == prefill.tile_bytes == 4 * spec.words
+    assert decode.row_scale_offset == prefill.row_scale_offset == k * n // 256 * 4 * spec.words
+    assert _fitq.fitq_payload_bytes(k, n, codebook) == decode.row_scale_offset + 4 * n
+    assert decode.unit_bits == spec.unit_bits
+    assert ref.f32(prefill.output_unit_bits) == ref.f32(spec.unit_bits) / 2
+    assert not prefill.row_bias

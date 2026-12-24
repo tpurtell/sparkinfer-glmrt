@@ -822,6 +822,7 @@ def test_bf16_k4_live_payload_above_2gib(codebook):
 _CUTEAFD_TRELLIS_PARTIAL_ROWS = 129
 _CUTEAFD_FITQ_BITS = {
     "fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
+    "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
     "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
 }
 

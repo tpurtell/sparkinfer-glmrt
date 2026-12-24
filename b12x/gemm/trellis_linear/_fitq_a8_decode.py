@@ -2,8 +2,7 @@
 
 Additive: a separate route next to the exact A16 decode (:mod:`._fitq_decode`, :mod:`._sm120_decode`), which it never
 replaces. Rows ``1..64``, SM120 and SM121 from one source. Codes ``fq2 .. fq6`` (half steps included) and ``plain8``;
-the dense payloads exist for ``fq4`` (``fitq_t4``), ``fq4p5``, ``fq5``, ``fq5p5``, ``fq6`` (``fitq_q4k6``) and
-``plain8``, read as staged by the loader (fq6 word interleave, plain8 lane order, the rest planar as stored).
+dense payloads are read as staged by the loader (fq4/fq6 word interleave, plain8 lane order, the rest planar as stored).
 
 Math (FORMAT_2_DEV sections 2.2 and 4):
 

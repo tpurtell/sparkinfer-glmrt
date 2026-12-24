@@ -9,7 +9,7 @@ import torch
 
 from tests._reference import fitq2_trellis as ref
 
-CODEBOOKS = ("fitq_t4", "fitq_q4k6", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5")
+CODEBOOKS = tuple(ref.DENSE_CODE)
 
 
 def _sm12x_available() -> bool:
