@@ -73,20 +73,21 @@ def _bms_post_scalar_validator(min_channels: int):
 
 
 def compile_qwen_dense_gdn_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
-                               norm_dtype: torch.dtype):
+                               norm_dtype: torch.dtype, decode: bool | None = None):
     """Native BF16 projections and SiLU output, preserving the norm tensor dtype.
 
     Packed projection rows are [qkv, z, b, a], exactly as the shared GDN ABI.
     norm_dtype must come from the tensor header, not from hidden width.
     """
-    program = compile_qwen4_gdn_aot(g, max_rows=max_rows, activation="silu", norm_dtype=norm_dtype)
+    program = compile_qwen4_gdn_aot(g, max_rows=max_rows, activation="silu", norm_dtype=norm_dtype,
+                                     decode=_dense_decode(max_rows, decode))
     return replace(program, name="qwen_dense_gdn", geometry={
         **program.geometry, "output_gate": "silu", "norm_dtype": str(norm_dtype)})
 
 
-def compile_qwen_dense_gdn_commit_aot(g: QwenDenseGeometry = QWEN35_9B):
+def compile_qwen_dense_gdn_commit_aot(g: QwenDenseGeometry = QWEN35_9B, *, replay_rows: int = 64):
     """Exact recurrent/convolution verify replay using the shared update arithmetic."""
-    program = compile_qwen4_gdn_commit_aot(g)
+    program = compile_qwen4_gdn_commit_aot(g, replay_rows=replay_rows)
     return replace(program, name="qwen_dense_gdn_commit")
 
 
@@ -309,19 +310,32 @@ def full_attention_scratch_bytes(g: QwenDenseGeometry, rows: int, max_splits: in
             + _align(max(rows, 1) * max_splits * g.heads * 4))
 
 
+def _dense_decode(max_rows: int, decode: bool | None, live_rows: bool = False) -> bool:
+    # Resolve once at export. Never select arithmetic from a live batch width.
+    if decode is not None and not isinstance(decode, bool):
+        raise ValueError("decode must be boolean")
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+    is_decode = max_rows <= 64 if decode is None else decode
+    if live_rows and not is_decode:
+        raise ValueError("live_rows is supported only for decode full_gqa")
+    return is_decode
+
+
 class _FullAttention:
     def __init__(self, g: QwenDenseGeometry, max_splits: int, kv_format: str = "bf16", *, max_rows: int,
-                 split_chunk: int = 0):
+                 split_chunk: int = 0, decode: bool | None = None, live_rows: bool = False):
         self.g, self.max_splits, self.split_chunk = g, max_splits, int(split_chunk)
         _check_dense_kv_format(g, kv_format)
         # Large programs serve one contiguous prefill; decode keeps mixed-lane
         # queries independent. Preserve the existing BF16 reduction geometry.
+        is_decode = _dense_decode(max_rows, decode, live_rows)
         tokens = 1
-        if (kv_format == "fp8" or kv_format in GQA_ALL_INT_FORMATS) and max_rows > 64:
+        if (kv_format == "fp8" or kv_format in GQA_ALL_INT_FORMATS) and not is_decode:
             tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
         per_row = self.split_chunk > 0
         if per_row and tokens != 1:
-            raise ValueError("row splits need the one-row-per-CTA decode program (max_rows <= 64)")
+            raise ValueError("row splits need the one-row-per-CTA decode program")
         self.attn = MimoGqaAttention(heads=g.heads, kv_heads=g.kv_heads, tokens=tokens,
             window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, head=g.head_dim, v_head=g.head_dim,
@@ -338,9 +352,10 @@ class _FullAttention:
             (self.merge.key(),) if self.split_chunk > 0 else ())
 
     @cute.jit
-    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
-                 page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+    def body(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+             page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+             rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         partial = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
         size = Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.head_dim * 4)
@@ -351,18 +366,40 @@ class _FullAttention:
             depth = splits
             if (depth < Int32(1)) | (depth > Int32(self.max_splits)):
                 depth = Int32(self.max_splits)
-            self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
-                      out, partial, lse, rows, table_stride, depth, stream)
-            self.merge(partial, lse, positions, out, rows, depth, stream)
+            self.attn._launch(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
+                      out, partial, lse, rows, table_stride, depth, stream, live_rows_ptr=live_rows_ptr)
+            self.merge._launch(partial, lse, positions, out, rows, depth, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
-                      out, partial, lse, rows, table_stride, splits, stream)
-            self.merge(partial, lse, query, out, rows, splits, stream)
+            self.attn._launch(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
+                      out, partial, lse, rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr)
+            self.merge._launch(partial, lse, query, out, rows, splits, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self.body(query, kv_cache, positions, page_table, out, scratch, rows, table_stride, splits, stream)
+
+
+class _FullAttentionLive:
+    def __init__(self, inner: _FullAttention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self.inner.body(query, kv_cache, positions, page_table, out, scratch,
+                        rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int, max_splits: int = 32,
-                                     kv_format: str = "bf16", split_chunk: int = 0):
+                                     kv_format: str = "bf16", split_chunk: int = 0, decode: bool | None = None,
+                                     live_rows: bool = False):
     """Unrestricted causal paged GQA over BF16, per-head E4M3, or K3 integer records.
+
+    Set decode=True for a planned M128 decode role. The default retains
+    the original M64 decode and larger contiguous prefill roles.
 
     Compact records use the shared MiMo reader: on-chip reconstruction only,
     with no global BF16 shadow or context-sized widening allocation.
@@ -372,7 +409,7 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     Int64. A negative position is an inactive query with zero output and no KV
     reads. Caller chooses 1 <= splits <= max_splits before capture.
 
-    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) each row uses
+    With ``split_chunk > 0`` (one-query decode program) each row uses
     ``clamp(ceil((position + 1) / split_chunk), 1, max_splits)`` splits from
     its own position alone and the compile-time ``max_splits`` cap; a
     one-split row is the single ordered scan, written directly. The runtime
@@ -387,7 +424,9 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     record_bytes, page_stride_bytes, is_bms = _check_dense_kv_format(g, kv_format)
     if int(split_chunk) < 0:
         raise ValueError("split_chunk must not be negative")
-    launch = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows, split_chunk=int(split_chunk))
+    inner = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows,
+                           split_chunk=int(split_chunk), decode=decode, live_rows=live_rows)
+    launch = _FullAttentionLive(inner) if live_rows else inner
     cache_shape = f"[pages,{page_stride_bytes}]" if is_bms else f"[record_slots,{record_bytes}]"
     extra_geometry = (
         {
@@ -400,20 +439,22 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
         if is_bms
         else {}
     )
-    return compile_program(launch, name="qwen_dense_full_gqa", operands=(
+    return compile_program(launch, name="qwen_dense_full_gqa", operands=with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
         Operand("kv_cache", torch.uint8, cache_shape),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
-        Operand("scratch", torch.uint8, "[full_attention_scratch_bytes]", "scratch")),
+        Operand("scratch", torch.uint8, "[full_attention_scratch_bytes]", "scratch")), live_rows),
         scalars=(Scalar("rows"), Scalar("table_stride"), Scalar("splits")),
-        key=(max_rows, launch.key()),
+        key=(max_rows, inner.key()) + (("live_rows",) if live_rows else ()),
         geometry={"heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
                   "page_rows": g.page_rows, "record_bytes": record_bytes, "kv_format": kv_format, "max_rows": max_rows,
                   "max_splits": int(max_splits), "causal": True, "indexed": False,
                   "empty_rows_zero": True, "split_chunk": int(split_chunk),
-                  "per_row_splits": int(split_chunk) > 0, **extra_geometry},
+                  "per_row_splits": int(split_chunk) > 0, **extra_geometry,
+                  **({"live_rows": True} if live_rows else {}),
+                  **({"mode": "decode" if decode else "prefill"} if decode is not None else {})},
         scratch={"scratch": lambda rows: full_attention_scratch_bytes(g, rows, int(max_splits))})
 
 
@@ -800,10 +841,10 @@ class _RhtSplitMerge256:
 
 
 class _RhtFullAttention:
-    def __init__(self, g: QwenDenseGeometry, max_splits: int, fmt: str, *, max_rows: int):
+    def __init__(self, g: QwenDenseGeometry, max_splits: int, fmt: str, *, decode: bool):
         self.g, self.max_splits = g, int(max_splits)
         tokens = 1
-        if max_rows > 64:
+        if not decode:
             tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
         self.attn = MimoGqaAttention(
             heads=g.heads, kv_heads=g.kv_heads, tokens=tokens,
@@ -868,7 +909,8 @@ class _RhtFullAttentionLive:
 
 def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
                                            max_splits: int = 1, kv_format: str,
-                                           split_chunk: int = 0, live_rows: bool = False):
+                                           split_chunk: int = 0, live_rows: bool = False,
+                                           decode: bool | None = None):
     """Dense Qwen (qwen3_5 / qwen3_8) RHT_128 + BMS causal paged GQA with fused inverse merge.
 
     Fuses ``rht_bms_head_strided32(..., dim=256, inverse=True)`` directly into
@@ -877,8 +919,6 @@ def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, 
     """
     if not isinstance(g, QwenDenseGeometry):
         raise ValueError("expected QwenDenseGeometry")
-    if not isinstance(live_rows, bool):
-        raise ValueError("live_rows must be boolean")
     max_rows = _rows(max_rows)
     if max_rows > 2**31 - 1:
         raise ValueError("max_rows outside Int32 launch domain")
@@ -886,8 +926,7 @@ def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, 
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     if int(split_chunk) != 0:
         raise ValueError("rotated dense Qwen full GQA does not support per_row_splits (split_chunk > 0)")
-    if live_rows and max_rows > 64:
-        raise ValueError("live_rows is supported only for decode full_gqa (max_rows <= 64)")
+    is_decode = _dense_decode(max_rows, decode, live_rows)
     fmt = rotated_bms_base_format(kv_format, g.head_dim, g.head_dim)
     if g.page_rows != KV_BMS_SEAL_ROWS:
         raise ValueError(
@@ -896,7 +935,7 @@ def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, 
         )
     record_bytes = g.kv_record_bytes(fmt)
     page_stride_bytes = g.kv_page_stride_bytes(fmt)
-    inner = _RhtFullAttention(g, int(max_splits), fmt, max_rows=max_rows)
+    inner = _RhtFullAttention(g, int(max_splits), fmt, decode=is_decode)
     launch = _RhtFullAttentionLive(inner) if live_rows else inner
 
     def validate(vals) -> None:
@@ -947,6 +986,7 @@ def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, 
             ).header_bytes,
             "page_stride_bytes": page_stride_bytes,
             "rht_layout_version": RHT_LAYOUT_VERSION,
+            **({"mode": "decode" if decode else "prefill"} if decode is not None else {}),
             **({"live_rows": True} if live_rows else {}),
         },
         scratch={"scratch": lambda rows: full_attention_scratch_bytes(g, rows, int(max_splits))},

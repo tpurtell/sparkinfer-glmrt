@@ -511,3 +511,16 @@ def test_dense_compact_paged_reader_matches_dequantized_bf16(heads, amplitude, m
     high_table[-1].fill_(-1)
     compact.launch(query, high, positions, high_table, out, scratch, scalars=[rows, pages, 4])
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8", "i8", "i8:i4", "i4"])
+def test_explicit_wide_dense_attention_preserves_decode_tile(kv_format):
+    from b12x.integration.cuteafd._common import QWEN35_9B, QWEN38_27B
+    from b12x.integration.cuteafd.qwen_dense import _FullAttention
+    for g in (QWEN35_9B, QWEN38_27B):
+        split_chunk = 512 if g is QWEN38_27B and kv_format == "i8" else 0
+        max_splits = 32 if split_chunk else 1
+        narrow = _FullAttention(g, max_splits, kv_format, max_rows=64, split_chunk=split_chunk)
+        wide = _FullAttention(g, max_splits, kv_format, max_rows=128, split_chunk=split_chunk, decode=True)
+        assert wide.attn.tokens == narrow.attn.tokens == 1
+        assert wide.key() == narrow.key()

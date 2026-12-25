@@ -311,3 +311,34 @@ def test_qwen_dense_rht128_abi_and_zero_extra_scratch(monkeypatch, geom, m64_scr
         dense.compile_qwen_dense_post_aot(geom, max_rows=64, kv_format=fmt)
     with pytest.raises(ValueError, match="RHT_128"):
         dense.compile_qwen_dense_full_gqa_aot(geom, max_rows=64, kv_format=fmt)
+
+
+@pytest.mark.parametrize("geom", [QWEN35_9B, QWEN38_27B])
+@pytest.mark.parametrize("fmt,chunk", [("fp8", 0), ("i8", 512), ("i4mr", 0)])
+def test_dense_gqa_explicit_wide_live(monkeypatch, geom, fmt, chunk):
+    monkeypatch.setattr(dense, "compile_program", _capture)
+    make = (dense.compile_qwen_dense_rht128_full_gqa_aot if fmt == "i4mr"
+            else dense.compile_qwen_dense_full_gqa_aot)
+    opts = dict(kv_format=fmt, max_splits=32 if chunk else 1, split_chunk=chunk)
+    narrow = make(geom, max_rows=64, **opts)
+    wide = make(geom, max_rows=128, decode=True, **opts)
+    live = make(geom, max_rows=128, decode=True, live_rows=True, **opts)
+    assert wide.key == (128, narrow.key[1])
+    assert live.key == wide.key + ("live_rows",)
+    assert wide.launch.attn.tokens == live.launch.inner.attn.tokens == 1
+    assert wide.geometry["mode"] == live.geometry["mode"] == "decode"
+    assert live.geometry["per_row_splits"] == bool(chunk)
+    assert live.operands[:-1] == wide.operands == narrow.operands
+    assert live.operands[-1].name == "live_rows_ptr"
+    assert live.scratch["scratch"](128) == wide.scratch["scratch"](128)
+    for record in (narrow, wide, live):
+        _check_sig(record)
+    with pytest.raises(ValueError, match="live_rows"):
+        make(geom, max_rows=128, live_rows=True, **opts)
+    if chunk:
+        with pytest.raises(ValueError, match="row splits"):
+            make(geom, max_rows=128, **opts)
+    else:
+        prefill = make(geom, max_rows=128, **opts)
+        assert prefill.launch.attn.tokens > 1
+        assert prefill.key != wide.key

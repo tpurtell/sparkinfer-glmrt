@@ -16,32 +16,33 @@ from cutlass import Int32, Int64
 from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
 
 from ._common import QWEN38_27B, Operand, QwenDenseGeometry, Scalar, compile_program
-from ._fp8_weights import Fp8Projection, fp8_only_operands, projection
+from ._fp8_weights import Fp8Projection, decode_gemv_rows, fp8_only_operands, projection
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4SwiGLU
 from .qwen4_attention import compile_qwen4_attn_o_aot
 from .qwen4_gdn import _Gdn, _ptr, gdn_scratch_bytes
-from .qwen_dense import _bms_post_scalar_validator, _check_dense_kv_format
+from .qwen_dense import _bms_post_scalar_validator, _check_dense_kv_format, _dense_decode
 
 
 def _align(n: int) -> int:
     return (int(n) + 1023) // 1024 * 1024
 
 
-def _prefill(rows: int) -> bool:
+def _prefill(rows: int, decode: bool | None = None) -> bool:
     if int(rows) <= 0:
         raise ValueError("max_rows must be positive")
-    return int(rows) > 64
+    return not _dense_decode(int(rows), decode)
 
 
-def _projection(n: int, k: int, rows: int) -> Fp8Projection:
-    return Fp8Projection(n, k, prefill_rows=int(rows) if _prefill(rows) else None,
-                         decode_rows=64)
+def _projection(n: int, k: int, rows: int, decode: bool | None = None) -> Fp8Projection:
+    prefill = _prefill(rows, decode)
+    return Fp8Projection(n, k, prefill_rows=int(rows) if prefill else None,
+                         decode_rows=None if prefill else decode_gemv_rows(rows))
 
 
-def _geometry(g: QwenDenseGeometry, rows: int) -> dict:
+def _geometry(g: QwenDenseGeometry, rows: int, decode: bool | None = None) -> dict:
     return {"hidden": g.hidden, "max_rows": int(rows), "fp8_weights": "only",
-            "weight_block": [128, 128], "mode": "prefill" if _prefill(rows) else "decode"}
+            "weight_block": [128, 128], "mode": "prefill" if _prefill(rows, decode) else "decode"}
 
 
 class _PackGdn:
@@ -69,12 +70,12 @@ class _PackGdn:
 
 
 class _MixedGdn(_Gdn):
-    def __init__(self, g: QwenDenseGeometry, max_rows: int):
-        super().__init__(g, max_rows, activation="silu")
+    def __init__(self, g: QwenDenseGeometry, max_rows: int, decode: bool | None = None):
+        super().__init__(g, max_rows, activation="silu", decode=decode)
         self.quantized = self.c + self.v
-        self.qkvz = _projection(self.quantized, g.hidden, max_rows)
+        self.qkvz = _projection(self.quantized, g.hidden, max_rows, decode)
         self.ba = projection(2 * g.gdn_value_heads, g.hidden, False)
-        self.o_proj = _projection(g.hidden, self.v, max_rows)
+        self.o_proj = _projection(g.hidden, self.v, max_rows, decode)
         self.pack = _PackGdn(g)
 
     def key(self):
@@ -139,9 +140,10 @@ class _MixedGdnPrefill(_MixedGdn):
                         state, scratch, rows, Int32(0), stream)
 
 
-def compile_qwen_dense_gdn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int):
-    prefill = _prefill(max_rows)
-    launch = (_MixedGdnPrefill if prefill else _MixedGdnDecode)(g, max_rows)
+def compile_qwen_dense_gdn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
+                                   decode: bool | None = None):
+    prefill = _prefill(max_rows, decode)
+    launch = (_MixedGdnPrefill if prefill else _MixedGdnDecode)(g, max_rows, decode)
     replay = launch.replay["bytes"]
     return compile_program(launch, name="qwen_dense_gdn_fp8", operands=(
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
@@ -160,11 +162,11 @@ def compile_qwen_dense_gdn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_row
         *((Operand("replay", torch.float32, f"[{replay // 4}]", "out"),) if not prefill else ()),
         Operand("scratch", torch.uint8, "[gdn_scratch_bytes]", "scratch")),
         scalars=(Scalar("rows"),) if prefill else (Scalar("rows"), Scalar("spec")),
-        key=(max_rows, launch.key()), geometry={**_geometry(g, max_rows),
+        key=(max_rows, launch.key()), geometry={**_geometry(g, max_rows, decode),
             "key_heads": g.gdn_key_heads, "value_heads": g.gdn_value_heads, "head_dim": g.gdn_head_dim,
             "in_width": g.gdn_in_width, "eps": g.norm_eps, "output_gate": "silu",
             "norm_dtype": str(torch.bfloat16), "gate_weights": "bf16", "gate_order": ["b", "a"],
-            "replay_rows": 64 if not prefill else None, "replay_bytes": replay if not prefill else None},
+            "replay_rows": launch.replay_rows if not prefill else None, "replay_bytes": replay if not prefill else None},
         scratch={"scratch": launch.scratch_bytes})
 
 
@@ -227,9 +229,9 @@ class _ProducerBms:
 
 
 class _AttentionProjection:
-    def __init__(self, g: QwenDenseGeometry, max_rows: int):
+    def __init__(self, g: QwenDenseGeometry, max_rows: int, decode: bool | None = None):
         self.g = g
-        self.proj = _projection(g.attn_in_width, g.hidden, max_rows)
+        self.proj = _projection(g.attn_in_width, g.hidden, max_rows, decode)
 
     def scratch_bytes(self, rows: int):
         return _align(max(rows, 1) * self.g.attn_in_width * 2) + self.proj.prefill_scratch_bytes(rows)
@@ -243,17 +245,18 @@ class _AttentionProjection:
         self.proj(x, w_in_fp8, w_in_scale, projected, rows, Int32(255), qscratch, stream)
 
 
-def compile_qwen_dense_projection_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int):
-    launch = _AttentionProjection(g, max_rows)
+def compile_qwen_dense_projection_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
+                                          decode: bool | None = None):
+    launch = _AttentionProjection(g, max_rows, decode)
     return compile_program(
         launch, name="qwen_dense_projection_fp8", operands=(
             Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
-            *fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=_prefill(max_rows)),
+            *fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=_prefill(max_rows, decode)),
             Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
         ),
         scalars=(Scalar("rows"),),
         key=(max_rows, launch.proj.key()),
-        geometry={**_geometry(g, max_rows), "in_width": g.attn_in_width},
+        geometry={**_geometry(g, max_rows, decode), "in_width": g.attn_in_width},
         scratch={"scratch": launch.scratch_bytes},
     )
 
@@ -321,11 +324,11 @@ def compile_qwen_dense_producer_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, ma
 
 
 class _Ffn:
-    def __init__(self, g: QwenDenseGeometry, rows: int):
+    def __init__(self, g: QwenDenseGeometry, rows: int, decode: bool | None = None):
         self.g = g
-        self.up = _projection(2 * g.intermediate, g.hidden, rows)
+        self.up = _projection(2 * g.intermediate, g.hidden, rows, decode)
         self.act = Qwen4SwiGLU(g.intermediate, 2 * g.intermediate)
-        self.down = _projection(g.hidden, g.intermediate, rows)
+        self.down = _projection(g.hidden, g.intermediate, rows, decode)
 
     def key(self):
         return (self.g, self.up.key(), self.down.key())
@@ -349,21 +352,23 @@ class _Ffn:
                   Int32(255), qscratch, stream)
 
 
-def compile_qwen_dense_ffn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int):
-    launch = _Ffn(g, max_rows)
+def compile_qwen_dense_ffn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
+                                   decode: bool | None = None):
+    launch = _Ffn(g, max_rows, decode)
     return compile_program(launch, name="qwen_dense_ffn_fp8", operands=(
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
-        *fp8_only_operands("w_gate_up", 2 * g.intermediate, g.hidden, prefill=_prefill(max_rows)),
-        *fp8_only_operands("w_down", g.hidden, g.intermediate, prefill=_prefill(max_rows)),
+        *fp8_only_operands("w_gate_up", 2 * g.intermediate, g.hidden, prefill=_prefill(max_rows, decode)),
+        *fp8_only_operands("w_down", g.hidden, g.intermediate, prefill=_prefill(max_rows, decode)),
         Operand("out", torch.bfloat16, f"[rows,{g.hidden}]", "out"),
         Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch")),
         scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
-        geometry={**_geometry(g, max_rows), "intermediate": g.intermediate},
+        geometry={**_geometry(g, max_rows, decode), "intermediate": g.intermediate},
         scratch={"scratch": launch.scratch_bytes})
 
 
-def compile_qwen_dense_attn_o_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int):
-    mode = "prefill" if _prefill(max_rows) else "decode"
+def compile_qwen_dense_attn_o_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
+                                      decode: bool | None = None):
+    mode = "prefill" if _prefill(max_rows, decode) else "decode"
     program = compile_qwen4_attn_o_aot(g, max_rows=max_rows, fp8_only=mode)
     return replace(program, name="qwen_dense_attn_o_fp8", geometry={**program.geometry,
                    "weight_block": [128, 128]})

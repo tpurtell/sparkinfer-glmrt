@@ -215,3 +215,32 @@ def test_native_dense_fp8_ffn(rows):
     expected = torch.nn.functional.linear(torch.nn.functional.silu(gate) * value, restored_down)
     torch.testing.assert_close(out, expected, atol=0.0002, rtol=0.08)
     assert program.geometry["weight_block"] == [128, 128]
+
+
+def test_explicit_wide_dense_fp8_keeps_gemv_and_replay():
+    from b12x.integration.cuteafd._common import QWEN38_27B as g
+    from b12x.integration.cuteafd.qwen_dense_fp8 import _AttentionProjection, _Ffn, _MixedGdn
+    from b12x.integration.cuteafd.qwen4_attention import _AttnOW8Decode
+
+    narrow = _MixedGdn(g, 64)
+    wide = _MixedGdn(g, 128, decode=True)
+    assert narrow.chunked is wide.chunked is None
+    assert narrow.spec and wide.spec
+    assert (narrow.replay_rows, wide.replay_rows) == (64, 128)
+    p = _AttentionProjection(g, 128, decode=True)
+    f = _Ffn(g, 128, decode=True)
+    o = _AttnOW8Decode(g, 128, prefill=False)
+    for projection in (wide.qkvz, wide.o_proj, p.proj, f.up, f.down, o.o_proj):
+        assert not projection.prefill
+        assert projection.max_gemv_rows == 128
+        assert projection.gemv.warps == projection.gemv_wide.warps
+
+
+def test_explicit_wide_dense_roles_require_boolean():
+    from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_gdn_aot
+    from b12x.integration.cuteafd.qwen_dense_fp8 import compile_qwen_dense_gdn_fp8_aot
+
+    with pytest.raises(ValueError, match="decode must be boolean"):
+        compile_qwen_dense_gdn_aot(max_rows=128, norm_dtype=torch.float32, decode="false")
+    with pytest.raises(ValueError, match="decode must be boolean"):
+        compile_qwen_dense_gdn_fp8_aot(max_rows=128, decode="false")
