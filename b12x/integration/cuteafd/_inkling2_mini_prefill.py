@@ -84,7 +84,7 @@ from b12x.attention._shared.kv_int_quant import (
 from b12x.attention.dense_mla._math import exp2_approx
 from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 
-from ._inkling2_kernels import _ld_shared_bf16_f32_off
+from ._inkling2_kernels import _ld_shared_bf16_f32_off, _scale_bias
 from ._mimo_kernels import LOG2_E, _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg
 
 __all__ = ["InklingM128IntPrefill", "InklingMiniGlobalFp8Prefill", "InklingMiniLocalBf16Prefill"]
@@ -402,6 +402,7 @@ def _cp_async_rel_tile(
     extent: cutlass.Constexpr = _EXTENT,
     rel_total_vecs: cutlass.Constexpr = _REL_TOTAL_VECS,
     rel_iters: cutlass.Constexpr = _REL_ITERS,
+    contiguous_first: Int64 | None = None,
 ):
     """Stage up to ``live_m x 72`` BF16 relative biases via 16-byte ``cp.async`` (zero regs)."""
     for it in cutlass.range_constexpr(rel_iters):
@@ -411,9 +412,12 @@ def _cp_async_rel_tile(
             rv = lin - rm * Int32(_REL_VECS)
             rtl = rm // Int32(group)
             valid = rtl < live
-            p = Int64(0)
-            if valid:
-                p = Int64(token_pos[rtl])
+            if const_expr(contiguous_first is not None):
+                p = contiguous_first + Int64(rtl)
+            else:
+                p = Int64(0)
+                if valid:
+                    p = Int64(token_pos[rtl])
             base_d = (Int32(p - k0) - Int32(_TILE_N - 1)) & ~Int32(7)
             dist = base_d + rv * Int32(8)
             valid = valid & (dist >= Int32(0)) & (dist < Int32(extent))
@@ -449,6 +453,7 @@ def _apply_bias_and_mask(
     is_local: cutlass.Constexpr,
     window: cutlass.Constexpr = _WINDOW,
     extent: cutlass.Constexpr = _EXTENT,
+    paged_i4: cutlass.Constexpr = False,
 ):
     """Add staged relative bias (as ``bias / scale``) and apply causal / sliding-window mask."""
     full_biased = (k0 + Int64(_TILE_N - 1) <= p_min) & (p_max - k0 < Int64(extent))
@@ -457,8 +462,8 @@ def _apply_bias_and_mask(
             rem0 = (Int32(pos0 - k0) - Int32(_TILE_N - 1)) & Int32(7)
             raddr0 = rel_base_m0 + rem0 * Int32(2)
             for nt in cutlass.range_constexpr(8):
-                b0 = _ld_shared_bf16_f32_off(raddr0, 2 * (57 - nt * 8)) * bias_scale
-                b1 = _ld_shared_bf16_f32_off(raddr0, 2 * (56 - nt * 8)) * bias_scale
+                b0 = _scale_bias(_ld_shared_bf16_f32_off(raddr0, 2 * (57 - nt * 8)), bias_scale, paged_i4)
+                b1 = _scale_bias(_ld_shared_bf16_f32_off(raddr0, 2 * (56 - nt * 8)), bias_scale, paged_i4)
                 acc_s[nt * 4] = acc_s[nt * 4] + b0
                 acc_s[nt * 4 + 1] = acc_s[nt * 4 + 1] + b1
         else:
@@ -469,8 +474,8 @@ def _apply_bias_and_mask(
             rem1 = (Int32(pos1 - k0) - Int32(_TILE_N - 1)) & Int32(7)
             raddr1 = rel_base_m1 + rem1 * Int32(2)
             for nt in cutlass.range_constexpr(8):
-                b0 = _ld_shared_bf16_f32_off(raddr1, 2 * (57 - nt * 8)) * bias_scale
-                b1 = _ld_shared_bf16_f32_off(raddr1, 2 * (56 - nt * 8)) * bias_scale
+                b0 = _scale_bias(_ld_shared_bf16_f32_off(raddr1, 2 * (57 - nt * 8)), bias_scale, paged_i4)
+                b1 = _scale_bias(_ld_shared_bf16_f32_off(raddr1, 2 * (56 - nt * 8)), bias_scale, paged_i4)
                 acc_s[nt * 4 + 2] = acc_s[nt * 4 + 2] + b0
                 acc_s[nt * 4 + 3] = acc_s[nt * 4 + 3] + b1
         else:
@@ -487,8 +492,8 @@ def _apply_bias_and_mask(
                 col1 = col0 + Int32(1)
                 dist0 = d0_0 - col0
                 dist1 = d0_0 - col1
-                b0 = _ld_shared_bf16_f32_off(raddr0, 2 * (57 - nt * 8)) * bias_scale
-                b1 = _ld_shared_bf16_f32_off(raddr0, 2 * (56 - nt * 8)) * bias_scale
+                b0 = _scale_bias(_ld_shared_bf16_f32_off(raddr0, 2 * (57 - nt * 8)), bias_scale, paged_i4)
+                b1 = _scale_bias(_ld_shared_bf16_f32_off(raddr0, 2 * (56 - nt * 8)), bias_scale, paged_i4)
                 if const_expr(is_local):
                     ok0 = (dist0 >= Int32(0)) & (dist0 < Int32(window)) & ((k0 + Int64(col0)) <= hi)
                     ok1 = (dist1 >= Int32(0)) & (dist1 < Int32(window)) & ((k0 + Int64(col1)) <= hi)
@@ -512,8 +517,8 @@ def _apply_bias_and_mask(
                 col1 = col0 + Int32(1)
                 dist0 = d0_1 - col0
                 dist1 = d0_1 - col1
-                b0 = _ld_shared_bf16_f32_off(raddr1, 2 * (57 - nt * 8)) * bias_scale
-                b1 = _ld_shared_bf16_f32_off(raddr1, 2 * (56 - nt * 8)) * bias_scale
+                b0 = _scale_bias(_ld_shared_bf16_f32_off(raddr1, 2 * (57 - nt * 8)), bias_scale, paged_i4)
+                b1 = _scale_bias(_ld_shared_bf16_f32_off(raddr1, 2 * (56 - nt * 8)), bias_scale, paged_i4)
                 if const_expr(is_local):
                     ok0 = (dist0 >= Int32(0)) & (dist0 < Int32(window)) & ((k0 + Int64(col0)) <= hi)
                     ok1 = (dist1 >= Int32(0)) & (dist1 < Int32(window)) & ((k0 + Int64(col1)) <= hi)
@@ -1185,6 +1190,8 @@ class InklingM128IntPrefill:
         self.k_is_bms = is_bms_fmt(self.int_layout.k_fmt)
         self.v_is_bms = is_bms_fmt(self.int_layout.v_fmt)
         self.is_bms = self.k_is_bms or self.v_is_bms
+        # Open BMS pages must match their K1 counterparts bit for bit.
+        self.paged_i4 = self.paged and kv_format in ("i4", "i8:i4", "i4m", "i8:i4m")
         if self.is_bms:
             if not self.paged or self.window > 0:
                 raise ValueError("InklingM128IntPrefill BMS requires paged global attention (window == 0)")
@@ -1204,6 +1211,7 @@ class InklingM128IntPrefill:
 
     def key(self) -> tuple:
         return (
+            "inkling2_m128_int_prefill_v14" if self.paged_i4 else
             "inkling2_m128_int_prefill_v10",
             self.heads,
             self.kv_heads,
@@ -1527,7 +1535,7 @@ class InklingM128IntPrefill:
                     _apply_bias_and_mask(
                         acc_s, k0, hi, p_min, p_max, valid0, valid1, pos0, pos1,
                         rel_base_m0, rel_base_m1, tid, bias_scale, False,
-                        window=self.window, extent=self.extent,
+                        window=self.window, extent=self.extent, paged_i4=self.paged_i4,
                     )
                     m0_max, m1_max, l0_sum, l1_sum = _online_softmax_bf16(
                         acc_s, acc_o, p_u32, m0_max, m1_max, l0_sum, l1_sum, scale_log2

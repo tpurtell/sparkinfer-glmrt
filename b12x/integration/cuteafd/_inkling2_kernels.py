@@ -41,6 +41,9 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
+    fmax_f32,
+    ld_global_cg_f32,
+    ld_global_cg_v4_u32,
     ld_global_nc_f32,
     ld_global_nc_v4_u32,
     ld_shared_bf16_to_f32,
@@ -64,9 +67,11 @@ from b12x.attention._shared.gqa_int_cache import (
     stage_int_head_meta_async,
 )
 from b12x.attention._shared.kv_int_quant import (
+    mul_rn_f32,
     shfl_idx_f32,
     u8x8_asym_f16_1024_fma_to_bf16x2x4,
 )
+from b12x.attention.dense_mla._math import exp2_approx
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
@@ -95,6 +100,16 @@ from ._fp8_weights import _e4m3x8_scaled_bf16
 __all__ = ["DEFAULT_SPLIT_CHUNK", "InklingGqaAttention", "InklingSplitMerge"]
 
 DEFAULT_SPLIT_CHUNK = 512
+
+
+@cute.jit
+def _scale_bias(bias: Float32, scale: Float32, paged_i4: cutlass.Constexpr) -> Float32:
+    # A full tile can otherwise contract with QK while a partial tile
+    # selects the scaled bias before addition, even for the same row.
+    if const_expr(paged_i4):
+        return mul_rn_f32(bias, scale)
+    else:
+        return bias * scale
 
 
 @dsl_user_op
@@ -195,6 +210,7 @@ class InklingGqaAttention(MimoGqaAttention):
         # consumes key_pos[buf, col] on boundary/partial tiles, so _resolve must populate it.
         self.scalar_key_bounds = False
         self.kv_format = kv_format
+        self.paged_i4 = self.paged and kv_format in ("i4", "i8:i4", "i4m", "i8:i4m")
         self.per_row_splits = bool(per_row_splits)
         self.split_chunk = int(split_chunk)
         if self.split_chunk <= 0:
@@ -245,6 +261,8 @@ class InklingGqaAttention(MimoGqaAttention):
             and self.tokens * self.group <= 8
             and self.tile_m == 16
         )
+        # Keep single-warp K1 and BMS open pages paired.
+        self.i4_warp = self.paged_i4 and self.use_m_row0_only and self.tile_n == 64 and self.tokens == 1
         self.use_verify_i8 = (
             (not self.pipe_kv)
             and (self.int_layout is not None)
@@ -258,7 +276,7 @@ class InklingGqaAttention(MimoGqaAttention):
         )
 
     def key(self) -> tuple:
-        return (*super().key(), "inkling2_cache_v13", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
+        return (*super().key(), "inkling2_cache_v17" if self.paged_i4 else "inkling2_cache_v13", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
 
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         if self.pipe_kv or self.int_layout is None:
@@ -314,19 +332,20 @@ class InklingGqaAttention(MimoGqaAttention):
             q_layout, k_layout, v_layout, p_layout = self._layouts()
             if const_expr(self.pipe_kv):
                 q_layout = k_layout
-            if const_expr(live_rows_ptr is None):
-                self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
-                            partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
-                            self._tiled_mma_qk(), self._tiled_mma_pv()).launch(
-                    grid=(tiles, self.kv_heads, grid_splits),
-                    block=(self.threads, 1, 1), stream=stream)
-            else:
-                # Decode tiles are one row each; tiles past the live rows exit in-kernel.
-                self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
-                            partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
-                            self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr).launch(
-                    grid=(tiles, self.kv_heads, grid_splits),
-                    block=(self.threads, 1, 1), stream=stream)
+            if (tiles > Int32(0)) & (rows > Int32(0)) & (grid_splits > Int32(0)):
+                if const_expr(live_rows_ptr is None):
+                    self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
+                                partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
+                                self._tiled_mma_qk(), self._tiled_mma_pv()).launch(
+                        grid=(tiles, self.kv_heads, grid_splits),
+                        block=(self.threads, 1, 1), stream=stream)
+                else:
+                    # Decode tiles are one row each; tiles past the live rows exit in-kernel.
+                    self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
+                                partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
+                                self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr).launch(
+                        grid=(tiles, self.kv_heads, grid_splits),
+                        block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _row_splits_count(self, p_val: Int64, max_splits: Int32) -> Int32:
@@ -2246,9 +2265,9 @@ class InklingGqaAttention(MimoGqaAttention):
                                 m_row * Int32(self.rel_stage) + rem + Int32(max_thr_col) - thr_col_offset
                             ) * Int32(2)
                             for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
-                                bias = (
-                                    _ld_shared_bf16_f32_off(row_addr, 2 * (max_t0_col - int(t0_coords[0, n][1])))
-                                    * bias_scale
+                                bias = _scale_bias(
+                                    _ld_shared_bf16_f32_off(row_addr, 2 * (max_t0_col - int(t0_coords[0, n][1]))),
+                                    bias_scale, self.paged_i4,
                                 )
                                 s_mn[m, n] = s_mn[m, n] + bias
                         else:
@@ -2256,9 +2275,9 @@ class InklingGqaAttention(MimoGqaAttention):
                                 m_row * Int32(self.rel_stage) + Int32(self.tile_n - 1) + rem - thr_col_offset
                             ) * Int32(2)
                             for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
-                                bias = (
-                                    ld_shared_bf16_to_f32(row_addr - Int32(2) * Int32(t0_coords[0, n][1]))
-                                    * bias_scale
+                                bias = _scale_bias(
+                                    ld_shared_bf16_to_f32(row_addr - Int32(2) * Int32(t0_coords[0, n][1])),
+                                    bias_scale, self.paged_i4,
                                 )
                                 s_mn[m, n] = s_mn[m, n] + bias
                     else:
@@ -2303,11 +2322,11 @@ class InklingGqaAttention(MimoGqaAttention):
                                         masked = masked | (kp <= p - Int64(self.window))
                                     distance = d0 - col
                                     biased = (distance >= Int32(0)) & (distance < Int32(self.extent))
-                                    bias = (
+                                    bias = _scale_bias(
                                         _ld_shared_bf16_f32_off(
                                             row_addr, 2 * (max_t0_col - int(t0_coords[0, n][1]))
-                                        )
-                                        * bias_scale
+                                        ),
+                                        bias_scale, self.paged_i4,
                                     )
                                     val = s_mn[m, n] + cutlass.select_(biased, bias, Float32(0.0))
                                     s_mn[m, n] = cutlass.select_(masked, -Float32.inf, val)
@@ -2323,9 +2342,9 @@ class InklingGqaAttention(MimoGqaAttention):
                                         masked = masked | (kp <= p - Int64(self.window))
                                     distance = d0 - col
                                     biased = (distance >= Int32(0)) & (distance < Int32(self.extent))
-                                    bias = (
-                                        ld_shared_bf16_to_f32(row_addr - Int32(2) * Int32(t0_coords[0, n][1]))
-                                        * bias_scale
+                                    bias = _scale_bias(
+                                        ld_shared_bf16_to_f32(row_addr - Int32(2) * Int32(t0_coords[0, n][1])),
+                                        bias_scale, self.paged_i4,
                                     )
                                     val = s_mn[m, n] + cutlass.select_(biased, bias, Float32(0.0))
                                     s_mn[m, n] = cutlass.select_(masked, -Float32.inf, val)
@@ -2333,13 +2352,55 @@ class InklingGqaAttention(MimoGqaAttention):
                             for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
                                 s_mn[m, n] = -Float32.inf
 
-            row_scale = softmax.online_softmax(acc_s, is_first=is_first, check_inf=True)
+            if const_expr(self.i4_warp):
+                row_scale = self._i4_online_softmax(s_mn, softmax)
+            else:
+                row_scale = softmax.online_softmax(acc_s, is_first=is_first, check_inf=True)
             for m in cutlass.range_constexpr(m_rows):
                 for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
                     c = coords[m, n]
                     s_p[c[0], c[1]] = BFloat16(s_mn[m, n])
                 if coords[m, 0][1] == Int32(0):
                     s_scale[coords[m, 0][0]] = row_scale[m]
+
+    @cute.jit
+    def _i4_online_softmax(self, scores: cute.Tensor, sm: Softmax):
+        """Match M128's scaled maxima and pair sums while retaining the CuTe PV layout."""
+        maximum = fmax_f32(scores[0, 0], scores[0, 1])
+        for i in cutlass.range_constexpr(1, 8):
+            maximum = fmax_f32(maximum, fmax_f32(scores[0, 2*i], scores[0, 2*i+1]))
+        for off in (1, 2):
+            maximum = fmax_f32(maximum, cute.arch.shuffle_sync_bfly(maximum, offset=off))
+        top = fmax_f32(sm.row_max[0], maximum * sm.scale_log2)
+        safe = cutlass.select_(top == -Float32.inf, Float32(0.0), top)
+        scale = cute.make_rmem_tensor(1, Float32)
+        scale[0] = exp2_approx(sm.row_max[0] - safe)
+        sm.row_max[0] = top
+        total = Float32(0.0)
+        for i in cutlass.range_constexpr(8):
+            p0 = exp2_approx(scores[0, 2*i] * sm.scale_log2 - safe)
+            p1 = exp2_approx(scores[0, 2*i+1] * sm.scale_log2 - safe)
+            total = total + (p0 + p1)
+            scores[0, 2*i] = p0
+            scores[0, 2*i+1] = p1
+        sm.row_sum[0] = sm.row_sum[0] * scale[0] + total
+        return scale
+
+    @cute.jit
+    def _finish_softmax(self, softmax: Softmax, sinks: cute.Tensor | None = None):
+        if const_expr(self.i4_warp):
+            sink = Float32(0.0)
+            if const_expr(sinks is not None):
+                sink = sinks[0] * Float32(LOG2_E)
+            inv, lse = finalize_scale_m0_warp(
+                softmax.row_max[0], softmax.row_sum[0], Int32(1), sink, sinks is not None,
+            )
+            scale = cute.make_rmem_tensor(1, Float32)
+            scale[0] = inv
+            softmax.row_sum[0] = lse
+            return scale
+        else:
+            return softmax.finalize(sink_val=sinks)
 
     @cute.jit
     def _pv_step(self, s_scale: cute.Tensor, thread: Int32, tiled_mma_pv: cute.TiledMma, r_p: cute.Tensor,
@@ -2681,7 +2742,7 @@ class InklingGqaAttention(MimoGqaAttention):
                     sink_row = cutlass.select_(
                         sink_valid, (row0 + Int64(sink_t_local)) * Int64(self.heads) + sink_head, Int64(0))
                     sink_vals[m] = Float32(sink_t[sink_row])
-                scale = softmax.finalize(sink_val=sink_vals)
+                scale = self._finish_softmax(softmax, sink_vals)
                 if my_tiles <= Int32(0):
                     for m in cutlass.range_constexpr(sm_rows):
                         scale[m] = Float32(0.0)
@@ -2701,7 +2762,7 @@ class InklingGqaAttention(MimoGqaAttention):
                         sink_row = cutlass.select_(
                             sink_valid, (row0 + Int64(sink_t_local)) * Int64(self.heads) + sink_head, Int64(0))
                         sink_vals[m] = Float32(sink_t[sink_row])
-                    scale = softmax.finalize(sink_val=sink_vals)
+                    scale = self._finish_softmax(softmax, sink_vals)
                     if my_tiles <= Int32(0):
                         for m in cutlass.range_constexpr(sm_rows):
                             scale[m] = Float32(0.0)
@@ -2710,7 +2771,7 @@ class InklingGqaAttention(MimoGqaAttention):
                         for m in cutlass.range_constexpr(cute.size(softmax.row_sum)):
                             s_scale[coords[m, 0][0]] = scale[m]
                 else:
-                    scale = softmax.finalize()
+                    scale = self._finish_softmax(softmax)
                     if my_tiles <= Int32(0):
                         for m in cutlass.range_constexpr(sm_rows):
                             scale[m] = Float32(0.0)
@@ -2727,7 +2788,7 @@ class InklingGqaAttention(MimoGqaAttention):
                                 lse_t[((row0 + Int64(lse_token)) * Int64(splits) + Int64(split)) * Int64(self.heads)
                                       + Int64(lse_head)] = Float32(softmax.row_sum[m])
             else:
-                scale = softmax.finalize()
+                scale = self._finish_softmax(softmax)
                 if my_tiles <= Int32(0):
                     for m in cutlass.range_constexpr(sm_rows):
                         scale[m] = Float32(0.0)
@@ -2922,6 +2983,16 @@ class InklingGqaAttention(MimoGqaAttention):
             )
 
 
+PREFILL_STRIPES = 2
+DEEP_WORKERS = 4
+
+
+@cute.jit
+def _private_slot(stripe: Int32, worker: Int32, width: Int32, pitch: Int32, depth: Int32) -> Int32:
+    block_rows = width // Int32(2 * PREFILL_STRIPES * DEEP_WORKERS)
+    return width * Int32(PREFILL_STRIPES) * pitch + (stripe * Int32(DEEP_WORKERS) + worker) * block_rows * depth
+
+
 class InklingSplitMerge(MimoSplitMerge):
     """MiMo's split merge with the sink read per (row, head) from F32 ``[rows, heads]``.
 
@@ -2947,7 +3018,7 @@ class InklingSplitMerge(MimoSplitMerge):
     @cute.jit
     def _merge_row(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
                    out: cute.Pointer, head: Int64, row: Int64, lane: Int32, max_splits: Int32,
-                   row_splits: Int32):
+                   row_splits: Int32, same_cta: cutlass.Constexpr = False):
         sink_t = cute.make_tensor(sinks, cute.make_layout((Int64(1) << Int64(40),)))
         lse_ptr = Int64(partial_lse.toint())
         po_ptr = Int64(partial_out.toint())
@@ -2960,7 +3031,10 @@ class InklingSplitMerge(MimoSplitMerge):
             for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
                 s = p * Int32(32) + lane
                 if s < row_splits:
-                    v = ld_global_nc_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s) * lse_step)
+                    if const_expr(same_cta):
+                        v = ld_global_cg_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s) * lse_step)
+                    else:
+                        v = ld_global_nc_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s) * lse_step)
                     if v > local_top:
                         local_top = v
             top = local_top
@@ -2976,7 +3050,10 @@ class InklingSplitMerge(MimoSplitMerge):
                 s_lane = p * Int32(32) + lane
                 w_lane = Float32(0.0)
                 if s_lane < row_splits:
-                    v = ld_global_nc_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s_lane) * lse_step)
+                    if const_expr(same_cta):
+                        v = ld_global_cg_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s_lane) * lse_step)
+                    else:
+                        v = ld_global_nc_f32(lse_ptr + (lse_base * Int64(4)) + Int64(s_lane) * lse_step)
                     if v > -Float32.inf:
                         w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
                 w_sum = w_lane
@@ -2991,7 +3068,10 @@ class InklingSplitMerge(MimoSplitMerge):
                     if w > Float32(0.0):
                         s_cur = Int64(p * Int32(32) + s_off)
                         src = po_ptr + (((row * Int64(max_splits) + s_cur) * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(4)
-                        u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                        if const_expr(same_cta):
+                            u0, u1, u2, u3 = ld_global_cg_v4_u32(src)
+                        else:
+                            u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
                         acc0 = acc0 + w * u32_as_f32(u0)
                         acc1 = acc1 + w * u32_as_f32(u1)
                         acc2 = acc2 + w * u32_as_f32(u2)
@@ -3023,6 +3103,133 @@ class InklingSplitMerge(MimoSplitMerge):
             total = total + cute.math.exp2((sink - top) * Float32(LOG2_E), fastmath=False)
             o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(acc / total)
+
+    @cute.jit
+    def _merge_panel_row(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
+                         out: cute.Pointer, head: Int64, lane: Int32, count: Int32):
+        # Checked M128 panel, 2..8 splits, one warp per 128-wide head.
+        # The producer stores every live partial, even for zero weight.
+        # Issue independent vector reads before the weight reduction so
+        # the ordered accumulator doesn't carry a global load dependency.
+        sink = Float32(sinks[head])
+        value = -Float32.inf
+        if lane < count:
+            idx = Int64(lane) * Int64(self.heads) + head
+            value = ld_global_nc_f32(Int64(partial_lse.toint()) + idx * Int64(4))
+        dim = head * Int64(128) + Int64(lane * Int32(4))
+        vectors = cute.make_rmem_tensor((8, 4), Uint32)
+        for s in cutlass.range_constexpr(8):
+            if count > Int32(s):
+                src = Int64(partial_out.toint()) + (dim + Int64(s * self.heads * 128)) * Int64(4)
+                words = ld_global_nc_v4_u32(src)
+                for j in cutlass.range_constexpr(4):
+                    vectors[s, j] = words[j]
+
+        # Match the single-pass _merge_row butterfly, sink and FMA order.
+        top = sink
+        if value > top:
+            top = value
+        for off in cutlass.range_constexpr(5):
+            other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
+            if other > top:
+                top = other
+        weight = Float32(0.0)
+        if value > -Float32.inf:
+            weight = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+        subtotal = weight
+        for off in cutlass.range_constexpr(5):
+            subtotal = subtotal + Float32(cute.arch.shuffle_sync_bfly(subtotal, offset=1 << off))
+        total = cute.math.exp2((sink - top) * Float32(LOG2_E), fastmath=False) + subtotal
+        acc = cute.make_rmem_tensor((4,), Float32)
+        acc.fill(Float32(0.0))
+        for s in cutlass.range_constexpr(8):
+            w = shfl_idx_f32(weight, Int32(s))
+            if w > Float32(0.0):
+                for j in cutlass.range_constexpr(4):
+                    acc[j] = acc[j] + w * u32_as_f32(vectors[s, j])
+        inv = cutlass.select_(total > Float32(0.0), rcp_approx_ftz_f32(total), Float32(0.0))
+        lo = pack_f32x2_to_bfloat2(acc[0] * inv, acc[1] * inv)
+        hi = pack_f32x2_to_bfloat2(acc[2] * inv, acc[3] * inv)
+        st_global_v2_u32(Int64(out.toint()) + dim * Int64(2), lo, hi)
+
+    @cute.kernel
+    def _prefill_merge(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                       sinks: cute.Pointer, out: cute.Pointer, jobs: cute.Pointer, rows: Int32,
+                       width: Int32, pitch: Int32, depth: Int32, checked: Int32, state: cute.Pointer,
+                       origin: Int32, max_tokens: cutlass.Constexpr):
+        group, row_i, _ = cute.arch.block_idx()
+        thread = Int32(cute.arch.thread_idx()[0])
+        head = Int64(Int32(group) * Int32(8) + (thread >> Int32(5)))
+        budget = Int32(0)
+        if checked != Int32(0):
+            budget = Int32(state[Int64(1)])
+        if budget > Int32(0):
+            # A packed wave may cover more rows than the launch grid.
+            # Only the complete groups described by this plan are live.
+            limit = Int32(jobs[Int64(1)]) * Int32(max_tokens)
+            for i in cutlass.range(Int32(row_i), limit, rows, unroll=1):
+                item = i // Int32(max_tokens)
+                local = i % Int32(max_tokens)
+                word = Int32(jobs[Int64(2) + Int64(budget + item)])
+                count = (word >> Int32(16)) & Int32(255)
+                row = (word & Int32(65535)) + local
+                if ((head < Int64(self.heads)) & (count > Int32(1))
+                        & (row < count * Int32(self.split_chunk))):
+                    slot = (word >> Int32(24)) * Int32(max_tokens) + local * count
+                    at = Int64(slot) * Int64(self.heads)
+                    src = Int64(row) * Int64(self.heads)
+                    if count <= Int32(8):
+                        self._merge_panel_row(partial_out + at * Int64(self.v_head), partial_lse + at, sinks + src,
+                                              out + src * Int64(self.v_head), head, thread & Int32(31), count)
+                    else:
+                        self._merge_row(partial_out + at * Int64(self.v_head), partial_lse + at, sinks + src,
+                                        out + src * Int64(self.v_head), head, Int64(0), thread & Int32(31),
+                                        count, count)
+        else:
+            src = Int64(origin) * Int64(self.heads)
+            self._merge_queue(partial_out, partial_lse, positions + Int64(origin), sinks + src,
+                              out + src * Int64(self.v_head), jobs, rows, width, pitch, depth,
+                              Int32(row_i), head, thread)
+
+    @cute.jit
+    def _merge_queue(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                     sinks: cute.Pointer, out: cute.Pointer, jobs: cute.Pointer, rows: Int32,
+                     width: Int32, pitch: Int32, depth: Int32, row_i: Int32, head: Int64, thread: Int32):
+        row = Int64(row_i)
+        if (Int32(row_i) < rows) & (head < Int64(self.heads)):
+            p = Int64(positions[row])
+            n = (p + Int64(self.split_chunk)) // Int64(self.split_chunk)
+            count = Int32(cutlass.select_(n < Int64(depth), n, Int64(depth)))
+            if count > Int32(1):
+                ready = Int32(1)
+                slot = pitch
+                first = Int32(0)
+                base = Int32(0)
+                if count > pitch:
+                    # The last task of each private worker remains in its
+                    # slot at kernel exit. Only those runs need a merge here.
+                    ready = Int32(0)
+                    stripe = Int32(row_i) // width
+                    capacity = width * cutlass.select_(pitch > Int32(0), pitch, Int32(1))
+                    desc = Int64(stripe * (capacity + Int32(1)))
+                    total = Int32(jobs[desc]) >> Int32(16)
+                    for i in cutlass.range_constexpr(DEEP_WORKERS):
+                        task = total - Int32(i + 1)
+                        if task >= Int32(0):
+                            word = Int32(jobs[desc + Int64(capacity - task)])
+                            start = stripe * width + (word & Int32(127))
+                            live = (word >> Int32(7)) & Int32(255)
+                            if (Int32(row_i) >= start) & (Int32(row_i) < start + live):
+                                first = start
+                                ready = Int32(1)
+                                slot = depth
+                                base = _private_slot(stripe, task % Int32(DEEP_WORKERS), width, pitch, depth)
+                if ready != Int32(0):
+                    at = Int64(base) * Int64(self.heads)
+                    src = Int64(first) * Int64(self.heads)
+                    self._merge_row(partial_out + at * Int64(self.v_head), partial_lse + at, sinks + src,
+                                    out + src * Int64(self.v_head), head, row - Int64(first), thread & Int32(31),
+                                    slot, count)
 
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,

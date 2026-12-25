@@ -2,17 +2,17 @@
 
 Global operands are q, kv_cache, positions, page_table, table_indices,
 seq_first, tile_rows, rel, sinks, out, scratch; runtime scalars are rows,
-table_stride, tiles, and (global decode with max_splits > 1) the launcher's
+table_stride, tiles, and (split global decode or opt-in split prefill) the launcher's
 runtime ``device_sm_count`` (``cudaDevAttrMultiProcessorCount``). Each row
 selects the request page table at table_indices[row]*table_stride. Global
-decode derives each row's split count on device from its own context length
+attention on either split route derives each row's split count on device from its own context length
 and the device's static SM count:
 
     active_max_splits = device_max_splits(device_sm_count, max_splits)
     row_splits = clamp(ceil((pos + 1) / split_chunk), 1, active_max_splits)
 
 so a row's reduction order is independent of batch composition and rows with
-1 split write directly without touching scratch. FP8 records contain K[1024]
+1 split in decode write directly without touching scratch. FP8 records contain K[1024]
 and V[1024] E4M3 payloads then K-scale[8] and V-scale[8] FP32 descales in
 one 2112-byte physical record. BF16 records retain their 4096-byte layout.
 Integer global formats i8, i8:i4 and i4 use the frozen K1 record layout.
@@ -47,7 +47,10 @@ from b12x.attention._shared.gqa_int_cache import (
 from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS
 
 from ._common import INKLING2_MINI, INKLING2_SMALL, AotProgram, Inkling2Geometry, Operand, Scalar, compile_program
-from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
+from ._inkling2_split_prefill import (
+    InklingSplitPrefill, STRIPES, WAVE_ROWS, _WORKERS, full_pitch_rows, panel_pages, stripe_rows,
+)
+from ._inkling2_kernels import DEEP_WORKERS, DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
 from ._live_rows import with_live_rows
 from ._inkling2_mini_prefill import (
     InklingM128IntPrefill,
@@ -164,10 +167,18 @@ def row_splits(context_len: int, max_splits: int = DEFAULT_MAX_SPLITS,
 
 
 def attention_scratch_bytes(g: Inkling2Geometry, kind: str, route: str, rows: int,
-                            max_splits: int = DEFAULT_MAX_SPLITS) -> int:
+                            max_splits: int = DEFAULT_MAX_SPLITS, *, split_prefill: bool = False) -> int:
     rows = max(int(rows), 1)
-    if kind == "global" and route == "decode" and int(max_splits) > 1:
-        return _align(rows * max_splits * g.heads * g.head_dim * 4) + _align(rows * max_splits * g.heads * 4)
+    if kind == "global" and (route == "decode" or split_prefill) and int(max_splits) > 1:
+        jobs = 0
+        if split_prefill:
+            width = stripe_rows(max_splits)
+            # The panel decision uses 16 bytes of the jobs alignment padding.
+            jobs = _align(16 + 4 * STRIPES * (1 + width * max(1, max_splits // 4)))
+            slots = width * STRIPES * (max_splits // 4) + (width // 2) * max_splits
+        else:
+            slots = rows * max_splits
+        return jobs + _align(slots * g.heads * g.head_dim * 4) + _align(slots * g.heads * 4)
     return _ALIGN
 
 
@@ -198,20 +209,27 @@ def _is_m128_int_prefill_supported(g: Inkling2Geometry, kind: str) -> bool:
 
 
 class _GlobalAttention:
-    def __init__(self, g: Inkling2Geometry, route: str, max_splits: int, split_chunk: int, kv_format: str):
+    def __init__(self, g: Inkling2Geometry, route: str, max_splits: int, split_chunk: int, kv_format: str,
+                 split_prefill: bool = False):
         self.g, self.route = g, route
         self.max_splits = int(max_splits)
         self.split_chunk = int(split_chunk)
         decode = route == "decode"
-        per_row = decode and self.max_splits > 1
+        per_row = (decode or split_prefill) and self.max_splits > 1
         self.runtime_sm_count = per_row
+        self.split_prefill = split_prefill
+        self.stripe = stripe_rows(self.max_splits)
+        self.full_pitch_rows = full_pitch_rows(self.max_splits) if split_prefill else 0
+        self.panel_pages = panel_pages(self.max_splits, self.split_chunk, g.heads // g.kv_heads) if split_prefill else 0
         if not decode and kv_format == "fp8" and _is_inkling2_mini_geometry(g):
             self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale, kv_format="fp8")
         elif not decode and kv_format in GQA_ALL_INT_FORMATS and _is_m128_int_prefill_supported(g, "global"):
-            self.attn = InklingM128IntPrefill(
+            cls = InklingSplitPrefill if split_prefill else InklingM128IntPrefill
+            self.attn = cls(
                 heads=g.heads, kv_heads=g.kv_heads, window=0, paged=True,
                 extent=g.extent("global"), softmax_scale=g.softmax_scale,
                 kv_format=kv_format, page_rows=g.page_rows, ring_rows=g.ring_rows,
+                **({"split_chunk": self.split_chunk} if split_prefill else {}),
             )
         else:
             self.attn = InklingGqaAttention(
@@ -235,7 +253,10 @@ class _GlobalAttention:
             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         partials = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
-        lse_off = base + (Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.head_dim * 4)
+        slots = Int64(rows) * Int64(self.max_splits)
+        if cutlass.const_expr(self.split_prefill):
+            slots = Int64(self.stripe * STRIPES * (self.max_splits // 4) + (self.stripe // 2) * self.max_splits)
+        lse_off = base + (slots * Int64(self.g.heads * self.g.head_dim * 4)
                           + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
         lse = cute.make_ptr(cutlass.Float32, lse_off, cute.AddressSpace.gmem, assumed_align=16)
         # The ring operands (kv_step, ring_slots, seq_first) are unused on the paged route.
@@ -254,9 +275,69 @@ class _GlobalAttention:
             if active_splits < Int32(1):
                 active_splits = Int32(1)
             if cutlass.const_expr(live_rows_ptr is None):
-                self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first,
-                          rel, sinks, out, partials, lse, rows, table_stride, tiles, active_splits, stream)
-                self.merge(partials, lse, positions, sinks, out, rows, active_splits, stream)
+                if cutlass.const_expr(self.split_prefill):
+                    jobs_off = lse_off + (slots * Int64(self.g.heads * 4)
+                                          + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
+                    state = cute.make_ptr(Int32, jobs_off, cute.AddressSpace.gmem, assumed_align=16)
+                    jobs = state + Int64(4)
+                    low_slots = Int64(self.stripe * STRIPES * (self.max_splits // 4))
+                    panel = partials + low_slots * Int64(self.g.heads * self.g.head_dim)
+                    if (tiles > Int32(0)) & (rows > Int32(0)):
+                        # All decisions based on positions or table contents stay
+                        # on device. Short requests retain the pooled graph.
+                        checked = Int32(0)
+                        if cutlass.const_expr(self.panel_pages > 0):
+                            if (rows >= Int32(self.stripe * STRIPES)) & (rows <= Int32(self.panel_pages * 64)):
+                                self.attn.check_panel(positions, seq_first, table_indices, state, rows,
+                                                      table_stride, Int32(self.panel_pages),
+                                                      (device_sm_count // Int32(STRIPES)) * Int32(STRIPES),
+                                                      Int32(self.stripe * STRIPES), Int32(low_slots),
+                                                      active_splits).launch(
+                                    grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
+                                self.attn.expand_panel(kv_cache, positions, page_table, table_indices,
+                                                       table_stride, rows, state, panel).launch(
+                                    grid=(self.panel_pages, self.g.kv_heads, 1), block=(256, 1, 1), stream=stream)
+                                checked = Int32(1)
+                        # The graph covers the logical grid, independent of
+                        # context. Only descriptor ownership changes on device.
+                        for start in cutlass.range(Int32(0), rows, self.stripe * STRIPES, unroll=1):
+                            offset = Int64(start)
+                            n = Int32(cutlass.select_(rows - start < Int32(self.stripe * STRIPES),
+                                                     rows - start, Int32(self.stripe * STRIPES)))
+                            # Pool both stripe queues for a short tail. All splits then
+                            # run independently, without a private CTA looping over
+                            # the full context. Keep the same partials and merge order.
+                            pooled = n <= Int32(self.full_pitch_rows)
+                            width = Int32(cutlass.select_(pooled, Int32(self.full_pitch_rows), Int32(self.stripe)))
+                            pitch = Int32(cutlass.select_(pooled, active_splits, Int32(self.max_splits // 4)))
+                            stripes = (n + width - Int32(1)) // width
+                            if rows <= Int32(self.full_pitch_rows):
+                                self.attn.pooled_compute(
+                                    q, kv_cache, positions, seq_first, page_table, table_indices, rel, sinks, out,
+                                    table_stride, partials, lse, rows, active_splits,
+                                ).launch(grid=(_WORKERS * self.g.kv_heads, 1, 1), block=(256, 1, 1), stream=stream)
+                            else:
+                                self.attn.plan(positions + offset, seq_first + offset, jobs, start, n, width, pitch,
+                                               active_splits, checked, state).launch(
+                                    grid=(stripes, 1, 1), block=(WAVE_ROWS, 1, 1), stream=stream)
+                                # One resident M128 CTA per SM. Deep workers own
+                                # fixed slots and drain immediately on shallow waves.
+                                workers = Int32(_WORKERS * self.g.kv_heads)
+                                if (stripes == Int32(STRIPES)) & (device_sm_count >= Int32(STRIPES)):
+                                    workers = (Int32(DEEP_WORKERS * self.g.kv_heads)
+                                               + device_sm_count // Int32(STRIPES))
+                                self.attn.compute(
+                                    q, kv_cache, positions, page_table, table_indices, rel, sinks, out,
+                                    table_stride, partials, lse, jobs, width, pitch, active_splits, n,
+                                    checked, state, panel, start,
+                                ).launch(grid=(workers, 1, stripes), block=(256, 1, 1), stream=stream)
+                            self.merge._prefill_merge(partials, lse, positions, sinks, out, jobs, n, width, pitch,
+                                                      active_splits, checked, state, start, self.attn.max_tokens).launch(
+                                grid=((self.g.heads + 7) // 8, n, 1), block=(256, 1, 1), stream=stream)
+                else:
+                    self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first,
+                              rel, sinks, out, partials, lse, rows, table_stride, tiles, active_splits, stream)
+                    self.merge(partials, lse, positions, sinks, out, rows, active_splits, stream)
             else:
                 self.attn._launch_inkling(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows,
                                           seq_first, seq_first, rel, sinks, out, partials, lse, rows, table_stride,
@@ -402,7 +483,7 @@ LIVE_KV_FORMATS = ("bf16", "fp8", "i8", "i8:i4", "i4")
 
 def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind: str, route: str, max_rows: int,
                                    max_splits: int = DEFAULT_MAX_SPLITS, split_chunk: int = DEFAULT_SPLIT_CHUNK,
-                                   kv_format: str = "bf16", live_rows: bool = False):
+                                   kv_format: str = "bf16", live_rows: bool = False, split_prefill: bool = False):
     """Biased-sink GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring.
 
     ``live_rows`` (decode only) appends ``live_rows_ptr`` after ``scratch``: attention tiles,
@@ -411,6 +492,10 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
     the kernel specialization a geometry selects: BF16, FP8 and the K1 integer records
     (``i8``, ``i8:i4``, ``i4``; the global ``i8:i8`` verify kernel included). BMS pages and any
     other format fail closed.
+
+    Set split_prefill only for a matching i4 prefill and decode pair. It
+    requires the runtime SM-count scalar and a bounded planner plus FP32
+    partials for at most 4096 (row, split) slots per head. Existing unsplit contracts stay unchanged.
     """
     if not isinstance(live_rows, bool):
         raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
@@ -438,6 +523,13 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     if int(split_chunk) <= 0:
         raise ValueError("split_chunk must be positive")
+    if not isinstance(split_prefill, bool):
+        raise ValueError("split_prefill must be a bool")
+    if split_prefill and not (
+        kind == "global" and route == "prefill" and kv_format in ("i4", "i8:i4", "i4m", "i8:i4m")
+        and _is_m128_int_prefill_supported(g, kind) and int(max_splits) > 1
+    ):
+        raise ValueError("split_prefill requires M128 global i4 prefill with multiple splits")
     n, d, r, extent = g.heads, g.head_dim, g.record_elems, g.extent(kind)
     q = Operand("q", torch.bfloat16, f"[rows,{n},{d}]")
     rel = Operand("rel", torch.bfloat16, f"[rows,{n},{extent}]", align=16,
@@ -445,10 +537,10 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
     sinks = Operand("sinks", torch.float32, f"[rows,{n}]", align=4, note="unscaled sink logit per (row, head)")
     out = Operand("out", torch.bfloat16, f"[rows,{n},{d}]", "out")
     scratch = Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")
-    runtime_sm_count = kind == "global" and route == "decode" and int(max_splits) > 1
+    runtime_sm_count = kind == "global" and (route == "decode" or split_prefill) and int(max_splits) > 1
     if kind == "global":
         cls = _GlobalAttentionDecode if runtime_sm_count else _GlobalAttentionDirect
-        launch = cls(g, route, max_splits, split_chunk, kv_format)
+        launch = cls(g, route, max_splits, split_chunk, kv_format, split_prefill)
         kv_shape = (
             f"[pages,{page_stride_bytes(g, kind, kv_format)}]"
             if is_bms
@@ -479,10 +571,14 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
                 "cache_abi": 2, "kv_format": kv_format, "scale_offset": g.record_elems if kv_format == "fp8" else 0,
                 "max_rows": max_rows, "window": g.window if kind == "local" else 0, "extent": extent,
                 "ring_rows": g.ring_rows, "page_rows": g.page_rows, "sinks": "per_row_head",
-                "max_splits": int(max_splits) if kind == "global" and route == "decode" else 1,
+                "max_splits": int(max_splits) if runtime_sm_count else 1,
                 "split_chunk": int(split_chunk) if runtime_sm_count else 0,
                 "runtime_sm_count": runtime_sm_count,
                 "rows_per_cta": launch.attn.tokens}
+    if split_prefill:
+        geometry["split_prefill"] = True
+        geometry["split_window_rows"] = stripe_rows(max_splits)
+        geometry["split_parallel_stripes"] = STRIPES
     if is_bms:
         bms_layout = integer_record_layout(g.kv_heads, d, d, kv_format)
         bms_page = integer_page_layout(g.kv_heads, d, d, kv_format, page_rows=g.page_rows)
@@ -511,7 +607,7 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
         launch, name=f"inkling2_{kind}_attention", operands=operands, scalars=scalars,
         key=("cache_v2", max_rows, kind, route, kv_format, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry=geometry,
-        scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits)},
+        scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits, split_prefill=split_prefill)},
         doc=__doc__,
     )
 
