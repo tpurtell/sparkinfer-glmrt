@@ -298,3 +298,69 @@ def test_dense_integer_full_gqa_oracle_invariance_and_big_pid(heads, max_rows, f
                        scalars=[rows, launch_table_stride, splits])
         torch.cuda.synchronize()
         assert torch.equal(out[:8], before)
+
+
+@pytest.mark.parametrize("heads", (16, 24))
+@pytest.mark.parametrize("fmt", (*FORMATS, "fp8", "i4mr"))
+def test_wide_dense_live_poisoned_tail(heads, fmt):
+    require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.attention._shared.gqa_int_cache import integer_record_layout
+    from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch
+    from b12x.integration.cuteafd._common import QWEN35_9B, QWEN38_27B
+    from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_full_gqa_aot
+    from .test_cuteafd_qwen4_fp8_kv import _pack
+
+    g = QWEN35_9B if heads == 16 else QWEN38_27B
+    torch.manual_seed(440)
+    capacity, pages = 128, 10
+    kv = torch.randn(pages * 64, 2, g.kv_heads, g.head_dim, device="cuda").bfloat16()
+    compile_gqa = compile_qwen_dense_full_gqa_aot
+    extra = ()
+    if fmt == "i4mr":
+        from b12x.attention._shared.kv_int_quant import seal_gqa_bms_page_torch
+        from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_rht128_full_gqa_aot
+        from .test_rht128_native_device import _signs
+
+        # Sample Q/K/V directly in the rotated basis. Both merges invert V.
+        compile_gqa = compile_qwen_dense_rht128_full_gqa_aot
+        extra = (_signs(g.head_dim)[1][1],)
+        layout = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, "i4m")
+        cache = torch.stack([seal_gqa_bms_page_torch(page[:, 0], page[:, 1], layout)
+                             for page in kv.split(g.page_rows)])
+    elif fmt == "fp8":
+        cache, _ = _pack(kv)
+    else:
+        layout = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+        cache = pack_gqa_record_torch(kv[:, 0].contiguous(), kv[:, 1].contiguous(), layout)
+
+    # Both sides must use the same reduction tree, including Qwen3.5 i8.
+    chunk = 512 if fmt == "i8" and heads == 24 else 0
+    opts = dict(max_rows=capacity, max_splits=32 if chunk else 1, split_chunk=chunk, kv_format=fmt, decode=True)
+    exact = compile_gqa(g, **opts)
+    bucket = compile_gqa(g, **opts, live_rows=True)
+    splits = 2 if chunk else 1
+    query = torch.randn(capacity, heads, g.head_dim, device="cuda").bfloat16()
+    positions = torch.tensor([0, 63, 511, 512, 639, 64, 513, 127], device="cuda").repeat(16)
+    table = torch.arange(pages - 1, -1, -1, device="cuda", dtype=torch.int32).repeat(capacity, 1)
+    expected = torch.empty_like(query)
+    actual = torch.empty_like(query)
+    live = torch.empty(1, device="cuda", dtype=torch.int32)
+    scratch = torch.empty(bucket.scratch_bytes(capacity)["scratch"], device="cuda", dtype=torch.uint8)
+    with kernel_resolution_guard("wide dense GQA live vs exact"):
+        # Descending counts let us poison the tail in place. Keep page IDs
+        # valid so a missing mask fails a canary without a device fault.
+        for rows in range(capacity, -1, -1):
+            live.fill_(rows)
+            query[rows:].fill_(float("nan"))
+            actual.fill_(123)
+            if rows:
+                expected.fill_(float("nan"))
+                scratch.fill_(0xA5)
+                exact.launch(query, cache, positions, table, expected, scratch, *extra, scalars=[rows, pages, splits])
+                assert torch.isfinite(expected[:rows]).all() and torch.count_nonzero(expected[:rows])
+            scratch.fill_(0x5A)
+            bucket.launch(query, cache, positions, table, actual, scratch, *extra, live,
+                          scalars=[capacity, pages, splits])
+            assert torch.equal(expected[:rows].view(torch.int16), actual[:rows].view(torch.int16)), rows
+            assert (actual[rows:] == 123).all(), rows
