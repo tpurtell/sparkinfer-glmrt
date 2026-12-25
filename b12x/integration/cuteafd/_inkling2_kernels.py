@@ -276,7 +276,7 @@ class InklingGqaAttention(MimoGqaAttention):
         )
 
     def key(self) -> tuple:
-        return (*super().key(), "inkling2_cache_v17" if self.paged_i4 else "inkling2_cache_v13", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
+        return (*super().key(), "inkling2_cache_v18", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
 
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         if self.pipe_kv or self.int_layout is None:
@@ -2383,7 +2383,7 @@ class InklingGqaAttention(MimoGqaAttention):
             total = total + (p0 + p1)
             scores[0, 2*i] = p0
             scores[0, 2*i+1] = p1
-        sm.row_sum[0] = sm.row_sum[0] * scale[0] + total
+        sm.row_sum[0] = mul_rn_f32(sm.row_sum[0], scale[0]) + total
         return scale
 
     @cute.jit

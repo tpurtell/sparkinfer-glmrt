@@ -69,7 +69,7 @@ class InklingSplitPrefill(InklingM128IntPrefill):
         self.reducer = InklingSplitMerge(heads=self.heads, split_chunk=self.split_chunk, per_row_splits=True)
 
     def key(self):
-        return (*super().key(), "dual_queue_panel_local_v2", WAVE_ROWS, STRIPES, DEEP_WORKERS, _WORKERS, self.split_chunk)
+        return (*super().key(), "dual_queue_panel_local_v3", WAVE_ROWS, STRIPES, DEEP_WORKERS, _WORKERS, self.split_chunk)
 
     @cute.jit
     def _splits(self, position: Int64, depth: Int32) -> Int32:
@@ -686,7 +686,7 @@ class InklingSplitPrefill(InklingM128IntPrefill):
                         window=self.window, extent=self.extent, paged_i4=True,
                     )
                 m0_max, m1_max, l0_sum, l1_sum = _online_softmax_bf16(
-                    acc_s, acc_o, p_u32, m0_max, m1_max, l0_sum, l1_sum, scale_log2
+                    acc_s, acc_o, p_u32, m0_max, m1_max, l0_sum, l1_sum, scale_log2, split_i4=True
                 )
                 _pv_bf16_rs_swiz(p_u32, acc_o, sv_base, v_row, v_row_lo, v_chunk)
                 if const_expr(panel is not None):

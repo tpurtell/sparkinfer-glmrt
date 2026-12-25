@@ -527,9 +527,12 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
         raise ValueError("split_prefill must be a bool")
     if split_prefill and not (
         kind == "global" and route == "prefill" and kv_format in ("i4", "i8:i4", "i4m", "i8:i4m")
+        # Match decode's single-warp i4 route. This also leaves room
+        # for every deep queue group in the M128 shared buffers.
+        and g.heads // g.kv_heads <= 8
         and _is_m128_int_prefill_supported(g, kind) and int(max_splits) > 1
     ):
-        raise ValueError("split_prefill requires M128 global i4 prefill with multiple splits")
+        raise ValueError("split_prefill requires M128 global i4 prefill with multiple splits and GQA group <= 8")
     n, d, r, extent = g.heads, g.head_dim, g.record_elems, g.extent(kind)
     q = Operand("q", torch.bfloat16, f"[rows,{n},{d}]")
     rel = Operand("rel", torch.bfloat16, f"[rows,{n},{extent}]", align=16,

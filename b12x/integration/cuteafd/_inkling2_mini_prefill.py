@@ -76,6 +76,7 @@ from b12x.attention._shared.kv_int_quant import (
     cvt_f16_bits_to_f32,
     is_bms_fmt,
     ld_global_nc_u16,
+    mul_rn_f32,
     sealkv_i4_gqa_header_layout,
     shfl_idx_u32,
     u4x8_asym_f16_1024_fma_to_bf16x2x4,
@@ -329,6 +330,7 @@ def _online_softmax_bf16(
     l0_sum: Float32,
     l1_sum: Float32,
     scale_log2: Float32,
+    split_i4: cutlass.Constexpr = False,
 ):
     """Online softmax (matching stock raw-score * scale_log2 order), rescale ``acc_o``, pack BF16 ``p_u32``."""
     rm0 = fmax_f32(acc_s[0], acc_s[1])
@@ -349,8 +351,13 @@ def _online_softmax_bf16(
 
     alpha0 = exp2_approx(m0_max - safe_m0)
     alpha1 = exp2_approx(m1_max - safe_m1)
-    l0_sum = l0_sum * alpha0
-    l1_sum = l1_sum * alpha1
+    if const_expr(split_i4):
+        # Match _i4_online_softmax even when PTXAS could contract the later add.
+        l0_sum = mul_rn_f32(l0_sum, alpha0)
+        l1_sum = mul_rn_f32(l1_sum, alpha1)
+    else:
+        l0_sum = l0_sum * alpha0
+        l1_sum = l1_sum * alpha1
     if cute.arch.vote_any_sync(alpha0 != Float32(1.0)):
         for nt in cutlass.range_constexpr(16):
             acc_o[nt * 4] = acc_o[nt * 4] * alpha0

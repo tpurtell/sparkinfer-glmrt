@@ -1,9 +1,12 @@
-"""Global i4m prefill and verify parity against one-row decode on identical pages."""
+"""Global K1 and BMS i4 prefill and verify parity against one-row decode on identical pages."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import torch
 
 
 def replay(g, fmt, programs, n, start, *, open_tail=False, cuts=(),
-           high_pages=False, expect_panel=None, reset_positions=False):
+           high_pages=False, expect_panel=None, reset_positions=False, sm_count=None):
     from benchmarks.bench_cuteafd_inkling2_attention import _inputs
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.attention._shared.gqa_int_cache import integer_record_layout
@@ -16,9 +19,13 @@ def replay(g, fmt, programs, n, start, *, open_tail=False, cuts=(),
     q, rel, sinks, records, _ = _inputs(g, total, "global", gen)
     k, v = records.view(total, 2, g.kv_heads, 128).unbind(1)
     layout = integer_record_layout(g.kv_heads, 128, 128, fmt)
-    pages = torch.stack([seal_gqa_bms_page_torch(k[i:i+64].contiguous(), v[i:i+64].contiguous(), layout)
-                         for i in reversed(range(0, total, 64))])
-    if open_tail:
+    if fmt.endswith("m"):
+        pages = torch.stack([seal_gqa_bms_page_torch(k[i:i+64].contiguous(), v[i:i+64].contiguous(), layout)
+                             for i in reversed(range(0, total, 64))])
+    else:
+        packed = pack_gqa_record_torch(k.contiguous(), v.contiguous(), layout)
+        pages = packed.view(count, -1).flip(0)
+    if open_tail and fmt.endswith("m"):
         # Open pages consist of ordinary K1 records and a cleared header.
         plain = integer_record_layout(g.kv_heads, 128, 128, fmt.removesuffix("m"))
         packed = pack_gqa_record_torch(k[-64:].contiguous(), v[-64:].contiguous(), plain).flatten()
@@ -45,7 +52,7 @@ def replay(g, fmt, programs, n, start, *, open_tail=False, cuts=(),
         # page. The rolled second table maps logical page zero to that page.
         assert len(cuts) == 1 and start + cuts[0] == 64 and count == 2
         pos[cuts[0]:] -= 64
-    sm = torch.cuda.get_device_properties(0).multi_processor_count
+    sm = sm_count or torch.cuda.get_device_properties(0).multi_processor_count
     dec = programs["decode"]
     expected = torch.full_like(q[start:start+n], float("nan"))
 
@@ -61,7 +68,7 @@ def replay(g, fmt, programs, n, start, *, open_tail=False, cuts=(),
         scalars = (live, count, len(tiles)) + ((sm,) if len(p.scalars) == 4 else ())
         return args, scalars
 
-    with kernel_resolution_guard("Inkling global BMS parity"):
+    with kernel_resolution_guard("Inkling global i4 parity"):
         scratch = torch.empty(dec.scratch_bytes(min(64, n))["scratch"], device="cuda", dtype=torch.uint8)
         for i in range(n):
             args, counts = inputs("decode", i, 1)
@@ -129,12 +136,22 @@ def check_panel_cases(g, fmt, programs):
 def _run(g):
     from ..conftest import require_b12x
     from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot
+    from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     require_b12x()
-    for fmt in ("i4m", "i8:i4m"):
-        programs = {route: compile_inkling2_attention_aot(g, kind="global", route=route, kv_format=fmt, max_rows=n,
-                                                        split_prefill=route == "prefill")
-                    for route, n in (("prefill", 4096), ("decode", 64))}
+    for fmt in ("i4m", "i8:i4m", "i4", "i8:i4"):
+        with exportable_compilation():
+            programs = {
+                route: compile_inkling2_attention_aot(g, kind="global", route=route, kv_format=fmt,
+                                                      max_rows=n, split_prefill=route == "prefill")
+                for route, n in (("prefill", 4096), ("decode", 64))
+            }
+        prefill = programs["prefill"]
+        assert tuple(s.name for s in prefill.scalars) == ("rows", "table_stride", "tiles", "device_sm_count")
+        with TemporaryDirectory() as target:
+            stem = "inkling_split_prefill"
+            prefill.export_to_c(target, stem, stem)
+            validate_exported_header(prefill, Path(target) / f"{stem}.h", stem)
         with torch.cuda.stream(torch.cuda.Stream()):
             check_panel_cases(g, fmt, programs)
             check_pooled_cases(g, fmt, programs)
@@ -150,9 +167,11 @@ def _run(g):
             # the warp boundary. The split count also changes at row 32.
             replay(g, fmt, programs, 64, 480, cuts=(31, 33, 63))
             replay(g, fmt, programs, 257, 384, cuts=(31, 127, 129, 201))
-            # Split 8 -> 9 inside a tile, with both packed request
-            # boundaries and a final one-row tile reusing the slab.
-            replay(g, fmt, programs, 513, 3840, open_tail=True, cuts=(31, 127, 129, 256, 511))
+            # At 96 SMs the cap is 16. Positions 4095 and 4096 (rows
+            # 95 and 96) occupy the same request and the first 128-row
+            # stripe, so the queue must serve both shallow and deep jobs.
+            replay(g, fmt, programs, 513, 4000, open_tail=True, cuts=(31, 127, 129, 256, 511),
+                   sm_count=96, expect_panel=False)
             replay(g, fmt, programs, 4096, 0, expect_panel=True)
             # Five packed runs wrap the pooled worker queue.
             replay(g, fmt, programs, 40, 8192, cuts=(8, 16, 24, 32))
@@ -174,6 +193,16 @@ def test_split_prefill_contract():
     from b12x.integration.cuteafd import inkling2_attention as a
 
     from b12x.integration.cuteafd import _inkling2_split_prefill as split
+
+    for group in (9, 16, 24):
+        invalid_g = a.Inkling2Geometry(heads=group, kv_heads=1)
+        try:
+            a.compile_inkling2_attention_aot(invalid_g, kind="global", route="prefill", kv_format="i4",
+                                              max_rows=256, split_prefill=True)
+        except ValueError as err:
+            assert "GQA group" in str(err)
+        else:
+            raise AssertionError(group)
 
     assert a.full_pitch_rows(32) == 64
     for depth in range(2, 65):
