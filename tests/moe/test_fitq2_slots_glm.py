@@ -2,7 +2,7 @@
 INT8 prefill, bitwise on the GPU, in the forms the exporter builds: FP32 output on RTX, BF16 on Sparks, input-major
 tiles (``test_fitq2_slots_glm_exported.py`` holds the options against the exporter's list).
 
-Slot class H, with layers of about four bits per weight, and class M with fq3 alone. The oracles are those of the
+Slot class H, with layers of about four bits per weight, class M with fq3 alone, and class X with fq5 and fq5p5. The oracles are those of the
 shared slot tests: the CPU INT8 routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count
 from 1 to 128 the way the engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs
 end every weight, table, input, scratch and output buffer at an unmapped page."""
@@ -35,6 +35,7 @@ LAYERS = {
     "lowest-and-highest": (("fq0p5", "fq2p5", "fq6"),) * 2,
     "fc1-and-fc2-apart": (("fq3p5", "fq6"), ("fq3", "fq4")),
     "fq3": (("fq3",),) * 2,
+    "with-fq5-and-fq5p5": (("fq3", "fq4", "fq5", "fq5p5"),) * 2,
 }
 MIXED = "about-4-bits"
 CAPS, STRIPE = (1, 16, 64), 64
@@ -45,7 +46,7 @@ MARGIN = 4  # rows of UNTOUCHED before and after an output buffer
 
 def _class(name):
     """The smallest class that holds the layer's codes, as a build picks it."""
-    return "M" if name == "fq3" else "H"
+    return {"fq3": "M", "with-fq5-and-fq5p5": "X"}.get(name, "H")
 
 
 _SLOTS_LAUNCH = slots._launch
@@ -137,7 +138,7 @@ def test_decode_gives_the_oracles_bits_for_1_to_128_rows(shape, name):
                 assert _untouched_around(frame, b - a), (cap, rows)
 
 
-@pytest.mark.parametrize("name", (MIXED, "fq3"))
+@pytest.mark.parametrize("name", (MIXED, "fq3", "with-fq5-and-fq5p5"))
 @pytest.mark.parametrize("shape", SHAPES)
 def test_live_rows_graph_gives_the_oracles_bits_for_1_to_128_rows(shape, name):
     """One captured graph of two 64-row launches, each with its own live count, as a 128-row bucket runs."""

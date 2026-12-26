@@ -4,7 +4,7 @@ chips and audited with ``cuobjdump`` (CPU only): no stack, no local memory, no L
 The tightest shape is the INT8 prefill of Hy4-flash at width 384 on Spark: it uses 252 registers, so the next value
 that lives across its K loop spills. This test is what notices.
 
-It compiles 164 SM121 and 96 SM120 programs, the INT8 decode's among them; ``B12X_AUDIT_WORKERS`` sets the number of
+It compiles 164 SM121 and 102 SM120 programs, the INT8 decode's among them; ``B12X_AUDIT_WORKERS`` sets the number of
 processes (default: half the CPUs, at most 8; about 3 GB each)."""
 from __future__ import annotations
 
