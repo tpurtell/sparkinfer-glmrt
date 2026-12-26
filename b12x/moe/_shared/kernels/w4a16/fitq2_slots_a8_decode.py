@@ -98,7 +98,7 @@ from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
 from .ws_a8 import A8_MAGIC_BITS, a8_rescale
 
-A8S_VERSION = 8
+A8S_VERSION = 14
 A8S_SLOTS = 4
 A8S_ABSENT_CODE = 0
 # Width classes of the routed INT8 decode (ticket (p) RESULTS.md section 5): nested menus in width order.
@@ -297,28 +297,61 @@ def a8s_plan_route(
 def a8s_routes(hidden: int, intermediate: int, slot_class: str, *, max_rows: int, sm121: bool):
     """Route buckets of a class binary.
 
-    - SM121 (classes L/M/H): prefer cooperative ``nt=8`` (N128 = exact 1 H128 block, 64B-aligned for
+    - SM121 (classes L/M/H/X): prefer cooperative ``nt=8`` (N128 = exact 1 H128 block, 64B-aligned for
       every code including ``fq0p75`` in class H!) whenever ``n16 % 8 == 0``.
-    - SM120 and Class X keep :func:`a8r_routes` untouched.
+    - SM120 (classes L/M/H/X): upgrade cooperative ``nt=4`` to ``nt=8`` (4w x 2 N16, K256 super-slabs:
+      2x A-reuse, 2x fewer barriers, 2x wider B-slab coalescing) once the per-projection tile width and
+      row count supply ample CTA parallelism (``n16 >= 64`` and ``rows * proj_mult * (n16 // 8) >= 128``:
+      glmf FC1/FC2 from ``rows >= 4`` and q4 FC2 from ``rows >= 8``). Preserves ``routes["H"] == routes["X"]``.
     """
     tws = [_tile_words(kind) for kind in A8S_CLASSES[slot_class]]
     max_tw = max(tws)
-    base_routes = a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=sm121, tile_words=max_tw)
-    if slot_class == "X" or not sm121:
-        return base_routes
+    if sm121:
+        base_routes = a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=True, tile_words=max_tw)
+        n16_fc1 = int(intermediate) // 16
+        n16_fc2 = int(hidden) // 16
+        out = []
+        for rows, fc1_cfg, fc2_cfg in base_routes:
+            if n16_fc1 % 8 == 0:
+                fc1_cfg = (8, A8R_COOP_BSUB)
+            if n16_fc2 % 8 == 0:
+                fc2_cfg = (8, A8R_COOP_BSUB)
+            cfg = (rows, fc1_cfg, fc2_cfg)
+            if out and out[-1][1:] == cfg[1:]:
+                out[-1] = cfg
+            else:
+                out.append(cfg)
+        return tuple(out)
+    from .fitq2_routed_a8_decode import A8R_BUCKETS, A8R_MAX_ROWS, _gemm_route
+    if not 0 < max_rows <= A8R_MAX_ROWS:
+        raise ValueError(f"routed INT8 decode supports capacity 1..{A8R_MAX_ROWS} rows, got {max_rows}")
     n16_fc1 = int(intermediate) // 16
     n16_fc2 = int(hidden) // 16
     out = []
-    for rows, fc1_cfg, fc2_cfg in base_routes:
-        if n16_fc1 % 8 == 0:
+    for rows in A8R_BUCKETS:
+        fc1_cfg = _gemm_route(hidden, n16_fc1, rows, False, max_tw)
+        fc2_cfg = _gemm_route(intermediate, n16_fc2, rows, False, max_tw)
+        if (
+            fc1_cfg == (4, A8R_COOP_BSUB)
+            and n16_fc1 >= 64
+            and n16_fc1 % 8 == 0
+            and int(rows) * 2 * (n16_fc1 // 8) >= 128
+        ):
             fc1_cfg = (8, A8R_COOP_BSUB)
-        if n16_fc2 % 8 == 0:
+        if (
+            fc2_cfg == (4, A8R_COOP_BSUB)
+            and n16_fc2 >= 64
+            and n16_fc2 % 8 == 0
+            and int(rows) * (n16_fc2 // 8) >= 128
+        ):
             fc2_cfg = (8, A8R_COOP_BSUB)
         cfg = (rows, fc1_cfg, fc2_cfg)
         if out and out[-1][1:] == cfg[1:]:
             out[-1] = cfg
         else:
             out.append(cfg)
+        if rows >= max_rows:
+            break
     return tuple(out)
 
 
@@ -424,7 +457,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
     def _can_fuse_fc1_act(self, nt: int, b_sub: int, rows_max: int) -> bool:
         if not self.sm121:
             return False
-        if not (int(rows_max) <= 1 and (self.intermediate_size // 16) <= 32 and self.slot_class != "H"):
+        if not (int(rows_max) <= 1 and (self.intermediate_size // 16) <= 32 and self.slot_class != "X"):
             return False
         return bool(
             self.is_gated
@@ -2329,11 +2362,12 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         if cutlass.const_expr(self._can_fuse_fc1_act(nt, b_sub, rows_max)):
             groups = self._gemm_geom(True)[3] // nt
             plan = self.route_plans[(True, int(nt), int(b_sub))]
+            fused_ctas = min(plan.ctas, 2) if self.slot_class in ("H", "X") else plan.ctas
             self.gemm_coop_fc1_fused_act_kernel(*fused_fc1_args, active_m, nt, live_rows_ptr).launch(
                 grid=(groups, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
-                min_blocks_per_mp=plan.ctas,
+                min_blocks_per_mp=fused_ctas,
                 use_pdl=True,
             )
         else:
@@ -2501,10 +2535,18 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
 
         if active_m > Int32(0) and active_m <= Int32(self.size_m):
             rot_grid = (live_routes * Int32(self.nkb_h) + Int32(3)) // Int32(4)
-            self.slot_rot_quant_kernel(
-                rotation_input, gate_suh, up_suh, raw_topk_ids, global_to_combined, rotation_gate,
-                rotation_up, route_num_experts, total_experts, active_m, live_rows_ptr,
-            ).launch(grid=(rot_grid, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True)
+            # Only overlap rot_quant -> FC1 with PDL at tiny batches (<= 4 rows) where rot_quant fits
+            # within ~1 wave; at larger batches FC1 CTAs waiting in griddepcontrol_wait starve rot_quant.
+            if active_m <= Int32(4):
+                self.slot_rot_quant_kernel(
+                    rotation_input, gate_suh, up_suh, raw_topk_ids, global_to_combined, rotation_gate,
+                    rotation_up, route_num_experts, total_experts, active_m, live_rows_ptr,
+                ).launch(grid=(rot_grid, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True)
+            else:
+                self.slot_rot_quant_kernel(
+                    rotation_input, gate_suh, up_suh, raw_topk_ids, global_to_combined, rotation_gate,
+                    rotation_up, route_num_experts, total_experts, active_m, live_rows_ptr,
+                ).launch(grid=(rot_grid, 1, 1), block=(128, 1, 1), stream=stream)
 
             fc1_scale_buf = rotation_up if cutlass.const_expr(self.is_gated) else rotation_gate
             fc1_args = (

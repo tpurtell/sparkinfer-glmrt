@@ -125,18 +125,18 @@ class _WsA8SlotsM128Mixin:
         self.ws_m128_fc2 = False
         self.ws_m128_ws_fc2 = False
         self._m128_fc2_layout = None
-        # Bidir single-pass claims interleave hot low-ID experts and wide high-ID experts from cycle 0
-        # (halving claim traffic and avoiding slow Zipf high-ID fq4 singleton tail waves).
-        self.ws_m128_fc1_lpt = False
+        # SM120 (188 SMs): 2-pass LPT schedules heavy multi-block Zipf experts before singletons
+        # to eliminate Zipf tail waves; SM121 (48 SMs): single-pass bidir interleaves hot low-ID
+        # experts and wide high-ID experts from cycle 0 and halves claim traffic.
+        self.ws_m128_fc1_lpt = (cc == (12, 0))
 
         # Preserve exact gate precision of the frozen base:
         # SM120 slot class binaries ALWAYS use FP16 gate; SM121 / Generic ALWAYS use S10 gate.
         use_fp16_gate = bool(getattr(self, "ws_fp16_gate", False))
 
-        # Enable M=128 paired-block weight reuse only when average routes/expert >= 64
-        # (q4 cap >= 2048, glmf/glmf2 cap >= 2752), keeping sparser capacities (e.g. cap=1024
-        # and glmf/glmf2 cap=2048 where avg=56 < 64 has ~80% singletons) on the active-specialized
-        # M=64 kernel with 8-stage BC ring and zero b_reg overhead.
+        # Enable M=128 paired-block weight reuse when average routes/expert >= 64 on BOTH SM120 & SM121
+        # (q4 cap >= 2048, glmf/glmf2 cap >= 4096). At avg_routes=56 (glmf/glmf2 r=2048), ~86% of
+        # experts are singletons where M=64's deeper bc_stages=8 ring beats M=128 by ~3% on both chips.
         m128_min_avg = 64
         m128_eligible = (
             cc in ((12, 0), (12, 1))
@@ -2779,3 +2779,153 @@ class _WsA8SlotsM128Mixin:
             blk += Int32(1)
 
         return step, blk
+
+    @cute.kernel
+    def slot_ws_token_quant_rot16_a8_kernel(
+        self,
+        x_input: cute.Tensor,
+        q_out: cute.Tensor,
+        meta_out: cute.Tensor,
+        suh: cute.Tensor,
+        active_m: Int32,
+    ):
+        """Slot-ABI hoisted-SUH token rot+quant (bit-exact with ws_token_quant_rot16_a8_kernel)."""
+        from b12x._lib.intrinsics import cvt_bf16x2_to_f16x2, ld_global_nc_v4_u32, st_global_v2_u32, st_global_v4_u32
+        from .fitq_ws_a8 import _a8_rot16_h2, _f32_as_u32
+
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        lane = tid & Int32(31)
+        chunk = tid & Int32(7)
+        nblk_c = self.hidden_size // 128
+        nblk = Int32(nblk_c)
+        unit = Int32(bidx) * Int32(32) + (tid >> Int32(3))
+        stride = Int32(gdim) * Int32(32)
+        total = active_m * nblk
+        h_i64 = Int64(self.hidden_size)
+        x_base = get_ptr_as_int64(x_input, Int64(0))
+        q_base = get_ptr_as_int64(q_out, Int64(0))
+        meta_base = get_ptr_as_int64(meta_out, Int64(0))
+        suh_base = get_ptr_as_int64(suh, Int64(0))
+        chunk_col = Int64(chunk * Int32(16))
+        trips = (total + stride - Int32(1)) // stride
+        const_kb = (nblk_c & (nblk_c - 1)) == 0 and nblk_c <= 32
+        if cutlass.const_expr(const_kb):
+            nb_sh = nblk_c.bit_length() - 1
+            kb0 = unit & Int32(nblk_c - 1)
+            col0 = Int64(kb0) * Int64(128) + chunk_col
+            s0, s1, s2, s3 = ld_global_nc_v4_u32(suh_base + col0 * Int64(2))
+            s4, s5, s6, s7 = ld_global_nc_v4_u32(suh_base + col0 * Int64(2) + Int64(16))
+            sw_const = (s0, s1, s2, s3, s4, s5, s6, s7)
+            tok_step = stride >> Int32(nb_sh)
+            tok_cur = unit >> Int32(nb_sh)
+            it = Int32(0)
+            while it < trips:
+                live = tok_cur < active_m
+                safe_tok = cutlass.select_(live, tok_cur, Int32(0))
+                x_addr = x_base + (Int64(safe_tok) * h_i64 + col0) * Int64(2)
+                if cutlass.const_expr(self.row_addresses):
+                    x_addr = x_input[safe_tok].to(Int64) + col0 * Int64(2)
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(x_addr)
+                x4, x5, x6, x7 = ld_global_nc_v4_u32(x_addr + Int64(16))
+                xh = (
+                    cvt_bf16x2_to_f16x2(x0), cvt_bf16x2_to_f16x2(x1),
+                    cvt_bf16x2_to_f16x2(x2), cvt_bf16x2_to_f16x2(x3),
+                    cvt_bf16x2_to_f16x2(x4), cvt_bf16x2_to_f16x2(x5),
+                    cvt_bf16x2_to_f16x2(x6), cvt_bf16x2_to_f16x2(x7),
+                )
+                q, a_sc, bias = _a8_rot16_h2(xh, sw_const, lane, self.ws_needs_row_sum)
+                if live:
+                    st_global_v4_u32(q_base + Int64(safe_tok) * h_i64 + col0, q[0], q[1], q[2], q[3])
+                    if chunk == Int32(0):
+                        st_global_v2_u32(
+                            meta_base + (Int64(safe_tok) * Int64(nblk_c) + Int64(kb0)) * Int64(8),
+                            _f32_as_u32(a_sc),
+                            _f32_as_u32(bias),
+                        )
+                tok_cur += tok_step
+                it += Int32(1)
+        else:
+            it = Int32(0)
+            while it < trips:
+                live = unit < total
+                safe = cutlass.select_(live, unit, Int32(0))
+                tok = safe // nblk
+                kb = safe - tok * nblk
+                col = Int64(kb) * Int64(128) + chunk_col
+                x_addr = x_base + (Int64(tok) * h_i64 + col) * Int64(2)
+                if cutlass.const_expr(self.row_addresses):
+                    x_addr = x_input[tok].to(Int64) + col * Int64(2)
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(x_addr)
+                x4, x5, x6, x7 = ld_global_nc_v4_u32(x_addr + Int64(16))
+                s0, s1, s2, s3 = ld_global_nc_v4_u32(suh_base + col * Int64(2))
+                s4, s5, s6, s7 = ld_global_nc_v4_u32(suh_base + col * Int64(2) + Int64(16))
+                xh = (
+                    cvt_bf16x2_to_f16x2(x0), cvt_bf16x2_to_f16x2(x1),
+                    cvt_bf16x2_to_f16x2(x2), cvt_bf16x2_to_f16x2(x3),
+                    cvt_bf16x2_to_f16x2(x4), cvt_bf16x2_to_f16x2(x5),
+                    cvt_bf16x2_to_f16x2(x6), cvt_bf16x2_to_f16x2(x7),
+                )
+                q, a_sc, bias = _a8_rot16_h2(xh, (s0, s1, s2, s3, s4, s5, s6, s7), lane, self.ws_needs_row_sum)
+                if live:
+                    st_global_v4_u32(q_base + Int64(tok) * h_i64 + col, q[0], q[1], q[2], q[3])
+                    if chunk == Int32(0):
+                        st_global_v2_u32(
+                            meta_base + (Int64(tok) * Int64(nblk) + Int64(kb)) * Int64(8),
+                            _f32_as_u32(a_sc),
+                            _f32_as_u32(bias),
+                        )
+                unit += stride
+                it += Int32(1)
+
+    @cute.jit
+    def _ws_wait_and_help_slot_a8(
+        self,
+        n_total: cutlass.Constexpr,
+        ring_slot: Int32,
+        target_ep: Int32,
+        tid: Int32,
+        base: Int32,
+        active_m: Int32,
+        c_out: cute.Tensor,
+        workspace,
+        accum_shift: Int32,
+    ):
+        """M=64 slot wait-and-help with 128ns backoff so idle CTAs do not saturate L2/DRAM coherence."""
+        from .fitq_ws_a8 import _ld_acquire_gpu_u32
+
+        ws_base = self._ws_base(workspace)
+        slot_epoch_addr = ws_base + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(ring_slot) * Int64(4)
+        slot_ready_addr = ws_base + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4)
+        waiting = Int32(1)
+        while waiting != Int32(0):
+            if tid == Int32(0):
+                ep_now = _ld_acquire_gpu_u32(slot_epoch_addr)
+                act = Int32(0)
+                if ep_now < Uint32(target_ep):
+                    ready_now = _ld_acquire_gpu_u32(slot_ready_addr)
+                    act = Int32(1) if ready_now > ep_now else Int32(2)
+                st_shared_i32(base + Int32(self.ws_cons_flag_off), act)
+                st_shared_i32(base + Int32(self.ws_cons_flag_off + 4), Int32(ep_now))
+            if cutlass.const_expr(self.ws_n == 256):
+                _consumer_bar_sync()
+            else:
+                _consumer_bar_sync_128()
+            act = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off))
+            ep_help = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 4))
+            if cutlass.const_expr(self.ws_n == 256):
+                _consumer_bar_sync()
+            else:
+                _consumer_bar_sync_128()
+            if act == Int32(0):
+                waiting = Int32(0)
+            elif act == Int32(1):
+                s_help = ep_help * Int32(self.ws_fc2_ring_slots) + ring_slot
+                self._ws_help_finalize_slice_a8(
+                    n_total, s_help, ring_slot, ep_help, tid, base, active_m, c_out, workspace,
+                    accum_shift,
+                )
+            else:
+                _m128_nanosleep_128()
