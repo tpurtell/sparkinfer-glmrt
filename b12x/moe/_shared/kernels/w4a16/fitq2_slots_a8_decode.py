@@ -298,29 +298,22 @@ def a8s_routes(hidden: int, intermediate: int, slot_class: str, *, max_rows: int
     """Route buckets of a class binary.
 
     - SM121 (classes L/M/H): prefer cooperative ``nt=8`` (N128 = exact 1 H128 block, 64B-aligned for
-      every code including ``fq0p75`` in class H!) whenever ``n16 % 8 == 0``, enabling fused
-      ``FC1 + act_quant`` across all mixes (T1/T2/T4/T5) and row counts.
-    - SM120 (classes L/M/H): promote gated FC1 to cooperative ``nt=8`` (fused ``FC1 + act_quant``)
-      from ``rows >= 16`` (and ``rows >= 4`` when ``I/16 >= 64``) whenever ``(I/16) % 8 == 0``.
-    - Class X keeps :func:`a8r_routes` untouched.
+      every code including ``fq0p75`` in class H!) whenever ``n16 % 8 == 0``.
+    - SM120 and Class X keep :func:`a8r_routes` untouched.
     """
     tws = [_tile_words(kind) for kind in A8S_CLASSES[slot_class]]
     max_tw = max(tws)
     base_routes = a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=sm121, tile_words=max_tw)
-    if slot_class == "X":
+    if slot_class == "X" or not sm121:
         return base_routes
     n16_fc1 = int(intermediate) // 16
     n16_fc2 = int(hidden) // 16
     out = []
     for rows, fc1_cfg, fc2_cfg in base_routes:
-        if sm121:
-            if n16_fc1 % 8 == 0:
-                fc1_cfg = (8, A8R_COOP_BSUB)
-            if n16_fc2 % 8 == 0:
-                fc2_cfg = (8, A8R_COOP_BSUB)
-        else:
-            if n16_fc1 % 8 == 0 and (rows >= 16 or (rows >= 4 and n16_fc1 >= 64)):
-                fc1_cfg = (8, A8R_COOP_BSUB)
+        if n16_fc1 % 8 == 0:
+            fc1_cfg = (8, A8R_COOP_BSUB)
+        if n16_fc2 % 8 == 0:
+            fc2_cfg = (8, A8R_COOP_BSUB)
         cfg = (rows, fc1_cfg, fc2_cfg)
         if out and out[-1][1:] == cfg[1:]:
             out[-1] = cfg
@@ -429,9 +422,9 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             self.asc_act_offset = int(self.layout["asc_act"])
 
     def _can_fuse_fc1_act(self, nt: int, b_sub: int, rows_max: int) -> bool:
-        if self.sm121 and not (
-            int(rows_max) <= 1 and (self.intermediate_size // 16) <= 32 and self.slot_class != "H"
-        ):
+        if not self.sm121:
+            return False
+        if not (int(rows_max) <= 1 and (self.intermediate_size // 16) <= 32 and self.slot_class != "H"):
             return False
         return bool(
             self.is_gated

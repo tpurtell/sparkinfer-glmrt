@@ -95,7 +95,7 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-WS8S_VERSION = 7
+WS8S_VERSION = 10
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
@@ -237,7 +237,8 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
         )
         return super().__cache_key__ + (
             ("fitq2_slots_ws_a8", WS8S_VERSION, WS8S_SLOTS, self.slot_class, self.menu,
-             bool(getattr(self, "ws_coop_fc2", False)), m128_fc1_k, m128_fc2_k),
+             bool(getattr(self, "ws_coop_fc2", False)), m128_fc1_k, m128_fc2_k,
+             int(self.ws_fc2_slice_nt), int(self.ws_fc2_ring_slots)),
         )
 
     # ------------------------------------------------------------------ slot table (kernel-parameter selects)
@@ -966,12 +967,10 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
         suh: cute.Tensor,
         active_m: Int32,
     ):
-        """Slot-ABI hoisted-SUH + PDL token rot+quant (bit-exact with ws_token_quant_rot16_a8_kernel)."""
+        """Slot-ABI hoisted-SUH token rot+quant (bit-exact with ws_token_quant_rot16_a8_kernel)."""
         from b12x._lib.intrinsics import cvt_bf16x2_to_f16x2, st_global_v2_u32, st_global_v4_u32
         from .fitq_ws_a8 import _a8_rot16_h2
 
-        if cutlass.const_expr(self.ws_m128_fc1):
-            cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
@@ -1282,7 +1281,6 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
                     grid=(grid_x * Int32(self.ws_rot_ctas_per_sm), 1, 1),
                     block=[256, 1, 1],
                     stream=stream,
-                    use_pdl=bool(self.ws_m128_fc1),
                 )
             elif cutlass.const_expr(self.broadcast_suh):
                 self.ws_token_prerotate_a8_kernel(
@@ -1308,7 +1306,6 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
                 block=[fc1_lay["threads"], 1, 1],
                 min_blocks_per_mp=1,
                 stream=stream,
-                use_pdl=bool(self.ws_prerotate_a8 and self.ws_shared_rot),
             )
         else:
             self._ws_set_phase(True)
@@ -1395,11 +1392,30 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
         shared_fc1_rotation: bool = False,
         route_num_experts: int | None = None,
     ):
+        from .fitq_ws_a8 import _resolve_target_cc
+
         tier0, tier1 = _surrogate_pair(menu_tiers)
+        cc = _resolve_target_cc()
+        fc2_tile_n = int(ws_tile_n[1]) if ws_tile_n is not None else int(driver.fc2.tile_n)
+        fc2_nt_group = None
+        fc2_ring_slots = None
+        # Double-buffered 1-N256-tile FC2 ring when activated A fits in GB10 L2 (H<=2048, cap<=2752):
+        # eliminates global slice-boundary stalls with identical workspace size and zero A-re-read penalty.
+        if (
+            cc == (12, 1)
+            and fc2_tile_n == 256
+            and int(driver.hidden_size) <= 2048
+            and int(driver.hidden_size) % 256 == 0
+            and int(driver.size_m) <= 2752
+            and 2 <= (int(driver.hidden_size) // 256) <= 64
+        ):
+            fc2_nt_group = 1
+            fc2_ring_slots = 2
         super().__init__(
             driver=driver, tier0=tier0, tier1=tier1, max_shared_mem=max_shared_mem, descriptor_bits=descriptor_bits,
             ws_tile_n=ws_tile_n, dynamic_tiles=dynamic_tiles, prerotate=prerotate,
             full_rotation_output_dtype=full_rotation_output_dtype, broadcast_svh=broadcast_svh, accum_bits=accum_bits,
+            fc2_nt_group=fc2_nt_group, fc2_ring_slots=fc2_ring_slots,
             shared_fc1_rotation=shared_fc1_rotation, row_addresses=False, route_num_experts=route_num_experts,
         )
         self._slots_setup(menu_tiers, slot_class)

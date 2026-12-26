@@ -19,7 +19,8 @@ import math
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32, dsl_user_op
 
 from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
@@ -96,6 +97,15 @@ from .mixed_trellis_ws import (
 from .ws_a8 import A8_MAGIC_BITS, imma_m16n8k32_s8, st_shared_v2_u32_a8
 
 
+@dsl_user_op
+def _m128_nanosleep_128(*, loc=None, ip=None):
+    """Short 128 ns backoff on spin-wait so idle CTAs do not saturate L2/DRAM coherence."""
+    llvm.inline_asm(
+        None, [], "nanosleep.u32 128;", "", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+
+
 class _WsA8SlotsM128Mixin:
     """Slot-ABI M=128 FC1 / WS-TMA FC2 + upgraded R2 M=64 consumer helpers."""
 
@@ -115,9 +125,9 @@ class _WsA8SlotsM128Mixin:
         self.ws_m128_fc2 = False
         self.ws_m128_ws_fc2 = False
         self._m128_fc2_layout = None
-        # Bidir + LPT on FC1 and non-sliced FC2 interleaves wide/narrow experts from cycle 0
-        # and prevents Zipf tail stragglers without stalling sliced FC2 ring epochs on SM121.
-        self.ws_m128_fc1_lpt = True
+        # Bidir single-pass claims interleave hot low-ID experts and wide high-ID experts from cycle 0
+        # (halving claim traffic and avoiding slow Zipf high-ID fq4 singleton tail waves).
+        self.ws_m128_fc1_lpt = False
 
         # Preserve exact gate precision of the frozen base:
         # SM120 slot class binaries ALWAYS use FP16 gate; SM121 / Generic ALWAYS use S10 gate.
@@ -587,10 +597,6 @@ class _WsA8SlotsM128Mixin:
                         lay, base, bslot, u, wrow0, wstride, row_bytes, evict_b
                     )
                     bc_step += Int32(1)
-
-        if cutlass.const_expr(is_fc1 and self.ws_prerotate_a8 and self.ws_shared_rot):
-            if pdl_wait_a != Int32(0):
-                cute.arch.griddepcontrol_wait()
 
         has_u0 = ((mb_mask & Int32(2)) != Int32(0)).to(Int32)
         has_q1 = ((mb_mask & Int32(0xC)) != Int32(0)).to(Int32)
@@ -1796,10 +1802,23 @@ class _WsA8SlotsM128Mixin:
         if num_chunks < Int32(1):
             num_chunks = Int32(1)
 
+        ws_base_h = self._ws_base(workspace)
+        accum_slot_base = (
+            ws_base_h
+            + Int64(self.WS_ACCUM_BASE_OFF)
+            + Int64(slot) * (self._ws_capacity(workspace) * tok_stride_b)
+            + Int64(lane) * Int64(elem_b)
+        )
+        tok_exp_base = ws_base_h + self._ws_token_offset(workspace)
+        fin_cursor_addr = ws_base_h + Int64(self.WS_FIN_CURSOR_OFF) + Int64(slice_id) * Int64(4)
+        fin_done_addr = ws_base_h + Int64(self.WS_FIN_DONE_OFF) + Int64(slice_id) * Int64(4)
+        slot_epoch_addr = ws_base_h + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(slot) * Int64(4)
+        out_base = get_ptr_as_int64(c_out, Int64(0))
+        policy = create_l2_evict_first_policy()
+
         done_help = Int32(0)
         while done_help == Int32(0):
             if tid == Int32(0):
-                fin_cursor_addr = self._ws_base(workspace) + Int64(self.WS_FIN_CURSOR_OFF) + Int64(slice_id) * Int64(4)
                 cur = Int32(_ld_relaxed_gpu_u32(fin_cursor_addr))
                 c = num_chunks
                 if cur < num_chunks:
@@ -1815,60 +1834,44 @@ class _WsA8SlotsM128Mixin:
                 if u_end > total_units:
                     u_end = total_units
                 unit = c * Int32(32) + cw
-                ws_base_h = self._ws_base(workspace)
-                accum_slot_base = (
-                    ws_base_h
-                    + Int64(self.WS_ACCUM_BASE_OFF)
-                    + Int64(slot) * (self._ws_capacity(workspace) * tok_stride_b)
-                    + Int64(lane) * Int64(elem_b)
-                )
                 while unit < u_end:
                     tok = unit // Int32(slice_halves)
                     h_in = unit - tok * Int32(slice_halves)
                     blk = slice_id * Int32(slice_halves) + h_in
-                    e_max = ld_global_nc_u32(
-                        ws_base_h + self._ws_token_offset(workspace) + Int64(tok) * Int64(4)
-                    )
+                    e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
                     r0, r1, q1_s = _tok_exp_from_int_scales(e_max, accum_shift)
                     a_ptr = accum_slot_base + Int64(tok) * tok_stride_b + Int64(h_in) * half_stride_b
                     if cutlass.const_expr(self.ws_accum_bits == 64):
-                        q_tmp = _ld_global_s64(a_ptr)
+                        q0 = _ld_global_s64(a_ptr)
+                        q1 = _ld_global_s64(a_ptr + sub_step)
+                        q2 = _ld_global_s64(a_ptr + Int64(2) * sub_step)
+                        q3 = _ld_global_s64(a_ptr + Int64(3) * sub_step)
                         _st_global_s64(a_ptr, Int64(0))
-                        f0 = _s64_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s64(a_ptr)
-                        _st_global_s64(a_ptr, Int64(0))
-                        f1 = _s64_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s64(a_ptr)
-                        _st_global_s64(a_ptr, Int64(0))
-                        f2 = _s64_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s64(a_ptr)
-                        _st_global_s64(a_ptr, Int64(0))
-                        f3 = _s64_to_f32_rn(q_tmp) * r0
+                        _st_global_s64(a_ptr + sub_step, Int64(0))
+                        _st_global_s64(a_ptr + Int64(2) * sub_step, Int64(0))
+                        _st_global_s64(a_ptr + Int64(3) * sub_step, Int64(0))
+                        f0 = _s64_to_f32_rn(q0) * r0
+                        f1 = _s64_to_f32_rn(q1) * r0
+                        f2 = _s64_to_f32_rn(q2) * r0
+                        f3 = _s64_to_f32_rn(q3) * r0
                     else:
-                        q_tmp = _ld_global_s32(a_ptr)
+                        q0 = _ld_global_s32(a_ptr)
+                        q1 = _ld_global_s32(a_ptr + sub_step)
+                        q2 = _ld_global_s32(a_ptr + Int64(2) * sub_step)
+                        q3 = _ld_global_s32(a_ptr + Int64(3) * sub_step)
                         _st_global_s32(a_ptr, Int32(0))
-                        f0 = _s32_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s32(a_ptr)
-                        _st_global_s32(a_ptr, Int32(0))
-                        f1 = _s32_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s32(a_ptr)
-                        _st_global_s32(a_ptr, Int32(0))
-                        f2 = _s32_to_f32_rn(q_tmp) * r0
-                        a_ptr = a_ptr + sub_step
-                        q_tmp = _ld_global_s32(a_ptr)
-                        _st_global_s32(a_ptr, Int32(0))
-                        f3 = _s32_to_f32_rn(q_tmp) * r0
+                        _st_global_s32(a_ptr + sub_step, Int32(0))
+                        _st_global_s32(a_ptr + Int64(2) * sub_step, Int32(0))
+                        _st_global_s32(a_ptr + Int64(3) * sub_step, Int32(0))
+                        f0 = _s32_to_f32_rn(q0) * r0
+                        f1 = _s32_to_f32_rn(q1) * r0
+                        f2 = _s32_to_f32_rn(q2) * r0
+                        f3 = _s32_to_f32_rn(q3) * r0
                     if q1_s != Int32(0):
                         f0, f1, f2, f3 = f0 * r1, f1 * r1, f2 * r1, f3 * r1
                     col0 = Int64(blk * Int32(128) + lane * Int32(4))
                     out_el = 2 if self.full_rotation_output_bf16 else 4
-                    out_addr = get_ptr_as_int64(c_out, Int64(0)) + (Int64(tok) * h_i64 + col0) * Int64(out_el)
-                    policy = create_l2_evict_first_policy()
+                    out_addr = out_base + (Int64(tok) * h_i64 + col0) * Int64(out_el)
                     if cutlass.const_expr(self.full_rotation_output_bf16):
                         st_global_v2_u32_l2hint(
                             out_addr,
@@ -1881,15 +1884,9 @@ class _WsA8SlotsM128Mixin:
                     unit += Int32(warps)
                 _consumer_bar_sync()
                 if tid == Int32(0):
-                    ws_b0 = self._ws_base(workspace)
-                    prev_d = _atom_add_acq_rel_gpu(
-                        ws_b0 + Int64(self.WS_FIN_DONE_OFF) + Int64(slice_id) * Int64(4), Int32(1)
-                    )
+                    prev_d = _atom_add_acq_rel_gpu(fin_done_addr, Int32(1))
                     if prev_d == num_chunks - Int32(1):
-                        _st_release_gpu_u32(
-                            ws_b0 + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(slot) * Int64(4),
-                            Uint32(target_ep + Int32(1)),
-                        )
+                        _st_release_gpu_u32(slot_epoch_addr, Uint32(target_ep + Int32(1)))
 
     @cute.jit
     def _slot_m128_wait_and_help_slot(
@@ -1908,18 +1905,16 @@ class _WsA8SlotsM128Mixin:
         from .fitq_ws_a8 import _ld_acquire_gpu_u32
 
         flag_off = lay["cons_off"] + 4
+        ws_bw = self._ws_base(workspace)
+        slot_epoch_addr = ws_bw + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(ring_slot) * Int64(4)
+        slot_ready_addr = ws_bw + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4)
         waiting = Int32(1)
         while waiting != Int32(0):
             if tid == Int32(0):
-                ws_bw = self._ws_base(workspace)
-                ep_now = _ld_acquire_gpu_u32(
-                    ws_bw + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(ring_slot) * Int64(4)
-                )
+                ep_now = _ld_acquire_gpu_u32(slot_epoch_addr)
                 act = Int32(0)
                 if ep_now < Uint32(target_ep):
-                    ready_now = _ld_acquire_gpu_u32(
-                        ws_bw + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4)
-                    )
+                    ready_now = _ld_acquire_gpu_u32(slot_ready_addr)
                     act = Int32(1) if ready_now > ep_now else Int32(2)
                 st_shared_i32(base + Int32(flag_off), act)
                 st_shared_i32(base + Int32(flag_off + 4), Int32(ep_now))
@@ -1935,6 +1930,8 @@ class _WsA8SlotsM128Mixin:
                     n_total, lay, s_help, ring_slot, ep_help, tid, base, active_m,
                     c_out, workspace, accum_shift,
                 )
+            elif tid == Int32(0):
+                _m128_nanosleep_128()
 
     @cute.jit
     def _slot_m128_zero_output(
@@ -2361,6 +2358,9 @@ class _WsA8SlotsM128Mixin:
                         sg2 = _lane_bit_sign_f32(lane, Int32(4))
                         sg3 = _lane_bit_sign_f32(lane, Int32(8))
                         sg4 = _lane_bit_sign_f32(lane, Int32(16))
+                        sv0_l, sv1_l = f16x2_to_f32x2(sv01)
+                        sv2_l, sv3_l = f16x2_to_f32x2(sv23)
+                        sv0, sv1, sv2, sv3 = sv0_l * rs, sv1_l * rs, sv2_l * rs, sv3_l * rs
 
                         for mb in cutlass.range_constexpr(8):
                             if (mb_mask_e & Int32(1 << mb)) != Int32(0):
@@ -2386,9 +2386,6 @@ class _WsA8SlotsM128Mixin:
                                     rt_b = ld_shared_i32_relaxed(routes_smem + r_full_b * Int32(4))
                                     do_a = (rt_a >= Int32(0)).to(Int32)
                                     do_b = (rt_b >= Int32(0)).to(Int32)
-                                    sv0_l, sv1_l = f16x2_to_f32x2(sv01)
-                                    sv2_l, sv3_l = f16x2_to_f32x2(sv23)
-                                    sv0, sv1, sv2, sv3 = sv0_l * rs, sv1_l * rs, sv2_l * rs, sv3_l * rs
                                     if do_a != Int32(0) and do_b != Int32(0):
                                         ua0, ua1, ua2, ua3 = ld_shared_v4_u32(
                                             ep_ld_base + r_loc_a * Int32(ep_row_bytes)
