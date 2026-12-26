@@ -17,8 +17,11 @@ Per tile:
   4); the default leaf (a code outside the menu, including the absent code 0) executes ``trap``. Host validation makes
   it unreachable. Each body gets an opaque copy of ``tid`` / ``base`` (no lane constant is CSE'd across bodies).
 
-Each body is the paired kernel's K loop keyed by a menu index instead of a tier, so an expert's bits equal the paired
-program's wherever that program runs the same kernel family (the FP32 order depends only on K). The producer, the two
+Each body is the K loop of #1062's winner (:meth:`.fitq2_a8_r2_ws.Fitq2A8R2WSMixin._r2_ws_kloop_q_a8`, #1361) keyed
+by a menu index instead of a tier, on both kernel families: the exact integers and the FP32 order of the K loops it
+replaced, so the same bits. A change to that K loop changes the slot programs too. The winner's other parts are the
+pairs' alone: its FP16 gate on SM121 (the slots keep the 10-bit gate there, so the last bit can differ from the pair
+program's) and its M128 kernels. The producer, the two
 consumers and the SM120 cooperative FC2 kernel are the stock methods copied with small edits marked ``[slots]``; the
 paired classes stay untouched (they remain the comparators and the default route until the switch-over, ticket (g)).
 
@@ -29,8 +32,7 @@ fq5 and fq5p5, with A-side row sums) exists only in classes H and X and only in 
 
 Kernel families (as the paired planner picks them):
 
-- SM120 (:class:`FitqWsA8SlotsSM120`): C6's SM120 base (FP16 gate staging, ping-pong FC2 epilogue) with the #1052
-  low-code decode hooks. The cooperative 3-CTA/SM FC2 stays in classes whose menu holds fq2 / fq3, with bodies for
+- SM120 (:class:`FitqWsA8SlotsSM120`): C6's SM120 base (FP16 gate staging, ping-pong FC2 epilogue). The cooperative 3-CTA/SM FC2 stays in classes whose menu holds fq2 / fq3, with bodies for
   those codes; the host launches it when every slot code is fq2, fq3 or absent (capacity >= 1024, as the paired
   program), else the WS FC2. The M128 FC1/FC2 kernels are not built: no class can take them (the paired planner turns
   them off whenever a native or below-2-bit code is present, and every class menu holds one).
@@ -94,7 +96,7 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-WS8S_VERSION = 1
+WS8S_VERSION = 2
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
@@ -207,12 +209,12 @@ class _WsA8SlotsMixin:
             None if t.fc1.fitq_q else (float(t.fc1.fitq_output_unit), float(t.fc2.fitq_output_unit))
             for t in menu_tiers
         )
-        self.menu_wide = tuple(
+        self.ws_wide_tiers = tuple(
             bool(b in FITQ_A16_LAYOUTS and FITQ_A16_LAYOUTS[b].centre2 > 127) for b in self.ws_bits
         )
         # fq5 (H, X) and fq5p5 (X): the body recovers the odd centre from A-side row sums (FC1 prerotation and the FC1
         # epilogue's FC2 quantization store them; the other bodies read only the scale).
-        self.ws_wide = any(self.menu_wide)
+        self.ws_wide = any(self.ws_wide_tiers)
         self.ws_needs_row_sum = self.ws_wide
         self.ws_store_fc2_row_sum = self.ws_store_fc2_row_sum or self.ws_needs_row_sum
         # Balanced dispatch: menu indices ordered by marker (the runtime code id).
@@ -930,7 +932,7 @@ class _WsA8SlotsMixin:
         traps. Each body gets an opaque copy of ``base`` and ``tid``."""
         if cutlass.const_expr(hi - lo == 1):
             if code == Int32(self.dispatch_order[lo][0]):
-                step, blk = self._ws_kloop_menu(
+                step, blk = self._r2_ws_kloop_q_a8(
                     self.dispatch_order[lo][1], active, k_size, acc, iacc, _opaque_i32(base), _opaque_i32(tid),
                     step, blk,
                 )
@@ -1264,9 +1266,6 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
         self.coop_dispatch_order = ()
         self._ws_set_phase(True)
 
-    def _ws_kloop_menu(self, ci, active, k_size, acc, iacc, base, tid, step, blk):
-        return self._ws_kloop_fitq_a8(ci, active, k_size, acc, iacc, base, tid, step, blk)
-
     # Copied from fitq_ws_a8.FitqMixedTrellisWSA8Kernel._ws_consumer_a8 with the asserted edits of gen_fitq2_slots_ws_a8.py (marked [slots]).
     @cute.jit
     def _ws_consumer_a8(
@@ -1549,15 +1548,6 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
         self._ws_set_phase(True)
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
-
-    def _ws_kloop_menu(self, ci, active, k_size, acc, iacc, base, tid, step, blk):
-        # The SM120 K loop reads ``wide`` from the kernel-wide flag; in a class binary it is the body's own code's.
-        saved = self.ws_wide
-        self.ws_wide = self.menu_wide[ci]
-        try:
-            return self._ws_kloop_q_a8(ci, active, k_size, acc, iacc, base, tid, step, blk)
-        finally:
-            self.ws_wide = saved
 
     @cute.jit
     def _coop_code_dispatch(
