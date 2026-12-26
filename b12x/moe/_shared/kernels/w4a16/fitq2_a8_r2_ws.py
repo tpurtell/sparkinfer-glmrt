@@ -40,11 +40,7 @@ from .fitq2_a8_r2_m128 import (
     compute_r2_m128_fc1_layout,
     compute_r2_m128_ws_fc2_layout,
 )
-from .fitq2_routed import (
-    fitq2_a16_unpermute_quad_f16x2,
-    fitq2_kind,
-    fitq2_n64_major_ws_smem_tile_offset,
-)
+from .fitq2_routed import fitq2_a16_unpermute_quad_f16x2, fitq2_kind
 from .fitq_sm120_a8_m128 import _stmatrix_m8n8x4_b16
 from .fitq_ws_a8_decoders import (
     fitq_a8_decode_pair_s8,
@@ -433,7 +429,7 @@ class Fitq2A8R2WSMixin:
         kind = self.ws_codes[tier_idx]
         tier_wide = bool(self.ws_wide_tiers[tier_idx])
         tile_bytes = 4 * self.ws_tile_words[tier_idx]
-        row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
+        row_bytes = self.ws_n16 * tile_bytes
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         na = self.ws_a_stages
@@ -442,10 +438,7 @@ class Fitq2A8R2WSMixin:
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
 
-        if cutlass.const_expr(self.fitq_n64_major):  # the slot classes alone (fitq2_slots_ws_a8)
-            t_off_base = fitq2_n64_major_ws_smem_tile_offset(cw * Int32(2), tile_bytes, slab_k16s=4)
-        else:
-            t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
+        t_off_base = (cw * Int32(2)) * Int32(tile_bytes)
         t_consts = fitq_a8_tier_consts(lane, kind, lean=False)
         n_kblocks = k_size // 128
 
