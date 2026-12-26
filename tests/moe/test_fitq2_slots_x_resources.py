@@ -4,7 +4,7 @@ chips and audited with ``cuobjdump`` (CPU only): no stack, no local memory, no L
 The tightest shape is the INT8 prefill of Hy4-flash at width 384 on Spark: it uses 252 registers, so the next value
 that lives across its K loop spills. This test is what notices.
 
-It compiles 164 SM121 and 102 SM120 programs, the INT8 decode's among them; ``B12X_AUDIT_WORKERS`` sets the number of
+The audit includes exact and live INT8 decode; ``B12X_AUDIT_WORKERS`` sets the number of
 processes (default: half the CPUs, at most 8; about 3 GB each)."""
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def test_no_class_x_program_spills(arch):
     peak = {}
     for r in records:
         for f in r.get("functions", ()):
-            key = (r["family"], r["width"], r["path"])
+            key = (r["family"], r["experts"], r["width"], r.get("activation", "silu"), r["path"])
             peak[key] = max(peak.get(key, 0), f["reg"])
     print(*(f"{arch} {k}: {v} registers" for k, v in sorted(peak.items())), sep="\n")
     bad = fsp.spills(records)

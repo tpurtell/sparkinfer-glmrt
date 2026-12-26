@@ -1,4 +1,4 @@
-"""Compile the FITQ 2.0 slot programs of the Hy4-flash, GLM-5.3-Flash and GLM expert shapes offline and audit the binaries.
+"""Compile the FITQ 2.0 slot programs of the Hy4-flash, GLM-5.3-Flash, Ling-3.3 and GLM expert shapes offline and audit the binaries.
 
 No GPU is needed (``CUDA_VISIBLE_DEVICES=""``, ``cuobjdump`` in PATH). The shapes are the slot exports CuteAFD's
 packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121), plus GLM-5.3-Flash at width 256.
@@ -45,35 +45,50 @@ _RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LO
 _INS = re.compile(r"^\s+/\*[0-9a-f]{4,}\*/\s+(.*?);", re.M)
 
 
-def programs(arch: str) -> list[dict]:
-    """Every slot program shape of ``arch``."""
+def _shapes(arch: str):
     spark = arch == "sm_121a"
-    out = []
     for family, ((hidden, experts, top_k), rtx, sparks, dynamic, limit, a16) in FAMILIES.items():
         for width in sparks if spark else rtx:
-            shape = dict(family=family, arch=arch, hidden=hidden, width=width, experts=experts, top_k=top_k,
-                         swiglu_limit=limit)
-            out += [dict(shape, path="a16_decode", cap=c) for c in DECODE_CAPS if a16]
-            for cap in PREFILL_CAPS:
-                if a16:
-                    out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=not spark or cap in dynamic))
-                out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
+            yield dict(family=family, arch=arch, hidden=hidden, width=width, experts=experts, top_k=top_k,
+                       swiglu_limit=limit), dynamic, a16
+    # Ling-3.3 uses unclamped SiLU through layer 63, then clamps *after* SiLU.
+    # TP5 (width 256) is audited on both chips ahead of placement support.
+    shards = [(512, w) for w in (1280, 640, 256)]
+    if spark:
+        shards.append((256, 640))  # EP2 x TP2
+    for experts, width in shards:
+        for activation, limit in (("silu", None), ("silu_post_clamp", 10.0)):
+            shape = dict(family="ling33", arch=arch, hidden=4096, width=width, experts=experts,
+                         top_k=8, activation=activation, swiglu_limit=limit)
+            yield shape, (2048, 2752), True
+
+
+def programs(arch: str) -> list[dict]:
+    """Every slot program shape of ``arch``."""
+    out = []
+    for shape, dynamic, a16 in _shapes(arch):
+        if a16:
+            out += [dict(shape, path="a16_decode", cap=c) for c in DECODE_CAPS]
+        for cap in PREFILL_CAPS:
+            if a16:
+                out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=arch == "sm_120a" or cap in dynamic))
+            out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
     return out
 
 
 def other_programs(arch: str) -> list[dict]:
     """The other decode programs of the same shapes: the SM120 C6 (which has no class X) and the INT8 decode (exact and
     live rows)."""
-    shapes = [{k: v for k, v in p.items() if k not in ("path", "cap", "dynamic")} for p in programs(arch)
-              if p["path"] == "a8_prefill" and p["cap"] == PREFILL_CAPS[0]]
-    c6 = [dict(s, path="c6_decode", cap=c) for s in shapes if FAMILIES[s["family"]][-1]
+    shapes = list(_shapes(arch))
+    c6 = [dict(s, path="c6_decode", cap=c) for s, _, a16 in shapes if a16
           for c in (1, 16, 80)] if arch == "sm_120a" else []
-    return c6 + [dict(s, path=path, cap=c) for s in shapes for path in ("a8_decode", "a8_decode_live")
+    return c6 + [dict(s, path=path, cap=c) for s, _, _ in shapes for path in ("a8_decode", "a8_decode_live")
                  for c in (1, 16, 64)]
 
 
 def name(p: dict) -> str:
-    return f"{p['arch']} {p['family']} {p['hidden']}x{p['width']} {p['path']} cap={p['cap']} class {p['cls']}"
+    variant = f" e{p['experts']} {p['activation']}" if "activation" in p else ""
+    return f"{p['arch']} {p['family']}{variant} {p['hidden']}x{p['width']} {p['path']} cap={p['cap']} class {p['cls']}"
 
 
 def work(arch: str, classes, match: str = "", other: bool = False) -> list[dict]:
@@ -120,7 +135,7 @@ def compile_program(p: dict, slot_class: str, target):
         size_m=cap, hidden_size=p["hidden"], intermediate_size=p["width"], top_k=top_k, route_num_experts=experts,
         max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
         max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile,
-        trellis_codebook="fitq", tile_order="input_major", swiglu_limit=p["swiglu_limit"], activation="silu",
+        trellis_codebook="fitq", tile_order="input_major", swiglu_limit=p["swiglu_limit"], activation=p.get("activation", "silu"),
         moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if spark else "fp32",
         route_ids_dtype=torch.int32, **form)
 
