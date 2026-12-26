@@ -475,7 +475,7 @@ def test_the_unsigned_by_signed_multiply_is_exact_for_every_byte():
     from cutlass.cute.runtime import from_dlpack
 
     from b12x._lib.intrinsics import get_ptr_as_int64, ld_global_nc_u32, st_global_u32
-    from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import _imma_m16n8k32_u8s8
+    from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import _imma_m16n8k32_u8s8
 
     # Row 0 times column 0 of a batch runs through 32 of the 65536 pairs; the last three batches are constant.
     rng, batches = np.random.default_rng(1193), 2048 + 3
