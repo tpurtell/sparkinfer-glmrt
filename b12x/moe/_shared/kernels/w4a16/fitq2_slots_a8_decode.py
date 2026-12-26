@@ -253,6 +253,8 @@ def a8s_plan_route(
     # as the menu's widest rings leave room for it.
     shapes = [a8r_paired_launch_shape(k, nt, b_sub, tw, sm121=sm121) for tw in (*own, max_tw)]
     ctas = max(bound for cta_threads, bound, _ in shapes if cta_threads == threads)
+    if sm121 and nt == 8:
+        ctas = min(ctas, 3)  # a fourth 8-warp CTA costs a class program 1 to 5% on GB10 (#1361)
     while True:
         budget = a8s_budget_bytes(ctas)
         stages, sizes = zip(*(fit(tw, budget) for tw in tws))
