@@ -153,9 +153,10 @@ RUN = {"a16_decode": fs.run_bound_mixed_trellis_slots, "a8_decode": fs.run_bound
        "a16_prefill": h16.run_bound_ws_a16_slots, "a8_prefill": h8.run_fitq2_slots_ws_a8}
 
 
-def _launch(shape, path, cap, *, order="input_major", slot_class="X", dynamic=None, live=False):
+def _launch(shape, path, cap, *, order="input_major", slot_class="X", dynamic=None, live=False,
+            activation="silu"):
     """``(program, buffers)`` with the options CuteAFD's packager compiles for this chip."""
-    key = (path, cap, order, slot_class, dynamic, live)
+    key = (shape, path, cap, order, slot_class, dynamic, live, activation, SWIGLU_LIMIT)
     if key in _LAUNCH:
         return _LAUNCH[key]
     hidden, width, experts, top_k = SHAPES[shape]
@@ -175,7 +176,7 @@ def _launch(shape, path, cap, *, order="input_major", slot_class="X", dynamic=No
         size_m=cap, hidden_size=hidden, intermediate_size=width, top_k=top_k, route_num_experts=experts,
         max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=_tile(width),
-        slot_class=slot_class, trellis_codebook="fitq", tile_order=order, swiglu_limit=SWIGLU_LIMIT, activation="silu",
+        slot_class=slot_class, trellis_codebook="fitq", tile_order=order, swiglu_limit=SWIGLU_LIMIT, activation=activation,
         moe_block_size=block, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16" if SPARK else "fp32",
         **form)
     assert (launch.path, launch.slot_class) == (path, slot_class)

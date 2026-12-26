@@ -1102,6 +1102,7 @@ def _emulate_fitq2_ws_a8_cpu(
     omit_wide_row_sum: bool = False,
     act_override: tuple[np.ndarray, np.ndarray] | None = None,
     swiglu_limit: float | None = None,
+    post_clamp: bool = False,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Independent pure-CPU emulation of FITQ 2.0 WS A8 (using ``tests._reference.fitq2_trellis`` only).
@@ -1195,11 +1196,16 @@ def _emulate_fitq2_ws_a8_cpu(
             iu = np.float32(uh * u_svh[None, sl])
             if swiglu_limit is not None:
                 lim = np.float32(swiglu_limit)
-                ig, iu = np.minimum(ig, lim), np.clip(iu, -lim, lim)
+                if not post_clamp:
+                    ig = np.minimum(ig, lim)
+                iu = np.clip(iu, -lim, lim)
             # _fast_sigmoid_f32: 1 / (1 + 2^(-log2(e) * x))
             t = np.float32(ig * _cpu_u32_to_f32(np.uint32(0xBFB8AA3B)))
             sig = np.float32(np.float32(1.0) / np.float32(np.float32(np.exp2(t)) + np.float32(1.0)))
-            a = np.float32(np.float32(np.float32(ig * sig) * iu) * d_suh[None, sl])
+            silu = np.float32(ig * sig)
+            if post_clamp and swiglu_limit is not None:
+                silu = np.minimum(silu, lim)
+            a = np.float32(np.float32(silu * iu) * d_suh[None, sl])
             ho = _cpu_had128_quad_f32(a, scaled=False)
             for idx_r, rt in enumerate(routes):
                 amax = np.float32(np.abs(ho[idx_r]).max())

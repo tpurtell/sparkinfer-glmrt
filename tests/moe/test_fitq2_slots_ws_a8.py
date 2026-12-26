@@ -382,6 +382,7 @@ def emulator_check(layer, launch, buffers, b, gate, up, down, x, ids, w, got, la
         fc2=tuple(layer.fc2), codes=tuple(int(c) for c in b.codes[:b.k]), inter=int(inter), top_k=int(top_k),
         kw=dict(gate_mode=gate_mode, rot16_mode=rot16, broadcast_suh=bool(layer.bcast),
                 accum_shift=int(b.fitq_ws_a8_accum_shift), accum_bits=int(launch.fitq_ws_a8_accum_bits),
+                post_clamp=launch.activation == "silu_post_clamp",
                 swiglu_limit=float(k.driver.swiglu_limit) or None))
     out = os.environ.get(WS8S_EMU_CAPTURE)
     if out:
