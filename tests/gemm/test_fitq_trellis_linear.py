@@ -421,7 +421,7 @@ def test_core_shapes_against_reference(codebook, k, n, side):
 
 @pytest.mark.parametrize("k,n,side", [
     (4096, 512, 1), (4096, 1536, 1), (3072, 1024, 2), (4096, 2048, 1), (4096, 4096, 1), (4096, 4096, 2), (3072, 6144, 1),
-    (6656, 19968, 1), (19968, 6656, 1), (1152, 2048, 1)])
+    (6656, 19968, 1), (19968, 6656, 1), (9984, 6656, 2), (1152, 2048, 1)])
 def test_k6_decode_buckets_with_split_k(k, n, side):
     """Check static and live buckets for GLM Flash, Glimmer and a one-block final split."""
     c = Case("fitq_q4k6", k=k, n=n, side=side, rows=64)
@@ -431,11 +431,17 @@ def test_k6_decode_buckets_with_split_k(k, n, side):
     assert error <= 1e-5, error.item()
     live = Case("fitq_q4k6", k=k, n=n, side=side, rows=64, live_rows=True)
     for rows in (1, 7, 8, 9, 12, 15, 16, 17, 32, 33, 48, 49, 64):
+        # Force a CTA to reuse the same stage after the one-block final
+        # split. With the default 752 CTAs each of the 64 tasks runs once
+        # on a fresh CTA and never exercises the fence between tasks.
+        limits = (752, 1, 7) if k == 1152 and rows in (48, 64) else (752,)
         for case, count in ((c, rows), (live, rows), (live, rows // 2)):
-            case.output.fill_(float("nan"))
-            case.launch(rows, live=count)
-            assert torch.equal(case.output[:count].view(torch.int32), expected[:count].view(torch.int32)), (rows, count)
-            assert torch.isnan(case.output[count:]).all(), (rows, count)
+            for limit in limits:
+                case.output.fill_(float("nan"))
+                case.launch(rows, live=count, limit=limit)
+                bits = case.output[:count].view(torch.int32)
+                assert torch.equal(bits, expected[:count].view(torch.int32)), (rows, count, limit)
+                assert torch.isnan(case.output[count:]).all(), (rows, count, limit)
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
