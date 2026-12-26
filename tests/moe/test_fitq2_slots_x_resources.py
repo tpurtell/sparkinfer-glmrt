@@ -27,6 +27,9 @@ def test_no_class_x_program_spills(arch):
         pytest.skip("cuobjdump not found in PATH")
     workers = int(os.environ.get("B12X_AUDIT_WORKERS", max(1, min(8, (os.cpu_count() or 2) // 2))))
     records = fsp.audit(arch, ["X"], workers) + fsp.audit(arch, ["X"], workers, r" a8_decode(_live)? ", other=True)
+    if arch == "sm_120a":    # GLM-5.4 on two RTX cards; this shape spilled before #1361
+        glm = {(r["path"], r["cap"]) for r in records if (r["hidden"], r["width"]) == (6144, 1024)}
+        assert glm >= {(path, cap) for path in ("a8_decode", "a8_decode_live") for cap in (1, 16, 64)}
     peak = {}
     for r in records:
         for f in r.get("functions", ()):
