@@ -66,7 +66,7 @@ def test_dense_srow_geometry_and_payload_size():
         g = geometry(k, n, codebook=codebook, bits=bits)
         if bits > 8:
             assert g["bits"] == ref.DENSE_BITS[codebook]
-            assert dense_unit_bits(codebook) == ref.CODES[ref.DENSE_CODE[codebook]].unit_bits - (1 << 23)
+            assert dense_unit_bits(codebook) == ref.code_spec(ref.DENSE_CODE[codebook]).unit_bits - (1 << 23)
             with pytest.raises(ValueError):
                 geometry(k, n, codebook=codebook, bits=5)
         grouped = geometry(k, n, codebook=codebook, bits=bits, groups=4)

@@ -28,6 +28,8 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
+from tests._reference import fitq2_lowbit as _low
+
 K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 M32 = 0xFFFFFFFF
@@ -194,20 +196,25 @@ def lane_step_words(r: torch.Tensor) -> torch.Tensor:
     return r[..., LANE_STEPS]
 
 
+def code_spec(code: str):
+    """Code spec for any FITQ 2.0 trellis code (both ``fq2 .. fq6`` and sub-2-bit ``fq0p5 .. fq1p75``)."""
+    return _low.CODES[code] if code in _low.CODES else CODES[code]
+
+
 def bf16_fragment(q: torch.Tensor, code: str) -> torch.Tensor:
     """Exact integer the bf16/f16 fragments hold: ``2q - 2*centre`` (fq6: ``q - 120``, plain8: ``u - 128``)."""
     if code == PLAIN8:
         return q - 128
     if code == "fq6":
         return q - 120
-    return 2 * q - CODES[code].centre2
+    return 2 * q - code_spec(code).centre2
 
 
 def s8_fragment(q: torch.Tensor, code: str) -> torch.Tensor:
     """Exact INT8 the IMMA fragments hold: as bf16 where it fits a byte, else ``q - floor(centre)`` (fq5, fq5p5:
     the engine adds the half-unit term per block)."""
-    if code not in (PLAIN8, "fq6") and CODES[code].centre2 > 127:
-        return q - CODES[code].centre2 // 2
+    if code not in (PLAIN8, "fq6") and code_spec(code).centre2 > 127:
+        return q - code_spec(code).centre2 // 2
     return bf16_fragment(q, code)
 
 
@@ -217,7 +224,7 @@ def engine_scale(s_row: torch.Tensor, code: str) -> torch.Tensor:
     s = s_row.to(torch.float32)
     if code == PLAIN8:
         return s
-    unit = f32(CODES[code].unit_bits)
+    unit = f32(code_spec(code).unit_bits)
     return s * (unit if code == "fq6" else unit * torch.tensor(0.5, dtype=torch.float32))
 
 
@@ -261,12 +268,20 @@ def a16_permute(x: torch.Tensor) -> torch.Tensor:
 
 # ------------------------------------------------------------------------------------- dense kernel payloads (#1037)
 # The dense kernels keep the codebook ids as program keys; their tiles are FITQ 2.0 tiles, staged by the loader.
-DENSE_CODE = {"fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_plain8": PLAIN8,
-              "fitq_fq2": "fq2", "fitq_q3k2p5": "fq2p5", "fitq_fq3": "fq3", "fitq_q2k3p5": "fq3p5",
-              "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5", "fitq_q3k5p5": "fq5p5"}
-DENSE_BITS = {"fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
-              "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
-              "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+DENSE_CODE = {
+    "fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_plain8": PLAIN8,
+    "fitq_fq0p5": "fq0p5", "fitq_fq0p75": "fq0p75", "fitq_fq1": "fq1",
+    "fitq_fq1p25": "fq1p25", "fitq_fq1p5": "fq1p5", "fitq_fq1p75": "fq1p75",
+    "fitq_fq2": "fq2", "fitq_q3k2p5": "fq2p5", "fitq_fq3": "fq3", "fitq_q2k3p5": "fq3p5",
+    "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5", "fitq_q3k5p5": "fq5p5",
+}
+DENSE_BITS = {
+    "fitq_t4": 4, "fitq_q4k6": 6, "fitq_plain8": 8,
+    "fitq_fq0p5": 20050, "fitq_fq0p75": 20075, "fitq_fq1": 20100,
+    "fitq_fq1p25": 20125, "fitq_fq1p5": 20150, "fitq_fq1p75": 20175,
+    "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
+    "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
+}
 # Loader staging of fq6 tiles (#1036 ``c_il``, a whole-word interleave): per lane group g the words
 # C[2g], C[2g+1], F[4g], F[4g+2], F[4g+1], F[4g+3]; of fq4 tiles (#1056): C[2g], C[2g+1], F[2g], F[2g+1]. The planar
 # codes are staged as stored.
@@ -277,7 +292,7 @@ STAGED_ORDER = {"fq6": FQ6_STAGED_ORDER, "fq4": FQ4_STAGED_ORDER}
 
 def dense_tile_words(codebook: str) -> int:
     code = DENSE_CODE[codebook]
-    return 64 if code == PLAIN8 else CODES[code].words
+    return 64 if code == PLAIN8 else code_spec(code).words
 
 
 def dense_stage(words: np.ndarray, codebook: str) -> np.ndarray:
@@ -295,9 +310,11 @@ def dense_tiles(rng, count: int, codebook: str, words: np.ndarray | None = None)
         q = rng.integers(0, 256, (count, 256), dtype=np.uint8)
         staged = q.reshape(count, 64, 4)[:, PLAIN8_LANE_STEPS.flatten().numpy(), :]
         return np.ascontiguousarray(staged).tobytes(), torch.from_numpy(q.astype(np.int64))
+    spec = code_spec(code)
     if words is None:
-        words = rng.integers(0, 1 << 32, (count, CODES[code].words), dtype=np.uint32)
-    q = decode_codes(words.astype(np.int64), code)
+        words = rng.integers(0, 1 << 32, (count, spec.words), dtype=np.uint32)
+    decoder = _low.decode_codes if code in _low.CODES else decode_codes
+    q = decoder(words.astype(np.int64), code)
     return np.ascontiguousarray(dense_stage(words, codebook)).astype("<u4").tobytes(), q
 
 
@@ -310,12 +327,14 @@ def dense_payload_codes(data: bytes, codebook: str) -> torch.Tensor:
         q = np.empty_like(staged)
         q[:, PLAIN8_LANE_STEPS.flatten().numpy(), :] = staged
         return torch.from_numpy(q.reshape(-1, 256).astype(np.int64))
-    words = np.frombuffer(data, dtype="<u4").reshape(-1, CODES[code].words)
+    spec = code_spec(code)
+    words = np.frombuffer(data, dtype="<u4").reshape(-1, spec.words)
     if code in STAGED_ORDER:
         natural = np.empty_like(words)
         natural[:, STAGED_ORDER[code]] = words
         words = natural
-    return decode_codes(words.astype(np.int64), code)
+    decoder = _low.decode_codes if code in _low.CODES else decode_codes
+    return decoder(words.astype(np.int64), code)
 
 
 def dense_engine_tiles(q: torch.Tensor, codebook: str) -> torch.Tensor:

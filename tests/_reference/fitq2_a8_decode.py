@@ -44,12 +44,12 @@ def fma32(a, b, c) -> np.ndarray:
 def centre(code: str) -> float:
     if code == ref.PLAIN8:
         return 0.0
-    c = ref.CODES[code].centre
+    c = ref.code_spec(code).centre
     return c - 128.0 if code in WIDE else c
 
 
 def unit(code: str):
-    return None if code == ref.PLAIN8 else np.float32(ref.f32(ref.CODES[code].unit_bits).item())
+    return None if code == ref.PLAIN8 else np.float32(ref.f32(ref.code_spec(code).unit_bits).item())
 
 
 def s8_weights(q: torch.Tensor, code: str) -> torch.Tensor:

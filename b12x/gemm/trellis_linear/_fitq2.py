@@ -38,6 +38,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import ld_global_nc_u32, ld_global_nc_v2_u32, ld_shared_u32, ld_shared_v2_u32
+from b12x.moe._shared.kernels.w4a16.fitq2_lowbit import FITQ2_LOW_CODES, fitq2_low_lane_consts
 
 from ._fitq import (
     FITQ_K0,
@@ -88,9 +89,13 @@ FITQ2_PLAIN8_WORDS = 64
 FITQ2_A16_K_PERM = (0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15)
 
 
+def _fitq2_spec(kind: str):
+    return FITQ2_LOW_CODES[kind] if kind in FITQ2_LOW_CODES else FITQ2_CODES[kind]
+
+
 def fitq2_tile_words(kind: str) -> int:
     """U32 words of one 16x16 tile."""
-    return FITQ2_PLAIN8_WORDS if kind == FITQ2_PLAIN8 else FITQ2_CODES[kind].words
+    return FITQ2_PLAIN8_WORDS if kind == FITQ2_PLAIN8 else _fitq2_spec(kind).words
 
 
 def fitq2_bf16_fragment(kind: str) -> tuple[int, int]:
@@ -99,14 +104,14 @@ def fitq2_bf16_fragment(kind: str) -> tuple[int, int]:
         return 1, 128
     if kind == "fq6":
         return 1, 120
-    return 2, FITQ2_CODES[kind].centre2
+    return 2, _fitq2_spec(kind).centre2
 
 
 def fitq2_s8_fragment(kind: str) -> tuple[int, int]:
     """``(multiplier, offset)`` of the INT8 fragment (``q - floor(centre)`` for the codes whose doubled centre is
     above 127)."""
-    if kind not in (FITQ2_PLAIN8, "fq6") and FITQ2_CODES[kind].centre2 > 127:
-        return 1, FITQ2_CODES[kind].centre2 // 2
+    if kind not in (FITQ2_PLAIN8, "fq6") and _fitq2_spec(kind).centre2 > 127:
+        return 1, _fitq2_spec(kind).centre2 // 2
     return fitq2_bf16_fragment(kind)
 
 
@@ -114,7 +119,7 @@ def fitq2_output_unit_bits(kind: str) -> int:
     """FP32 bits of the factor that multiplies ``s_row`` for BF16 fragments: unit / 2, unit (fq6) or one (plain8)."""
     if kind == FITQ2_PLAIN8:
         return 0x3F800000
-    bits = FITQ2_CODES[kind].unit_bits
+    bits = _fitq2_spec(kind).unit_bits
     return bits if kind == "fq6" else bits - (1 << 23)
 
 
@@ -321,6 +326,8 @@ def fitq2_epilogue_factors(srow_ptr: Int64, col: Int32, kind: str):
 # ``F[4g + (c >> 1)], F[4g + 2 + (c >> 1)]`` with two 8-byte loads (shared by both dense C5 and routed C6 under
 # ``fitq_q4k6``). plain8 tiles are the lane-order re-tile (staged word ``2l + h`` is 2.0 step word ``32h + l``).
 FITQ2_DENSE_CODE = {
+    "fitq_fq0p5": "fq0p5", "fitq_fq0p75": "fq0p75", "fitq_fq1": "fq1",
+    "fitq_fq1p25": "fq1p25", "fitq_fq1p5": "fq1p5", "fitq_fq1p75": "fq1p75",
     "fitq_fq2": "fq2", "fitq_q3k2p5": "fq2p5", "fitq_fq3": "fq3", "fitq_q2k3p5": "fq3p5",
     "fitq_t4": "fq4", "fitq_q4k6": "fq6", "fitq_q3k4p5": "fq4p5", "fitq_q3k5": "fq5",
     "fitq_q3k5p5": "fq5p5",
@@ -496,11 +503,134 @@ def fitq2_split_decode(c0: Uint32, c1: Uint32, f0: Uint32, f1: Uint32, consts, c
     return _fitq2_split_asm(prev, c0, c1, f0, f1, k0, k1, sck, sh, fsh, codebook, target)
 
 
+@dsl_user_op
+def _fitq2_low_asm(ins, lines: list[str], *, loc=None, ip=None):
+    values = [(Int32(v) if isinstance(v, Int32) else Uint32(v)).ir_value(loc=loc, ip=ip) for v in ins]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        values,
+        "\n".join(lines),
+        ",".join(["=&r", "=&r"] + ["r"] * len(values)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+def _fitq2_low_quad_lines(fam: str, x: str, k: str, s: str | None, out: str) -> list[str]:
+    if fam == "Q2":
+        return [
+            f"mul.lo.u32 A, {x}, {k};",
+            "shr.u32 t, A, 4;",
+            "and.b32 t, t, 0x0f0f0f0f;",
+            f"mad.lo.u32 {out}, t, 0xfffffff1, A;",
+        ]
+    if fam == "U4_V8":
+        return [f"mul.lo.u32 A, {x}, {k};", f"shr.u32 A, A, {s};", f"and.b32 {out}, A, 0x0f0f0f0f;"]
+    if fam == "V16_LIN":
+        return [f"mul.lo.u32 A, {x}, {k};", f"shr.u32 A, A, {s};", f"and.b32 {out}, A, 0x03030303;"]
+    if fam == "V16_TERN":
+        return [
+            f"mul.lo.u32 A, {x}, {k};",
+            "shr.u32 t, A, 1;",
+            "and.b32 t, t, 0x55555555;",
+            "sub.u32 S, A, t;",
+            f"shr.u32 S, S, {s};",
+            f"and.b32 {out}, S, 0x03030303;",
+        ]
+    raise ValueError(f"unsupported sub-2-bit FITQ 2.0 family {fam!r}")
+
+
+@dsl_user_op
+def _ld_global_nc_u32_idx(base: Int64, off: Int32, *, loc=None, ip=None) -> Uint32:
+    """64-bit indexed global non-coherent u32 load (``base + u64(off)``) keeping one 64-bit base live across loops."""
+    return Uint32(llvm.inline_asm(
+        T.i32(),
+        [Int64(base).ir_value(loc=loc, ip=ip), Int32(off).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u64 p; cvt.u64.u32 p, $2; add.u64 p, $1, p; ld.global.nc.u32 $0, [p]; }",
+        "=r,l,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
+def fitq2_low_lane_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
+    """Packed u8x4 raw ``q`` codes ``(r0, r1)`` of a sub-2-bit FITQ 2.0 tile (``fq0p5 .. fq1p75``)
+    from global (``Int64`` byte address) or shared (``Int32`` byte address) memory.
+
+    Uses the exact lane mapping, ring offsets, multipliers, shifts, and value math of
+    ``b12x.moe._shared.kernels.w4a16.fitq2_lowbit`` (all 32 lanes must call for ``fq0p75``).
+    """
+    spec = FITQ2_LOW_CODES[kind]
+    offs, shifts, mults, qshifts = fitq2_low_lane_consts(lane, kind)
+    if global_tile:
+        words = [_ld_global_nc_u32_idx(base, Int32(o)) for o in offs]
+    else:
+        words = [ld_shared_u32(base + Int32(o)) for o in offs]
+    wn = [f"c{i}" for i in range(len(words))]
+    named = list(zip(wn, words)) + [(f"o{i}", Int32(o)) for i, o in enumerate(shifts)]
+    named += [(f"k{i}", Uint32(k)) for i, k in enumerate(mults)]
+    named += [(f"s{i}", Int32(s)) for i, s in enumerate(qshifts)]
+    ops = {name: f"${2 + i}" for i, (name, _) in enumerate(named)}
+    pairs = ((0, 1), (0, 1)) if len(words) == 2 and len(shifts) == 2 else tuple(
+        (2 * i, 2 * i + 1) for i in range(len(shifts))
+    )
+    lines = ["{ .reg .b32 x0, x1, A, S, t, r0, r1;"]
+    for i, (a, b) in enumerate(pairs):
+        lines.append(f"shf.l.clamp.b32 x{i}, {ops[wn[b]]}, {ops[wn[a]]}, {ops[f'o{i}']};")
+    fam = spec.family
+    if spec.mapping in ("c", "split"):
+        s = ops["s0"] if fam in ("U4_V8", "V16_LIN", "V16_TERN") else None
+        lines += _fitq2_low_quad_lines(fam, "x0", ops["k0"], s, "$0")
+        lines += _fitq2_low_quad_lines(fam, "x1", ops["k1"], s, "$1")
+        lines.append("}")
+        return _fitq2_low_asm([v for _, v in named], lines)
+    # xchg (fq0p75, V16_TERN): one state, kept (group c) and sent (group c ^ 1) quads + butterfly shuffle.
+    if fam == "V16_TERN":
+        lines += [
+            f"mul.lo.u32 A, x0, {ops['k0']};",
+            "shr.u32 t, A, 1;",
+            "and.b32 t, t, 0x55555555;",
+            "sub.u32 S, A, t;",
+            f"shr.u32 r0, S, {ops['s0']};",
+            "and.b32 $0, r0, 0x03030303;",
+            f"shr.u32 r1, S, {ops['s1']};",
+            "and.b32 $1, r1, 0x03030303;",
+            "}",
+        ]
+    else:
+        lines += [
+            f"mul.lo.u32 A, x0, {ops['k0']};",
+            f"shr.u32 r0, A, {ops['s0']};",
+            "and.b32 $0, r0, 0x03030303;",
+            f"shr.u32 r1, A, {ops['s1']};",
+            "and.b32 $1, r1, 0x03030303;",
+            "}",
+        ]
+    keep, send = _fitq2_low_asm([v for _, v in named], lines)
+    recv = Uint32(cute.arch.shuffle_sync_bfly(Int32(send), offset=1))
+    odd = (lane & Int32(1)) != Int32(0)
+    r0 = Uint32(cutlass.select_(odd, recv, keep))
+    r1 = Uint32(cutlass.select_(odd, keep, recv))
+    return r0, r1
+
+
 def fitq2_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
     """2.0-order replacement of ``_fitq.fitq_a16_codes`` for the planar dense codes: packed bytes of the lane's two
     steps, ``2q`` for Q3 codes whose doubled centre fits a byte, else ``q`` (the input of
     ``fitq_q_codes_to_half2x4``)."""
     code = FITQ2_DENSE_CODE[kind]
+    if code in FITQ2_LOW_CODES:
+        return fitq2_low_lane_codes(base, lane, code, global_tile=global_tile)
     r0, r1 = fitq2_lane_codes(*fitq2_lane_states(base, lane, code, global_tile=global_tile), lane, code)
     spec = FITQ2_CODES[code]
     if spec.coarse == 3 and spec.centre2 <= 127:
@@ -511,7 +641,14 @@ def fitq2_a16_codes(base, lane: Int32, kind: str, *, global_tile: bool = False):
 def fitq2_native_s8(base, lane: Int32, kind: str, *, global_tile: bool = False):
     """2.0-order replacement of ``_fitq.fitq_native_s8``: the two INT8 B registers (half 0, half 1) of a planar code
     (wide codes hold ``q - floor(centre)`` and need the per-block row correction, as today)."""
-    spec = FITQ2_CODES[FITQ2_DENSE_CODE[kind]]
+    code = FITQ2_DENSE_CODE[kind]
+    if code in FITQ2_LOW_CODES:
+        r0, r1 = fitq2_low_lane_codes(base, lane, code, global_tile=global_tile)
+        centre2 = FITQ2_LOW_CODES[code].centre2
+        bias = Uint32((128 - centre2) * 0x01010101)
+        sign = Uint32(0x80808080)
+        return ((r0 + r0) + bias) ^ sign, ((r1 + r1) + bias) ^ sign
+    spec = FITQ2_CODES[code]
     a, b = fitq2_a16_codes(base, lane, kind, global_tile=global_tile)
     if spec.coarse == 2:
         a, b = a + a, b + b

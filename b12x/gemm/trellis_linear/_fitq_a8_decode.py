@@ -82,6 +82,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
+from b12x.moe._shared.kernels.w4a16.fitq2_lowbit import FITQ2_LOW_CODES
 from b12x.moe._shared.kernels.w4a16.ws_a8 import A8_MAGIC_BITS, a8_rescale, imma_m16n8k32_s8
 
 from ._fitq import _shfl_idx, fitq_plain8_to_s8x4x2
@@ -93,6 +94,7 @@ from ._fitq2 import (
     fitq2_lane_consts,
     fitq2_lane_states,
     fitq2_lane_word_offsets,
+    fitq2_low_lane_codes,
 )
 from ._fitq_a8 import _bf16x2_to_f32x2, _dp4a_s8_ones, _fmax_abs_f32, _fmax_f32  # noqa: F401
 from ._fitq_srow import load_srow_one, load_srow_pair, load_srow_quad
@@ -110,7 +112,10 @@ from ._native import (
     ld_shared_v2_f32_offset,
 )
 
-A8D_CODES = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", FITQ2_PLAIN8)
+A8D_CODES = (
+    "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+    "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", FITQ2_PLAIN8,
+)
 A8D_WIDE = ("fq5", "fq5p5", "fq6", FITQ2_PLAIN8)
 A8D_MAX_ROWS = 64
 A8D_BUCKETS = (8, 16, 32, 48, 64)
@@ -137,21 +142,25 @@ def a8d_kind(codebook: str) -> str:
     return kind
 
 
+def _a8d_spec(kind: str):
+    return FITQ2_LOW_CODES[kind] if kind in FITQ2_LOW_CODES else FITQ2_CODES[kind]
+
+
 def a8d_centre(kind: str) -> float:
     """Centre of the INT8 weights: the code's centre, minus 128 for the wide codes (plain8: 0)."""
     if kind == FITQ2_PLAIN8:
         return 0.0
-    centre = FITQ2_CODES[kind].centre2 / 2
+    centre = _a8d_spec(kind).centre2 / 2
     return centre - 128.0 if kind in A8D_WIDE else centre
 
 
 def a8d_unit_bits(kind: str):
     """FP32 bits of the full code unit (plain8: None, the factor is ``srow``)."""
-    return None if kind == FITQ2_PLAIN8 else FITQ2_CODES[kind].unit_bits
+    return None if kind == FITQ2_PLAIN8 else _a8d_spec(kind).unit_bits
 
 
 def a8d_tile_bytes(kind: str) -> int:
-    return 256 if kind == FITQ2_PLAIN8 else 4 * FITQ2_CODES[kind].words
+    return 256 if kind == FITQ2_PLAIN8 else 4 * _a8d_spec(kind).words
 
 
 def a8d_rows_pad(max_rows: int) -> int:
@@ -454,6 +463,26 @@ def _ld_dep_v2(addr: Int64, *, loc=None, ip=None):
     return _ld_dep(addr, 2, loc, ip)
 
 
+@dsl_user_op
+def _ld_dep_v2_idx(base: Int64, byte_off: Int32, *, loc=None, ip=None):
+    """Coherent 8-byte load at ``base + u64(byte_off)`` keeping one 64-bit base pointer live across loops."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base).ir_value(loc=loc, ip=ip), Int32(byte_off).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u64 p; cvt.u64.u32 p, $3; add.u64 p, $2, p; ld.global.v2.u32 {$0, $1}, [p]; }",
+        "=r,=r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
 def _a8d_split_lines(kind: str, op: dict[str, str]) -> list[str]:
     """PTX of a lane's two fq4 / fq6 steps to INT8 words: raw ``q`` (fq4) or ``q ^ 0x80`` (fq6). The value math is
     that of :func:`._fitq2._fitq2_split_lines`, without its fragment offset."""
@@ -501,6 +530,8 @@ def a8d_split_decode(c0, c1, f0, f1, consts, kind: str):
 
 def a8d_planar_decode(tile_ptr: Int64, lane: Int32, kind: str):
     """INT8 words ``(half 0, half 1)`` of a lane's planar-code tile at global ``tile_ptr`` (all lanes call)."""
+    if kind in FITQ2_LOW_CODES:
+        return fitq2_low_lane_codes(tile_ptr, lane, kind, global_tile=True)
     r0, r1 = fitq2_lane_codes(*fitq2_lane_states(tile_ptr, lane, kind, global_tile=True), lane, kind)
     if kind in A8D_WIDE:
         sign = Uint32(0x80808080)
@@ -561,6 +592,7 @@ class Fitq2A8Decode:
         self.unit_bits = a8d_unit_bits(self.kind)
         self.split_code = self.kind in ("fq4", "fq6")
         self.plain8 = self.kind == FITQ2_PLAIN8
+        self.low_code = self.kind in FITQ2_LOW_CODES
         self.n_words = 4 if self.split_code else 2
         self.dense_id = _DENSE_ID.get(self.kind)
         (self.aq_off, self.asc_off, self.s_off, self.part_off, self.cnt_off,
@@ -1094,6 +1126,50 @@ class Fitq2A8Decode:
                                          acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3])
 
     @cute.jit
+    def _block_low(self, total: cute.Tensor, b_local: Int32, kb0: Int32, split0: Int32, sub: Int32, nb: Int32,
+                   n16_sub: Int32, g: Int32, last: Int32, lane: Int32, payload_ptr: Int64, sc_base: Int64,
+                   smem_lane: Int32, tb_n: cutlass.Constexpr, b_sub: cutlass.Constexpr):
+        """Sub-2-bit planar block (non-fused): stream K32 pairs ``j = 0..3`` (rolled) so only two tiles' decoded
+        weights and one K32 activation pair per token block are live at once, keeping every SM120/SM121 bucket
+        (including 16-warp stacked and 64-row routes) strictly zero-spill with identical IMMA/FMA math."""
+        bps = 8 // b_sub
+        magic = Uint32(A8_MAGIC_BITS)
+        kb = kb0 + b_local
+        if kb < Int32(self.nkb):
+            tile_ptr = payload_ptr + self._tile_off(kb, nb, n16_sub)
+            kb_aq = sc_base + Int64(self.aq_off) + ((lane & Int32(3)) * Int32(32)).to(Int64) + kb.to(Int64) * Int64(128)
+            acc = cute.make_rmem_tensor((tb_n, 4), Uint32)
+            acc.fill(magic)
+            for j in cutlass.range(4, unroll=1):
+                t_ptr = tile_ptr + (j * Int32(2 * self.k16_byte_stride)).to(Int64)
+                a0, a1 = fitq2_low_lane_codes(t_ptr, lane, self.kind, global_tile=True)
+                a2, a3 = fitq2_low_lane_codes(t_ptr + Int64(self.k16_byte_stride), lane, self.kind, global_tile=True)
+                j_off = j * Int32(8)
+                for tb in cutlass.range_constexpr(tb_n):
+                    tok = min(Int32(tb * 8) + g, last)
+                    x0, x1 = _ld_dep_v2_idx(kb_aq, tok * Int32(self.k) + j_off)
+                    d0, d1, d2, d3 = imma_m16n8k32_s8(
+                        acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3],
+                        a0, a1, a2, a3, x0, x1,
+                    )
+                    acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3] = d0, d1, d2, d3
+            asc_ptr = sc_base + Int64(self.asc_off)
+            if cutlass.const_expr(b_sub == 1):
+                for tb in cutlass.range_constexpr(tb_n):
+                    s0, s1 = self._block_scales(asc_ptr, kb, tb, lane)
+                    self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], s0, s1, tb)
+            else:
+                if sub == Int32(0):
+                    for tb in cutlass.range_constexpr(tb_n):
+                        s0, s1 = self._block_scales(asc_ptr, kb, tb, lane)
+                        self._rescale(total, acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3], s0, s1, tb)
+                else:
+                    slot = split0 * Int32(8 - bps) + (sub - Int32(1)) * Int32(bps) + b_local
+                    for tb in cutlass.range_constexpr(tb_n):
+                        st_shared_v4_u32(smem_lane + (slot * Int32(tb_n) + Int32(tb)) * Int32(512),
+                                         acc[tb, 0], acc[tb, 1], acc[tb, 2], acc[tb, 3])
+
+    @cute.jit
     def _split_done(self, total: cute.Tensor, b_local: Int32, split0: Int32, t_base: Int32,
                     tb_n: cutlass.Constexpr):
         """``spw > 1``: after the last block of one of the warp's splits, hand the split's total to shared memory
@@ -1162,9 +1238,10 @@ class Fitq2A8Decode:
         consts = fitq2_lane_consts(lane, self.dense_id) if cutlass.const_expr(self.split_code) else None
         policy = weight_stream_policy(Int32(1))
         sc_base = scratch.iterator.toint()
-        aq_ptr = sc_base + Int64(self.aq_off) + (c * Int32(32)).to(Int64)
-        asc_ptr = sc_base + Int64(self.asc_off)
-        ch_ptr = sc_base + Int64(self.s_off)
+        aq_ptr = Int64(0) if cutlass.const_expr(self.low_code and not fused) else (
+            sc_base + Int64(self.aq_off) + (c * Int32(32)).to(Int64))
+        asc_ptr = Int64(0) if cutlass.const_expr(self.low_code and not fused) else sc_base + Int64(self.asc_off)
+        ch_ptr = Int64(0) if cutlass.const_expr(self.low_code and not fused) else sc_base + Int64(self.s_off)
         scales_ptr = scales.iterator.toint() if cutlass.const_expr(fused) else Int64(0)
         x_ptr = inputs[rotation_id] if cutlass.const_expr(fused) else Int64(0)
         if cutlass.const_expr(fused):
@@ -1183,8 +1260,10 @@ class Fitq2A8Decode:
                     w_base, w_base_f = self._lane_bases(payload_ptr, lane)
                 total = cute.make_rmem_tensor((tb_n, 4), Float32)
                 total.fill(Float32(0.0))
-                # The epilogue's row factors are static payload: load them first.
-                fa, fb = self._srow_pair(srow_ptr + Int64(self.srow_off), task * Int32(16), g)
+                # The epilogue's row factors are static payload: load them first (except sub-2-bit codes,
+                # which defer the load to warp 0's epilogue to avoid 2 live regs across 16-warp K loops).
+                fa, fb = (Float32(0.0), Float32(0.0)) if cutlass.const_expr(self.low_code) else self._srow_pair(
+                    srow_ptr + Int64(self.srow_off), task * Int32(16), g)
                 if cutlass.const_expr(pipeline):
                     # Unrolled; the next block's weights and activations load before this block's math.
                     depth = 1 if nblk > 1 else 0
@@ -1255,6 +1334,14 @@ class Fitq2A8Decode:
                                     consts, payload_ptr, smem_lane, tab, scales_ptr, tb_n, b_sub, fused)
                         if cutlass.const_expr(spw > 1 and (nblk - 1) % 8 == 7):
                             self._split_done(total, b_last, split0, t_base, tb_n)
+                elif cutlass.const_expr(self.low_code and not fused):
+                    cute.arch.griddepcontrol_wait()
+                    for b_local in cutlass.range(nblk, unroll=1):
+                        self._block_low(total, b_local, kb0, split0, sub, nb, n16_sub, g, last, lane,
+                                        payload_ptr, sc_base, smem_lane, tb_n, b_sub)
+                        if cutlass.const_expr(spw > 1):
+                            if (b_local & Int32(7)) == Int32(7):
+                                self._split_done(total, b_local, split0, t_base, tb_n)
                 else:
                     for b_local in cutlass.range(nblk, unroll=1):
                         u_cur = self._prefetch(kb0, b_local, nb, n16_sub, w_base, w_base_f, policy)
@@ -1272,7 +1359,7 @@ class Fitq2A8Decode:
                 # Loads behind the CTA barriers, issued before them: the split's remaining block factors (sub 0)
                 # and the epilogue's S (every thread one token's chains, after its griddepcontrol.wait above).
                 rem = 8 - bps
-                early = (not fused) and b_sub > 1 and rem * tb_n <= 16
+                early = (not fused) and (not self.low_code) and b_sub > 1 and rem * tb_n <= 16
                 rsc = cute.make_rmem_tensor((max(1, rem) if early else 1, tb_n, 2), Float32)
                 if cutlass.const_expr(early):
                     if sub == Int32(0):
@@ -1284,26 +1371,35 @@ class Fitq2A8Decode:
                 ep_rows = _store_rows(bucket_rows, live_rows_ptr) if cutlass.const_expr(reload_live) else rows
                 if cutlass.const_expr(self.centre != 0.0 and not fused):
                     # Ordered before the epilogue's reads (also later tiles' on GB10) by the barriers below.
-                    self._epilogue_sums(ch_ptr, sm_sums, ep_rows, tid, task, first_task, 32 * warps, 8 * tb_n)
+                    self._epilogue_sums(
+                        sc_base + Int64(self.s_off) if cutlass.const_expr(self.low_code) else ch_ptr,
+                        sm_sums, ep_rows, tid, task, first_task, 32 * warps, 8 * tb_n,
+                    )
 
                 if cutlass.const_expr(b_sub > 1):
                     cute.arch.sync_threads()
                     if sub == Int32(0):
-                        for b_rem in cutlass.range_constexpr(rem):
-                            kb_rem = split0 * Int32(8) + Int32(bps + b_rem)
-                            slot_addr = smem_lane + ((split0 * Int32(rem) + Int32(b_rem)) * Int32(tb_n)) * Int32(512)
-                            if cutlass.const_expr(self.k % 1024 == 0):
-                                for tb in cutlass.range_constexpr(tb_n):
-                                    r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
-                                    if cutlass.const_expr(early):
-                                        s0, s1 = rsc[b_rem, tb, 0], rsc[b_rem, tb, 1]
-                                    elif cutlass.const_expr(fused):
-                                        s0, s1 = self._table_scales(tab, kb_rem, tb, c, tb_n)
-                                    else:
-                                        s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
-                                    self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
-                            else:
-                                if kb_rem < Int32(self.nkb):
+                        if cutlass.const_expr(self.low_code and not fused):
+                            low_asc_ptr = sc_base + Int64(self.asc_off)
+                            for b_rem in cutlass.range(rem, unroll=1):
+                                kb_rem = split0 * Int32(8) + Int32(bps) + b_rem
+                                slot_addr = smem_lane + ((split0 * Int32(rem) + b_rem) * Int32(tb_n)) * Int32(512)
+                                if cutlass.const_expr(self.k % 1024 == 0):
+                                    for tb in cutlass.range_constexpr(tb_n):
+                                        r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
+                                        s0, s1 = self._block_scales(low_asc_ptr, kb_rem, tb, lane)
+                                        self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
+                                else:
+                                    if kb_rem < Int32(self.nkb):
+                                        for tb in cutlass.range_constexpr(tb_n):
+                                            r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
+                                            s0, s1 = self._block_scales(low_asc_ptr, kb_rem, tb, lane)
+                                            self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
+                        else:
+                            for b_rem in cutlass.range_constexpr(rem):
+                                kb_rem = split0 * Int32(8) + Int32(bps + b_rem)
+                                slot_addr = smem_lane + ((split0 * Int32(rem) + Int32(b_rem)) * Int32(tb_n)) * Int32(512)
+                                if cutlass.const_expr(self.k % 1024 == 0):
                                     for tb in cutlass.range_constexpr(tb_n):
                                         r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
                                         if cutlass.const_expr(early):
@@ -1313,6 +1409,17 @@ class Fitq2A8Decode:
                                         else:
                                             s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
                                         self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
+                                else:
+                                    if kb_rem < Int32(self.nkb):
+                                        for tb in cutlass.range_constexpr(tb_n):
+                                            r0, r1, r2, r3 = _ld_ring_v4_u32_offset(slot_addr, tb * 512)
+                                            if cutlass.const_expr(early):
+                                                s0, s1 = rsc[b_rem, tb, 0], rsc[b_rem, tb, 1]
+                                            elif cutlass.const_expr(fused):
+                                                s0, s1 = self._table_scales(tab, kb_rem, tb, c, tb_n)
+                                            else:
+                                                s0, s1 = self._block_scales(asc_ptr, kb_rem, tb, lane)
+                                            self._rescale(total, r0, r1, r2, r3, s0, s1, tb)
 
                 if cutlass.const_expr(self.splits > 1):
                     if cutlass.const_expr(spw == 1):
@@ -1327,6 +1434,8 @@ class Fitq2A8Decode:
                     cute.arch.sync_threads()
 
                 if warp == Int32(0):
+                    if cutlass.const_expr(self.low_code):
+                        fa, fb = self._srow_pair(srow_ptr + Int64(self.srow_off), task * Int32(16), g)
                     if cutlass.const_expr(self.centre != 0.0 and fused):
                         self._fused_s(sv, tab, lane, c, tb_n)
                     if cutlass.const_expr(self.centre != 0.0 and not fused):
@@ -1645,10 +1754,11 @@ class Fitq2A8Decode:
                 grid=(min(Int32(self.n // 64 * (1 if serial else self.splits)), cta_limit), 1, 1), block=(128, 1, 1),
                 stream=stream, use_pdl=True)
         else:
+            min_bmp = self.min_blocks if self.min_blocks is not None else (1 if self.low_code else None)
             self.gemm(inputs, scales, scratch, payload, output, rows, rotation_id, tb_n, b_sub, spw,
                       fused, live_rows_ptr, stack).launch(
                 grid=(min(Int32(self.n // 16), cta_limit), 1, 1), block=(32 * self.route_warps(route), 1, 1),
-                stream=stream, use_pdl=True, **({"min_blocks_per_mp": self.min_blocks} if self.min_blocks else {}))
+                stream=stream, use_pdl=True, **({"min_blocks_per_mp": min_bmp} if min_bmp else {}))
 
     @cute.jit
     def launch_gemm(self, inputs: cute.Tensor | None, scales: cute.Tensor | None, scratch: cute.Tensor, payload: cute.Tensor,

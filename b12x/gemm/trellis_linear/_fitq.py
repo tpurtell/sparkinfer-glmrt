@@ -22,6 +22,8 @@ FITQ_Q4K6 = "fitq_q4k6"
 # Planar keys are markers. Addressing always uses the physical tile size.
 FITQ_BITS = {
     FITQ_T4: 4, FITQ_PLAIN8: 8, FITQ_Q4K6: 6,
+    "fitq_fq0p5": 20050, "fitq_fq0p75": 20075, "fitq_fq1": 20100,
+    "fitq_fq1p25": 20125, "fitq_fq1p5": 20150, "fitq_fq1p75": 20175,
     "fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
     "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355,
 }
@@ -41,6 +43,8 @@ FITQ_Q4K6_DELTA = 4
 FITQ_Q4K6_CENTRE = 120
 # Canonical FITQ 2.0 units divided by two for the 2*q - 2*centre fragments.
 FITQ_PLANAR_UNIT_BITS = {
+    "fitq_fq0p5": 0x3EC0BFF2, "fitq_fq0p75": 0x3F243882, "fitq_fq1": 0x3DD6958A,
+    "fitq_fq1p25": 0x3D98AD25, "fitq_fq1p5": 0x3D99EED5, "fitq_fq1p75": 0x3DA4ED9B,
     "fitq_fq2": 0x3D804030, "fitq_q3k2p5": 0x3D85617A, "fitq_fq3": 0x3D98A01C, "fitq_q2k3p5": 0x3D94F4B8,
     "fitq_q3k4p5": 0x3D7CE181, "fitq_q3k5": 0x3C873D59, "fitq_q3k5p5": 0x3C9DDC2B,
 }
