@@ -23,17 +23,18 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# (arch, geometry, class, GEMM, nt, b_sub) -> CTAs/SM; measured 2026-12-21 (census of the class binaries).
+# (arch, geometry, class, GEMM, nt, b_sub) -> CTAs/SM; measured 2026-12-26 (#1361: the 8-tile routes of SM120's L and M have 128 threads now).
 GOLDEN = {
-    **{("sm_120a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LMH" for fc in ("FC1", "FC2")},
-    **{("sm_120a", g, "L", fc, 4, 0): 7 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
+    **{("sm_120a", g, c, fc, 8, 0): n for g in ("q4", "glmf", "nemo") for c, n in (("L", 4), ("M", 4), ("H", 3))
+       for fc in ("FC1", "FC2")},
+    **{("sm_120a", g, "L", fc, 4, 0): 6 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
     **{("sm_120a", g, c, fc, 4, 0): 5 for g in ("q4", "glmf", "nemo") for c in "MH" for fc in ("FC1", "FC2")},
     ("sm_120a", "q4", "L", "FC1", 2, 2): 3, ("sm_120a", "q4", "M", "FC1", 2, 2): 3,
     ("sm_120a", "q4", "H", "FC1", 2, 2): 2,
     **{("sm_120a", "nemo", c, "FC2", 2, 1): 3 for c in "LMH"},
     **{("sm_121a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LM" for fc in ("FC1", "FC2")},
     **{("sm_121a", g, "H", fc, 4, 0): 5 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
-    ("sm_121a", "q4", "L", "FC1", 4, 0): 7, ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
+    ("sm_121a", "q4", "L", "FC1", 4, 0): 6, ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
     # Class X (#1193): class H's residency on every route.
     **{("sm_120a", g, "X", fc, nt, 0): n for g in ("glmf", "glmf2", "hy4f", "hy4f2") for fc in ("FC1", "FC2")
        for nt, n in ((4, 5), (8, 3))},
