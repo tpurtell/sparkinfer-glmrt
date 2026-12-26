@@ -227,7 +227,7 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
     including window boundary truncation (prefix_len = 2055 > 2048), frozen kernel resolution across
     multiple live row counts (5 and 10), strict bitwise batch invariance, and CUDA graph replay.
     """
-    from b12x._lib.runtime_control import freeze_kernel_resolution, unfreeze_kernel_resolution
+    from b12x._lib.runtime_control import kernel_resolution_guard
 
     dev = _gpu_device()
     torch.manual_seed(41)
@@ -305,8 +305,7 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
     blk_slots_b2 = torch.cat((blk_slots, blk_slots_1), dim=0)
     blk_pos_b2 = torch.cat((blk_pos, blk_pos_1), dim=0)
 
-    freeze_kernel_resolution("ling33 dspark live row counts reuse compiled programs")
-    try:
+    with kernel_resolution_guard("ling33 dspark live row counts reuse compiled programs"):
         # Inject both prefixes with the same compiled context_kv program (2055 rows and 67 rows)
         prog_ctx.launch(context, w_kv_a, kv_a_ln, ctx_slots, ctx_pos, inv_freq, kv_cache_buf, ctx_scratch, scalars=(prefix_len, 1.0))
         prog_ctx.launch(context_1, w_kv_a, kv_a_ln, ctx_slots_1, ctx_pos_1, inv_freq, kv_cache_buf, ctx_scratch, scalars=(prefix_len_1, 1.0))
@@ -357,8 +356,6 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
         out_graph.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-    finally:
-        unfreeze_kernel_resolution()
 
     assert torch.isfinite(out_b1).all() and out_b1.abs().max() > 0
     assert torch.isfinite(out).all() and out[block:].abs().max() > 0
