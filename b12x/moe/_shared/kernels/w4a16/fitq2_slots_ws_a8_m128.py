@@ -115,16 +115,15 @@ class _WsA8SlotsM128Mixin:
         self.ws_m128_fc2 = False
         self.ws_m128_ws_fc2 = False
         self._m128_fc2_layout = None
-        self.ws_m128_fc1_lpt = cc == (12, 0) and (inter <= 1024 or max_tw <= 8)
+        self.ws_m128_fc1_lpt = True
 
         # Preserve exact gate precision of the frozen base:
         # SM120 slot class binaries ALWAYS use FP16 gate; SM121 / Generic ALWAYS use S10 gate.
         use_fp16_gate = bool(getattr(self, "ws_fp16_gate", False))
 
-        # SM121 (48 SMs, 273 GB/s) saturates easily and benefits from M=128 weight reuse
-        # from avg_routes >= 24 (cap=1024+ on q4/glmf2, especially Zipf hot experts);
-        # SM120 (188 SMs) needs more tiles at cap=1024 so enables M=128 from avg_routes >= 56.
-        m128_min_avg = 24 if cc == (12, 1) else 56
+        # Enable M=128 paired-block weight reuse from avg_routes >= 48 (cap=2048, 4096 on q4/glmf/glmf2),
+        # keeping cap=1024 (avg_routes=28..32) on the upgraded R2 M=64 kernel where pairing is sparse.
+        m128_min_avg = 48
         m128_eligible = (
             cc in ((12, 0), (12, 1))
             and d.activation_is_gated
@@ -234,17 +233,8 @@ class _WsA8SlotsM128Mixin:
         c_l1 = Int32(0)
         found = Int32(0)
 
-        use_lpt = is_fc1 and bool(self.ws_m128_fc1_lpt)
-        if cutlass.const_expr(use_lpt):
-            tail_rbs = cutlass.select_(n_tiles >= Int32(4), grid // n_tiles, Int32(0))
-            tail_rbs = cutlass.select_(tail_rbs < route_blocks, tail_rbs, route_blocks)
-            mid_lo = (route_blocks - tail_rbs) >> Int32(1)
-            mid_hi = mid_lo + tail_rbs
-            total_work = total_tiles + total_tiles
-        else:
-            mid_lo = route_blocks
-            mid_hi = route_blocks
-            total_work = total_tiles
+        use_lpt = bool(self.ws_m128_fc1_lpt) and (is_fc1 or slice_nt_c == 0)
+        total_work = total_tiles + total_tiles if cutlass.const_expr(use_lpt) else total_tiles
 
         while found == Int32(0):
             raw_k = Int32(0)
@@ -279,45 +269,28 @@ class _WsA8SlotsM128Mixin:
                 )
                 comb = block_expert_ids[rb_try].to(Int32)
 
-                zone_lo = Int32(0)
-                zone_hi = route_blocks
-                can_pair = Int32(1)
-                if cutlass.const_expr(use_lpt):
-                    if rb_try < mid_lo:
-                        zone_lo = Int32(0)
-                        zone_hi = mid_lo
-                    elif rb_try >= mid_hi:
-                        zone_lo = mid_hi
-                        zone_hi = route_blocks
+                pos_in_run = Int32(0)
+                base_rb = rb_try
+                scanning = Int32(1)
+                while scanning != Int32(0):
+                    idx = base_rb - Int32(1) - plane
+                    diff = Int32(1)
+                    if idx >= Int32(0):
+                        if block_expert_ids[idx].to(Int32) == comb:
+                            diff = Int32(0)
+                    m = _warp_ballot_i32(diff)
+                    if m != Uint32(0):
+                        pos_in_run = pos_in_run + _ctz_u32(m)
+                        scanning = Int32(0)
                     else:
-                        zone_lo = rb_try
-                        zone_hi = rb_try + Int32(1)
-                        can_pair = Int32(0)
-
-                is_head = Int32(1)
+                        pos_in_run = pos_in_run + Int32(32)
+                        base_rb = base_rb - Int32(32)
+                is_head = ((pos_in_run & Int32(1)) == Int32(0)).to(Int32)
                 rb1_try = Int32(-1)
-                if can_pair != Int32(0):
-                    pos_in_run = Int32(0)
-                    base_rb = rb_try
-                    scanning = Int32(1)
-                    while scanning != Int32(0):
-                        idx = base_rb - Int32(1) - plane
-                        diff = Int32(1)
-                        if idx >= zone_lo:
-                            if block_expert_ids[idx].to(Int32) == comb:
-                                diff = Int32(0)
-                        m = _warp_ballot_i32(diff)
-                        if m != Uint32(0):
-                            pos_in_run = pos_in_run + _ctz_u32(m)
-                            scanning = Int32(0)
-                        else:
-                            pos_in_run = pos_in_run + Int32(32)
-                            base_rb = base_rb - Int32(32)
-                    is_head = ((pos_in_run & Int32(1)) == Int32(0)).to(Int32)
-                    if is_head != Int32(0):
-                        if rb_try + Int32(1) < zone_hi:
-                            if block_expert_ids[rb_try + Int32(1)].to(Int32) == comb:
-                                rb1_try = rb_try + Int32(1)
+                if is_head != Int32(0):
+                    if rb_try + Int32(1) < route_blocks:
+                        if block_expert_ids[rb_try + Int32(1)].to(Int32) == comb:
+                            rb1_try = rb_try + Int32(1)
 
                 if is_head != Int32(0):
                     if cutlass.const_expr(use_lpt):

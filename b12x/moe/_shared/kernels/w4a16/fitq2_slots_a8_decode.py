@@ -97,7 +97,7 @@ from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
 from .ws_a8 import A8_MAGIC_BITS, a8_rescale
 
-A8S_VERSION = 3
+A8S_VERSION = 4
 A8S_SLOTS = 4
 A8S_ABSENT_CODE = 0
 # Width classes of the routed INT8 decode (ticket (p) RESULTS.md section 5): nested menus in width order.
@@ -1053,9 +1053,6 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                     cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(eff_stages), cur_stage + Int32(1), Int32(0))
                     next_stage = cutlass.select_(next_stage + Int32(1) < Int32(eff_stages), next_stage + Int32(1), Int32(0))
 
-        # Drain empty tail cp.async commit groups before the persistent CTA starts its next tile.
-        cute.arch.cp_async_wait_group(0)
-
         v0 = ld_shared_i32(smem_base + Int32(32) + (c * Int32(2)) * Int32(4))
         v1 = ld_shared_i32(smem_base + Int32(32) + (c * Int32(2) + Int32(1)) * Int32(4))
         if cutlass.const_expr(npw == 2):
@@ -1750,38 +1747,24 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         nt: cutlass.Constexpr,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        """Persistent zero-ghost cooperative ``nt``-warp contiguous-N serial-K GEMM over the slot table."""
+        """Hardware-scheduled cooperative ``nt``-warp contiguous-N serial-K GEMM over the slot table."""
         cute.arch.griddepcontrol_launch_dependents()
         eff_m = load_live_rows(active_m, live_rows_ptr) if cutlass.const_expr(self.live_rows) else active_m
         _, _, _, n16_proj, _ = self._gemm_geom(is_fc1)
         tid = Int32(cute.arch.thread_idx()[0])
-        cta = Int32(cute.arch.block_idx()[0])
-        gdim = Int32(cute.arch.grid_dim()[0])
         lane = tid & Int32(31)
         warp = tid >> Int32(5)
+        gx = Int32(cute.arch.block_idx()[0])
+        rb = Int32(cute.arch.block_idx()[1])
 
-        smem_bytes = self.route_plans[(bool(is_fc1), int(nt), A8R_COOP_BSUB)].smem
-        smem = _smem_allocator()
-        storage = smem.allocate(self._smem_storage(smem_bytes // 4))
-        smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
-
-        groups, grid_x, gx_pow2, gx_sh = self._coop_grid_geom(is_fc1, nt)
         actual_blocks = _ld_dep_i32(get_ptr_as_int64(packed_route_count, Int64(0))) >> Int32(3)
-        total_tiles = actual_blocks * Int32(grid_x)
-        blk_exp_base = get_ptr_as_int64(block_expert_ids, Int64(0))
-        desc_base = get_ptr_as_int64(descriptor_map, Int64(0))
-        out_base = get_ptr_as_int64(out, Int64(0))
-        live_routes = eff_m * Int32(self.top_k)
+        if rb < actual_blocks:
+            smem_bytes = self.route_plans[(bool(is_fc1), int(nt), A8R_COOP_BSUB)].smem
+            smem = _smem_allocator()
+            storage = smem.allocate(self._smem_storage(smem_bytes // 4))
+            smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
 
-        tile = cta
-        first_tile = Int32(1)
-        while tile < total_tiles:
-            if cutlass.const_expr(gx_pow2):
-                rb = tile >> Int32(gx_sh)
-                gx = tile & Int32(grid_x - 1)
-            else:
-                rb = tile // Int32(grid_x)
-                gx = tile - rb * Int32(grid_x)
+            groups = n16_proj // int(nt)
             proj = Int32(0)
             group = gx
             if cutlass.const_expr(is_fc1):
@@ -1794,16 +1777,18 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 if cutlass.const_expr(is_fc1)
                 else Int32(2)
             )
+            blk_exp_base = get_ptr_as_int64(block_expert_ids, Int64(0))
             combined = _ld_dep_i32(blk_exp_base + Int64(rb) * Int64(4))
             r_pre = Int32(-1)
             if warp == Int32(0) and lane < Int32(8):
                 r_pre = _ld_dep_i32(get_ptr_as_int64(packed_route_indices, Int64(rb * Int32(8) + lane)))
             if combined >= Int32(0) and combined < total_experts:
+                live_routes = eff_m * Int32(self.top_k)
                 if warp == Int32(0):
+                    desc_base = get_ptr_as_int64(descriptor_map, Int64(0))
                     d = _ld_dep_i32(
                         desc_base + (Int64(descriptor_row) * Int64(total_experts) + Int64(combined)) * Int64(4)
                     )
-                    # Issue neighbor expert-id checks in parallel with descriptor/route resolution in lane 0.
                     evict_w0 = Int32(1)
                     if lane == Int32(0):
                         if rb + Int32(1) < actual_blocks:
@@ -1869,15 +1854,12 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                         use_evict_first != Int32(0), create_l2_evict_first_policy(), _create_l2_normal_policy()
                     )
                     a_base, s_base = self._a_bases(is_fc1, proj, a_q, a_scale)
+                    out_base = get_ptr_as_int64(out, Int64(0))
                     self._coop_dispatch(
                         0, len(self.dispatch_order), code, is_fc1, nt, smem_base, w_base, g_base, a_base,
                         s_base, out_base, proj, local, gate_cnt, group, a_route, a_valid, sc_route, sc_valid,
-                        b_l2_policy, tid, warp, lane, first_tile,
+                        b_l2_policy, tid, warp, lane, Int32(1),
                     )
-                    first_tile = Int32(0)
-            tile = tile + gdim
-            if tile < total_tiles:
-                cute.arch.sync_threads()
 
     @cute.jit
     def _a_bases(self, is_fc1: cutlass.Constexpr, proj: Int32, a_q: cute.Tensor, a_scale: cute.Tensor):
@@ -2019,12 +2001,8 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         grid_x = proj_mult * (n16_proj // nt)
         plan = self.route_plans[(bool(is_fc1), int(nt), int(b_sub))]
         if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
-            pers_cap = Int32((48 if self.sm121 else 188) * plan.ctas)
-            coop_grid = Int32(grid_x) * max_live_blocks
-            if coop_grid > pers_cap:
-                coop_grid = pers_cap
             self.gemm_coop_kernel(is_fc1, *args, active_m, nt, live_rows_ptr).launch(
-                grid=(coop_grid, 1, 1),
+                grid=(grid_x, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
                 min_blocks_per_mp=plan.ctas,
@@ -2172,7 +2150,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             self.slot_rot_quant_kernel(
                 rotation_input, gate_suh, up_suh, raw_topk_ids, global_to_combined, rotation_gate,
                 rotation_up, route_num_experts, total_experts, active_m, live_rows_ptr,
-            ).launch(grid=(rot_grid, 1, 1), block=(128, 1, 1), stream=stream)
+            ).launch(grid=(rot_grid, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True)
 
             fc1_scale_buf = rotation_up if cutlass.const_expr(self.is_gated) else rotation_gate
             fc1_args = (
