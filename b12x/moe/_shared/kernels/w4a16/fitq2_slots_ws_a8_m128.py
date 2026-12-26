@@ -291,7 +291,7 @@ class _WsA8SlotsM128Mixin:
                     use_fp16_gate=False,
                     max_shared_mem=int(max_shared_mem),
                 )
-                if cand_256 is not None and cand_256["bc_stages"] >= 4:
+                if cand_256 is not None and cand_256["bc_stages"] >= 6:
                     lay_fc1 = cand_256
             if lay_fc1 is None and inter % 128 == 0:
                 # M=128, N=128 (2 M-halves x 4 N-warps): unlocks FP16-gate M=128 FC1 on SM120
@@ -464,7 +464,7 @@ class _WsA8SlotsM128Mixin:
         c_l1 = Int32(0)
         found = Int32(0)
 
-        use_lpt = bool(self.ws_m128_fc1_lpt)
+        use_lpt = bool(self.ws_m128_fc1_lpt) and (is_fc1 or slice_nt_c == 0)
         total_work = total_tiles + total_tiles if cutlass.const_expr(use_lpt) else total_tiles
 
         while found == Int32(0):
@@ -475,29 +475,21 @@ class _WsA8SlotsM128Mixin:
             if raw_k >= total_work:
                 found = Int32(1)
             else:
+                if cutlass.const_expr(use_lpt):
+                    want_single = (raw_k >= total_tiles).to(Int32)
+                    k_in_pass = cutlass.select_(want_single != Int32(0), raw_k - total_tiles, raw_k)
+                else:
+                    want_single = Int32(-1)
+                    k_in_pass = raw_k
                 if cutlass.const_expr((not is_fc1) and slice_nt_c > 0):
                     s_nt = Int32(slice_nt_c)
                     slice_tiles = route_blocks * s_nt
-                    if cutlass.const_expr(use_lpt):
-                        slice_work = slice_tiles + slice_tiles
-                        s_id = raw_k // slice_work
-                        s_rem = raw_k - s_id * slice_work
-                        want_single = (s_rem >= slice_tiles).to(Int32)
-                        rem = cutlass.select_(want_single != Int32(0), s_rem - slice_tiles, s_rem)
-                    else:
-                        want_single = Int32(-1)
-                        s_id = raw_k // slice_tiles
-                        rem = raw_k - s_id * slice_tiles
+                    s_id = k_in_pass // slice_tiles
+                    rem = k_in_pass - s_id * slice_tiles
                     raw_rb = rem // s_nt
                     nt_in = rem - raw_rb * s_nt
                     nt_try = s_id * s_nt + nt_in
                 else:
-                    if cutlass.const_expr(use_lpt):
-                        want_single = (raw_k >= total_tiles).to(Int32)
-                        k_in_pass = cutlass.select_(want_single != Int32(0), raw_k - total_tiles, raw_k)
-                    else:
-                        want_single = Int32(-1)
-                        k_in_pass = raw_k
                     raw_rb = k_in_pass // n_tiles
                     nt_try = k_in_pass - raw_rb * n_tiles
                 half_rb = raw_rb >> Int32(1)
