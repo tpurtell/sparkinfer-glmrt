@@ -22,6 +22,11 @@ def programs(arch):
 
 
 def export(p, output, *, physical_sms=None):
+    workspace_sms = fsp.SMS[p["arch"]]
+    if physical_sms is None:
+        physical_sms = workspace_sms
+    if not 0 < physical_sms <= workspace_sms:
+        raise ValueError(f"physical_sms must be in 1..{workspace_sms}")
     from b12x._lib.aot_target import describe_target
 
     target = describe_target(p["arch"], sm_count=physical_sms)
@@ -30,9 +35,10 @@ def export(p, output, *, physical_sms=None):
     with exportable_compilation():
         launch = fsp.compile_program(p, p["cls"], target)
     bound = (launch.slot_class, launch.route_num_experts, launch.intermediate_size,
-             launch.activation, launch.path, launch.live_rows, launch.size_m)
+             launch.activation, launch.path, launch.live_rows, launch.size_m,
+             float(launch.kernel.driver.swiglu_limit) or None)
     expected = (p["cls"], p["experts"], p["width"], p["activation"],
-                p["path"].removesuffix("_live"), p["path"].endswith("_live"), p["cap"])
+                p["path"].removesuffix("_live"), p["path"].endswith("_live"), p["cap"], p["swiglu_limit"])
     if bound != expected:
         raise ValueError(f"compiler bound {bound}, expected {expected}")
     output.mkdir(parents=True, exist_ok=True)
@@ -42,7 +48,8 @@ def export(p, output, *, physical_sms=None):
         for suffix in (".h", ".o"):
             file = output / (label + suffix)
             hashes[file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
-    manifest = dict(p, menu=launch.code_menu, shared_bytes=launch.shared_memory_bytes, sha256=hashes)
+    manifest = dict(p, physical_sms=physical_sms, workspace_sms=workspace_sms,
+                    menu=launch.code_menu, shared_bytes=launch.shared_memory_bytes, sha256=hashes)
     (output / "program.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 

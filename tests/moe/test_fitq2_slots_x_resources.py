@@ -33,7 +33,7 @@ def test_no_class_x_program_spills(arch):
     peak = {}
     for r in records:
         for f in r.get("functions", ()):
-            key = (r["family"], r["width"], r["path"])
+            key = (r["family"], r["experts"], r["width"], r.get("activation", "silu"), r["path"])
             peak[key] = max(peak.get(key, 0), f["reg"])
     print(*(f"{arch} {k}: {v} registers" for k, v in sorted(peak.items())), sep="\n")
     bad = fsp.spills(records)
