@@ -145,6 +145,8 @@ def test_wide_fp8_activation_identity():
     from b12x.integration.cuteafd.fp8_moe import GEOMETRIES
 
     once, post = GEOMETRIES["ling33"], GEOMETRIES["ling33_post10"]
+    assert post == replace(once, name="ling33_post10", swiglu_limit=10.0,
+                           activation="silu_post_clamp_fp32_product")
     for g in (once, post):
         assert not g.ling_fixed64
         with pytest.raises(ValueError):

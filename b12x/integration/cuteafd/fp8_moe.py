@@ -68,7 +68,7 @@ changes above the runtime row threshold. Scratch covers both routes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -450,13 +450,16 @@ def ling3_fp8_geometry(*, limit: float) -> Fp8MoeGeometry:
                           else "silu_post_clamp_fp32_product"))
 
 
+# Ling-3.3 uses shared auto dispatch and merged Spark waves. Only the
+# activation changes on L64..71, with identical weight and route geometry.
+_LING33 = Fp8MoeGeometry("ling33", hidden=4096, experts=512, top_k=8, intermediate=1280,
+                         activation=SILU_FP32_ONCE)
+
 # MiMo V2 Flash (no SwiGLU clamp in its config) and the GLM 5.3 MTP layer.
 GEOMETRIES = {
-    # Ling-3.3 uses shared auto dispatch and merged Spark waves, including
-    # the post-SiLU clamp on L64..71. No Ling-3 fixed64 decode policy.
-    "ling33": Fp8MoeGeometry("ling33", 4096, 512, 8, 1280, activation=SILU_FP32_ONCE),
-    "ling33_post10": Fp8MoeGeometry("ling33_post10", 4096, 512, 8, 1280,
-                                   swiglu_limit=10.0, activation="silu_post_clamp_fp32_product"),
+    "ling33": _LING33,
+    "ling33_post10": replace(_LING33, name="ling33_post10", swiglu_limit=10.0,
+                             activation="silu_post_clamp_fp32_product"),
     "step5": Fp8MoeGeometry("step5", hidden=4096, experts=352, top_k=8, intermediate=1536,
                               swiglu_limit=7.0, activation="silu_post_clamp_fp32_product"),
     "step5_bf16": Fp8MoeGeometry("step5_bf16", hidden=4096, experts=352, top_k=8, intermediate=1536,
