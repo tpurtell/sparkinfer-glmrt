@@ -224,10 +224,10 @@ def test_gpu_markov_and_confidence_oracle_and_invariance():
 @pytest.mark.parametrize("kv_cache", ("bf16", "fp8", "i8:bf16", "i8:i8"))
 def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
     """End-to-end GPU oracle for draft layer gated MLA (producer + SWA-2048 encoder-only attn + output)
-    including window boundary truncation (prefix_len = 2055 > 2048), batch invariance, and
-    frozen kernel resolution across multiple live row counts.
+    including window boundary truncation (prefix_len = 2055 > 2048), frozen kernel resolution across
+    multiple live row counts (5 and 10), strict bitwise batch invariance, and CUDA graph replay.
     """
-    from b12x._lib.compile_guard import freeze_kernel_resolution
+    from b12x._lib.runtime_control import freeze_kernel_resolution, unfreeze_kernel_resolution
 
     dev = _gpu_device()
     torch.manual_seed(41)
@@ -239,16 +239,22 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
     prog_out = ds.compile_ling33_dspark_attn_output_aot(g, max_rows=64)
 
     prefix_len = 2055
+    prefix_len_1 = 67
     block = g.block_size
     total_k = prefix_len + block
-    pages = (total_k + 63) // 64
+    total_k_1 = prefix_len_1 + block
+    pages_0 = (total_k + 63) // 64
+    pages_1 = (total_k_1 + 63) // 64
+    total_pages = pages_0 + pages_1
     if kv_cache == "bf16":
-        kv_cache_buf = torch.zeros((pages, 64, 576), dtype=torch.bfloat16, device=dev)
+        kv_cache_buf = torch.zeros((total_pages, 64, 576), dtype=torch.bfloat16, device=dev)
     else:
-        kv_cache_buf = torch.zeros((pages, 64, g.record_bytes), dtype=torch.uint8, device=dev)
+        kv_cache_buf = torch.zeros((total_pages, 64, g.record_bytes), dtype=torch.uint8, device=dev)
 
     context = torch.randn((prefix_len, g.hidden), dtype=torch.bfloat16, device=dev) * 0.2
+    context_1 = torch.randn((prefix_len_1, g.hidden), dtype=torch.bfloat16, device=dev) * 0.2
     x_blk = torch.randn((block, g.hidden), dtype=torch.bfloat16, device=dev) * 0.2
+    x_blk_1 = torch.randn((block, g.hidden), dtype=torch.bfloat16, device=dev) * 0.2
     w_q_a = torch.randn((g.q_lora_rank, g.hidden), dtype=torch.bfloat16, device=dev) * 0.03
     w_kv_a = torch.randn((g.latent_dim, g.hidden), dtype=torch.bfloat16, device=dev) * 0.03
     w_qkv_a = ds.pack_ling33_dspark_qkv_a_bf16(w_q_a, w_kv_a)
@@ -266,63 +272,130 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
     blk_slots = torch.arange(prefix_len, total_k, dtype=torch.int64, device=dev)
     blk_pos = torch.arange(prefix_len, total_k, dtype=torch.int64, device=dev)[:, None].expand(-1, 3).contiguous()
 
+    base_1 = pages_0 * 64
+    ctx_slots_1 = torch.arange(base_1, base_1 + prefix_len_1, dtype=torch.int64, device=dev)
+    ctx_pos_1 = torch.arange(prefix_len_1, dtype=torch.int64, device=dev)[:, None].expand(-1, 3).contiguous()
+    blk_slots_1 = torch.arange(base_1 + prefix_len_1, base_1 + total_k_1, dtype=torch.int64, device=dev)
+    blk_pos_1 = torch.arange(prefix_len_1, total_k_1, dtype=torch.int64, device=dev)[:, None].expand(-1, 3).contiguous()
+
     ctx_scratch = torch.empty(ds.ling33_dspark_context_kv_scratch_bytes(g, prefix_len), dtype=torch.uint8, device=dev)
     prod_scratch = torch.empty(ds.ling33_dspark_producer_scratch_bytes(g, 64), dtype=torch.uint8, device=dev)
     attn_layout = ds.ling33_dspark_attention_layout(g, 64, max_context=4096)
     attn_scratch = torch.empty(max(1024, attn_layout["scratch_bytes"]), dtype=torch.uint8, device=dev)
     out_scratch = torch.empty(ds.ling33_dspark_output_scratch_bytes(g, 64), dtype=torch.uint8, device=dev)
+    active_splits = int(prog_attn.geometry["num_splits"])
 
-    query = torch.empty((block, g.heads, 576), dtype=torch.bfloat16, device=dev)
-    q_resid = torch.empty((block, g.q_lora_rank), dtype=torch.bfloat16, device=dev)
-    g_logits = torch.empty((block, g.heads), dtype=torch.bfloat16, device=dev)
-    attn = torch.empty((block, g.heads, 512), dtype=torch.bfloat16, device=dev)
-    lse = torch.empty((block, g.heads), dtype=torch.float32, device=dev)
-    out = torch.empty((block, g.hidden), dtype=torch.bfloat16, device=dev)
+    query = torch.empty((2 * block, g.heads, 576), dtype=torch.bfloat16, device=dev)
+    q_resid = torch.empty((2 * block, g.q_lora_rank), dtype=torch.bfloat16, device=dev)
+    g_logits = torch.empty((2 * block, g.heads), dtype=torch.bfloat16, device=dev)
+    attn = torch.empty((2 * block, g.heads, 512), dtype=torch.bfloat16, device=dev)
+    lse = torch.empty((2 * block, g.heads), dtype=torch.float32, device=dev)
+    out = torch.empty((2 * block, g.hidden), dtype=torch.bfloat16, device=dev)
 
-    page_table = torch.arange(pages, dtype=torch.int32, device=dev).unsqueeze(0)
-    cache_seqlens = torch.tensor([total_k], dtype=torch.int32, device=dev)
-    cu_seqlens_q = torch.tensor([0, block], dtype=torch.int32, device=dev)
+    page_table_b1 = torch.arange(pages_0, dtype=torch.int32, device=dev).unsqueeze(0)
+    cache_seqlens_b1 = torch.tensor([total_k], dtype=torch.int32, device=dev)
+    cu_seqlens_q_b1 = torch.tensor([0, block], dtype=torch.int32, device=dev)
 
-    with freeze_kernel_resolution():
+    page_table_b2 = torch.zeros((2, pages_0), dtype=torch.int32, device=dev)
+    page_table_b2[0] = torch.arange(pages_0, dtype=torch.int32, device=dev)
+    page_table_b2[1, :pages_1] = torch.arange(pages_0, total_pages, dtype=torch.int32, device=dev)
+    cache_seqlens_b2 = torch.tensor([total_k, total_k_1], dtype=torch.int32, device=dev)
+    cu_seqlens_q_b2 = torch.tensor([0, block, 2 * block], dtype=torch.int32, device=dev)
+    x_blk_b2 = torch.cat((x_blk, x_blk_1), dim=0)
+    blk_slots_b2 = torch.cat((blk_slots, blk_slots_1), dim=0)
+    blk_pos_b2 = torch.cat((blk_pos, blk_pos_1), dim=0)
+
+    freeze_kernel_resolution("ling33 dspark live row counts reuse compiled programs")
+    try:
+        # Inject both prefixes with the same compiled context_kv program (2055 rows and 67 rows)
         prog_ctx.launch(context, w_kv_a, kv_a_ln, ctx_slots, ctx_pos, inv_freq, kv_cache_buf, ctx_scratch, scalars=(prefix_len, 1.0))
+        prog_ctx.launch(context_1, w_kv_a, kv_a_ln, ctx_slots_1, ctx_pos_1, inv_freq, kv_cache_buf, ctx_scratch, scalars=(prefix_len_1, 1.0))
+
+        # Run batch=1 (rows=5)
         prog_prod.launch(
             x_blk, blk_slots, blk_pos, inv_freq, w_qkv_a, q_a_ln, kv_a_ln, w_q_b, w_uk, w_g,
-            kv_cache_buf, query, q_resid, g_logits, prod_scratch, scalars=(block, 1.0),
+            kv_cache_buf, query[:block], q_resid[:block], g_logits[:block], prod_scratch, scalars=(block, 1.0),
         )
         prog_attn.launch(
-            query, kv_cache_buf, page_table, cache_seqlens, cu_seqlens_q, attn, lse, attn_scratch,
-            scalars=(block, 1, pages, 1, g.softmax_scale),
+            query[:block], kv_cache_buf, page_table_b1, cache_seqlens_b1, cu_seqlens_q_b1,
+            attn[:block], lse[:block], attn_scratch,
+            scalars=(block, 1, pages_0, active_splits, g.softmax_scale),
         )
-        prog_out.launch(attn, g_logits, w_uv, w_o, out, out_scratch, scalars=(block,))
+        prog_out.launch(attn[:block], g_logits[:block], w_uv, w_o, out[:block], out_scratch, scalars=(block,))
+        attn_b1 = attn[:block].clone()
+        out_b1 = out[:block].clone()
 
-    assert torch.isfinite(out).all() and out.abs().max() > 0
+        # Run batch=2 (rows=10) with the exact same compiled programs under frozen resolution
+        prog_prod.launch(
+            x_blk_b2, blk_slots_b2, blk_pos_b2, inv_freq, w_qkv_a, q_a_ln, kv_a_ln, w_q_b, w_uk, w_g,
+            kv_cache_buf, query, q_resid, g_logits, prod_scratch, scalars=(2 * block, 1.0),
+        )
+        prog_attn.launch(
+            query, kv_cache_buf, page_table_b2, cache_seqlens_b2, cu_seqlens_q_b2,
+            attn, lse, attn_scratch,
+            scalars=(2 * block, 2, pages_0, active_splits, g.softmax_scale),
+        )
+        prog_out.launch(attn, g_logits, w_uv, w_o, out, out_scratch, scalars=(2 * block,))
+        attn_b2 = attn[:block].clone()
+        out_b2 = out[:block].clone()
+
+        # CUDA graph capture & replay must be bitwise identical to eager
+        out_graph = torch.full((block, g.hidden), float("nan"), dtype=torch.bfloat16, device=dev)
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            prog_prod.launch(
+                x_blk, blk_slots, blk_pos, inv_freq, w_qkv_a, q_a_ln, kv_a_ln, w_q_b, w_uk, w_g,
+                kv_cache_buf, query[:block], q_resid[:block], g_logits[:block], prod_scratch, scalars=(block, 1.0),
+            )
+            prog_attn.launch(
+                query[:block], kv_cache_buf, page_table_b1, cache_seqlens_b1, cu_seqlens_q_b1,
+                attn[:block], lse[:block], attn_scratch,
+                scalars=(block, 1, pages_0, active_splits, g.softmax_scale),
+            )
+            prog_out.launch(attn[:block], g_logits[:block], w_uv, w_o, out_graph, out_scratch, scalars=(block,))
+        out_graph.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+    finally:
+        unfreeze_kernel_resolution()
+
+    assert torch.isfinite(out_b1).all() and out_b1.abs().max() > 0
+    assert torch.isfinite(out).all() and out[block:].abs().max() > 0
+    # Strict bitwise batch invariance (rows=5 vs rows=10) and graph replay invariance
+    assert torch.equal(attn_b2.view(torch.uint8), attn_b1.view(torch.uint8))
+    assert torch.equal(out_b2.view(torch.uint8), out_b1.view(torch.uint8))
+    assert torch.equal(out_graph.view(torch.uint8), out_b1.view(torch.uint8))
 
     # Compare against exact BF16 PyTorch SWA-2048 encoder-only oracle
+    ctx_cos, ctx_sin = ref_video_mrope_cos_sin(ctx_pos.cpu(), inv_freq.cpu())
+    blk_cos, blk_sin = ref_video_mrope_cos_sin(blk_pos.cpu(), inv_freq.cpu())
+    ctx_kv = F.linear(context.cpu().float(), w_kv_a.cpu().float()).to(torch.bfloat16)
+    ctx_lat = ref_rmsnorm_f32(ctx_kv[:, :512], kv_a_ln.cpu())
+    ctx_krope = ref_apply_interleaved_rope(ctx_kv[:, 512:], ctx_cos, ctx_sin)
+    blk_qkv = F.linear(x_blk.cpu().float(), w_qkv_a.cpu().float()).to(torch.bfloat16)
+    blk_qres = ref_rmsnorm_f32(blk_qkv[:, :1536], q_a_ln.cpu())
+    blk_lat = ref_rmsnorm_f32(blk_qkv[:, 1536:2048], kv_a_ln.cpu())
+    blk_krope = ref_apply_interleaved_rope(blk_qkv[:, 2048:], blk_cos, blk_sin)
+    q_raw = F.linear(blk_qres.float(), w_q_b.cpu().float()).to(torch.bfloat16).view(block, g.heads, 192)
+    q_abs = torch.einsum("qhd,hcd->qhc", q_raw[:, :, :128].float(), w_uk.cpu().float()).to(torch.bfloat16)
+    q_rope = ref_apply_interleaved_rope(q_raw[:, :, 128:], blk_cos, blk_sin)
+    all_lat = torch.cat((ctx_lat, blk_lat), dim=0)
+    all_krope = torch.cat((ctx_krope, blk_krope), dim=0)
+    mask = ref_swa_encoder_mask(prefix_len=prefix_len, block_size=block, window_size=2048)
+    scores = (
+        torch.einsum("qhc,kc->hqk", q_abs.float(), all_lat.float())
+        + torch.einsum("qhd,kd->hqk", q_rope.float(), all_krope.float())
+    ) * g.softmax_scale
+    scores = scores.masked_fill(~mask[None], float("-inf"))
+    probs = scores.softmax(dim=-1)
+    attn_ref = torch.einsum("hqk,kc->qhc", probs, all_lat.float()).to(torch.bfloat16)
+    uv_ref = torch.einsum("qhc,hdc->qhd", attn_ref.float(), w_uv.cpu().float()).to(torch.bfloat16)
+    gate_ref = torch.sigmoid(F.linear(x_blk.cpu().float(), w_g.cpu().float()).to(torch.bfloat16).float()).to(torch.bfloat16)
+    uv_gated = (uv_ref.float() * gate_ref[:, :, None].float()).to(torch.bfloat16).reshape(block, g.heads * 128)
+    out_ref = F.linear(uv_gated.float(), w_o.cpu().float()).to(torch.bfloat16)
     if kv_cache == "bf16":
-        ctx_cos, ctx_sin = ref_video_mrope_cos_sin(ctx_pos.cpu(), inv_freq.cpu())
-        blk_cos, blk_sin = ref_video_mrope_cos_sin(blk_pos.cpu(), inv_freq.cpu())
-        ctx_kv = F.linear(context.cpu().float(), w_kv_a.cpu().float()).to(torch.bfloat16)
-        ctx_lat = ref_rmsnorm_f32(ctx_kv[:, :512], kv_a_ln.cpu())
-        ctx_krope = ref_apply_interleaved_rope(ctx_kv[:, 512:], ctx_cos, ctx_sin)
-        blk_qkv = F.linear(x_blk.cpu().float(), w_qkv_a.cpu().float()).to(torch.bfloat16)
-        blk_qres = ref_rmsnorm_f32(blk_qkv[:, :1536], q_a_ln.cpu())
-        blk_lat = ref_rmsnorm_f32(blk_qkv[:, 1536:2048], kv_a_ln.cpu())
-        blk_krope = ref_apply_interleaved_rope(blk_qkv[:, 2048:], blk_cos, blk_sin)
-        q_raw = F.linear(blk_qres.float(), w_q_b.cpu().float()).to(torch.bfloat16).view(block, g.heads, 192)
-        q_abs = torch.einsum("qhd,hcd->qhc", q_raw[:, :, :128].float(), w_uk.cpu().float()).to(torch.bfloat16)
-        q_rope = ref_apply_interleaved_rope(q_raw[:, :, 128:], blk_cos, blk_sin)
-        all_lat = torch.cat((ctx_lat, blk_lat), dim=0)
-        all_krope = torch.cat((ctx_krope, blk_krope), dim=0)
-        mask = ref_swa_encoder_mask(prefix_len=prefix_len, block_size=block, window_size=2048)
-        scores = (
-            torch.einsum("qhc,kc->hqk", q_abs.float(), all_lat.float())
-            + torch.einsum("qhd,kd->hqk", q_rope.float(), all_krope.float())
-        ) * g.softmax_scale
-        scores = scores.masked_fill(~mask[None], float("-inf"))
-        probs = scores.softmax(dim=-1)
-        attn_ref = torch.einsum("hqk,kc->qhc", probs, all_lat.float()).to(torch.bfloat16)
-        uv_ref = torch.einsum("qhc,hdc->qhd", attn_ref.float(), w_uv.cpu().float()).to(torch.bfloat16)
-        gate_ref = torch.sigmoid(F.linear(x_blk.cpu().float(), w_g.cpu().float()).to(torch.bfloat16).float()).to(torch.bfloat16)
-        uv_gated = (uv_ref.float() * gate_ref[:, :, None].float()).to(torch.bfloat16).reshape(block, g.heads * 128)
-        out_ref = F.linear(uv_gated.float(), w_o.cpu().float()).to(torch.bfloat16)
-        torch.testing.assert_close(out.cpu(), out_ref, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(out_b1.cpu(), out_ref, rtol=3e-2, atol=3e-2)
+    else:
+        cos = F.cosine_similarity(out_b1.cpu().float().flatten(), out_ref.float().flatten(), dim=0)
+        assert float(cos) > 0.99, f"{kv_cache} SWA-2048 MLA cosine={float(cos):.6f} too low"
