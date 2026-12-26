@@ -95,7 +95,7 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-WS8S_VERSION = 4
+WS8S_VERSION = 5
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
@@ -225,7 +225,7 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
     def __cache_key__(self) -> tuple[object, ...]:
         m128_fc1_k = (
             (self._m128_fc1_layout["a_stages"], self._m128_fc1_layout["bc_stages"],
-             self._m128_fc1_layout["use_fp16_gate"], self.ws_m128_fc1_lpt)
+             self._m128_fc1_layout["tile_n"], self._m128_fc1_layout["use_fp16_gate"], self.ws_m128_fc1_lpt)
             if getattr(self, "ws_m128_fc1", False) and self._m128_fc1_layout is not None
             else None
         )

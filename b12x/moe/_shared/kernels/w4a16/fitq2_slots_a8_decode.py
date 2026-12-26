@@ -98,7 +98,7 @@ from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
 from .ws_a8 import A8_MAGIC_BITS, a8_rescale
 
-A8S_VERSION = 5
+A8S_VERSION = 6
 A8S_SLOTS = 4
 A8S_ABSENT_CODE = 0
 # Width classes of the routed INT8 decode (ticket (p) RESULTS.md section 5): nested menus in width order.
@@ -428,7 +428,9 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             self.has_fused_asc_act = False
             self.asc_act_offset = int(self.layout["asc_act"])
 
-    def _can_fuse_fc1_act(self, nt: int, b_sub: int) -> bool:
+    def _can_fuse_fc1_act(self, nt: int, b_sub: int, rows_max: int) -> bool:
+        if self.sm121 and not (int(rows_max) <= 1 and (self.intermediate_size // 16) <= 32):
+            return False
         return bool(
             self.is_gated
             and self.has_fused_asc_act
@@ -2323,12 +2325,13 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         live_routes: Int32,
         max_live_blocks: Int32,
         active_m: Int32,
+        rows_max: cutlass.Constexpr,
         nt: cutlass.Constexpr,
         b_sub: cutlass.Constexpr,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        if cutlass.const_expr(self._can_fuse_fc1_act(nt, b_sub)):
+        if cutlass.const_expr(self._can_fuse_fc1_act(nt, b_sub, rows_max)):
             groups = self._gemm_geom(True)[3] // nt
             plan = self.route_plans[(True, int(nt), int(b_sub))]
             self.gemm_coop_fc1_fused_act_kernel(*fused_fc1_args, active_m, nt, live_rows_ptr).launch(
@@ -2362,13 +2365,13 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         if cutlass.const_expr(index == len(self.fc1_routes) - 1):
             self._launch_one_fc1_and_act(
                 fc1_args, fused_fc1_args, act_args, live_routes, max_live_blocks,
-                active_m, nt, b_sub, stream, live_rows_ptr,
+                active_m, rows_max, nt, b_sub, stream, live_rows_ptr,
             )
         else:
             if active_m <= Int32(rows_max):
                 self._launch_one_fc1_and_act(
                     fc1_args, fused_fc1_args, act_args, live_routes, max_live_blocks,
-                    active_m, nt, b_sub, stream, live_rows_ptr,
+                    active_m, rows_max, nt, b_sub, stream, live_rows_ptr,
                 )
             else:
                 self._launch_fc1_and_act(
