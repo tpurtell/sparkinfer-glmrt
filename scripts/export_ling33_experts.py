@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Export one Ling-3.3 FITQ2 expert core and top-k sum offline for ABI and codegen checks.
+
+Use CuteAFD's shared EXL3 packager for production manifests. 65..128 INT8 rows use
+two launches of the m64 program. The width-256 spill probe is audit-only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import fitq2_slot_programs as fsp
+
+
+def programs(arch):
+    for other in (False, True):
+        for p in fsp.work(arch, "LMHX", "ling33", other):
+            if p["width"] != 256 and p["path"] != "c6_decode":
+                yield p
+
+
+def export(p, output, *, physical_sms=None):
+    from b12x._lib.aot_target import describe_target
+
+    target = describe_target(p["arch"], sm_count=physical_sms)
+    from b12x.integration.cuteafd._common import exportable_compilation
+
+    with exportable_compilation():
+        launch = fsp.compile_program(p, p["cls"], target)
+    bound = (launch.slot_class, launch.route_num_experts, launch.intermediate_size,
+             launch.activation, launch.path, launch.live_rows, launch.size_m)
+    expected = (p["cls"], p["experts"], p["width"], p["activation"],
+                p["path"].removesuffix("_live"), p["path"].endswith("_live"), p["cap"])
+    if bound != expected:
+        raise ValueError(f"compiler bound {bound}, expected {expected}")
+    output.mkdir(parents=True, exist_ok=True)
+    hashes = {}
+    for label, program in (("v41_exl3_core", launch.compiled), ("v41_exl3_sum", launch.topk_sum.compiled)):
+        program.export_to_c(str(output), label, "cuteafd_" + label)
+        for suffix in (".h", ".o"):
+            file = output / (label + suffix)
+            hashes[file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
+    manifest = dict(p, menu=launch.code_menu, shared_bytes=launch.shared_memory_bytes, sha256=hashes)
+    (output / "program.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=sorted(fsp.SMS), required=True)
+    parser.add_argument("--physical-sms", type=int)
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--program", help="exact name from --list")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    choices = {fsp.name(p): p for p in programs(args.arch)}
+    if args.list:
+        print(*choices, sep="\n")
+        return
+    if args.program not in choices or args.output is None:
+        parser.error("select --program from --list and supply --output")
+    export(choices[args.program], args.output, physical_sms=args.physical_sms)
+
+
+if __name__ == "__main__":
+    main()

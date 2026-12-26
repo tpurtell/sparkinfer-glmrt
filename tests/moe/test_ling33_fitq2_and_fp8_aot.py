@@ -25,3 +25,15 @@ def test_ling33_audit(arch):
             assert {c for c in cells if c[0].startswith("a8_decode")} == {
                 (path, cap) for path in ("a8_decode", "a8_decode_live") for cap in (1, 16, 64)}
             assert cells >= {(path, cap) for path in ("a8_prefill", "a16_prefill") for cap in (2048, 2752, 4096)}
+
+
+@pytest.mark.parametrize("arch", sorted(fsp.SMS))
+def test_ling33_slot_exports(arch):
+    import export_ling33_experts as exporter
+
+    programs = list(exporter.programs(arch))
+    assert len(programs) == len({fsp.name(p) for p in programs})
+    assert {p["width"] for p in programs} == {640, 1280}
+    assert {p["experts"] for p in programs} == ({512, 256} if arch == "sm_121a" else {512})
+    for path, cap in (("a8_decode", 64), ("a8_decode_live", 64), ("a8_prefill", 2752), ("a8_prefill", 4096)):
+        assert {p["cls"] for p in programs if p["path"] == path and p["cap"] == cap} == set("LMHX")
