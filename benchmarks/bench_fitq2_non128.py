@@ -11,9 +11,12 @@ Compares our native packed CuTe DSL kernels (A16 and A8) against cuBLAS BF16 GEM
      ``linear_fc2 [1152, 4304]`` (``rot_in=16``), ``linear_proj.0 [4096, 4608]``,
      ``linear_proj.2 [4096, 4096]`` at ``m = 256, 1024, 4096`` (``linear_proj`` at ``64, 256, 1024``).
 
-Measures **L2-cold** (multi-slot weight ring > 160 MiB to reflect real multi-layer serving where
-weights stream from DRAM rather than fitting in L2!) AND **L2-warm** (single-matrix graph replay),
-alongside independent FP64 oracle accuracy (cosine, rel L2) and full Ling-3.3-flash VRAM savings.
+Measures **strict L2-cold** CUDA graph replay where BOTH the BF16 and packed weight rings
+independently exceed ``max(2 * device_L2_cache_size, 96 MiB)`` (``>= 256 MiB`` on SM120 with
+128 MiB L2; ``>= 96 MiB`` on SM121 with 24 MiB L2), ensuring apples-to-apples DRAM-cold
+streaming without any small payload-count cap. Also reports exact ring slot counts, ring
+footprints (MiB), independent FP64 oracle accuracy (cosine, rel L2), a linear-only ViT
+GEMM sum estimate, and Ling-3.3-flash VRAM savings.
 """
 from __future__ import annotations
 
@@ -42,8 +45,23 @@ from b12x.integration.cuteafd.fitq2_non128 import (
 from tests._reference import fitq2_trellis as ref
 from tests._reference import hadamard_rotation as hrot
 
-# Exceeds both GB10 (~24 MiB) and RTX PRO 6000 (128 MiB) L2 cache sizes for realistic DRAM-cold streaming.
-_COLD_RING_BYTES = 192 * 1024 * 1024
+# Minimum floor for L2-cold rings (actual target is dynamically max(2 * device_L2, 96 MiB)).
+_MIN_COLD_RING_BYTES = 96 * 1024 * 1024
+
+
+def _cold_ring_target_bytes() -> tuple[int, int]:
+    """Return ``(l2_cache_bytes, target_ring_bytes)`` ensuring ``target >= max(2 * L2, 96 MiB)``."""
+    props = torch.cuda.get_device_properties(0)
+    l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+    target = max(2 * l2_bytes, _MIN_COLD_RING_BYTES)
+    return l2_bytes, target
+
+
+def _ring_slots(entry_bytes: int, target_ring_bytes: int) -> int:
+    """Compute exact slot count so ``slots * entry_bytes >= target_ring_bytes`` (no small cap)."""
+    slots = max(8, (target_ring_bytes + entry_bytes - 1) // entry_bytes)
+    assert slots * entry_bytes >= target_ring_bytes, (slots, entry_bytes, target_ring_bytes)
+    return slots
 
 
 def _time_graph_ring(make_calls, *, warmup: int = 4, repeats: int = 7) -> float:
@@ -99,13 +117,15 @@ def _decode_fq6_bf16_weight(streams: np.ndarray, s_row: np.ndarray, suh: torch.T
     return w, w.to(torch.bfloat16).cuda().contiguous()
 
 
-def _gpu_info() -> dict:
+def _gpu_info(l2_bytes: int, target_ring_bytes: int) -> dict:
     props = torch.cuda.get_device_properties(0)
     info = dict(
         name=props.name,
         cc=f"{props.major}.{props.minor}",
         sms=props.multi_processor_count,
         vram_gib=round(props.total_memory / (1024**3), 2),
+        l2_cache_mib=round(l2_bytes / (1024**2), 2),
+        cold_ring_target_mib=round(target_ring_bytes / (1024**2), 2),
     )
     try:
         smi = subprocess.check_output(
@@ -124,7 +144,7 @@ def _gpu_info() -> dict:
     return info
 
 
-def bench_kv_a(limit: int, rows_list: tuple[int, ...]) -> list[dict]:
+def bench_kv_a(limit: int, rows_list: tuple[int, ...], target_ring_bytes: int) -> list[dict]:
     k, n = 4096, 576
     max_m = max(rows_list)
     rng = np.random.default_rng(140501)
@@ -136,11 +156,14 @@ def bench_kv_a(limit: int, rows_list: tuple[int, ...]) -> list[dict]:
     w_f64, w_bf16 = _decode_plain8_bf16_weight(u8, s_row, suh, svh)
     payload = torch.frombuffer(bytearray(stage_plain8_n64_payload(u8, s_row)), dtype=torch.uint8).cuda()
 
-    # Build L2-cold rings (> 192 MiB) for realistic multi-layer DRAM streaming
+    # Build strict L2-cold rings (>= max(2 * L2, 96 MiB)) for BOTH BF16 and packed arms (no caps).
     bf16_bytes = n * k * 2
+    payload_bytes = int(payload.numel())
     packed_bytes = plain8_rot64_payload_bytes(k, n) + n * 2
-    n_bf16_slots = max(8, (_COLD_RING_BYTES + bf16_bytes - 1) // bf16_bytes)
-    n_pack_slots = max(8, (_COLD_RING_BYTES + payload.numel() - 1) // payload.numel())
+    n_bf16_slots = _ring_slots(bf16_bytes, target_ring_bytes)
+    n_pack_slots = _ring_slots(payload_bytes, target_ring_bytes)
+    bf16_ring_mib = round(n_bf16_slots * bf16_bytes / (1024**2), 2)
+    packed_ring_mib = round(n_pack_slots * payload_bytes / (1024**2), 2)
     w_bf16_ring = [w_bf16.clone() for _ in range(n_bf16_slots)]
     pay_ring = [payload.clone() for _ in range(n_pack_slots)]
 
@@ -177,6 +200,8 @@ def bench_kv_a(limit: int, rows_list: tuple[int, ...]) -> list[dict]:
         row = dict(
             name="kv_a_proj_with_mqa", kind="plain8", rot_in=128, rot_out=64, n=n, k=k, m=m,
             bf16_bytes=bf16_bytes, packed_bytes=packed_bytes,
+            bf16_ring_slots=n_bf16_slots, bf16_ring_mib=bf16_ring_mib,
+            packed_ring_slots=n_pack_slots, packed_ring_mib=packed_ring_mib,
             bf16_us=round(t_bf16_cold, 2), bf16_rel_l2=round(m_bf16["rel_l2"], 6),
         )
         if m <= 64:
@@ -196,10 +221,10 @@ def bench_kv_a(limit: int, rows_list: tuple[int, ...]) -> list[dict]:
             )
         else:
             t_a16 = _time_graph_ring(
-                lambda: [lambda p=p: pre_a16.launch(xm, p, suh, svh, sc_pa16, out, scalars=(m, limit)) for p in pay_ring[:16]])
+                lambda: [lambda p=p: pre_a16.launch(xm, p, suh, svh, sc_pa16, out, scalars=(m, limit)) for p in pay_ring])
             m_a16 = _metrics(out[:m], want)
             t_a8 = _time_graph_ring(
-                lambda: [lambda p=p: pre_a8.launch(xm, p, suh, svh, sc_pa8, out, scalars=(m, limit)) for p in pay_ring[:16]])
+                lambda: [lambda p=p: pre_a8.launch(xm, p, suh, svh, sc_pa8, out, scalars=(m, limit)) for p in pay_ring])
             m_a8 = _metrics(out[:m], want)
             row.update(
                 a16_us=round(t_a16, 2), a16_vs_bf16=round(t_bf16_cold / t_a16, 3), a16_rel_l2=round(m_a16["rel_l2"], 6),
@@ -212,7 +237,7 @@ def bench_kv_a(limit: int, rows_list: tuple[int, ...]) -> list[dict]:
     return results
 
 
-def bench_vision(limit: int) -> list[dict]:
+def bench_vision(limit: int, target_ring_bytes: int) -> list[dict]:
     specs = (
         ("vit.attn.qkv", 3456, 1152, 128, (256, 1024, 4096)),
         ("vit.attn.proj", 1152, 1152, 128, (256, 1024, 4096)),
@@ -234,9 +259,13 @@ def bench_vision(limit: int) -> list[dict]:
         payload = torch.frombuffer(bytearray(stage_fq6_input_major_payload(streams, s_row)), dtype=torch.uint8).cuda()
 
         bf16_bytes = n * k * 2
+        payload_bytes = int(payload.numel())
         packed_bytes = fq6_vision_payload_bytes(k, n) + k * 2
-        n_bf16_slots = min(27, max(6, (_COLD_RING_BYTES + bf16_bytes - 1) // bf16_bytes))
-        n_pack_slots = min(27, max(6, (_COLD_RING_BYTES + payload.numel() - 1) // payload.numel()))
+        # Strictly size BOTH rings >= max(2 * L2, 96 MiB) with zero slot caps.
+        n_bf16_slots = _ring_slots(bf16_bytes, target_ring_bytes)
+        n_pack_slots = _ring_slots(payload_bytes, target_ring_bytes)
+        bf16_ring_mib = round(n_bf16_slots * bf16_bytes / (1024**2), 2)
+        packed_ring_mib = round(n_pack_slots * payload_bytes / (1024**2), 2)
         w_bf16_ring = [w_bf16.clone() for _ in range(n_bf16_slots)]
         pay_ring = [payload.clone() for _ in range(n_pack_slots)]
 
@@ -256,24 +285,24 @@ def bench_vision(limit: int) -> list[dict]:
             xm = x_all[:m].contiguous()
             cm = min(m, 256)
             want = xm[:cm].cpu().double() @ w_f64.T + bias.cpu().double()[None, :]
-            n_b = n_bf16_slots if m <= 1024 else min(n_bf16_slots, 10)
-            n_p = n_pack_slots if m <= 1024 else min(n_pack_slots, 10)
             t_bf16 = _time_graph_ring(
-                lambda: [lambda w=w: torch.nn.functional.linear(xm, w, bias) for w in w_bf16_ring[:n_b]])
+                lambda: [lambda w=w: torch.nn.functional.linear(xm, w, bias) for w in w_bf16_ring])
             ref_out = torch.nn.functional.linear(xm[:cm], w_bf16, bias)
             m_bf16 = _metrics(ref_out, want)
 
             t_a16 = _time_graph_ring(
-                lambda: [lambda p=p: prog_a16.launch(xm, suh, p, bias, sc_a16, out, scalars=(m, limit)) for p in pay_ring[:n_p]])
+                lambda: [lambda p=p: prog_a16.launch(xm, suh, p, bias, sc_a16, out, scalars=(m, limit)) for p in pay_ring])
             m_a16 = _metrics(out[:cm], want)
 
             t_a8 = _time_graph_ring(
-                lambda: [lambda p=p: prog_a8.launch(xm, suh, p, bias, sc_a8, out, scalars=(m, limit)) for p in pay_ring[:n_p]])
+                lambda: [lambda p=p: prog_a8.launch(xm, suh, p, bias, sc_a8, out, scalars=(m, limit)) for p in pay_ring])
             m_a8 = _metrics(out[:cm], want)
 
             results.append(dict(
                 name=name, kind="fq6", rot_in=rot_in, rot_out=1, n=n, k=k, m=m,
                 bf16_bytes=bf16_bytes, packed_bytes=packed_bytes,
+                bf16_ring_slots=n_bf16_slots, bf16_ring_mib=bf16_ring_mib,
+                packed_ring_slots=n_pack_slots, packed_ring_mib=packed_ring_mib,
                 bf16_us=round(t_bf16, 2), bf16_rel_l2=round(m_bf16["rel_l2"], 6),
                 a16_us=round(t_a16, 2), a16_vs_bf16=round(t_bf16 / t_a16, 3), a16_rel_l2=round(m_a16["rel_l2"], 6),
                 a8_us=round(t_a8, 2), a8_vs_bf16=round(t_bf16 / t_a8, 3), a8_rel_l2=round(m_a8["rel_l2"], 6),
@@ -289,33 +318,51 @@ def main():
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
-    info = _gpu_info()
+    l2_bytes, target_ring_bytes = _cold_ring_target_bytes()
+    info = _gpu_info(l2_bytes, target_ring_bytes)
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
     print(f"GPU: {info}", flush=True)
 
-    kv_a_rows = bench_kv_a(limit, (1, 8, 64, 512, 2048))
-    vision_rows = bench_vision(limit)
+    kv_a_rows = bench_kv_a(limit, (1, 8, 64, 512, 2048), target_ring_bytes)
+    vision_rows = bench_vision(limit, target_ring_bytes)
 
-    print("\n=== Class A (L2-cold ring): kv_a_proj_with_mqa [576, 4096] plain8 (rot_in=128, rot_out=64) ===", flush=True)
-    print(f"{'m':>5} | {'BF16 us':>8} | {'A16 us':>8} {'xBF16':>6} | {'A16-pre':>8} {'xBF16':>6} | "
+    print(
+        f"\n=== Class A (strict L2-cold >= {info['cold_ring_target_mib']:.0f} MiB): "
+        "kv_a_proj_with_mqa [576, 4096] plain8 (rot_in=128, rot_out=64) ===",
+        flush=True,
+    )
+    print(f"{'m':>5} | {'BF16 ring':>14} | {'Pack ring':>14} | {'BF16 us':>8} | "
+          f"{'A16 us':>8} {'xBF16':>6} | {'A16-pre':>8} {'xBF16':>6} | "
           f"{'A8 us':>8} {'xBF16':>6} | {'A16 L2':>8} {'A8 L2':>8}", flush=True)
     for r in kv_a_rows:
         pre_s = f"{r['a16_prerot_us']:8.2f} {r['a16_prerot_vs_bf16']:5.2f}x" if "a16_prerot_us" in r else f"{'--':>8} {'--':>6}"
-        print(f"{r['m']:5d} | {r['bf16_us']:8.2f} | {r['a16_us']:8.2f} {r['a16_vs_bf16']:5.2f}x | "
-              f"{pre_s} | {r['a8_us']:8.2f} {r['a8_vs_bf16']:5.2f}x | {r['a16_rel_l2']:8.5f} {r['a8_rel_l2']:8.5f}",
+        b_ring = f"{r['bf16_ring_slots']:3d}x/{r['bf16_ring_mib']:6.1f}M"
+        p_ring = f"{r['packed_ring_slots']:3d}x/{r['packed_ring_mib']:6.1f}M"
+        print(f"{r['m']:5d} | {b_ring:>14} | {p_ring:>14} | {r['bf16_us']:8.2f} | "
+              f"{r['a16_us']:8.2f} {r['a16_vs_bf16']:5.2f}x | {pre_s} | "
+              f"{r['a8_us']:8.2f} {r['a8_vs_bf16']:5.2f}x | {r['a16_rel_l2']:8.5f} {r['a8_rel_l2']:8.5f}",
               flush=True)
 
-    print("\n=== Class B (L2-cold ring): Vision tower fq6 (rot_in=16|128, rot_out=1, +bias) ===", flush=True)
-    print(f"{'matrix':<20} {'rot':>3} {'m':>5} | {'BF16 us':>8} | {'A16 us':>8} {'xBF16':>6} | "
-          f"{'A8 us':>8} {'xBF16':>6} | {'A16 L2':>8} {'A8 L2':>8}", flush=True)
+    print(
+        f"\n=== Class B (strict L2-cold >= {info['cold_ring_target_mib']:.0f} MiB): "
+        "Vision tower fq6 (rot_in=16|128, rot_out=1, +bias) ===",
+        flush=True,
+    )
+    print(f"{'matrix':<20} {'rot':>3} {'m':>5} | {'BF16 ring':>14} | {'Pack ring':>14} | {'BF16 us':>8} | "
+          f"{'A16 us':>8} {'xBF16':>6} | {'A8 us':>8} {'xBF16':>6} | {'A16 L2':>8} {'A8 L2':>8}", flush=True)
     for r in vision_rows:
-        print(f"{r['name']:<20} {r['rot_in']:3d} {r['m']:5d} | {r['bf16_us']:8.2f} | "
+        b_ring = f"{r['bf16_ring_slots']:3d}x/{r['bf16_ring_mib']:6.1f}M"
+        p_ring = f"{r['packed_ring_slots']:3d}x/{r['packed_ring_mib']:6.1f}M"
+        print(f"{r['name']:<20} {r['rot_in']:3d} {r['m']:5d} | {b_ring:>14} | {p_ring:>14} | {r['bf16_us']:8.2f} | "
               f"{r['a16_us']:8.2f} {r['a16_vs_bf16']:5.2f}x | {r['a8_us']:8.2f} {r['a8_vs_bf16']:5.2f}x | "
               f"{r['a16_rel_l2']:8.5f} {r['a8_rel_l2']:8.5f}", flush=True)
 
-    # Full 27-block ViT + 2 linear_proj total image-pass latency estimate (m_vit=1024 -> m_proj=256; m_vit=4096 -> m_proj=1024)
+    # Linear-only estimate: sum of independent L2-cold GEMM latencies (27*4 ViT + 2 linear_proj;
+    # excludes attention, norms, RoPE, GELU, and patch/merger ops — not a full ViT end-to-end timing).
     by_key = {(r["name"], r["m"]): r for r in vision_rows}
-    vit_totals = {}
+    vit_linear_only_estimate = {
+        "scope": "linear-only estimate (sum of 27*4 ViT + 2 linear_proj independent L2-cold GEMMs; excludes attention, norms, GELU, and patch/merger ops)",
+    }
     for m_vit, m_proj in ((256, 64), (1024, 256), (4096, 1024)):
         bf = (27 * sum(by_key[(nm, m_vit)]["bf16_us"] for nm in ("vit.attn.qkv", "vit.attn.proj", "vit.mlp.linear_fc1", "vit.mlp.linear_fc2"))
               + by_key[("linear_proj.0", m_proj)]["bf16_us"] + by_key[("linear_proj.2", m_proj)]["bf16_us"]) / 1000.0
@@ -323,7 +370,7 @@ def main():
                + by_key[("linear_proj.0", m_proj)]["a16_us"] + by_key[("linear_proj.2", m_proj)]["a16_us"]) / 1000.0
         a8 = (27 * sum(by_key[(nm, m_vit)]["a8_us"] for nm in ("vit.attn.qkv", "vit.attn.proj", "vit.mlp.linear_fc1", "vit.mlp.linear_fc2"))
               + by_key[("linear_proj.0", m_proj)]["a8_us"] + by_key[("linear_proj.2", m_proj)]["a8_us"]) / 1000.0
-        vit_totals[f"patches_{m_vit}"] = dict(
+        vit_linear_only_estimate[f"patches_{m_vit}"] = dict(
             bf16_ms=round(bf, 2), a16_ms=round(a16, 2), a16_vs_bf16=round(bf / a16, 3),
             a8_ms=round(a8, 2), a8_vs_bf16=round(bf / a8, 3),
         )
@@ -350,10 +397,20 @@ def main():
         vision_saved_mib=round(vis_bf16_mib - vis_pack_mib, 2),
         total_saved_mib=round((kva_bf16_mib - kva_pack_mib) + (vis_bf16_mib - vis_pack_mib), 2),
     )
-    print(f"\n=== Vision Tower Linear-Pass Total (27 ViT blocks + 2 linear_proj) ===\n{json.dumps(vit_totals, indent=2)}", flush=True)
+    print(
+        "\n=== Vision Tower Linear-Only Estimate (sum of 27*4 ViT + 2 linear_proj GEMMs; excludes attention/norms/GELU) ===\n"
+        f"{json.dumps(vit_linear_only_estimate, indent=2)}",
+        flush=True,
+    )
     print(f"\n=== Ling-3.3-flash VRAM Summary ===\n{json.dumps(vram, indent=2)}", flush=True)
 
-    payload_out = dict(gpu=info, vram=vram, vit_totals=vit_totals, kv_a=kv_a_rows, vision=vision_rows)
+    payload_out = dict(
+        gpu=info,
+        vram=vram,
+        vit_linear_only_estimate=vit_linear_only_estimate,
+        kv_a=kv_a_rows,
+        vision=vision_rows,
+    )
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(payload_out, indent=2) + "\n")

@@ -556,7 +556,13 @@ def test_cuda_graph_capture_and_replay_both_classes():
 
 @requires_sm12x
 def test_stock_fitq201_reader2_fixture_if_present():
-    """Verify exact numerical match against stock ``fitq v2.0.1`` + ``reader2`` fixture tensors."""
+    """Verify tolerance-bounded forward accuracy against stock ``fitq v2.0.1`` + ``reader2`` fixture tensors.
+
+    Checks BF16-MMA (A16: ``rel_l2 < 0.004``) and dynamic INT8-IMMA (A8: ``rel_l2 < 0.015/0.02``)
+    forward parity against FP64 matmuls using ``reader2``-decoded weights (distinct from bitwise
+    row-invariance checks in ``test_plain8_rot64_decode_oracle_and_row_invariance``), and explicitly
+    asserts that all expected ``#1404`` fixture forms are exercised with no silent skips.
+    """
     fixture_dir = os.environ.get("FITQ2_DECODED_FIXTURE")
     if not fixture_dir:
         cuteafd_root = os.environ.get("CUTEAFD_SOURCE_ROOT")
@@ -591,10 +597,15 @@ def test_stock_fitq201_reader2_fixture_if_present():
         vals = np.array([-1.0 if ((raw[i // 8] >> (i % 8)) & 1) else 1.0 for i in range(length)], dtype=np.float16)
         return torch.from_numpy(vals).cuda()
 
+    exercised_forms: set[tuple[str, int, int]] = set()
+    exercised_tensors: list[str] = []
+
     for name, entry in manifest.items():
         if entry["kind"] == "signs":
             continue
         n, k = entry["shape"]
+        rot_in = int(entry["rot_in"])
+        rot_out = int(entry["rot_out"])
         w_reader2 = decoded[name].double()  # [N, K] from stock fitq v2.0.1 reader2!
         suh = unpack_signs(packed[manifest[entry["sign_in"]]["parts"]["bits"]], k)
         s_row = packed[entry["parts"]["s_row"]].float().cpu().numpy()
@@ -603,9 +614,11 @@ def test_stock_fitq201_reader2_fixture_if_present():
         want = x.cpu().double() @ w_reader2.T
 
         if entry["kind"] == "plain8":
+            assert (rot_in, rot_out) == (128, 64), (name, rot_in, rot_out)
             u8 = packed[entry["parts"]["u8"]].view(torch.uint8).reshape(n, k).cpu().numpy()
             svh = unpack_signs(packed[entry["parts"]["out_signs"]], n)
             payload = torch.frombuffer(bytearray(stage_plain8_n64_payload(u8, s_row)), dtype=torch.uint8).cuda()
+            # Tolerance-bounded forward accuracy (not bitwise equality: BF16 MMA / INT8 IMMA rounding).
             for prec, tol in (("a16", 0.004), ("a8", 0.015)):
                 prog = compile_fitq2_plain8_rot64_decode_aot(
                     input_features=k, output_features=n, max_rows=64, precision=prec, output_dtype="f32")
@@ -615,11 +628,16 @@ def test_stock_fitq201_reader2_fixture_if_present():
                 prog.launch(x, payload, suh, svh, sc, out, scalars=(rows, limit))
                 torch.cuda.synchronize()
                 cos, rel, mx = _metrics(out[:rows], want)
-                assert cos > 0.9995 and rel < tol, (name, prec, cos, rel, mx)
+                assert cos > 0.9995 and rel < tol, (
+                    f"{name} ({prec}) exceeded tolerance: cos={cos:.6f}, rel_l2={rel:.6f} (tol={tol}), max_abs={mx:.6f}"
+                )
+            exercised_forms.add(("plain8", rot_in, rot_out))
+            exercised_tensors.append(name)
         elif entry["kind"] == "packed" and entry["code"] == "fq6":
+            assert rot_in in (16, 128) and rot_out == 1, (name, rot_in, rot_out)
             streams = packed[entry["parts"]["streams"]].view(torch.uint32).reshape(k // 16, n // 16, 48).cpu().numpy()
             payload = torch.frombuffer(bytearray(stage_fq6_input_major_payload(streams, s_row)), dtype=torch.uint8).cuda()
-            rot_in = int(entry["rot_in"])
+            # Tolerance-bounded forward accuracy (not bitwise equality: BF16 MMA / INT8 IMMA rounding).
             for prec, tol in (("a16", 0.004), ("a8", 0.02)):
                 prog = compile_fitq2_fq6_vision_aot(
                     input_features=k, output_features=n, rot_in=rot_in, max_rows=64, precision=prec, output_dtype="f32")
@@ -629,4 +647,24 @@ def test_stock_fitq201_reader2_fixture_if_present():
                 prog.launch(x, suh, payload, sc, out, scalars=(rows, limit))
                 torch.cuda.synchronize()
                 cos, rel, mx = _metrics(out[:rows], want)
-                assert cos > 0.999 and rel < tol, (name, rot_in, prec, cos, rel, mx)
+                assert cos > 0.999 and rel < tol, (
+                    f"{name} (rot_in={rot_in}, {prec}) exceeded tolerance: "
+                    f"cos={cos:.6f}, rel_l2={rel:.6f} (tol={tol}), max_abs={mx:.6f}"
+                )
+            exercised_forms.add(("fq6", rot_in, rot_out))
+            exercised_tensors.append(name)
+        else:
+            raise AssertionError(f"Unhandled fixture weight entry {name!r}: {entry!r}")
+
+    expected_forms = {
+        ("plain8", 128, 64),
+        ("fq6", 128, 1),
+        ("fq6", 16, 1),
+    }
+    assert expected_forms.issubset(exercised_forms), (
+        f"Expected #1404 fixture forms {sorted(expected_forms)} were not all exercised; "
+        f"got {sorted(exercised_forms)} across tensors {exercised_tensors}"
+    )
+    assert len(exercised_tensors) >= 4, (
+        f"Expected at least 4 #1404 fixture weight tensors to be verified, got {exercised_tensors}"
+    )
