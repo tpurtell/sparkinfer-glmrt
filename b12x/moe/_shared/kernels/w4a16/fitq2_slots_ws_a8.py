@@ -66,6 +66,7 @@ from b12x.moe._shared.trellis_codebooks import FITQ_A16_LAYOUTS, fitq_stored_wid
 
 from .fitq2_lowbit_sm120 import FitqMixedTrellisSM120LowWSA8Kernel
 from .fitq2_routed import fitq2_n64_major_tile_offset_u32
+from .fitq2_slots_ws_a8_m128 import _WsA8SlotsM128Mixin
 from .fitq_sm120_a8_coop import compute_coop_fc2_a8_layout
 from .fitq_ws_a8 import (
     FitqMixedTrellisWSA8Kernel,
@@ -94,7 +95,7 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-WS8S_VERSION = 1
+WS8S_VERSION = 2
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
@@ -182,7 +183,7 @@ def _surrogate_pair(menu_tiers):
     return menu_tiers[words.index(min(words))], menu_tiers[words.index(max(words))]
 
 
-class _WsA8SlotsMixin:
+class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
     """Slot table, code dispatch, slot-ABI GEMM kernels and the host entry, shared by both kernel families."""
 
     def _slots_setup(self, menu_tiers, slot_class: str) -> None:
@@ -222,9 +223,21 @@ class _WsA8SlotsMixin:
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
+        m128_fc1_k = (
+            (self._m128_fc1_layout["a_stages"], self._m128_fc1_layout["bc_stages"],
+             self._m128_fc1_layout["use_fp16_gate"], self.ws_m128_fc1_lpt)
+            if getattr(self, "ws_m128_fc1", False) and self._m128_fc1_layout is not None
+            else None
+        )
+        m128_fc2_k = (
+            (self._m128_fc2_layout["a_stages"], self._m128_fc2_layout["bc_stages"],
+             self._m128_fc2_layout["tile_n"])
+            if getattr(self, "ws_m128_fc2", False) and self._m128_fc2_layout is not None
+            else None
+        )
         return super().__cache_key__ + (
             ("fitq2_slots_ws_a8", WS8S_VERSION, WS8S_SLOTS, self.slot_class, self.menu,
-             bool(getattr(self, "ws_coop_fc2", False))),
+             bool(getattr(self, "ws_coop_fc2", False)), m128_fc1_k, m128_fc2_k),
         )
 
     # ------------------------------------------------------------------ slot table (kernel-parameter selects)
@@ -917,7 +930,7 @@ class _WsA8SlotsMixin:
         lo: cutlass.Constexpr[int],
         hi: cutlass.Constexpr[int],
         code: Int32,
-        active: cutlass.Constexpr,
+        occupied: Int32,
         k_size: cutlass.Constexpr,
         acc,
         iacc,
@@ -930,8 +943,8 @@ class _WsA8SlotsMixin:
         traps. Each body gets an opaque copy of ``base`` and ``tid``."""
         if cutlass.const_expr(hi - lo == 1):
             if code == Int32(self.dispatch_order[lo][0]):
-                step, blk = self._ws_kloop_menu(
-                    self.dispatch_order[lo][1], active, k_size, acc, iacc, _opaque_i32(base), _opaque_i32(tid),
+                step, blk = self._slot_m64_kloop_r2_a8(
+                    self.dispatch_order[lo][1], occupied, k_size, acc, iacc, _opaque_i32(base), _opaque_i32(tid),
                     step, blk,
                 )
             else:
@@ -939,9 +952,9 @@ class _WsA8SlotsMixin:
         else:
             mid = (lo + hi) // 2
             if code < Int32(self.dispatch_order[mid][0]):
-                step, blk = self._ws_code_dispatch(lo, mid, code, active, k_size, acc, iacc, base, tid, step, blk)
+                step, blk = self._ws_code_dispatch(lo, mid, code, occupied, k_size, acc, iacc, base, tid, step, blk)
             else:
-                step, blk = self._ws_code_dispatch(mid, hi, code, active, k_size, acc, iacc, base, tid, step, blk)
+                step, blk = self._ws_code_dispatch(mid, hi, code, occupied, k_size, acc, iacc, base, tid, step, blk)
         return step, blk
 
     # ------------------------------------------------------------------ slot-ABI GEMM kernels
@@ -1176,17 +1189,33 @@ class _WsA8SlotsMixin:
             fc1_a_src = rotation_gate
 
         workspace = self._ws_launch_args(workspace, workspace)
-        self._ws_set_phase(True)
-        self.ws_fc1_act_a8_kernel(
-            fc1_a_src, fc1_meta_src, w13s[0], g13s[0], w13s[1], g13s[1], w13s[2], g13s[2], w13s[3], g13s[3],
-            activated, intermediate_rotations, topk_weights, packed_route_indices, block_expert_ids,
-            packed_route_count, descriptor_map, gate_suh, up_suh, total_experts, *codes, *gate_counts, *up_counts,
-            active_m, workspace,
-        ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
+        if cutlass.const_expr(self.ws_m128_fc1):
+            fc1_lay = self._m128_fc1_layout
+            self.m128_fc1_act_a8_slots_kernel(
+                fc1_a_src, fc1_meta_src, w13s[0], g13s[0], w13s[1], g13s[1], w13s[2], g13s[2], w13s[3], g13s[3],
+                activated, intermediate_rotations, topk_weights, packed_route_indices, block_expert_ids,
+                packed_route_count, descriptor_map, total_experts, *codes, *gate_counts, *up_counts,
+                active_m, workspace,
+            ).launch(grid=(grid_x, 1, 1), block=[fc1_lay["threads"], 1, 1], min_blocks_per_mp=1, stream=stream)
+        else:
+            self._ws_set_phase(True)
+            self.ws_fc1_act_a8_kernel(
+                fc1_a_src, fc1_meta_src, w13s[0], g13s[0], w13s[1], g13s[1], w13s[2], g13s[2], w13s[3], g13s[3],
+                activated, intermediate_rotations, topk_weights, packed_route_indices, block_expert_ids,
+                packed_route_count, descriptor_map, gate_suh, up_suh, total_experts, *codes, *gate_counts, *up_counts,
+                active_m, workspace,
+            ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
 
-        self._ws_set_phase(False)
         fc2_slots = (w2s[0], g2s[0], w2s[1], g2s[1], w2s[2], g2s[2], w2s[3], g2s[3])
-        if cutlass.const_expr(self.ws_coop_fc2):
+        if cutlass.const_expr(self.ws_m128_fc2):
+            fc2_lay = self._m128_fc2_layout
+            self.m128_fc2_a8_slots_kernel(
+                activated, *fc2_slots, output_out, down_svh, topk_weights, packed_route_indices,
+                block_expert_ids, packed_route_count, descriptor_map, total_experts, *codes, *fc2_counts,
+                active_m, workspace, accum_shift,
+            ).launch(grid=(grid_x, 1, 1), block=[fc2_lay["threads"], 1, 1], min_blocks_per_mp=1, stream=stream)
+        elif cutlass.const_expr(self.ws_coop_fc2):
+            self._ws_set_phase(False)
             # The cooperative FC2 decodes fq2 / fq3 only: taken when every slot code is one of them or absent.
             coop_ok = Int32(1)
             for s in cutlass.range_constexpr(WS8S_SLOTS):
@@ -1211,6 +1240,7 @@ class _WsA8SlotsMixin:
                     workspace, accum_shift, grid_x, stream,
                 )
         else:
+            self._ws_set_phase(False)
             self._ws_launch_fc2_slots(
                 activated, fc2_slots, output_out, down_svh, topk_weights, packed_route_indices, block_expert_ids,
                 packed_route_count, descriptor_map, total_experts, codes, fc2_counts, active_m, workspace,
@@ -1262,7 +1292,10 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
         self._slots_setup(menu_tiers, slot_class)
         self.ws_coop_fc2 = False
         self.coop_dispatch_order = ()
+        self._slots_init_m128(max_shared_mem=max_shared_mem, route_num_experts=route_num_experts)
         self._ws_set_phase(True)
+        self.ws_smem_bytes = self._ws_max_smem_bytes
+        self.shared_words = self._ws_max_shared_words
 
     def _ws_kloop_menu(self, ci, active, k_size, acc, iacc, base, tid, step, blk):
         return self._ws_kloop_fitq_a8(ci, active, k_size, acc, iacc, base, tid, step, blk)
@@ -1292,16 +1325,6 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
         valid_rbs = Int32(0)
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
             valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 8))
-        ws_base = self._ws_base(workspace)
-        slice_done_base = ws_base + Int64(self.WS_SLICE_DONE_OFF)
-        fin_cursor_base = ws_base + Int64(self.WS_FIN_CURSOR_OFF)
-        fin_done_base = ws_base + Int64(self.WS_FIN_DONE_OFF)
-        slot_epoch_base = ws_base + Int64(self.WS_SLOT_EPOCH_OFF)
-        slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
-        tok_exp_base = ws_base + self._ws_token_offset(workspace)
-        if cutlass.const_expr(self._ws_fc2_tok_base is not None):
-            tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
-        cons_done_addr = ws_base + Int64(8)
         expected_slice_tiles = valid_rbs * Int32(self.ws_fc2_slice_nt)
         step = Int32(0)
         blk = Int32(0)
@@ -1326,60 +1349,46 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
 
                 if cutlass.const_expr(is_fc1):
                     if cutlass.const_expr(self.driver.activation_is_gated):
-                        # Pass 0: Gate -> pre-row-scale compact 10-bit SMEM
-                        gcode = ld_shared_i32_relaxed(hdr + Int32(12))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), gcode, active, k_size, acc, iacc, base, tid, step, blk
+                        # Runtime proj loop shares ONE balanced menu dispatch tree across Gate & Up!
+                        proj_i = Int32(0)
+                        while proj_i < Int32(2):
+                            pcode = ld_shared_i32_relaxed(
+                                hdr + cutlass.select_(proj_i == Int32(0), Int32(12), Int32(32))
+                            )
+                            for i in cutlass.range_constexpr(n_acc):
+                                acc[i][0] = Float32(0.0)
+                            step, blk = self._ws_code_dispatch(
+                                0, len(self.dispatch_order), pcode, occupied, k_size, acc, iacc, base, tid, step, blk
+                            )
+                            valid = ld_shared_i32_relaxed(hdr)
+                            if proj_i == Int32(0):
+                                self._ws_store_gate_s10_a8(acc, tid, base, valid)
+                                if cutlass.const_expr(self.ws_n == 256):
+                                    _consumer_bar_sync()
+                                else:
+                                    _consumer_bar_sync_128()
+                            else:
+                                nt = ld_shared_i32_relaxed(hdr + Int32(8))
+                                gscale = ld_shared_f32(hdr + Int32(16))
+                                lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
+                                hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
+                                grs = lo_grs | (hi_grs << Int64(32))
+                                uscale = ld_shared_f32(hdr + Int32(36))
+                                lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
+                                hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
+                                urs = lo_urs | (hi_urs << Int64(32))
+                                self._ws_act_store_s10_a8(
+                                    acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
+                                    c_out, intermediate_rotations, topk_weights, workspace,
                                 )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        self._ws_store_gate_s10_a8(acc, tid, base, valid)
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-
-                        # Pass 1: Up -> fuse with 10-bit gate SMEM -> SwiGLU/SiTU -> H128 -> INT8 + tok_exp
-                        ucode = ld_shared_i32_relaxed(hdr + Int32(32))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
-                                )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                        gscale = ld_shared_f32(hdr + Int32(16))
-                        lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                        hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                        grs = lo_grs | (hi_grs << Int64(32))
-                        uscale = ld_shared_f32(hdr + Int32(36))
-                        lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
-                        hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
-                        urs = lo_urs | (hi_urs << Int64(32))
-                        self._ws_act_store_s10_a8(
-                            acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
-                            c_out, intermediate_rotations, topk_weights, workspace,
-                        )
+                            proj_i += Int32(1)
                     else:
                         ucode = ld_shared_i32_relaxed(hdr + Int32(32))
                         for i in cutlass.range_constexpr(n_acc):
                             acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
-                                )
+                        step, blk = self._ws_code_dispatch(
+                            0, len(self.dispatch_order), ucode, occupied, k_size, acc, iacc, base, tid, step, blk
+                        )
                         valid = ld_shared_i32_relaxed(hdr)
                         nt = ld_shared_i32_relaxed(hdr + Int32(8))
                         uscale = ld_shared_f32(hdr + Int32(36))
@@ -1394,13 +1403,9 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                     dcode = ld_shared_i32_relaxed(hdr + Int32(12))
                     for i in cutlass.range_constexpr(n_acc):
                         acc[i][0] = Float32(0.0)
-                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                        if occupied == Int32(active):
-                            # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                            # slot's runtime code (tile header); a code outside the menu traps.
-                            step, blk = self._ws_code_dispatch(
-                                0, len(self.dispatch_order), dcode, active, k_size, acc, iacc, base, tid, step, blk
-                            )
+                    step, blk = self._ws_code_dispatch(
+                        0, len(self.dispatch_order), dcode, occupied, k_size, acc, iacc, base, tid, step, blk
+                    )
                     valid = ld_shared_i32_relaxed(hdr)
                     nt = ld_shared_i32_relaxed(hdr + Int32(8))
                     dscale = ld_shared_f32(hdr + Int32(16))
@@ -1426,13 +1431,14 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                         else:
                             _consumer_bar_sync_128()
                         if tid == Int32(0):
+                            ws_base_t = self._ws_base(workspace)
                             prev = _atom_add_acq_rel_gpu(
-                                slice_done_base + Int64(slice_id) * Int64(4), Int32(1)
+                                ws_base_t + Int64(self.WS_SLICE_DONE_OFF) + Int64(slice_id) * Int64(4), Int32(1)
                             )
                             is_last = (prev == expected_slice_tiles - Int32(1)).to(Int32)
                             if is_last != Int32(0):
                                 _st_release_gpu_u32(
-                                    slot_ready_base + Int64(ring_slot) * Int64(4),
+                                    ws_base_t + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4),
                                     Uint32(need_epoch + Int32(1)),
                                 )
                             st_shared_i32(base + Int32(self.ws_cons_flag_off), is_last)
@@ -1450,7 +1456,7 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                                 n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
                                 c_out, workspace, accum_shift,
                             )
-                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
+                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + (ti % Int32(_TILE_STAGES)) * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
 
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
@@ -1471,6 +1477,8 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                 _consumer_bar_sync()
             else:
                 _consumer_bar_sync_128()
+            ws_base_e = self._ws_base(workspace)
+            cons_done_addr = ws_base_e + Int64(8)
             if tid == Int32(0):
                 cd = _atom_add_acq_rel_gpu(cons_done_addr, Int32(1))
                 st_shared_i32(
@@ -1482,17 +1490,20 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
             else:
                 _consumer_bar_sync_128()
             if ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off)) != Int32(0):
+                tok_exp_base = ws_base_e + self._ws_token_offset(workspace)
+                if cutlass.const_expr(self._ws_fc2_tok_base is not None):
+                    tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
                 i_tok = tid
                 while i_tok < active_m:
                     _st_global_s32(tok_exp_base + Int64(i_tok) * Int64(4), Int32(0))
                     i_tok += Int32(self.ws_consumer_threads)
                 if tid < Int32(self.ws_fc2_n_slices):
-                    _st_global_s32(slice_done_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(fin_cursor_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(fin_done_base + Int64(tid) * Int64(4), Int32(0))
+                    _st_global_s32(ws_base_e + Int64(self.WS_SLICE_DONE_OFF) + Int64(tid) * Int64(4), Int32(0))
+                    _st_global_s32(ws_base_e + Int64(self.WS_FIN_CURSOR_OFF) + Int64(tid) * Int64(4), Int32(0))
+                    _st_global_s32(ws_base_e + Int64(self.WS_FIN_DONE_OFF) + Int64(tid) * Int64(4), Int32(0))
                 if tid < Int32(self.ws_fc2_ring_slots):
-                    _st_global_s32(slot_epoch_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(slot_ready_base + Int64(tid) * Int64(4), Int32(0))
+                    _st_global_s32(ws_base_e + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(tid) * Int64(4), Int32(0))
+                    _st_global_s32(ws_base_e + Int64(self.WS_SLOT_READY_OFF) + Int64(tid) * Int64(4), Int32(0))
                 if tid == Int32(0):
                     _st_global_s32(cons_done_addr, Int32(0))
 
@@ -1526,14 +1537,16 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
             route_num_experts=route_num_experts,
         )
         self._slots_setup(menu_tiers, slot_class)
-        # The C6 base drops the cooperative FC2 whenever a native code is present. In a class binary it is kept when
-        # the menu holds fq2 / fq3 (bodies for those codes only, chosen at launch), on the paired program's terms.
+        self.ws_coop_fc2 = False
+        self.coop_dispatch_order = ()
+        self._coop_fc2_layout = None
+        self._slots_init_m128(max_shared_mem=max_shared_mem, route_num_experts=route_num_experts)
+        # Keep cooperative FC2 only when M=128 FC2 is not active (e.g. cap=1024 on SM120).
         d = self.driver
         coop_idx = tuple(ci for ci, kind in enumerate(self.kinds) if kind in WS8S_COOP_CODES)
         self.coop_dispatch_order = tuple(sorted((self.menu[ci], ci) for ci in coop_idx))
-        self._coop_fc2_layout = None
-        if (coop_idx and int(d.size_m) >= 1024 and not self.ws_fc2_in_kernel_finalize and self.ws_fc2_n_slices == 1
-                and int(d.moe_block_size) == 64 and self.hidden_size % 128 == 0):
+        if (not self.ws_m128_fc2 and coop_idx and int(d.size_m) >= 1024 and not self.ws_fc2_in_kernel_finalize
+                and self.ws_fc2_n_slices == 1 and int(d.moe_block_size) == 64 and self.hidden_size % 128 == 0):
             self._coop_fc2_layout = compute_coop_fc2_a8_layout(
                 block_m=64, tile_n=128, max_bits=max(self.ws_bits[ci] for ci in coop_idx),
                 max_shared_mem=int(max_shared_mem),
@@ -1678,71 +1691,58 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
 
                 if cutlass.const_expr(is_fc1):
                     if cutlass.const_expr(self.driver.activation_is_gated):
-                        gcode = ld_shared_i32_relaxed(hdr + Int32(12))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), gcode, active, k_size, acc, iacc, base, tid, step, blk
-                                )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        if cutlass.const_expr(self.ws_fp16_gate):
-                            gscale = ld_shared_f32(hdr + Int32(16))
-                            lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                            hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                            grs = lo_grs | (hi_grs << Int64(32))
-                            self._ws_store_gate_fp16_a8(acc, tid, base, valid, gscale, grs)
-                        else:
-                            self._ws_store_gate_s10_a8(acc, tid, base, valid)
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-
-                        ucode = ld_shared_i32_relaxed(hdr + Int32(32))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
-                                )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                        uscale = ld_shared_f32(hdr + Int32(36))
-                        lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
-                        hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
-                        urs = lo_urs | (hi_urs << Int64(32))
-                        if cutlass.const_expr(self.ws_fp16_gate):
-                            self._ws_act_store_fp16_a8(
-                                acc, tid, base, hdr, nt, valid, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
+                        proj_i = Int32(0)
+                        while proj_i < Int32(2):
+                            pcode = ld_shared_i32_relaxed(
+                                hdr + cutlass.select_(proj_i == Int32(0), Int32(12), Int32(32))
                             )
-                        else:
-                            gscale = ld_shared_f32(hdr + Int32(16))
-                            lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                            hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                            grs = lo_grs | (hi_grs << Int64(32))
-                            self._ws_act_store_s10_a8(
-                                acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
+                            for i in cutlass.range_constexpr(n_acc):
+                                acc[i][0] = Float32(0.0)
+                            step, blk = self._ws_code_dispatch(
+                                0, len(self.dispatch_order), pcode, occupied, k_size, acc, iacc, base, tid, step, blk
                             )
+                            valid = ld_shared_i32_relaxed(hdr)
+                            if proj_i == Int32(0):
+                                if cutlass.const_expr(self.ws_fp16_gate):
+                                    gscale = ld_shared_f32(hdr + Int32(16))
+                                    lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
+                                    hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
+                                    grs = lo_grs | (hi_grs << Int64(32))
+                                    self._ws_store_gate_fp16_a8(acc, tid, base, valid, gscale, grs)
+                                else:
+                                    self._ws_store_gate_s10_a8(acc, tid, base, valid)
+                                if cutlass.const_expr(self.ws_n == 256):
+                                    _consumer_bar_sync()
+                                else:
+                                    _consumer_bar_sync_128()
+                            else:
+                                nt = ld_shared_i32_relaxed(hdr + Int32(8))
+                                uscale = ld_shared_f32(hdr + Int32(36))
+                                lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
+                                hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
+                                urs = lo_urs | (hi_urs << Int64(32))
+                                if cutlass.const_expr(self.ws_fp16_gate):
+                                    self._ws_act_store_fp16_a8(
+                                        acc, tid, base, hdr, nt, valid, uscale, urs,
+                                        c_out, intermediate_rotations, topk_weights, workspace,
+                                    )
+                                else:
+                                    gscale = ld_shared_f32(hdr + Int32(16))
+                                    lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
+                                    hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
+                                    grs = lo_grs | (hi_grs << Int64(32))
+                                    self._ws_act_store_s10_a8(
+                                        acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
+                                        c_out, intermediate_rotations, topk_weights, workspace,
+                                    )
+                            proj_i += Int32(1)
                     else:
                         ucode = ld_shared_i32_relaxed(hdr + Int32(32))
                         for i in cutlass.range_constexpr(n_acc):
                             acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                                # slot's runtime code (tile header); a code outside the menu traps.
-                                step, blk = self._ws_code_dispatch(
-                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
-                                )
+                        step, blk = self._ws_code_dispatch(
+                            0, len(self.dispatch_order), ucode, occupied, k_size, acc, iacc, base, tid, step, blk
+                        )
                         valid = ld_shared_i32_relaxed(hdr)
                         nt = ld_shared_i32_relaxed(hdr + Int32(8))
                         uscale = ld_shared_f32(hdr + Int32(36))
@@ -1763,13 +1763,9 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                     dcode = ld_shared_i32_relaxed(hdr + Int32(12))
                     for i in cutlass.range_constexpr(n_acc):
                         acc[i][0] = Float32(0.0)
-                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                        if occupied == Int32(active):
-                            # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by the
-                            # slot's runtime code (tile header); a code outside the menu traps.
-                            step, blk = self._ws_code_dispatch(
-                                0, len(self.dispatch_order), dcode, active, k_size, acc, iacc, base, tid, step, blk
-                            )
+                    step, blk = self._ws_code_dispatch(
+                        0, len(self.dispatch_order), dcode, occupied, k_size, acc, iacc, base, tid, step, blk
+                    )
                     valid = ld_shared_i32_relaxed(hdr)
                     nt = ld_shared_i32_relaxed(hdr + Int32(8))
                     dscale = ld_shared_f32(hdr + Int32(16))
@@ -1795,13 +1791,14 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                         else:
                             _consumer_bar_sync_128()
                         if tid == Int32(0):
+                            ws_base_t = self._ws_base(workspace)
                             prev = _atom_add_acq_rel_gpu(
-                                slice_done_base + Int64(slice_id) * Int64(4), Int32(1)
+                                ws_base_t + Int64(self.WS_SLICE_DONE_OFF) + Int64(slice_id) * Int64(4), Int32(1)
                             )
                             is_last = (prev == expected_slice_tiles - Int32(1)).to(Int32)
                             if is_last != Int32(0):
                                 _st_release_gpu_u32(
-                                    slot_ready_base + Int64(ring_slot) * Int64(4),
+                                    ws_base_t + Int64(self.WS_SLOT_READY_OFF) + Int64(ring_slot) * Int64(4),
                                     Uint32(need_epoch + Int32(1)),
                                 )
                             st_shared_i32(base + Int32(self.ws_cons_flag_off), is_last)
@@ -1819,7 +1816,7 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                                 n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
                                 c_out, workspace, accum_shift,
                             )
-                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
+                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + (ti % Int32(_TILE_STAGES)) * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
 
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
