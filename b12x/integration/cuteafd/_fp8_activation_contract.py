@@ -25,8 +25,9 @@ def post_silu_contract_key(activation: str, limit: float) -> tuple[str, ...]:
 def ling_fixed_fp8_geometry(name: str, hidden: int, experts: int, top_k: int,
                             intermediate: int, tp: int, width: int, weights: str,
                             activations: str, activation: str, limit: float) -> bool:
-    """True only for the explicitly named Ling native class/whole-H128 width."""
-    if name not in (LING_ONCE0, LING_POST10):
+    """Validate both Ling families, selecting the fixed brick only for Ling-3."""
+    fixed = name in (LING_ONCE0, LING_POST10)
+    if not fixed and name not in ("ling33", "ling33_post10"):
         if activation == SILU_FP32_ONCE:
             raise ValueError("unclamped FP32-once must bind the explicit Ling native class")
         return False
@@ -34,11 +35,11 @@ def ling_fixed_fp8_geometry(name: str, hidden: int, experts: int, top_k: int,
             or tp not in range(1, 9)
             or width not in {128 * (10 // tp), 128 * ((10 + tp - 1) // tp)}):
         raise ValueError("Ling native FP8 requires an exact whole-H128 expert slice")
-    expected = SILU_FP32_ONCE if name == LING_ONCE0 else SILU_POST_CLAMP
-    if activation != expected or (name == LING_POST10 and limit != 10.0):
+    expected = SILU_FP32_ONCE if name in (LING_ONCE0, "ling33") else SILU_POST_CLAMP
+    if activation != expected or (expected == SILU_POST_CLAMP and limit != 10.0):
         raise ValueError("Ling FP8 class cannot alias another activation")
     post_silu_contract_key(activation, limit)
-    return True
+    return fixed
 
 
 def ling_fixed_fp8_decode_groups(max_rows: int) -> int:

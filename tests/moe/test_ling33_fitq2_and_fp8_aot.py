@@ -1,5 +1,4 @@
-"""Phase 1 covers the offline Ling-3.3 FITQ 2.0 contract and mocked export.
-Wide fp8_moe export coverage belongs to Phase 2."""
+"""Ling-3.3 FITQ 2.0 and native FP8 offline export contracts."""
 import json
 import sys
 from types import SimpleNamespace
@@ -102,3 +101,57 @@ def test_export_binding(tmp_path, monkeypatch):
         driver.swiglu_limit = 9.0
         with pytest.raises(ValueError, match="compiler bound"):
             exporter.export(p, tmp_path)
+
+
+@pytest.mark.parametrize("arch", sorted(fsp.SMS))
+def test_fp8_routes(monkeypatch, arch):
+    import export_ling33_experts as exporter
+    from b12x.integration.cuteafd import fp8_moe as moe
+
+    spark = arch == "sm_121a"
+    monkeypatch.setattr(moe.torch.cuda, "get_device_capability", lambda device=None: (12, int(spark)))
+    monkeypatch.setattr(moe, "compile_program", lambda launch, **kwargs: (launch, kwargs))
+    cells = list(exporter.fp8_programs(arch))
+    caps = {64, 128, 2752, 4096} | ({8192} if spark else set())
+    assert {(p["geometry"], p["tp"], p["cap"]) for p in cells} == {
+        (name, tp, cap) for name in ("ling33", "ling33_post10")
+        for tp in range(1, 9 if spark else 3) for cap in caps}
+    for p in cells:
+        launch, kw = exporter.compile_fp8(p)
+        g = kw["geometry"]
+        json.dumps(g)  # exported as the offline manifest binding
+        activation, limit = (("silu_fp32_once", 0.0) if p["geometry"] == "ling33"
+                             else ("silu_post_clamp_fp32_product", 10.0))
+        assert (g["activation"], g["swiglu_limit"]) == (activation, limit)
+        assert (g["hidden"], g["experts"], g["top_k"], g["intermediate"]) == (4096, 512, 8, 1280)
+        assert g["wire"] == spark and g["max_rows"] == p["cap"]
+        assert kw["scratch"]["scratch"](p["cap"]) > 0
+        assert g["row_addresses"] == (p["cap"] == 8192)
+        if g["row_addresses"]:
+            assert g["route"] == "stream"
+            assert kw["operands"][0].dtype == kw["operands"][-2].dtype == moe.torch.int64
+            assert launch.gate_up.post_silu_key == (activation,)
+        else:
+            assert g["requested_route"] == "auto"
+            assert launch.decode.swiglu.post_silu_key == (activation,)
+            if p["cap"] <= 128:
+                assert g["route"] == "decode"
+            elif spark:
+                assert launch.prefill.gate_up.post_silu_key == (activation,)
+
+
+def test_wide_fp8_activation_identity():
+    from dataclasses import replace
+    from b12x.integration.cuteafd.fp8_moe import GEOMETRIES
+
+    once, post = GEOMETRIES["ling33"], GEOMETRIES["ling33_post10"]
+    for g in (once, post):
+        assert not g.ling_fixed64
+        with pytest.raises(ValueError):
+            replace(g, activation="silu_bf16_product")
+        with pytest.raises(ValueError):
+            replace(g, swiglu_limit=7.0)
+        with pytest.raises(ValueError):
+            replace(g, experts=256)
+    with pytest.raises(ValueError):
+        replace(once, swiglu_limit=-0.0)

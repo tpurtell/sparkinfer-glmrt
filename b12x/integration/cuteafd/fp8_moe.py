@@ -398,10 +398,6 @@ class Fp8MoeGeometry:
 
     @property
     def ling_fixed64(self) -> bool:
-        # Legacy calls do not infer this policy from shape. Class-specific
-        # registry/package selection is a later, separately gated cut.
-        if self.name not in (LING_ONCE0, LING_POST10) and self.activation != SILU_FP32_ONCE:
-            return False
         return ling_fixed_fp8_geometry(self.name, self.hidden, self.experts, self.top_k,
             self.intermediate, self.tp, self.slice, self.weights, self.activations,
             self.activation, self.swiglu_limit)
@@ -456,6 +452,11 @@ def ling3_fp8_geometry(*, limit: float) -> Fp8MoeGeometry:
 
 # MiMo V2 Flash (no SwiGLU clamp in its config) and the GLM 5.3 MTP layer.
 GEOMETRIES = {
+    # Ling-3.3 uses shared auto dispatch and merged Spark waves, including
+    # the post-SiLU clamp on L64..71. No Ling-3 fixed64 decode policy.
+    "ling33": Fp8MoeGeometry("ling33", 4096, 512, 8, 1280, activation=SILU_FP32_ONCE),
+    "ling33_post10": Fp8MoeGeometry("ling33_post10", 4096, 512, 8, 1280,
+                                   swiglu_limit=10.0, activation="silu_post_clamp_fp32_product"),
     "step5": Fp8MoeGeometry("step5", hidden=4096, experts=352, top_k=8, intermediate=1536,
                               swiglu_limit=7.0, activation="silu_post_clamp_fp32_product"),
     "step5_bf16": Fp8MoeGeometry("step5_bf16", hidden=4096, experts=352, top_k=8, intermediate=1536,
