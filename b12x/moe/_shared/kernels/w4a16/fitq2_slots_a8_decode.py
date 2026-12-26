@@ -13,37 +13,24 @@ Per work item (route block, N tile, projection) the GEMM kernels:
   4 levels for 13 codes) to that code's K-loop body; the default leaf (a code outside the menu, including the
   absent-slot code 0) executes ``trap``. Host validation (:mod:`.fitq2_slots`) makes it unreachable.
 
-Each body is the 1-warp-per-N16 4-byte-scale routed INT8 body (``_decode_s8`` + ``a8_rescale``) keyed by a menu
-index instead of a tier, so the bits of an expert equal the paired kernel's (the FP32 K1024 order and quantiser
-math are identical) while keeping the slot ABI's shared-memory layout independent of the paired class's 8-byte
-factored-centre / ``4w x 2 N16`` specialization:
-
-- cooperative routes: a body's ring depth drops (never below 2) until its 1-warp-per-N16 layout fits the class
-  budget ``(100 KiB // CTAs) - 1 KiB`` of the route's pinned CTAs/SM (the widest bodies only; C6's
-  ``_native_rings``);
-- split-K routes: the ring stride is the body's own tile (the paired kernel strides by the pair's widest tile)
-  and the ring depth is per code under the same budget.
+The rotation, activation and GEMM bodies are those of the paired class :class:`W4A16MixedTrellisFitqA8Decode`
+(#1054's winner, #1361), keyed by a menu index instead of a tier: a change to that file changes the slot programs too.
+The bits of an expert equal the paired kernel's. Only the rings differ (:meth:`_coop_shape`, :meth:`_split_ring`):
+each code's depth drops, never below 2, until its layout fits the budget ``(100 KiB // CTAs) - 1 KiB`` of the route's
+pinned CTAs/SM, and split-K rings stride by the code's own tile (the pair's stride by its widest).
 
 Width classes (#1053 ticket (p), RESULTS.md section 5, signed off by agy and codex): ``L`` = fq0p5..fq2p5,
 ``M`` = L + fq3, fq3p5, ``H`` = M + fq4, fq4p5, fq6, ``X`` = H + fq5, fq5p5 (#1193; the other paths have fq5 in class
 H already). A layer runs the smallest class holding all its codes.
 Routes come from the class's widest tile (:func:`a8r_routes`), and every route is checked for every code of the
 menu, so a graph captured for one layer's slots stays valid for any layer the binary serves (DESIGN section 5.2).
-Launch bounds are pinned per route from the 1-warp-per-N16 occupancy model (:func:`a8r_route_min_blocks_per_mp`,
-via :func:`a8s_route_ctas`), independent of the paired class's own :func:`a8r_paired_launch_shape`.
+Launch bounds are pinned per route: the best :func:`a8r_paired_launch_shape` among the class's own codes.
 
 fq5 and fq5p5 (:data:`A8S_ROW_SUM_CODES`, class X only): ``2q - 2*centre`` reaches 229 and 195, too much for an INT8
-weight. Their bodies multiply the raw code, ``u8`` times the INT8 activations, and add ``2 * dot - 2*centre * sum_a``
-per K128 block, the exact integer the contract of :mod:`.fitq2_routed_a8_decode` asks for. It is at most
-``128 * 127 * 229 = 3722624``, below the ``2^22`` the FP32 conversion holds, for every ``K``: the quantiser gives
-``|a| <= 127`` (``|x| <= amax`` and ``inv = fl(127 / amax)``, so ``fl(x * inv)`` rounds to 127 at most), and 128 would
-fit too (3751936). ``sum_a``, the block's
-row sum, is computed once per route and block while the activations are quantised and stored beside the block scale, so
-it depends on nothing but the row. Class X stores 8 B per block for that; classes L, M and H keep the 4 B scale.
-
-The paired class :class:`W4A16MixedTrellisFitqA8Decode` carries the 1- and 2-code fast path (factored-centre 8B
-scales, ``4w x 2 N16`` + K256 cooperative slabs, and :func:`a8r_paired_launch_shape`), while this subclass keeps
-the 4-byte-scale slot bodies and 1-warp-per-N16 bounds intact (DESIGN-1053 D7).
+weight. Like every code but fq6 they multiply the raw ``q`` and take the centre out per K128 block with the row sum of
+the activations, here ``u8`` times ``s8``. The result is at most ``128 * 127 * 229 = 3722624``, below the ``2^22`` the
+FP32 conversion holds, for every ``K``: the quantiser gives ``|a| <= 127`` (``|x| <= amax`` and
+``inv = fl(127 / amax)``, so ``fl(x * inv)`` rounds to 127 at most), and 128 would fit too (3751936).
 """
 from __future__ import annotations
 
@@ -96,8 +83,7 @@ A8S_CLASSES: dict[str, tuple[str, ...]] = {
     "X": A8R_CODES[:12] + ("fq5", "fq5p5") + A8R_CODES[12:],   # + fq5, fq5p5
 }
 A8S_CLASS_ORDER = ("L", "M", "H", "X")
-# Codes whose centre is half a unit off an integer and whose doubled fragment does not fit a byte: their bodies
-# multiply the raw ``q`` (``u8``) and take the centre out per K128 block with the row sum of the activations.
+# Codes whose centre is half a unit off an integer and whose raw ``q`` passes 127: ``u8 x s8``, class X only.
 A8S_ROW_SUM_CODES = A8R_REFUSED
 # (SM121, hidden size, expert width) at which a class X program spills registers, by the offline audit
 # (scripts/fitq2_slot_programs.py): refused. GLM-5.4's experts on two RTX cards; they have no fq5 or fq5p5.
@@ -267,10 +253,13 @@ def a8s_plan_route(
     # as the menu's widest rings leave room for it.
     shapes = [a8r_paired_launch_shape(k, nt, b_sub, tw, sm121=sm121) for tw in (*own, max_tw)]
     ctas = max(bound for cta_threads, bound, _ in shapes if cta_threads == threads)
-    budget = a8s_budget_bytes(ctas)
-    fitted = [fit(tw, budget) for tw in tws]
-    stages, smem = tuple(st for st, _ in fitted), max(b for _, b in fitted)
-    ctas = min(ctas, _SM_SMEM // (smem + _CTA_RESERVE))
+    while True:
+        budget = a8s_budget_bytes(ctas)
+        stages, sizes = zip(*(fit(tw, budget) for tw in tws))
+        smem = max(sizes)
+        if smem <= budget or ctas == 1:
+            break
+        ctas -= 1
     if smem > A8D_SMEM_LIMIT:
         raise ValueError(f"routed INT8 decode slots {name} K={k}: route (nt={nt}, b_sub={b_sub}) needs {smem} B of "
                          f"shared memory (> {A8D_SMEM_LIMIT})")

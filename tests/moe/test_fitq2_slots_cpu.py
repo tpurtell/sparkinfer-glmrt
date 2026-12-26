@@ -13,7 +13,12 @@ import torch
 
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
-from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import A8R_COOP_BSUB, a8r_coop_stages
+from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import (
+    A8R_COOP_BSUB,
+    a8r_coop_config,
+    a8r_coop_smem_layout,
+    a8r_paired_launch_shape,
+)
 
 M = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
      "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046}
@@ -175,29 +180,32 @@ def test_route_plans_fit_every_menu_code(cls, geom, sm121):
             for kind, stages in zip(kinds, plan.stages):
                 tw = a8s._tile_words(kind)
                 if b_sub == A8R_COOP_BSUB:
-                    assert 2 <= stages <= a8r_coop_stages(nt, tw)
-                    assert a8s.a8s_coop_layout(nt, tw, stages, cls == "X")[4] <= plan.smem
+                    shape = (nt, tw, k // 128, sm121, max(map(a8s._tile_words, kinds)))
+                    assert 2 <= stages <= a8r_coop_config(*shape)[3]
+                    assert a8r_coop_smem_layout(*shape, stages)[4] <= plan.smem
                 else:
                     assert 1 <= stages <= 3
                     assert a8s.a8s_split_bytes(k, nt, b_sub, tw, stages) <= plan.smem
 
 
 def test_route_ctas_follow_the_paired_programs_of_the_class():
-    """The pinned CTAs of a route are the best paired residency among the layers the class serves: never below any
-    of its own codes' paired launch bound."""
-    from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import a8r_route_min_blocks_per_mp
-
+    """The pinned CTAs of a route are the best paired residency among the layers the class serves, or as many as its
+    shared memory leaves room for."""
     for cls in ("L", "M", "H", "X"):
         for nt, b_sub in ((4, 0), (8, 0), (2, 2)):
-            got = a8s.a8s_route_ctas(cls, 2048, nt, b_sub, sm121=False, gated=True, is_fc1=True)
+            plan = a8s.a8s_plan_route(cls, a8s.A8S_CLASSES[cls], k=2048, n16=32, nt=nt, b_sub=b_sub, sm121=False,
+                                      gated=True, is_fc1=True)
+            most = 102400 // (plan.smem + 1024)
             for kind in a8s._class_own_codes(cls):
-                assert got >= a8r_route_min_blocks_per_mp(2048, nt, b_sub, (a8s._tile_words(kind),))
+                threads, bound, _ = a8r_paired_launch_shape(2048, nt, b_sub, a8s._tile_words(kind), sm121=False)
+                if threads == plan.threads:
+                    assert plan.ctas >= min(bound, most)
 
 
 @pytest.mark.parametrize("sm121", [False, True])
 def test_class_x_routes_are_class_hs_with_the_same_blocks_per_sm(sm121):
     """A layer without fq5 and fq5p5 loses no residency on class X: same routes, same CTAs/SM, and its codes keep their
-    rings (the row sums' 128 B come out of the slack)."""
+    rings."""
     for hidden, inter in ((4096, 2048), (4096, 1024), (4096, 512), (4096, 256), (1536, 1536), (1536, 768), (1536, 384)):
         routes = {c: a8s.a8s_routes(hidden, inter, c, max_rows=64, sm121=sm121) for c in "HX"}
         assert routes["H"] == routes["X"]

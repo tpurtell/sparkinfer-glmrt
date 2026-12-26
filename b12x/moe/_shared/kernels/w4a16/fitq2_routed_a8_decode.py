@@ -268,7 +268,7 @@ def a8r_coop_stages(nt: int, tile_words: int) -> int:
 
 
 def _a8r_legacy_coop_smem_bytes(nt: int, tile_words: int) -> int:
-    """Shared memory bytes of the legacy 1-warp-per-N16 K128 cooperative CTA (4B asc, ``a_off=128``)."""
+    """Shared bytes a 1-warp-per-N16 K128 cooperative CTA would take: what the paired launch bounds are pinned from."""
     stages = a8r_coop_stages(nt, tile_words)
     a_off = 128
     asc_off = a_off + stages * (8 * A8R_STAGE_STRIDE)

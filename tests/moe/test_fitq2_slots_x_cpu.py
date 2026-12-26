@@ -216,9 +216,9 @@ for codes, want in ((dict(tier_bits=[1035]), "X"), (dict(tier_bits=[2020, 10355]
     fs._CACHE.clear()
     launch = fs.compile_fitq2_slots(**kw, **codes)
     kernel = seen.pop()
-    assert launch.slot_class == want == kernel.slot_class and kernel._factored_asc == (want == "X"), codes
-    size = 8 if want == "X" else 4        # bytes per route and K128 block, FC1's gate and up tables back to back
-    assert kernel.layout["asc_up"] - kernel.layout["asc_gate"] == 16 * 8 * (1536 // 128) * size, codes
+    assert launch.slot_class == want == kernel.slot_class, codes
+    # 8 B per route and K128 block, FC1's gate and up tables back to back
+    assert kernel.layout["asc_up"] - kernel.layout["asc_gate"] == 16 * 8 * (1536 // 128) * 8, codes
 try:
     fs.compile_fitq2_slots(**kw, tier_bits=[1035], slot_class="H")
 except ValueError as e:
@@ -230,9 +230,8 @@ print("plans ok")
 
 
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
-def test_the_int8_decode_plans_class_x_and_leaves_class_h_without_row_sums(arch):
-    """fq5 and fq5p5 layers reach the compiler as class X; only X stores row sums beside the block scales."""
-    assert [a8s.a8s_row_sums(c) for c in "LMHX"] == [False, False, False, True]
+def test_the_int8_decode_plans_class_x_for_fq5_and_fq5p5_alone(arch):
+    """fq5 and fq5p5 layers reach the compiler as class X, other layers as the class of their codes."""
     proc = subprocess.run([sys.executable, "-c", _A8_PLANS, arch], capture_output=True, text=True, timeout=600,
                           cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
     assert proc.returncode == 0 and "plans ok" in proc.stdout, proc.stdout[-2000:] + proc.stderr[-4000:]
@@ -284,17 +283,14 @@ def test_menu_masks_of_x_and_h_differ_by_the_bits_of_their_codes_alone():
 
 @pytest.mark.parametrize("hidden,width", [(1536, 1536), (1536, 768), (1536, 384), (4096, 2048), (4096, 1024),
                                           (4096, 512), (4096, 256), (6144, 2048), (6144, 1024)])
-@pytest.mark.parametrize("slot_class", "LMHX")
-def test_the_int8_decodes_block_entries_fit_the_reserved_buffers(slot_class, hidden, width):
-    """Class X keeps 8 B per block of 128 activations (scale, row sum), the others 4 B, all inside the buffers the
-    16-bit decode reserves; what is live at the same time shares no byte."""
-    entry = 8 if a8s.a8s_row_sums(slot_class) else 4
-    assert entry == (8 if slot_class == "X" else 4)
+def test_the_int8_decodes_block_entries_fit_the_reserved_buffers(hidden, width):
+    """8 B per block of 128 activations (scale, row sum), inside the buffers the 16-bit decode reserves; what is live
+    at the same time shares no byte."""
     for routes in (1, 16, 128, 1024):
-        layout = a8r.a8r_scratch_layout(routes, hidden, width, asc_bytes=entry)
+        layout = a8r.a8r_scratch_layout(routes, hidden, width)
         sizes = a8r.a8r_buffer_bytes(routes, hidden, width)
         for name, k in (("asc_gate", hidden), ("asc_up", hidden), ("asc_act", width)):
-            assert layout[name][2] == routes * (k // 128) * entry
+            assert layout[name][2] == routes * (k // 128) * 8
         for live in (("aq_gate", "aq_up", "asc_gate", "asc_up", "fc1"), ("fc1", "aq_act", "asc_act"),
                      ("aq_act", "asc_act", "fc2")):
             spans = sorted(layout[name] for name in live)
