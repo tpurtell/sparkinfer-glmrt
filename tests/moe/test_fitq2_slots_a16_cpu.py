@@ -155,7 +155,7 @@ def test_a16_path_validation_takes_fq5_and_refuses_aliases():
                                path="a16_decode")
     with pytest.raises(ValueError, match="unknown path"):
         fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=menu, gated=True,
-                               descriptor_bits=9, experts=4, path="a8_prefill")
+                               descriptor_bits=9, experts=4, path="a8")
 
 
 def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes(monkeypatch):

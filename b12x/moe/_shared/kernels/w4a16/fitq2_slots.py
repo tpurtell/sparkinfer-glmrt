@@ -843,12 +843,13 @@ def validate_slot_layer(
     path: str = "a8_decode",
 ) -> None:
     """Host checks of DESIGN-1053 section 1.4(i), on plain lists (CPU-testable). Raises ``ValueError`` naming the
-    offending slot or descriptor entry. ``path`` names the kernel family whose code table applies (the A16 decode
-    also decodes fq5 and fq5p5).
+    offending slot or descriptor entry. The one check of every slot path (:data:`SLOT_DISPATCH_PATHS`): ``path`` picks
+    the code table (:data:`_DISPATCH_KINDS`).
 
     - ``1 <= k <= 4`` resident codes, distinct, every one in the binary's class ``menu``;
     - per resident slot ``(gate, up, down)`` counts in ``[0, 2**descriptor_bits]``, at least one nonzero, gate 0
-      when ungated;
+      when ungated; the A16 prefill also needs gate == up when gated (its FC1 splits a slot's tables at the gate
+      count);
     - descriptor ``3 x E``: the used rows (gate when gated, up, down) decode every column to ``slot < k`` with
       ``local < count``, and each (row, slot)'s locals are exactly ``0 .. count - 1``; an ungated gate row is
       all ``-1``. (No column is padding at stride E, and every expert is resident.)
@@ -859,11 +860,10 @@ def validate_slot_layer(
     if len(counts) != k:
         raise ValueError(f"slot ABI: {k} codes but {len(counts)} count triples")
     kinds = []
-    if path not in ("a8_decode", "a16_decode"):
+    if path not in _DISPATCH_KINDS:
         raise ValueError(f"slot ABI: unknown path {path!r}")
-    kind_of = a16s_marker_kind if path == "a16_decode" else a8s_marker_kind
-    canonical = a16s_canonical_kind if path == "a16_decode" else canonical_slot_marker
-    menu_kinds = {kind_of(m) for m in menu}
+    canonical = _DISPATCH_KINDS[path]
+    menu_kinds = {canonical(m, "slot ABI: menu") for m in menu}
     for s, code in enumerate(codes):
         if int(code) == A8S_ABSENT_CODE:
             raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
@@ -882,6 +882,8 @@ def validate_slot_layer(
             raise ValueError(f"slot ABI: slot {s} counts {tuple(triple)} outside [0, {limit}]")
         if not gated and gate:
             raise ValueError(f"slot ABI: ungated slot {s} has gate count {gate}")
+        if path == "a16_prefill" and gated and gate != up:
+            raise ValueError(f"slot ABI: gated slot {s} has gate count {gate} != up count {up}")
         if gate + up + down == 0:
             raise ValueError(f"slot ABI: resident slot {s} has no expert in any projection")
     if len(descriptor_rows) != 3 or any(len(r) != experts for r in descriptor_rows):

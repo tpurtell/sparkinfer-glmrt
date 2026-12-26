@@ -53,6 +53,7 @@ from .fitq2_slots import (
     slot_buffer_spec,
     slot_sentinel,
     validate_abi_slots,
+    validate_slot_layer,
 )
 from .fitq2_slots_ws_a16 import (
     WS16S_ABSENT_CODE,
@@ -331,81 +332,6 @@ def compile_fitq2_slots_ws_a16(
 
 
 # ----------------------------------------------------------------------------------------------- bind
-def validate_ws_a16_slot_layer(
-    codes: Sequence[int],
-    counts: Sequence[Sequence[int]],
-    descriptor_rows: Sequence[Sequence[int]],
-    *,
-    menu: Sequence[int],
-    gated: bool,
-    descriptor_bits: int,
-    experts: int,
-) -> None:
-    """:func:`.fitq2_slots.validate_slot_layer` for the WS A16 code table (fq5 and fq5p5 have an A16 body, no INT8 one):
-    ``1 <= k <= 4`` distinct canonical codes of the binary's menu; per resident slot ``(gate, up, down)`` counts in
-    ``[0, 2**descriptor_bits]``, one nonzero, gate 0 when ungated; the descriptor ``3 x E``'s used rows decode every
-    column to ``slot < k``, ``local < count`` with each (row, slot)'s locals exactly ``0 .. count - 1``; an ungated
-    gate row is all ``-1``. Raises ``ValueError`` naming the offending slot or entry."""
-    k = len(codes)
-    if not 1 <= k <= SLOT_COUNT:
-        raise ValueError(f"slot ABI: a layer binds 1..{SLOT_COUNT} codes, got {k}")
-    if len(counts) != k:
-        raise ValueError(f"slot ABI: {k} codes but {len(counts)} count triples")
-    menu_kinds = {ws16s_marker_kind(m) for m in menu}
-    kinds = []
-    for s, code in enumerate(codes):
-        if int(code) == WS16S_ABSENT_CODE:
-            raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
-        kind = ws16s_canonical_kind(code, f"slot ABI: slot {s}")
-        if kind not in menu_kinds:
-            raise ValueError(f"slot ABI: slot {s} code {code} ({kind}) is not in the binary's menu")
-        if kind in kinds:
-            raise ValueError(f"slot ABI: duplicate code {code} ({kind}) in slot {s}")
-        kinds.append(kind)
-    limit = 1 << descriptor_bits
-    for s, triple in enumerate(counts):
-        if len(triple) != 3:
-            raise ValueError(f"slot ABI: slot {s} counts must be (gate, up, down), got {tuple(triple)}")
-        gate, up, down = (int(v) for v in triple)
-        if min(gate, up, down) < 0 or max(gate, up, down) > limit:
-            raise ValueError(f"slot ABI: slot {s} counts {tuple(triple)} outside [0, {limit}]")
-        if not gated and gate:
-            raise ValueError(f"slot ABI: ungated slot {s} has gate count {gate}")
-        if gated and gate != up:
-            # The WS A16 FC1 splits a slot's W13 / row-scale tables at its gate count (gate and up share a code).
-            raise ValueError(f"slot ABI: gated slot {s} has gate count {gate} != up count {up}")
-        if gate + up + down == 0:
-            raise ValueError(f"slot ABI: resident slot {s} has no expert in any projection")
-    if len(descriptor_rows) != 3 or any(len(r) != experts for r in descriptor_rows):
-        raise ValueError(f"slot ABI: descriptor must be 3 rows x E={experts}")
-    mask = limit - 1
-    for row, name in enumerate(("gate", "up", "down")):
-        entries = descriptor_rows[row]
-        if row == 0 and not gated:
-            bad = next((e for e, v in enumerate(entries) if int(v) != -1), None)
-            if bad is not None:
-                raise ValueError(f"slot ABI: ungated gate row must be -1, expert {bad} holds {entries[bad]}")
-            continue
-        seen: list[set[int]] = [set() for _ in range(k)]
-        for e, value in enumerate(entries):
-            value = int(value)
-            if value < 0:
-                raise ValueError(f"slot ABI: {name} descriptor of expert {e} is {value} (every expert is resident)")
-            slot, local = value >> descriptor_bits, value & mask
-            if slot >= k:
-                raise ValueError(f"slot ABI: {name} descriptor of expert {e} names slot {slot} >= k={k}")
-            if local >= int(counts[slot][row]):
-                raise ValueError(f"slot ABI: {name} descriptor of expert {e}: local {local} >= slot {slot} count "
-                                 f"{counts[slot][row]}")
-            if local in seen[slot]:
-                raise ValueError(f"slot ABI: {name} descriptor of expert {e}: slot {slot} local {local} repeats")
-            seen[slot].add(local)
-        for s in range(k):
-            if len(seen[s]) != int(counts[s][row]):
-                raise ValueError(f"slot ABI: slot {s} {name} count {counts[s][row]} but the descriptor names "
-                                 f"{len(seen[s])} experts")
-
-
 def bind_ws_a16_slots(
     tiers: Sequence[object],
     codes: Sequence[int],
@@ -453,8 +379,8 @@ def bind_ws_a16_slots(
     if sorted(global_to_combined.detach().cpu().tolist()) != list(range(E)):
         raise ValueError("slot ABI: global_to_combined must be a permutation of [0, E) (every expert resident)")
     rows = descriptor_map.detach().cpu().view(3, E).tolist()
-    validate_ws_a16_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated,
-                               descriptor_bits=descriptor_bits, experts=E)
+    validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
+                        experts=E, path=PATH)
 
     bound = []
     for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts, strict=True)):
@@ -690,5 +616,4 @@ __all__ = [
     "fitq2_code_menu_mask_ws_a16",
     "make_ws_a16_slot_buffers",
     "run_bound_ws_a16_slots",
-    "validate_ws_a16_slot_layer",
 ]

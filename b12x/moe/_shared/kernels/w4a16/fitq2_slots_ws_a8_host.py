@@ -456,48 +456,6 @@ class FitqSlotsWsA8Binding:
     fitq_ws_a8_certified: bool = True
 
 
-def validate_ws8s_layer(
-    codes: Sequence[int],
-    counts: Sequence[Sequence[int]],
-    descriptor_rows: Sequence[Sequence[int]],
-    *,
-    menu: Sequence[int],
-    gated: bool,
-    descriptor_bits: int,
-    experts: int,
-) -> None:
-    """DESIGN-1053 section 1.4(i) host checks (:func:`.fitq2_slots.validate_slot_layer`'s contract) with the WS A8
-    code table (it also decodes fq5 and fq5p5)."""
-    from .fitq2_slots import validate_slot_layer
-
-    k = len(codes)
-    if not 1 <= k <= WS8S_SLOTS:
-        raise ValueError(f"slot ABI: a layer binds 1..{WS8S_SLOTS} codes, got {k}")
-    menu_kinds = {ws8s_marker_kind(m) for m in menu}
-    kinds = []
-    for s, code in enumerate(codes):
-        if int(code) == WS8S_ABSENT_CODE:
-            raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
-        kind = ws8s_canonical_kind(code, f"slot ABI: slot {s}")
-        if kind not in menu_kinds:
-            raise ValueError(f"slot ABI: slot {s} code {code} ({kind}) is not in the binary's menu")
-        if kind in kinds:
-            raise ValueError(f"slot ABI: duplicate code {code} ({kind}) in slot {s}")
-        kinds.append(kind)
-    # The count and descriptor checks are code-independent: run (b)'s on stand-in markers of the same slots (distinct
-    # INT8 decode markers in its menu), so both paths keep one implementation of them.
-    stand_in = (20050, 20075, 20100, 20125)[:k]
-    validate_slot_layer(stand_in, counts, descriptor_rows, menu=stand_in, gated=gated, descriptor_bits=descriptor_bits,
-                        experts=experts)
-
-
-def validate_ws8s_abi_slots(codes: Sequence[int], counts: Sequence[Sequence[int]], k: int) -> None:
-    """The four ABI slots as bound: ``k`` resident slots first, then absent ones with code 0 and zero counts."""
-    from .fitq2_slots import validate_abi_slots
-
-    validate_abi_slots(codes, counts, k)
-
-
 def compute_fitq_w2_scale_bound_slots(
     *,
     w2_srows: Sequence[torch.Tensor],
@@ -595,7 +553,7 @@ def bind_fitq2_slots_ws_a8(
         _mixed_trellis_tier_pointers,
         _validate_mixed_trellis_tier_storage,
     )
-    from .fitq2_slots import slot_sentinel
+    from .fitq2_slots import slot_sentinel, validate_abi_slots, validate_slot_layer
 
     if tiers and tiers[0].w13.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("slot ABI binding validates on the host; bind before graph capture")
@@ -621,8 +579,8 @@ def bind_fitq2_slots_ws_a8(
     if sorted(global_to_combined.detach().cpu().tolist()) != list(range(E)):
         raise ValueError("slot ABI: global_to_combined must be a permutation of [0, E) (every expert resident)")
     rows = descriptor_map.detach().cpu().view(3, E).tolist()
-    validate_ws8s_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
-                        experts=E)
+    validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
+                        experts=E, path=launch.path)
 
     bound = []
     for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts)):
@@ -689,7 +647,7 @@ def bind_fitq2_slots_ws_a8(
     pointers += tuple(absent_pointers() for _ in range(WS8S_SLOTS - k))
     abi_codes = tuple(int(c) for c in codes) + (WS8S_ABSENT_CODE,) * (WS8S_SLOTS - k)
     abi_counts = counts + ((0, 0, 0),) * (WS8S_SLOTS - k)
-    validate_ws8s_abi_slots(abi_codes, abi_counts, k)
+    validate_abi_slots(abi_codes, abi_counts, k)
 
     def f16_ptr(t):
         return make_ptr(cutlass.Float16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
@@ -838,7 +796,6 @@ __all__ = [
     "compute_fitq_w2_scale_bound_slots",
     "make_fitq2_slots_ws_a8_buffers",
     "run_fitq2_slots_ws_a8",
-    "validate_ws8s_layer",
     "ws8s_code_menu_mask",
     "ws8s_ctas_fit",
     "ws8s_plan",

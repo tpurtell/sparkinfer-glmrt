@@ -39,10 +39,10 @@ def _counts(k, fc1, fc2, gated=True):
 
 def _check(codes, fc1, fc2, *, menu_class="H", gated=True, counts=None, rows=None):
     k = len(codes)
-    host.validate_ws_a16_slot_layer(
+    fitq2_slots.validate_slot_layer(
         codes, counts if counts is not None else _counts(k, fc1, fc2, gated),
         rows if rows is not None else _desc(k, fc1, fc2, gated), menu=ws16s_class_menu(menu_class), gated=gated,
-        descriptor_bits=9, experts=len(fc1))
+        descriptor_bits=9, experts=len(fc1), path="a16_prefill")
 
 
 def test_ws16s_menus_nested_and_classes():

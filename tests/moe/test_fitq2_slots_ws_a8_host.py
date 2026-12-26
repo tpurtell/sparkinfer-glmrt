@@ -8,6 +8,7 @@ import struct
 import pytest
 import torch
 
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a8_host as host
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import WS16S_MOE_BLOCK_SIZE
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import (
@@ -68,17 +69,18 @@ def _rows(k, fc1, fc2, gated=True):
 def test_validate_layer_accepts_fq5_and_refuses_off_menu_codes():
     fc1, fc2 = (0, 1, 0, 1), (1, 0, 0, 1)
     counts = ((2, 2, 2), (2, 2, 2))
-    host.validate_ws8s_layer((4, 1035), counts, _rows(2, fc1, fc2), menu=host.ws8s_class_menu("H"), gated=True,
-                             descriptor_bits=9, experts=4)
+
+    def check(codes, slot_class, counts=counts):
+        fitq2_slots.validate_slot_layer(codes, counts, _rows(2, fc1, fc2), menu=host.ws8s_class_menu(slot_class),
+                                        gated=True, descriptor_bits=9, experts=4, path="a8_prefill")
+
+    check((4, 1035), "H")
     with pytest.raises(ValueError, match="menu"):
-        host.validate_ws8s_layer((4, 1035), counts, _rows(2, fc1, fc2), menu=host.ws8s_class_menu("M"), gated=True,
-                                 descriptor_bits=9, experts=4)
+        check((4, 1035), "M")
     with pytest.raises(ValueError, match="duplicate"):
-        host.validate_ws8s_layer((2020, 2020), counts, _rows(2, fc1, fc2), menu=host.ws8s_class_menu("L"),
-                                 gated=True, descriptor_bits=9, experts=4)
+        check((2020, 2020), "L")
     with pytest.raises(ValueError):
-        host.validate_ws8s_layer((4, 1035), ((2, 2, 1), (2, 2, 2)), _rows(2, fc1, fc2),
-                                 menu=host.ws8s_class_menu("H"), gated=True, descriptor_bits=9, experts=4)
+        check((4, 1035), "H", ((2, 2, 1), (2, 2, 2)))
 
 
 def test_shared_dispatch_serves_the_prefill_path():
@@ -185,6 +187,7 @@ from b12x._lib.aot_target import describe_target
 target = describe_target(sys.argv[1])
 import types
 from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_ws_a8_host as host
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import WS16S_MOE_BLOCK_SIZE
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt

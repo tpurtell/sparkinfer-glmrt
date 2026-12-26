@@ -129,8 +129,8 @@ def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
     checks = {
         "a16_decode": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a16_decode", **kw),
         "a8_decode": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a8_decode", **kw),
-        "a16_prefill": lambda menu: ws16_host.validate_ws_a16_slot_layer([FQ5P5], counts, rows, menu=menu, **kw),
-        "a8_prefill": lambda menu: ws8_host.validate_ws8s_layer([FQ5P5], counts, rows, menu=menu, **kw),
+        "a16_prefill": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a16_prefill", **kw),
+        "a8_prefill": lambda menu: fs.validate_slot_layer([FQ5P5], counts, rows, menu=menu, path="a8_prefill", **kw),
     }
     for path, check in checks.items():
         check(PATHS[path][2]("X"))
