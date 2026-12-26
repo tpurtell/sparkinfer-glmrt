@@ -115,15 +115,19 @@ class _WsA8SlotsM128Mixin:
         self.ws_m128_fc2 = False
         self.ws_m128_ws_fc2 = False
         self._m128_fc2_layout = None
-        self.ws_m128_fc1_lpt = True
+        # Monotone forward claiming (lpt=False) keeps paired blocks and trailing singletons
+        # of the same hot expert adjacent in time for L2 reuse (critical on Zipf + wide codes).
+        self.ws_m128_fc1_lpt = False
 
         # Preserve exact gate precision of the frozen base:
         # SM120 slot class binaries ALWAYS use FP16 gate; SM121 / Generic ALWAYS use S10 gate.
         use_fp16_gate = bool(getattr(self, "ws_fp16_gate", False))
 
-        # Enable M=128 paired-block weight reuse from avg_routes >= 48 (cap=2048, 4096 on q4/glmf/glmf2),
-        # keeping cap=1024 (avg_routes=28..32) on the upgraded R2 M=64 kernel where pairing is sparse.
-        m128_min_avg = 48
+        # Enable M=128 paired-block weight reuse only when average routes/expert >= 64
+        # (q4 cap >= 2048, glmf/glmf2 cap >= 2752), keeping sparser capacities (e.g. cap=1024
+        # and glmf/glmf2 cap=2048 where avg=56 < 64 has ~80% singletons) on the active-specialized
+        # M=64 kernel with 8-stage BC ring and zero b_reg overhead.
+        m128_min_avg = 64
         m128_eligible = (
             cc in ((12, 0), (12, 1))
             and d.activation_is_gated
@@ -191,20 +195,13 @@ class _WsA8SlotsM128Mixin:
         rb1: Int32,
         route_blocks: Int32,
     ) -> Int32:
-        """Direction-aware last-block check for bidir claims."""
-        mid_rb = (route_blocks + Int32(1)) >> Int32(1)
+        """Monotone forward last-block check: keep weights in L2 iff the next route block shares the expert."""
         is_last = Int32(1)
-        if rb0 >= mid_rb:
-            prv = rb0 - Int32(1)
-            if prv >= mid_rb:
-                if block_expert_ids[rb0].to(Int32) == block_expert_ids[prv].to(Int32):
-                    is_last = Int32(0)
-        else:
-            rb_last = cutlass.select_(rb1 >= Int32(0), rb1, rb0)
-            nxt = rb_last + Int32(1)
-            if nxt < mid_rb:
-                if block_expert_ids[rb_last].to(Int32) == block_expert_ids[nxt].to(Int32):
-                    is_last = Int32(0)
+        rb_last = cutlass.select_(rb1 >= Int32(0), rb1, rb0)
+        nxt = rb_last + Int32(1)
+        if nxt < route_blocks:
+            if block_expert_ids[rb_last].to(Int32) == block_expert_ids[nxt].to(Int32):
+                is_last = Int32(0)
         return is_last
 
     @cute.jit
@@ -261,12 +258,7 @@ class _WsA8SlotsM128Mixin:
                 else:
                     raw_rb = k_in_pass // n_tiles
                     nt_try = k_in_pass - raw_rb * n_tiles
-                half_rb = raw_rb >> Int32(1)
-                rb_try = cutlass.select_(
-                    (raw_rb & Int32(1)) == Int32(0),
-                    half_rb,
-                    route_blocks - Int32(1) - half_rb,
-                )
+                rb_try = raw_rb
                 comb = block_expert_ids[rb_try].to(Int32)
 
                 pos_in_run = Int32(0)
@@ -2563,14 +2555,14 @@ class _WsA8SlotsM128Mixin:
                         _st_global_s32(cons_done_addr, Int32(0))
 
     # ------------------------------------------------------------------
-    # Compact R2 M=64 K-loop (runtime ``occupied`` -> 1 body per menu code!)
+    # Active-specialized R2 M=64 K-loop (compile-time ``active``, coalesced decoders)
     # ------------------------------------------------------------------
 
     @cute.jit
     def _slot_m64_kloop_r2_a8(
         self,
         menu_idx: cutlass.Constexpr,
-        occupied: Int32,
+        active: cutlass.Constexpr,
         k_size: cutlass.Constexpr,
         facc,
         iacc,
@@ -2579,11 +2571,11 @@ class _WsA8SlotsM128Mixin:
         step: Int32,
         blk: Int32,
     ):
-        """Compact M=64 R2 K-loop with runtime ``occupied`` (1..ws_mb) and coalesced decoders.
+        """Active-specialized M=64 R2 K-loop with coalesced decoders and B-decode-before-A-wait.
 
-        One code body serves all active row counts 1..ws_mb and both Gate/Up passes, cutting
-        M=64 binary size by ~5-8x while keeping B-decode-before-A-wait pipelining, coalesced
-        LDS.64+LDS.32 loads, low-IMAD decode, and zero spills at 168 regs/thread.
+        Compile-time ``active`` (1..ws_mb) eliminates all wasted ``ldmatrix`` loads and inner-loop
+        ``mb < occupied`` branches while sharing ONE dispatch tree across Gate & Up via the
+        consumer's runtime ``proj_i`` loop (half the code footprint of base).
         """
         from .fitq_ws_a8_sm120 import _a8_rescale_x4
 
@@ -2598,7 +2590,6 @@ class _WsA8SlotsM128Mixin:
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
-        max_mb = self.ws_mb
 
         if cutlass.const_expr(self.fitq_n64_major):
             t_off0 = fitq2_n64_major_ws_smem_tile_offset(cw * Int32(2), tile_bytes, slab_k16s=4)
@@ -2607,8 +2598,8 @@ class _WsA8SlotsM128Mixin:
 
         t_consts = fitq_a8_tier_consts(lane, kind, lean=True, prefer_lds4=False)
         n_kblocks = k_size // 128
-        # Codes whose single-tile SMEM word bundle has >= 5 regs (fq3p5, fq4p5) decode
-        # q0 and q1 sequentially in M=64 (168-reg budget) to save 5-6 live regs and keep 0 spills.
+        # Codes whose single-tile SMEM word bundle has >= 4 regs decode q0 and q1 sequentially
+        # in M=64 (168-reg budget) to keep 0 spills at active == 4.
         split_pair_load = kind in (
             "fitq_q2k3p5", "fq3p5", "fitq_t4", "fq4", "fitq_q3k4p5", "fq4p5", "fitq_q4k6", "fq6"
         )
@@ -2645,7 +2636,7 @@ class _WsA8SlotsM128Mixin:
                 ra0 = (bc0 if cutlass.const_expr(q0 < 4) else bc1) + Int32((q0 % 4) * row_bytes)
                 ra1 = ra0 + Int32(row_bytes)
                 a_regs = []
-                for mb in cutlass.range_constexpr(max_mb):
+                for mb in cutlass.range_constexpr(active):
                     row = Int32(16 * mb) + lrow
                     c = Int32(2 * ks) + lchunk
                     pos = (c ^ row) & Int32(7)
@@ -2696,78 +2687,76 @@ class _WsA8SlotsM128Mixin:
 
                     if cutlass.const_expr(ks == 3 and jj == 1):
                         meta_base = a_base + Int32(self.ws_a_payload_bytes)
-                        for mb in cutlass.range_constexpr(max_mb):
-                            if cutlass.const_expr(mb == 0) or Int32(mb) < occupied:
-                                r0 = Int32(16 * mb) + (lane >> Int32(2))
-                                r1 = r0 + Int32(8)
-                                if cutlass.const_expr(not wide):
-                                    su0 = ld_shared_u32(meta_base + r0 * Int32(8))
-                                    su1 = ld_shared_u32(meta_base + r1 * Int32(8))
-                                else:
-                                    su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
-                                    su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
-                                    for c_i in cutlass.range_constexpr(8):
-                                        o_w = mb * 16 + c_i
-                                        row_sum = ru0 if cutlass.const_expr(c_i % 4 < 2) else ru1
-                                        val = iacc[o_w][0]
-                                        iacc[o_w][0] = val + val - magic - row_sum
+                        for mb in cutlass.range_constexpr(active):
+                            r0 = Int32(16 * mb) + (lane >> Int32(2))
+                            r1 = r0 + Int32(8)
+                            if cutlass.const_expr(not wide):
+                                su0 = ld_shared_u32(meta_base + r0 * Int32(8))
+                                su1 = ld_shared_u32(meta_base + r1 * Int32(8))
+                            else:
+                                su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
+                                su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
+                                for c_i in cutlass.range_constexpr(8):
+                                    o_w = mb * 16 + c_i
+                                    row_sum = ru0 if cutlass.const_expr(c_i % 4 < 2) else ru1
+                                    val = iacc[o_w][0]
+                                    iacc[o_w][0] = val + val - magic - row_sum
+                            for h in cutlass.range_constexpr(2):
+                                o = ((mb * 2 + 1) * 2 + h) * 4
+                                ic0, ic1, ic2, ic3 = (
+                                    iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                                )
+                                bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
+                                bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
+                                d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                    ic0, ic1, ic2, ic3,
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    bw0, bw1,
+                                )
+                                if cutlass.const_expr(wide):
+                                    d0, d1 = d0 + d0 - magic - ru0, d1 + d1 - magic - ru0
+                                    d2, d3 = d2 + d2 - magic - ru1, d3 + d3 - magic - ru1
+                                iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = (
+                                    d0, d1, d2, d3
+                                )
+                            s0_f = u32_as_f32(su0)
+                            s1_f = u32_as_f32(su1)
+                            for jp in cutlass.range_constexpr(2):
                                 for h in cutlass.range_constexpr(2):
-                                    o = ((mb * 2 + 1) * 2 + h) * 4
-                                    ic0, ic1, ic2, ic3 = (
-                                        iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                                    op = ((mb * 2 + jp) * 2 + h) * 4
+                                    (
+                                        facc[op][0],
+                                        facc[op + 1][0],
+                                        facc[op + 2][0],
+                                        facc[op + 3][0],
+                                    ) = _a8_rescale_x4(
+                                        facc[op][0], facc[op + 1][0], facc[op + 2][0], facc[op + 3][0],
+                                        iacc[op][0], iacc[op + 1][0], iacc[op + 2][0], iacc[op + 3][0],
+                                        s0_f, s1_f,
                                     )
-                                    bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
-                                    bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
-                                    d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                        ic0, ic1, ic2, ic3,
-                                        a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
-                                        bw0, bw1,
-                                    )
-                                    if cutlass.const_expr(wide):
-                                        d0, d1 = d0 + d0 - magic - ru0, d1 + d1 - magic - ru0
-                                        d2, d3 = d2 + d2 - magic - ru1, d3 + d3 - magic - ru1
-                                    iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = (
-                                        d0, d1, d2, d3
-                                    )
-                                s0_f = u32_as_f32(su0)
-                                s1_f = u32_as_f32(su1)
-                                for jp in cutlass.range_constexpr(2):
-                                    for h in cutlass.range_constexpr(2):
-                                        op = ((mb * 2 + jp) * 2 + h) * 4
-                                        (
-                                            facc[op][0],
-                                            facc[op + 1][0],
-                                            facc[op + 2][0],
-                                            facc[op + 3][0],
-                                        ) = _a8_rescale_x4(
-                                            facc[op][0], facc[op + 1][0], facc[op + 2][0], facc[op + 3][0],
-                                            iacc[op][0], iacc[op + 1][0], iacc[op + 2][0], iacc[op + 3][0],
-                                            s0_f, s1_f,
-                                        )
                         _fence_proxy_async_shared_cta()
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                         _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
                     else:
-                        for mb in cutlass.range_constexpr(max_mb):
-                            if cutlass.const_expr(mb == 0) or Int32(mb) < occupied:
-                                for h in cutlass.range_constexpr(2):
-                                    o = ((mb * 2 + jj) * 2 + h) * 4
-                                    if cutlass.const_expr(ks == 0):
-                                        ic0, ic1, ic2, ic3 = magic, magic, magic, magic
-                                    else:
-                                        ic0, ic1, ic2, ic3 = (
-                                            iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
-                                        )
-                                    bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
-                                    bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
-                                    d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                        ic0, ic1, ic2, ic3,
-                                        a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
-                                        bw0, bw1,
+                        for mb in cutlass.range_constexpr(active):
+                            for h in cutlass.range_constexpr(2):
+                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                if cutlass.const_expr(ks == 0):
+                                    ic0, ic1, ic2, ic3 = magic, magic, magic, magic
+                                else:
+                                    ic0, ic1, ic2, ic3 = (
+                                        iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
                                     )
-                                    iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = (
-                                        d0, d1, d2, d3
-                                    )
+                                bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
+                                bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
+                                d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                    ic0, ic1, ic2, ic3,
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    bw0, bw1,
+                                )
+                                iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = (
+                                    d0, d1, d2, d3
+                                )
 
             step += Int32(8)
             blk += Int32(1)

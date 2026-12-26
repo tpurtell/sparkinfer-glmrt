@@ -95,7 +95,7 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-WS8S_VERSION = 3
+WS8S_VERSION = 4
 WS8S_SLOTS = 4
 WS8S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A8 K loops decode.
@@ -930,7 +930,7 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
         lo: cutlass.Constexpr[int],
         hi: cutlass.Constexpr[int],
         code: Int32,
-        occupied: Int32,
+        active: cutlass.Constexpr,
         k_size: cutlass.Constexpr,
         acc,
         iacc,
@@ -944,7 +944,7 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
         if cutlass.const_expr(hi - lo == 1):
             if code == Int32(self.dispatch_order[lo][0]):
                 step, blk = self._slot_m64_kloop_r2_a8(
-                    self.dispatch_order[lo][1], occupied, k_size, acc, iacc, _opaque_i32(base), _opaque_i32(tid),
+                    self.dispatch_order[lo][1], active, k_size, acc, iacc, _opaque_i32(base), _opaque_i32(tid),
                     step, blk,
                 )
             else:
@@ -952,9 +952,9 @@ class _WsA8SlotsMixin(_WsA8SlotsM128Mixin):
         else:
             mid = (lo + hi) // 2
             if code < Int32(self.dispatch_order[mid][0]):
-                step, blk = self._ws_code_dispatch(lo, mid, code, occupied, k_size, acc, iacc, base, tid, step, blk)
+                step, blk = self._ws_code_dispatch(lo, mid, code, active, k_size, acc, iacc, base, tid, step, blk)
             else:
-                step, blk = self._ws_code_dispatch(mid, hi, code, occupied, k_size, acc, iacc, base, tid, step, blk)
+                step, blk = self._ws_code_dispatch(mid, hi, code, active, k_size, acc, iacc, base, tid, step, blk)
         return step, blk
 
     # ------------------------------------------------------------------ slot-ABI GEMM kernels
@@ -1357,9 +1357,11 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                             )
                             for i in cutlass.range_constexpr(n_acc):
                                 acc[i][0] = Float32(0.0)
-                            step, blk = self._ws_code_dispatch(
-                                0, len(self.dispatch_order), pcode, occupied, k_size, acc, iacc, base, tid, step, blk
-                            )
+                            for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                                if occupied == Int32(active):
+                                    step, blk = self._ws_code_dispatch(
+                                        0, len(self.dispatch_order), pcode, active, k_size, acc, iacc, base, tid, step, blk
+                                    )
                             valid = ld_shared_i32_relaxed(hdr)
                             if proj_i == Int32(0):
                                 self._ws_store_gate_s10_a8(acc, tid, base, valid)
@@ -1386,9 +1388,11 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                         ucode = ld_shared_i32_relaxed(hdr + Int32(32))
                         for i in cutlass.range_constexpr(n_acc):
                             acc[i][0] = Float32(0.0)
-                        step, blk = self._ws_code_dispatch(
-                            0, len(self.dispatch_order), ucode, occupied, k_size, acc, iacc, base, tid, step, blk
-                        )
+                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                            if occupied == Int32(active):
+                                step, blk = self._ws_code_dispatch(
+                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
+                                )
                         valid = ld_shared_i32_relaxed(hdr)
                         nt = ld_shared_i32_relaxed(hdr + Int32(8))
                         uscale = ld_shared_f32(hdr + Int32(36))
@@ -1403,9 +1407,11 @@ class FitqWsA8SlotsGeneric(_WsA8SlotsMixin, FitqMixedTrellisWSA8Kernel):
                     dcode = ld_shared_i32_relaxed(hdr + Int32(12))
                     for i in cutlass.range_constexpr(n_acc):
                         acc[i][0] = Float32(0.0)
-                    step, blk = self._ws_code_dispatch(
-                        0, len(self.dispatch_order), dcode, occupied, k_size, acc, iacc, base, tid, step, blk
-                    )
+                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                        if occupied == Int32(active):
+                            step, blk = self._ws_code_dispatch(
+                                0, len(self.dispatch_order), dcode, active, k_size, acc, iacc, base, tid, step, blk
+                            )
                     valid = ld_shared_i32_relaxed(hdr)
                     nt = ld_shared_i32_relaxed(hdr + Int32(8))
                     dscale = ld_shared_f32(hdr + Int32(16))
@@ -1698,9 +1704,11 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                             )
                             for i in cutlass.range_constexpr(n_acc):
                                 acc[i][0] = Float32(0.0)
-                            step, blk = self._ws_code_dispatch(
-                                0, len(self.dispatch_order), pcode, occupied, k_size, acc, iacc, base, tid, step, blk
-                            )
+                            for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                                if occupied == Int32(active):
+                                    step, blk = self._ws_code_dispatch(
+                                        0, len(self.dispatch_order), pcode, active, k_size, acc, iacc, base, tid, step, blk
+                                    )
                             valid = ld_shared_i32_relaxed(hdr)
                             if proj_i == Int32(0):
                                 if cutlass.const_expr(self.ws_fp16_gate):
@@ -1740,9 +1748,11 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                         ucode = ld_shared_i32_relaxed(hdr + Int32(32))
                         for i in cutlass.range_constexpr(n_acc):
                             acc[i][0] = Float32(0.0)
-                        step, blk = self._ws_code_dispatch(
-                            0, len(self.dispatch_order), ucode, occupied, k_size, acc, iacc, base, tid, step, blk
-                        )
+                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                            if occupied == Int32(active):
+                                step, blk = self._ws_code_dispatch(
+                                    0, len(self.dispatch_order), ucode, active, k_size, acc, iacc, base, tid, step, blk
+                                )
                         valid = ld_shared_i32_relaxed(hdr)
                         nt = ld_shared_i32_relaxed(hdr + Int32(8))
                         uscale = ld_shared_f32(hdr + Int32(36))
@@ -1763,9 +1773,11 @@ class FitqWsA8SlotsSM120(_WsA8SlotsMixin, FitqMixedTrellisSM120LowWSA8Kernel):
                     dcode = ld_shared_i32_relaxed(hdr + Int32(12))
                     for i in cutlass.range_constexpr(n_acc):
                         acc[i][0] = Float32(0.0)
-                    step, blk = self._ws_code_dispatch(
-                        0, len(self.dispatch_order), dcode, occupied, k_size, acc, iacc, base, tid, step, blk
-                    )
+                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                        if occupied == Int32(active):
+                            step, blk = self._ws_code_dispatch(
+                                0, len(self.dispatch_order), dcode, active, k_size, acc, iacc, base, tid, step, blk
+                            )
                     valid = ld_shared_i32_relaxed(hdr)
                     nt = ld_shared_i32_relaxed(hdr + Int32(8))
                     dscale = ld_shared_f32(hdr + Int32(16))
