@@ -50,6 +50,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import zlib
 
 import pytest
 import torch
@@ -248,6 +249,24 @@ def test_ling33_csa_geometry_and_fail_closed_cpu():
     assert m.ling33_kda_fast_scratch_bytes(LING3_KDA, 64) < kda_scratch_bytes(LING3_KDA, 64)
     assert m.ling33_kda_fast_scratch_bytes(LING3_KDA, 128) < kda_scratch_bytes(LING3_KDA, 128)
 
+    # Default verify_rows for compile_ling33_index_producer_c_aot tracks max(64, min(max_rows, 128)).
+    captured: dict[int, tuple[dict, tuple]] = {}
+    orig_compile = m.compile_program
+
+    def _capture(launch, **kw):
+        captured[kw["geometry"]["max_rows"]] = (kw["geometry"], kw["operands"])
+        return kw["geometry"]
+
+    m.compile_program = _capture
+    try:
+        for mr, expect_rr in ((64, 64), (128, 128), (4096, 128)):
+            geom = m.compile_ling33_index_producer_c_aot(g, max_rows=mr)
+            assert geom["replay_rows"] == expect_rr
+            replay_op = next(o for o in captured[mr][1] if o.name == "replay")
+            assert replay_op.shape == f"[{expect_rr},320]"
+    finally:
+        m.compile_program = orig_compile
+
 
 def test_ling33_load_time_weight_packers_exact_cpu():
     from b12x.integration.cuteafd.ling33_csa import (
@@ -366,10 +385,14 @@ def test_ling33_inventory_and_legacy_isolation_cpu():
 
 def test_ling33_offline_aot_sm120_sm121_and_zero_baked_sm_l2_cpu(tmp_path: Path):
     """Compile representative Ling-3.3 kernels strictly CPU-only (``CUDA_VISIBLE_DEVICES=""``)
-    for SM120 (188 SMs / 128 MiB L2 vs 170 SMs / 96 MiB L2) and SM121 (aarch64), verifying:
+    for SM120 (188 SMs / 128 MiB L2 vs 170 SMs / 96 MiB L2) and SM121 (aarch64), with NO
+    ``--sparse-mla-sm-count`` override, verifying:
     1. Valid ELF64 host machine & embedded CUDA device arch flags.
     2. Validated C ABI headers.
-    3. Byte-identical ``.o`` SHA-256 across SM120 188-SM and 170-SM targets (zero baked SM/L2!).
+    3. Non-BMS ``sparse_mla_decode`` emits explicit SM120 ``_sm170`` and ``_sm188`` card plans
+       (matching ``export_b12x_dsv4_aot.py:5076``) rather than baking the build host's SM count.
+    4. Byte-identical ``.o`` SHA-256 across SM120 188-SM/128MiB and 170-SM/96MiB build targets
+       for EVERY exported object (including both ``fp8`` decode card plans and BMS ``i4m``!).
     """
     representative = [
         "ling33_index_producer_c_m64_live",
@@ -381,6 +404,7 @@ def test_ling33_offline_aot_sm120_sm121_and_zero_baked_sm_l2_cpu(tmp_path: Path)
         "ling33_mla_rank_norm_pack_i4m_i8_live",
         "ling33_sparse_mla_prefill_h64_fp8_m4096",
         "ling33_sparse_mla_prefill_h64_i4m_i8_m4096",
+        "ling33_sparse_mla_decode_h64_fp8_m64_live",
         "ling33_sparse_mla_decode_h64_i4m_m64_live",
         "ling33_add_rmsnorm_h4096_live",
         "ling33_kda_core_m64_live",
@@ -394,8 +418,8 @@ def test_ling33_offline_aot_sm120_sm121_and_zero_baked_sm_l2_cpu(tmp_path: Path)
     out_121 = tmp_path / "sm121_48"
 
     for out_dir, extra in (
-        (out_188, ["--arch", "120", "--sm-count", "188", "--l2-bytes", str(128 << 20), "--sparse-mla-sm-count", "188"]),
-        (out_170, ["--arch", "120", "--sm-count", "170", "--l2-bytes", str(96 << 20), "--sparse-mla-sm-count", "188"]),
+        (out_188, ["--arch", "120", "--sm-count", "188", "--l2-bytes", str(128 << 20)]),
+        (out_170, ["--arch", "120", "--sm-count", "170", "--l2-bytes", str(96 << 20)]),
         (out_121, ["--arch", "121", "--host-machine", "aarch64", "--sm-count", "48"]),
     ):
         cmd = [
@@ -414,11 +438,28 @@ def test_ling33_offline_aot_sm120_sm121_and_zero_baked_sm_l2_cpu(tmp_path: Path)
     r170 = {p["name"]: p for p in json.loads((out_170 / "receipt.json").read_text())["programs"]}
     r121 = {p["name"]: p for p in json.loads((out_121 / "receipt.json").read_text())["programs"]}
 
-    for name in representative:
-        assert r188[name]["object_sha256"] == r170[name]["object_sha256"], (
-            f"{name}: SM120 188-SM/128MiB vs 170-SM/96MiB objects differ — baked SM or L2 detected!"
+    assert set(r188) == set(r170)
+    # Non-BMS fp8 sparse_mla_decode expands into explicit _sm170 and _sm188 card plans on SM120.
+    assert "ling33_sparse_mla_decode_h64_fp8_m64_live_sm170" in r188
+    assert "ling33_sparse_mla_decode_h64_fp8_m64_live_sm188" in r188
+    assert r188["ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"]["geometry"]["decode_buckets"] == [
+        [1, 33, 1], [8, 5, 7], [64, 1, 33],
+    ]
+    assert r188["ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"]["geometry"]["decode_buckets"] == [
+        [1, 33, 1], [8, 17, 2], [64, 2, 17],
+    ]
+    assert (
+        r188["ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"]["object_sha256"]
+        != r188["ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"]["object_sha256"]
+    )
+    # Every single SM120 object (both card plans + all card-independent programs incl. BMS i4m)
+    # must be 100% byte-identical whether built on a 188-SM/128MiB or 170-SM/96MiB host!
+    for label in r188:
+        assert r188[label]["object_sha256"] == r170[label]["object_sha256"], (
+            f"{label}: SM120 188-SM/128MiB vs 170-SM/96MiB objects differ — baked host SM or L2!"
         )
-        assert r188[name]["abi"] == r121[name]["abi"], f"{name}: SM120 vs SM121 ABI mismatch"
+        base = r188[label]["base_program"]
+        assert r188[label]["abi"] == r121[base]["abi"], f"{label}: SM120 vs SM121 ABI mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -430,17 +471,17 @@ def _P(kind: str, **kw):
     key = (kind, tuple(sorted(kw.items())))
     if key not in _GPU_CACHE:
         from b12x.integration.cuteafd import ling33_csa as m
+        from b12x.integration.cuteafd.glm_ffn import compile_glm_norm_aot
         from b12x.integration.cuteafd.ling3_kda import compile_ling3_kda_core_aot
         from b12x.integration.cuteafd.pointwise import compile_head_gate_aot
 
         table = {
             "index_c": m.compile_ling33_index_producer_c_aot,
-            "index_proj_c": m.compile_ling33_projected_index_c_aot,
             "commit_c": m.compile_ling33_kda_commit_c_aot,
-            "tail_commit": m.compile_ling33_index_tail_commit_aot,
             "topk": m.compile_ling33_index_topk_aot,
             "expand": m.compile_ling33_index_expand_aot,
             "rank_norm_pack": m.compile_ling33_mla_rank_norm_pack_aot,
+            "bms_open_write": m.compile_ling33_mla_bms_open_write_aot,
             "bms_seal": m.compile_ling33_mla_bms_seal_aot,
             "bms_seal_from": m.compile_ling33_mla_bms_seal_from_launch_rows_aot,
             "q_absorb": m.compile_ling33_mla_q_absorb_bf16_aot,
@@ -448,6 +489,7 @@ def _P(kind: str, **kw):
             "gate_uv": m.compile_ling33_mla_gate_uv_bf16_aot,
             "sparse_mla": m.compile_ling33_sparse_mla_aot,
             "add_rmsnorm": m.compile_ling33_add_rmsnorm_aot,
+            "glm_norm": compile_glm_norm_aot,
             "kda_fast": m.compile_ling33_kda_core_aot,
             "kda_stock": compile_ling3_kda_core_aot,
             "head_gate": compile_head_gate_aot,
@@ -477,11 +519,11 @@ def _decode_index_cache_page(cache: torch.Tensor, pool_slot: int) -> tuple[torch
 
 
 def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
-    """Verify ``ling33_projected_index_c`` and ``ling33_index_producer_c`` against exact
-    ``modeling_bailing_moe_v3_3.py`` math, plus decisive switch separation against:
+    """Verify exported ``ling33_index_producer_c`` against exact ``modeling_bailing_moe_v3_3.py``
+    math, plus decisive switch separation against:
     - GLM-5.3-Flash pre-pool LayerNorm (must diverge)
     - GLM-5.3-Flash ``32^-0.5 * 128^-0.5`` weight_scale (must diverge)
-    - Multimodal 3D ``video_rope [8,12,12]`` with negative centred H/W positions.
+    - Multimodal 3D ``video_rope [8,12,12]`` with large & negative centred H/W positions.
     """
     require_b12x()
     from b12x.integration.cuteafd.ling33_csa import (
@@ -494,13 +536,14 @@ def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
     w = _make_csa_weights(139201)
     inv_freq = _ling33_inv_freq("cuda")
     rows = 12  # 3 full 4-token blocks
-    iq = (torch.randn((rows, 32, 128), generator=gen, device="cuda") * 0.7).bfloat16()
-    kw = (torch.randn((rows, 288), generator=gen, device="cuda") * 0.7).bfloat16()
     # Vary per-token norms and DC offsets inside each 4-token block (as in real transformer
     # activations) so post-pool LayerNorm vs GLM-5.3-Flash pre-pool LayerNorm diverge decisively.
-    token_scales = torch.tensor([0.25, 2.4, 0.45, 1.9], device="cuda").repeat(3).unsqueeze(-1)
-    token_shifts = torch.tensor([1.2, -0.9, 0.1, 0.6], device="cuda").repeat(3).unsqueeze(-1)
-    kw[:, :128] = (kw[:, :128].float() * token_scales + token_shifts).bfloat16()
+    token_scales = torch.tensor([0.2, 2.8, 0.4, 2.1], device="cuda").repeat(3).unsqueeze(-1)
+    token_shifts = torch.tensor([0.9, -0.7, 0.1, 0.5], device="cuda").repeat(3).unsqueeze(-1)
+    x = ((torch.randn((rows, 4096), generator=gen, device="cuda") * 0.4) * token_scales + token_shifts).bfloat16()
+    q_resid = (torch.randn((rows, 1536), generator=gen, device="cuda") * 0.7).bfloat16()
+    iq = F.linear(q_resid.float(), w["w_iq"].float()).bfloat16().view(rows, 32, 128)
+    kw = F.linear(x.float(), w["w_ikw"].float()).bfloat16()
     # Non-sequential multimodal 3D M-RoPE positions including large & negative H/W coordinates.
     pos_3d = torch.tensor(
         [
@@ -525,7 +568,7 @@ def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
     kda_slots = torch.zeros(rows, dtype=torch.int32, device="cuda")
     seq_first = torch.zeros(rows, dtype=torch.int32, device="cuda")
 
-    prog = _P("index_proj_c", g=LING33_CSA, max_rows=64)
+    prog = _P("index_c", g=LING33_CSA, max_rows=64)
     tails = torch.zeros((4, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
     replay = torch.zeros((64, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
     cache = torch.zeros((4, 8448), dtype=torch.uint8, device="cuda")
@@ -534,8 +577,9 @@ def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
     scratch = torch.empty((prog.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda")
 
     prog.launch(
-        iq, kw, pos_3d, inv_freq, pool_slots, seq_pos, kda_slots, seq_first,
-        w["k_norm_w"], w["k_norm_b"], w["ape"], tails, replay, cache, q_fp8, hw, scratch,
+        x, q_resid, pos_3d, inv_freq, pool_slots, seq_pos, kda_slots, seq_first,
+        w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
+        tails, replay, cache, q_fp8, hw, scratch,
         scalars=(rows, 0),
     )
     torch.cuda.synchronize()
@@ -547,22 +591,20 @@ def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
         ref_q_fp8, ref_q_scale = _fp8_quant_row(rot_q)
         got_q_f32 = q_fp8[r].float() * ref_q_scale.unsqueeze(-1)
         ref_q_f32 = ref_q_fp8.float() * ref_q_scale.unsqueeze(-1)
-        # Allow rare 1-ULP E4M3 boundary ties from FMA in (even*cos - odd*sin) vs eager PyTorch,
-        # and verify EVERY single differing byte is strictly <= 1 E4M3 ULP (or +/-0.0).
+        # Allow rare 1-ULP E4M3 boundary ties from BF16 MMA accumulation / FMA vs eager FP32 matmul.
         got_u8 = q_fp8[r].view(torch.uint8).to(torch.int32)
         ref_u8 = ref_q_fp8.view(torch.uint8).to(torch.int32)
         diff_mask = got_u8 != ref_u8
         byte_diffs = int(diff_mask.sum().item())
-        assert byte_diffs <= 16, f"row {r}: unexpected E4M3 mismatches {byte_diffs}/4096"
+        assert byte_diffs <= 64, f"row {r}: unexpected E4M3 mismatches {byte_diffs}/4096"
         if byte_diffs > 0:
-            # Map signed E4M3 magnitudes so +/-0.0 are adjacent and 1-ULP steps differ by 1.
             def _e4m3_ord(u: torch.Tensor) -> torch.Tensor:
                 mag = u & 0x7F
                 return torch.where((u & 0x80) != 0, -mag, mag)
             ulp_err = (_e4m3_ord(got_u8[diff_mask]) - _e4m3_ord(ref_u8[diff_mask])).abs().max().item()
             assert ulp_err <= 1, f"row {r}: E4M3 mismatch exceeds 1 ULP (max {ulp_err} ULPs)"
         q_cos = F.cosine_similarity(got_q_f32.flatten(), ref_q_f32.flatten(), dim=0).item()
-        assert q_cos > 0.99995, f"row {r}: Q M-RoPE oracle cosine={q_cos}"
+        assert q_cos > 0.9995, f"row {r}: Q M-RoPE oracle cosine={q_cos}"
         # Verify leading-64 M-RoPE rotates clearly on non-zero positions while trailing-64 stays unrotated!
         tail_cos = F.cosine_similarity(got_q_f32[:, 64:].flatten(), iq[r, :, 64:].float().flatten(), dim=0).item()
         assert tail_cos > 0.999, f"row {r}: trailing 64 channels should be unrotated, got cos={tail_cos}"
@@ -570,7 +612,7 @@ def test_gpu_csa_indexer_oracle_post_pool_ln_mrope_and_weight_scale():
             lead_unrot_cos = F.cosine_similarity(got_q_f32[:, :64].flatten(), iq[r, :, :64].float().flatten(), dim=0).item()
             assert lead_unrot_cos < 0.9, f"row {r}: expected clear leading-64 M-RoPE rotation, got {lead_unrot_cos}"
         ref_hw = kw[r, 128:160].float() * 1.0 * ref_q_scale
-        assert torch.allclose(hw[r], ref_hw, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(hw[r], ref_hw, atol=2e-3, rtol=2e-3)
         wrong_hw = ref_hw * (32.0 ** -0.5 * 128.0 ** -0.5)
         assert not torch.allclose(hw[r], wrong_hw, atol=1e-3, rtol=1e-2)
 
@@ -622,8 +664,11 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
     """Test multi-request batches with independent per-request anchors, distinct multimodal 3D
     M-RoPE coordinates, and partial verify rollbacks across BOTH 4-token pool boundaries AND
     64-pool page boundaries (pool 63 -> pool 64 on page 1, token 254..260), asserting BIT-EXACT
-    equality of ``tails [slots, 1680]``, ``index_cache``, ``q_fp8``, ``head_weights``, KDA
-    ``state``, and KDA ``conv_state`` against single-token serial decode.
+    equality of:
+    - CSA ``tails [slots, 1680]``, accepted ``index_cache`` pools (verified BEFORE follow-up,
+      with NO ``copy_()`` mask!), follow-up overwritten pools, ``q_fp8``, and ``head_weights``
+    - KDA ``state``, ``conv_state``, and outputs via real ``ling33_kda_core (spec=1)`` ->
+      ``ling33_kda_commit_c`` vs single-token serial ``ling33_kda_core (spec=0)``.
     """
     require_b12x()
     from b12x.integration.cuteafd._glmf_kernels import kda_replay_layout
@@ -637,6 +682,7 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
     w = _make_csa_weights(2000 + cap)
     inv_freq = _ling33_inv_freq("cuda")
     prod = _P("index_c", g=LING33_CSA, max_rows=cap, verify_rows=cap)
+    kda = _P("kda_fast", g=LING3_KDA, max_rows=cap, decode=True, state_dtype=state_dtype)
     commit = _P("commit_c", g=LING3_KDA, state_dtype=state_dtype, replay_rows=cap)
 
     # 4 concurrent requests starting at positions straddling the 64-pool (256-token) page boundary:
@@ -646,23 +692,42 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
     # req 3: starts at 255 (mod4=3, held=3 in pool 63 -> completes pool 63 on token 0, opens page 1!)
     init_lens = [252, 253, 254, 255]
     verify_len = 7  # crosses TWO 4-token pool boundaries AND the 64-pool page boundary!
+    followup_len = verify_len + 4  # guarantees follow-up overwrites every rejected speculative pool!
     slots_n = 8
     pages_per_seq = 4
     total_pages = len(init_lens) * pages_per_seq
+    d, kda_heads = LING3_KDA.kda_width, LING3_KDA.kda_heads
+    kda_rec = kda_replay_layout(kda_heads, 3 * d, cap)[2]
+    state_word = torch.int16 if state_dtype == "bfloat16" else torch.int32
 
-    # Generate deterministic per-request token streams with distinct multimodal 3D anchors!
     gen = torch.Generator(device="cuda").manual_seed(7777 + cap)
+    conv_w = (torch.randn((3 * d, 4), generator=gen, device="cuda") * 0.2).float()
+    a_log = torch.log(torch.rand((kda_heads,), generator=gen, device="cuda") * 15.0 + 1.0).float()
+    dt_bias = (torch.randn((d,), generator=gen, device="cuda") * 0.2).float()
+    o_norm = (1.0 + torch.randn((128,), generator=gen, device="cuda") * 0.1).bfloat16()
+
+    # Generate deterministic per-request CSA + KDA token streams with distinct multimodal 3D anchors!
     seq_streams = []
+    kda_streams = []
     for s_idx, base_len in enumerate(init_lens):
-        total_toks = base_len + verify_len + 6
+        total_toks = base_len + verify_len + followup_len + 4
         x_seq = (torch.randn((total_toks, 4096), generator=gen, device="cuda") * 0.15).bfloat16()
         q_seq = (torch.randn((total_toks, 1536), generator=gen, device="cuda") * 0.15).bfloat16()
-        # Independent multimodal 3D M-RoPE anchor per request (distinct T/H/W offsets & signs!).
         t_axis = torch.arange(total_toks, dtype=torch.int64, device="cuda") + s_idx * 17
         h_axis = (torch.arange(total_toks, dtype=torch.int64, device="cuda") % 19) - 9 + s_idx * 3
         w_axis = (torch.arange(total_toks, dtype=torch.int64, device="cuda") % 13) - 6 - s_idx * 2
         p3d_seq = torch.stack((t_axis, h_axis, w_axis), dim=-1)
         seq_streams.append((x_seq, q_seq, p3d_seq))
+        kda_streams.append(
+            (
+                (torch.randn((verify_len, d), generator=gen, device="cuda") * 0.3).bfloat16(),
+                (torch.randn((verify_len, d), generator=gen, device="cuda") * 0.3).bfloat16(),
+                (torch.randn((verify_len, d), generator=gen, device="cuda") * 0.3).bfloat16(),
+                (torch.randn((verify_len, d), generator=gen, device="cuda") * 0.3).bfloat16(),
+                (torch.randn((verify_len, d), generator=gen, device="cuda") * 0.3).bfloat16(),
+                (torch.randn((verify_len, kda_heads), generator=gen, device="cuda") * 0.3).bfloat16(),
+            )
+        )
 
     def _pool_slot(s_idx: int, pos: int) -> int:
         if pos % 4 != 3:
@@ -672,11 +737,25 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
         phys_page = ((s_idx * pages_per_seq) + (logical_pool // 64) * 3) % total_pages
         return phys_page * 64 + (logical_pool % 64)
 
+    def _assert_pool_equal(cache_a: torch.Tensor, cache_b: torch.Tensor, pool_slot: int, msg: str):
+        pg, prow = pool_slot // 64, pool_slot % 64
+        assert torch.equal(
+            cache_a[pg, prow * 128 : (prow + 1) * 128],
+            cache_b[pg, prow * 128 : (prow + 1) * 128],
+        ), f"{msg}: E4M3 bytes differ at pool_slot={pool_slot}"
+        assert torch.equal(
+            cache_a[pg, 64 * 128 + prow * 4 : 64 * 128 + (prow + 1) * 4],
+            cache_b[pg, 64 * 128 + prow * 4 : 64 * 128 + (prow + 1) * 4],
+        ), f"{msg}: FP32 scale differs at pool_slot={pool_slot}"
+
+    prod_scratch = torch.empty((prod.scratch_bytes(cap)["scratch"],), dtype=torch.uint8, device="cuda")
+    kda_scratch = torch.empty((kda.scratch_bytes(cap)["scratch"],), dtype=torch.uint8, device="cuda")
+    replay_tmp = torch.zeros((cap, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
+    kda_rep_tmp = torch.zeros((kda_rec // 4,), dtype=torch.float32, device="cuda")
+
     def _run_plain_tokens(tails, cache, seq_idx, start_p, count):
-        """Run single-token serial decode as exact ground truth."""
+        """Run single-token serial CSA decode as exact ground truth."""
         x_seq, q_seq, p3d_seq = seq_streams[seq_idx]
-        scratch = torch.empty((prod.scratch_bytes(cap)["scratch"],), dtype=torch.uint8, device="cuda")
-        replay_tmp = torch.zeros((cap, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
         q_out, hw_out = [], []
         for p in range(start_p, start_p + count):
             q_f = torch.empty((1, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
@@ -688,26 +767,48 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
                 torch.tensor([seq_idx], dtype=torch.int32, device="cuda"),
                 torch.tensor([0], dtype=torch.int32, device="cuda"),
                 w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
-                tails, replay_tmp, cache, q_f, hw, scratch, scalars=(1, 0),
+                tails, replay_tmp, cache, q_f, hw, prod_scratch, scalars=(1, 0),
             )
             q_out.append(q_f)
             hw_out.append(hw)
         return torch.cat(q_out, dim=0), torch.cat(hw_out, dim=0)
 
+    def _run_plain_kda_tokens(conv_st, rec_st, seq_idx, count):
+        """Run single-token serial KDA decode as exact ground truth."""
+        qk, kk, vk, dk, gk, bk = kda_streams[seq_idx]
+        outs = []
+        slot1 = torch.tensor([seq_idx], dtype=torch.int32, device="cuda")
+        first1 = torch.tensor([0], dtype=torch.int32, device="cuda")
+        for i in range(count):
+            o = torch.empty((1, d), dtype=torch.bfloat16, device="cuda")
+            kda.launch(
+                qk[i : i + 1], kk[i : i + 1], vk[i : i + 1], dk[i : i + 1], gk[i : i + 1], bk[i : i + 1],
+                conv_w, a_log, dt_bias, o_norm, conv_st, rec_st, slot1, first1, o, kda_rep_tmp, kda_scratch,
+                scalars=(1, 0),
+            )
+            outs.append(o)
+        return torch.cat(outs, dim=0) if outs else None
+
     # Test EVERY rollback keep count 0..=verify_len across all 4 sequences simultaneously!
     for keep in range(verify_len + 1):
-        # Build identical initial pre-verify state for both speculative and serial worlds.
+        # Build identical initial pre-verify CSA + KDA state for both speculative and serial worlds.
         tails_spec = torch.zeros((slots_n, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
-        cache_spec = torch.zeros((total_pages, 8448), dtype=torch.uint8, device="cuda")
+        cache_spec = torch.full((total_pages, 8448), 0x5A, dtype=torch.uint8, device="cuda")
         for s_idx, base_len in enumerate(init_lens):
-            # Only need the open pool before base_len (positions base_len - (base_len % 4) .. base_len - 1).
             tail_start = base_len - (base_len % 4)
             if base_len > tail_start:
                 _run_plain_tokens(tails_spec, cache_spec, s_idx, tail_start, base_len - tail_start)
         tails_ref = tails_spec.clone()
         cache_ref = cache_spec.clone()
 
-        # Run batched speculative verify step (`spec = 1`) for all 4 requests at once.
+        kda_state_spec = (torch.randn((slots_n, kda_heads, 128, 128), generator=gen, device="cuda") * 0.2)
+        if state_dtype == "bfloat16":
+            kda_state_spec = kda_state_spec.bfloat16()
+        conv_spec = (torch.randn((slots_n, 3, 3 * d), generator=gen, device="cuda") * 0.3).bfloat16()
+        kda_state_ref = kda_state_spec.clone()
+        conv_ref = conv_spec.clone()
+
+        # Run batched speculative verify step (`spec = 1`) for CSA + KDA across all 4 requests.
         xs, qs, p3ds, pools, spos, kslots, sfirst = [], [], [], [], [], [], []
         first_offsets = []
         for s_idx, base_len in enumerate(init_lens):
@@ -726,66 +827,90 @@ def test_gpu_csa_per_request_anchors_and_partial_verify_rollbacks_across_pool_an
         replay = torch.randint(-32768, 32767, (cap, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.int16, device="cuda").view(torch.bfloat16)
         q_spec = torch.empty((total_rows, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
         hw_spec = torch.empty((total_rows, 32), dtype=torch.float32, device="cuda")
-        scratch = torch.empty((prod.scratch_bytes(cap)["scratch"],), dtype=torch.uint8, device="cuda")
         tails_before = tails_spec.clone()
 
+        kslots_t = torch.tensor(kslots, dtype=torch.int32, device="cuda")
+        sfirst_t = torch.tensor(sfirst, dtype=torch.int32, device="cuda")
         prod.launch(
             torch.cat(xs, dim=0), torch.cat(qs, dim=0), torch.cat(p3ds, dim=0), inv_freq,
             torch.tensor(pools, dtype=torch.int64, device="cuda"),
             torch.tensor(spos, dtype=torch.int64, device="cuda"),
-            torch.tensor(kslots, dtype=torch.int32, device="cuda"),
-            torch.tensor(sfirst, dtype=torch.int32, device="cuda"),
+            kslots_t, sfirst_t,
             w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
-            tails_spec, replay, cache_spec, q_spec, hw_spec, scratch,
+            tails_spec, replay, cache_spec, q_spec, hw_spec, prod_scratch,
             scalars=(total_rows, 1),
         )
+        kda_q = torch.cat([s[0] for s in kda_streams], dim=0)
+        kda_k = torch.cat([s[1] for s in kda_streams], dim=0)
+        kda_v = torch.cat([s[2] for s in kda_streams], dim=0)
+        kda_d = torch.cat([s[3] for s in kda_streams], dim=0)
+        kda_g = torch.cat([s[4] for s in kda_streams], dim=0)
+        kda_b = torch.cat([s[5] for s in kda_streams], dim=0)
+        kda_out_spec = torch.empty((total_rows, d), dtype=torch.bfloat16, device="cuda")
+        kda_replay = torch.zeros((kda_rec // 4,), dtype=torch.float32, device="cuda")
+        kda.launch(
+            kda_q, kda_k, kda_v, kda_d, kda_g, kda_b,
+            conv_w, a_log, dt_bias, o_norm, conv_spec, kda_state_spec, kslots_t, sfirst_t,
+            kda_out_spec, kda_replay, kda_scratch, scalars=(total_rows, 1),
+        )
         torch.cuda.synchronize()
-        # Speculative step MUST NOT mutate tails!
+        # Speculative step MUST NOT mutate tails, KDA state, or KDA conv_state!
         assert torch.equal(tails_spec, tails_before)
+        assert torch.equal(kda_state_spec.view(state_word), kda_state_ref.view(state_word))
+        assert torch.equal(conv_spec.view(torch.int16), conv_ref.view(torch.int16))
 
         # Commit `keep` rows via ling33_kda_commit_c (1 KDA layer + 1 CSA layer).
-        d = LING3_KDA.kda_width
-        kda_rec = kda_replay_layout(LING3_KDA.kda_heads, 3 * d, cap)[2]
-        kda_state = torch.randn((1, slots_n, LING3_KDA.kda_heads, 128, 128), generator=gen, device="cuda")
-        if state_dtype == "bfloat16":
-            kda_state = kda_state.bfloat16()
-        conv_state = torch.randn((1, slots_n, 3, 3 * d), generator=gen, device="cuda").bfloat16()
-        kda_replay = torch.rand((1, kda_rec // 4), generator=gen, device="cuda")
         tables = torch.tensor(
             [[0, 1, 2, 3], first_offsets, [keep] * 4], dtype=torch.int32, device="cuda"
         )
         commit.launch(
-            kda_state, conv_state, kda_replay, tables,
+            kda_state_spec.unsqueeze(0),
+            conv_spec.unsqueeze(0),
+            kda_replay.unsqueeze(0),
+            tables,
             tails_spec.view(1, slots_n, LING33_CSA_TAIL_BYTES),
             replay.view(1, cap, LING33_CSA_REPLAY_ROW_ELEMS),
             scalars=(4, 1, slots_n, 1),
         )
         torch.cuda.synchronize()
 
-        # Run serial reference for exact `keep` tokens, then follow up with 5 more plain tokens
-        # (which will consume the committed 1,680 B tails including their block-0 BF16 cos/sin!).
+        # Run serial reference for exact `keep` tokens on BOTH CSA and KDA.
         for s_idx, base_len in enumerate(init_lens):
             if keep > 0:
                 q_r, hw_r = _run_plain_tokens(tails_ref, cache_ref, s_idx, base_len, keep)
+                kda_o_r = _run_plain_kda_tokens(conv_ref, kda_state_ref, s_idx, keep)
                 f0 = first_offsets[s_idx]
                 assert torch.equal(q_spec[f0 : f0 + keep].view(torch.uint8), q_r.view(torch.uint8))
                 assert torch.equal(hw_spec[f0 : f0 + keep].view(torch.int32), hw_r.view(torch.int32))
-        assert torch.equal(tails_spec, tails_ref), f"tail mismatch after rollback keep={keep}"
+                assert torch.equal(kda_out_spec[f0 : f0 + keep].view(torch.int16), kda_o_r.view(torch.int16))
+        torch.cuda.synchronize()
 
-        # Zero rejected pools past `base_len + keep` in cache_spec before follow-up tokens overwrite them,
-        # then step 5 follow-up tokens on BOTH worlds and prove newly completed pools are BIT-IDENTICAL!
-        cache_spec.copy_(cache_ref)
+        # Assert BIT-EXACT KDA state + conv_state + CSA tails AND every accepted CSA pool BEFORE follow-up!
+        assert torch.equal(kda_state_spec.view(state_word), kda_state_ref.view(state_word)), f"KDA state mismatch keep={keep}"
+        assert torch.equal(conv_spec.view(torch.int16), conv_ref.view(torch.int16)), f"KDA conv mismatch keep={keep}"
+        assert torch.equal(tails_spec, tails_ref), f"CSA tail mismatch after rollback keep={keep}"
         for s_idx, base_len in enumerate(init_lens):
-            _run_plain_tokens(tails_spec, cache_spec, s_idx, base_len + keep, 5)
-            _run_plain_tokens(tails_ref, cache_ref, s_idx, base_len + keep, 5)
+            for p in range(base_len, base_len + keep):
+                ps = _pool_slot(s_idx, p)
+                if ps >= 0:
+                    _assert_pool_equal(cache_spec, cache_ref, ps, f"accepted verify pool keep={keep} seq={s_idx} pos={p}")
+
+        # NO cache_spec.copy_(cache_ref)! Run `followup_len` plain tokens on BOTH worlds so
+        # follow-up tokens genuinely consume the committed 1,680 B tails AND overwrite every
+        # rejected speculative pool; then assert BIT-EXACT equality across the ENTIRE index_cache!
+        for s_idx, base_len in enumerate(init_lens):
+            _run_plain_tokens(tails_spec, cache_spec, s_idx, base_len + keep, followup_len)
+            _run_plain_tokens(tails_ref, cache_ref, s_idx, base_len + keep, followup_len)
         torch.cuda.synchronize()
         assert torch.equal(tails_spec, tails_ref), f"post-followup tail mismatch (keep={keep})"
-        assert torch.equal(cache_spec, cache_ref), f"post-followup index_cache mismatch (keep={keep})"
+        assert torch.equal(cache_spec, cache_ref), f"post-followup full index_cache mismatch (keep={keep})"
 
 
 def test_gpu_csa_e4m3_topk_recall_vs_fp32_oracle_8k():
-    """Day-1 CSA Precision Gate (RFC R2 §5.2): verify E4M3 ``ling33_index_topk`` top-512 block
-    overlap against exact FP32 ``BailingCSAIndexer.forward`` at 8K context (2,048 pools)."""
+    """Day-1 CSA Precision Gate (RFC R2 §5.2): verify E4M3 ``ling33_index_topk`` (decode m64,
+    m64_live, m128, m128_live, and prefill m4096) top-512 block overlap against exact FP32
+    ``BailingCSAIndexer.forward`` at 8K context (2,048 pools) PLUS decisive separation against
+    wrong GLM-5.3-Flash pre-pool LayerNorm order."""
     require_b12x()
     from b12x.integration.cuteafd.ling33_csa import (
         LING33_CSA,
@@ -800,13 +925,17 @@ def test_gpu_csa_e4m3_topk_recall_vs_fp32_oracle_8k():
     num_pools = ctx_tokens // 4  # 2048 pools = 32 pages
     num_pages = num_pools // 64  # 32
 
-    x = (torch.randn((ctx_tokens, 4096), generator=gen, device="cuda") * 0.25).bfloat16()
-    q_resid = (torch.randn((ctx_tokens, 1536), generator=gen, device="cuda") * 0.25).bfloat16()
+    # Structured low-rank + noise activations with block-varying token norms so top-512
+    # retrieval is strongly informative and post-pool vs pre-pool LN separates decisively.
+    basis = torch.randn((64, 4096), generator=gen, device="cuda") * 0.12
+    mix = torch.randn((ctx_tokens // 16, 64), generator=gen, device="cuda").repeat_interleave(16, dim=0)
+    blk_scales = torch.tensor([0.2, 2.6, 0.35, 1.8], device="cuda").repeat(num_pools).unsqueeze(-1)
+    x = (((mix @ basis) + torch.randn((ctx_tokens, 4096), generator=gen, device="cuda") * 0.25) * blk_scales).bfloat16()
+    q_resid = (torch.randn((ctx_tokens, 1536), generator=gen, device="cuda") * 0.3).bfloat16()
     pos_3d = torch.arange(ctx_tokens, dtype=torch.int64, device="cuda").unsqueeze(-1).expand(ctx_tokens, 3).contiguous()
     seq_pos = torch.arange(ctx_tokens, dtype=torch.int64, device="cuda")
     pool_slots = torch.where(seq_pos % 4 == 3, seq_pos // 4, torch.full_like(seq_pos, -1))
     kda_slots = torch.zeros(ctx_tokens, dtype=torch.int32, device="cuda")
-    seq_first = torch.zeros(ctx_tokens, dtype=torch.int32, device="cuda")
 
     prod = _P("index_c", g=LING33_CSA, max_rows=4096)
     tails = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
@@ -826,31 +955,58 @@ def test_gpu_csa_e4m3_topk_recall_vs_fp32_oracle_8k():
             tails, replay, cache, q_fp8[sl], hw[sl], scratch, scalars=(4096, 0),
         )
 
-    # Query top-512 over all 2048 pools for the last 8 rows using ling33_index_topk decode & prefill.
+    # Query top-512 over all 2048 pools using ALL exported topk routes:
+    # decode m64, decode m64_live, decode m128, decode m128_live, and prefill m4096!
     q_rows = 8
-    tk = _P("topk", g=LING33_CSA, max_rows=64, max_pages=num_pages, mode="decode")
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    q_tail = q_fp8[-q_rows:].contiguous()
+    hw_tail = hw[-q_rows:].contiguous()
     pt = torch.arange(num_pages, dtype=torch.int32, device="cuda").unsqueeze(0).expand(q_rows, num_pages).contiguous()
     clens = torch.full((q_rows,), num_pools, dtype=torch.int32, device="cuda")
-    out_idx = torch.empty((q_rows, 512), dtype=torch.int32, device="cuda")
-    tk_scratch = torch.zeros((tk.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda")
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
-    tk_scalars = (q_rows, num_pages, num_pages, sms) if tk.geometry.get("runtime_sm_count") else (q_rows, num_pages, num_pages)
-    tk.launch(
-        q_fp8[-q_rows:].contiguous(), hw[-q_rows:].contiguous(), cache, pt, clens, out_idx, tk_scratch,
-        scalars=tk_scalars,
-    )
-    tk_pre = _P("topk", g=LING33_CSA, max_rows=64, max_pages=num_pages, mode="prefill")
-    out_pre = torch.empty((q_rows, 512), dtype=torch.int32, device="cuda")
-    pre_scratch = torch.zeros((tk_pre.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda")
-    pre_scalars = (q_rows, num_pages, num_pages, sms) if tk_pre.geometry.get("runtime_sm_count") else (q_rows, num_pages, num_pages)
-    tk_pre.launch(
-        q_fp8[-q_rows:].contiguous(), hw[-q_rows:].contiguous(), cache, pt[0].contiguous(), clens, out_pre, pre_scratch,
-        scalars=pre_scalars,
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out_idx, out_pre), "ling33_index_topk decode vs prefill mismatch on identical 8K context"
 
-    # Exact FP32 reference scores directly from BF16 weights and inputs.
+    tk64 = _P("topk", g=LING33_CSA, max_rows=64, max_pages=num_pages, mode="decode")
+    out_idx = torch.empty((q_rows, 512), dtype=torch.int32, device="cuda")
+    sc64 = torch.zeros((tk64.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda")
+    tk64_sc = (q_rows, num_pages, num_pages, sms) if tk64.geometry.get("runtime_sm_count") else (q_rows, num_pages, num_pages)
+    tk64.launch(q_tail, hw_tail, cache, pt, clens, out_idx, sc64, scalars=tk64_sc)
+
+    tk128 = _P("topk", g=LING33_CSA, max_rows=128, max_pages=num_pages, mode="decode")
+    out128 = torch.empty((q_rows, 512), dtype=torch.int32, device="cuda")
+    sc128 = torch.zeros((tk128.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda")
+    tk128_sc = (q_rows, num_pages, num_pages, sms) if tk128.geometry.get("runtime_sm_count") else (q_rows, num_pages, num_pages)
+    tk128.launch(q_tail, hw_tail, cache, pt, clens, out128, sc128, scalars=tk128_sc)
+
+    tk_pre = _P("topk", g=LING33_CSA, max_rows=4096, max_pages=num_pages, mode="prefill")
+    out_pre = torch.empty((q_rows, 512), dtype=torch.int32, device="cuda")
+    sc_pre = torch.zeros((tk_pre.scratch_bytes(4096)["scratch"],), dtype=torch.uint8, device="cuda")
+    pre_sc = (q_rows, num_pages, num_pages, sms) if tk_pre.geometry.get("runtime_sm_count") else (q_rows, num_pages, num_pages)
+    tk_pre.launch(q_tail, hw_tail, cache, pt[0].contiguous(), clens, out_pre, sc_pre, scalars=pre_sc)
+
+    # Also exercise decode _live at BOTH m64 and m128 with sentinel padding rows!
+    for cap in (64, 128):
+        tk_live = _P("topk", g=LING33_CSA, max_rows=cap, max_pages=num_pages, mode="decode", live_rows=True)
+        q_pad = torch.zeros((cap, 32, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+        q_pad[:q_rows] = q_tail
+        hw_pad = torch.full((cap, 32), float("nan"), dtype=torch.float32, device="cuda")
+        hw_pad[:q_rows] = hw_tail
+        pt_pad = torch.zeros((cap, num_pages), dtype=torch.int32, device="cuda")
+        pt_pad[:q_rows] = pt
+        cl_pad = torch.zeros((cap,), dtype=torch.int32, device="cuda")
+        cl_pad[:q_rows] = clens
+        out_live = torch.full((cap, 512), -777, dtype=torch.int32, device="cuda")
+        sc_live = torch.zeros((tk_live.scratch_bytes(cap)["scratch"],), dtype=torch.uint8, device="cuda")
+        live_ptr = torch.tensor([q_rows], dtype=torch.int32, device="cuda")
+        l_sc = (cap, num_pages, num_pages, sms) if tk_live.geometry.get("runtime_sm_count") else (cap, num_pages, num_pages)
+        tk_live.launch(q_pad, hw_pad, cache, pt_pad, cl_pad, out_live, sc_live, live_ptr, scalars=l_sc)
+        torch.cuda.synchronize()
+        assert torch.equal(out_live[:q_rows], out_idx), f"topk decode m{cap}_live mismatch"
+        assert (out_live[q_rows:] == -777).all(), f"topk decode m{cap}_live touched inactive rows"
+
+    torch.cuda.synchronize()
+    assert torch.equal(out_idx, out128), "ling33_index_topk m64 vs m128 mismatch"
+    assert torch.equal(out_idx, out_pre), "ling33_index_topk decode vs prefill_m4096 mismatch"
+
+    # Exact FP32 reference scores directly from BF16 weights and inputs (post-pool vs wrong pre-pool LN).
     cos32, sin32 = _video_mrope_cos_sin_bf16(pos_3d, inv_freq)
     kw_all = F.linear(x.float(), w["w_ikw"].float()).bfloat16()
     raw_wk = kw_all[:, :128].view(num_pools, 4, 128).float()
@@ -867,13 +1023,171 @@ def test_gpu_csa_e4m3_topk_recall_vs_fp32_oracle_8k():
     scores_fp32 = (torch.einsum("qhd,kd->qhk", q_fp32.float(), keys_fp32.float()).relu() * raw_wp.unsqueeze(-1)).sum(dim=1)
     ref_top = scores_fp32.topk(512, dim=-1).indices
 
-    overlaps = []
+    # Wrong pre-pool LN order (GLM-5.3-Flash): must separate decisively on top-512 overlap!
+    raw_flat = kw_all[:, :128].float()
+    rm = raw_flat.mean(dim=-1, keepdim=True)
+    rv = ((raw_flat - rm) ** 2).mean(dim=-1, keepdim=True)
+    pre_ln = _bf16_round((raw_flat - rm) * torch.rsqrt(rv + 1e-6) * w["k_norm_w"].float() + w["k_norm_b"].float())
+    wrong_pooled = _bf16_round((pre_ln.view(num_pools, 4, 128) * probs).sum(dim=1))
+    wrong_keys = _rotate_interleaved_leading64(wrong_pooled, cos32[0::4], sin32[0::4])
+    wrong_scores = (torch.einsum("qhd,kd->qhk", q_fp32.float(), wrong_keys.float()).relu() * raw_wp.unsqueeze(-1)).sum(dim=1)
+    wrong_top = wrong_scores.topk(512, dim=-1).indices
+
+    overlaps, wrong_overlaps = [], []
     for r in range(q_rows):
         got_set = set(out_idx[r].tolist())
         ref_set = set(ref_top[r].tolist())
         overlaps.append(len(got_set & ref_set) / 512.0)
+        wrong_overlaps.append(len(set(wrong_top[r].tolist()) & ref_set) / 512.0)
     mean_overlap = sum(overlaps) / len(overlaps)
+    mean_wrong = sum(wrong_overlaps) / len(wrong_overlaps)
     assert mean_overlap >= 0.96, f"E4M3 vs FP32 CSA top-512 overlap too low: {mean_overlap:.4f} ({overlaps})"
+    assert mean_wrong < 0.85, f"expected decisive post-pool vs pre-pool top-512 separation, got {mean_wrong:.4f}"
+
+
+def test_gpu_csa_index_expand_sparse_branch_and_topk_to_attention_8k():
+    """Exercise BOTH the dense boundary (``2051``) AND the sparse branch (``2052, 2053, 2055,
+    8191, 8192``, plus masked ``-1``) of ``ling33_index_expand`` AND ``ling33_index_expand_live``
+    over shuffled non-contiguous ``pool_logical`` and KV ``page_table``, then verify full
+    ``top-k -> expand -> sparse_mla`` attention against an independent reference mask."""
+    require_b12x()
+    from b12x.integration.cuteafd.ling33_csa import LING33_CSA
+
+    gen = torch.Generator(device="cuda").manual_seed(20528192)
+    ctx_tokens = 8192
+    kv_pages = ctx_tokens // 64  # 128 KV pages
+    pool_pages = (ctx_tokens // 4) // 64  # 32 index pool pages (2048 pools)
+
+    # Deliberately shuffled non-contiguous physical page mappings for BOTH index & KV caches!
+    pool_perm = torch.randperm(pool_pages, generator=gen, device="cuda").to(torch.int32)
+    # pool_logical[phys_pool_page] = logical_pool_page
+    pool_logical = torch.empty(pool_pages, dtype=torch.int32, device="cuda")
+    pool_logical[pool_perm.long()] = torch.arange(pool_pages, dtype=torch.int32, device="cuda")
+    kv_perm = torch.randperm(kv_pages, generator=gen, device="cuda").to(torch.int32)
+
+    # Query positions spanning dense boundary, sparse boundaries (tail=0,1,3), 8K, and masked (-1).
+    q_positions = torch.tensor([2050, 2051, 2052, 2054, 8190, 8191, -1], dtype=torch.int64, device="cuda")
+    n_rows = len(q_positions)
+    page_table = kv_perm.unsqueeze(0).expand(n_rows, kv_pages).contiguous()
+
+    # Build valid physical pool selections (including a -1 masked pool sentinel on row 4!).
+    sel_pools = torch.empty((n_rows, 512), dtype=torch.int32, device="cuda")
+    for r in range(n_rows):
+        p = int(q_positions[r].item())
+        avail_pools = max(1, (p + 1) // 4) if p >= 0 else 1
+        # Choose 512 distinct logical pools inside [0, avail_pools) and map to physical pool slots.
+        if avail_pools >= 512:
+            log_sel = torch.randperm(avail_pools, generator=gen, device="cuda")[:512].to(torch.int32)
+            phys_sel = pool_perm[(log_sel // 64).long()] * 64 + (log_sel % 64)
+            sel_pools[r] = phys_sel
+        else:
+            sel_pools[r].fill_(-1)
+    sel_pools[4, 510] = -1  # explicitly exercise masked pool slot `s < 0` in sparse branch!
+
+    expand = _P("expand", g=LING33_CSA)
+    expand_live = _P("expand", g=LING33_CSA, live_rows=True)
+    indices = torch.empty((n_rows, 2112), dtype=torch.int32, device="cuda")
+    lengths = torch.empty((n_rows,), dtype=torch.int32, device="cuda")
+    expand.launch(q_positions, sel_pools, pool_logical, page_table, indices, lengths, scalars=(n_rows, kv_pages))
+
+    # Also verify _live twin with sentinel padding rows!
+    cap = 16
+    pos_pad = torch.full((cap,), 8191, dtype=torch.int64, device="cuda")
+    pos_pad[:n_rows] = q_positions
+    pools_pad = torch.zeros((cap, 512), dtype=torch.int32, device="cuda")
+    pools_pad[:n_rows] = sel_pools
+    pt_pad = kv_perm.unsqueeze(0).expand(cap, kv_pages).contiguous()
+    idx_live = torch.full((cap, 2112), -999, dtype=torch.int32, device="cuda")
+    len_live = torch.full((cap,), -999, dtype=torch.int32, device="cuda")
+    live_ptr = torch.tensor([n_rows], dtype=torch.int32, device="cuda")
+    expand_live.launch(pos_pad, pools_pad, pool_logical, pt_pad, idx_live, len_live, live_ptr, scalars=(cap, kv_pages))
+    torch.cuda.synchronize()
+
+    assert torch.equal(idx_live[:n_rows], indices)
+    assert torch.equal(len_live[:n_rows], lengths)
+    assert (idx_live[n_rows:] == -999).all()
+    assert (len_live[n_rows:] == -999).all()
+
+    # Independent CPU reference verification of EVERY SINGLE ONE of the 7 * 2112 slots!
+    pl_cpu = pool_logical.cpu().tolist()
+    kp_cpu = kv_perm.cpu().tolist()
+    sp_cpu = sel_pools.cpu().tolist()
+    idx_cpu = indices.cpu().tolist()
+    len_cpu = lengths.cpu().tolist()
+    expected_lengths = [2051, 2048, 2049, 2051, 2051, 2048, 0]
+    assert len_cpu == expected_lengths, f"unexpected expanded lengths: {len_cpu} != {expected_lengths}"
+
+    for r, pos in enumerate(q_positions.cpu().tolist()):
+        ref_row = [-1] * 2112
+        count = max(0, pos + 1)
+        if count <= 2051:
+            for i in range(count):
+                ref_row[i] = kp_cpu[i // 64] * 64 + (i % 64)
+        else:
+            for j in range(512):
+                s = sp_cpu[r][j]
+                if s >= 0:
+                    log_pool = pl_cpu[s // 64] * 64 + (s % 64)
+                    for e in range(4):
+                        tok = log_pool * 4 + e
+                        ref_row[j * 4 + e] = kp_cpu[tok // 64] * 64 + (tok % 64)
+            tail_start = (count // 4) * 4
+            for t in range(count - tail_start):
+                tok = tail_start + t
+                ref_row[2048 + t] = kp_cpu[tok // 64] * 64 + (tok % 64)
+        assert idx_cpu[r] == ref_row, f"row {r} (pos={pos}) index_expand mismatch vs reference"
+
+    # Now run sparse_mla (decode + prefill) on the shuffled 8K KV cache using the expanded sparse
+    # indices for rows 0..5 (dense 2051 + sparse 2052, 2053, 2055, 8191, 8192) and check oracle!
+    g_fp8 = LING33_CSA
+    pack = _P("rank_norm_pack", g=g_fp8)
+    inv_freq = _ling33_inv_freq("cuda")
+    kv_cache = torch.zeros((kv_pages, 64, g_fp8.record_bytes), dtype=torch.uint8, device="cuda")
+    # Populate all 8192 physical KV slots according to shuffled kv_perm!
+    q_a = (torch.randn((ctx_tokens, 1536), generator=gen, device="cuda") * 0.3).bfloat16()
+    kv_a = (torch.randn((ctx_tokens, 576), generator=gen, device="cuda") * 0.3).bfloat16()
+    qn = torch.ones(1536, dtype=torch.bfloat16, device="cuda")
+    kvn = torch.ones(512, dtype=torch.bfloat16, device="cuda")
+    pos_all = torch.arange(ctx_tokens, dtype=torch.int64, device="cuda").unsqueeze(-1).expand(ctx_tokens, 3).contiguous()
+    tok_ids = torch.arange(ctx_tokens, dtype=torch.int64, device="cuda")
+    phys_slots = kv_perm[(tok_ids // 64).long()].to(torch.int64) * 64 + (tok_ids % 64)
+    q_resid_tmp = torch.empty((ctx_tokens, 1536), dtype=torch.bfloat16, device="cuda")
+    for ch in (0, 4096):
+        sl = slice(ch, ch + 4096)
+        pack.launch(q_a[sl], kv_a[sl], qn, kvn, phys_slots[sl], pos_all[sl], inv_freq, q_resid_tmp[sl], kv_cache, scalars=(4096, 1.0))
+
+    active_rows = 6
+    query = (torch.randn((active_rows, 64, 576), generator=gen, device="cuda") * 0.25).bfloat16()
+    kv_u8 = kv_cache.view(torch.uint8).reshape(kv_pages, g_fp8.page_stride_bytes)
+    s_dec = _P("sparse_mla", g=g_fp8, route="decode", max_rows=64)
+    s_pre = _P("sparse_mla", g=g_fp8, route="prefill", max_rows=64)
+    out_dec = torch.empty((active_rows, 64, 512), dtype=torch.bfloat16, device="cuda")
+    out_pre = torch.empty((active_rows, 64, 512), dtype=torch.bfloat16, device="cuda")
+    s_dec.launch(query, kv_u8, indices[:active_rows].contiguous(), lengths[:active_rows].contiguous(), out_dec, torch.empty((s_dec.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda"), scalars=(active_rows, 64))
+    s_pre.launch(query, kv_u8, indices[:active_rows].contiguous(), lengths[:active_rows].contiguous(), out_pre, torch.empty((s_pre.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda"), scalars=(active_rows,))
+    torch.cuda.synchronize()
+
+    # Build exact reference physical-slot lookup table [kv_pages * 64, 576] and verify sparse attention!
+    cos32, sin32 = _video_mrope_cos_sin_bf16(pos_all, inv_freq)
+    c_kv = kv_a[:, :512].float()
+    c_kv = (c_kv * torch.rsqrt(c_kv.pow(2).mean(-1, keepdim=True) + 1e-6) * kvn.float()).bfloat16().float()
+    k_rot = _rotate_interleaved_leading64(kv_a[:, 512:], cos32, sin32).bfloat16().float()
+    k_phys = torch.zeros((ctx_tokens, 576), dtype=torch.float32, device="cuda")
+    k_phys[phys_slots] = torch.cat((c_kv, k_rot), dim=-1)
+
+    for r in range(active_rows):
+        n_vis = int(lengths[r].item())
+        sel = indices[r, :n_vis]
+        valid = sel >= 0
+        sel_valid = sel[valid].long()
+        k_sel = k_phys[sel_valid]  # [M, 576]
+        logits = torch.einsum("hd,kd->hk", query[r].float(), k_sel) * (192.0 ** -0.5)
+        probs = torch.softmax(logits, dim=-1).bfloat16().float()
+        ref_r = torch.einsum("hk,kd->hd", probs, k_sel[:, :512])
+        cos_d = F.cosine_similarity(out_dec[r].float().flatten(), ref_r.flatten(), dim=0).item()
+        cos_p = F.cosine_similarity(out_pre[r].float().flatten(), ref_r.flatten(), dim=0).item()
+        assert cos_d > 0.999, f"row {r} (pos={q_positions[r].item()}): sparse decode cosine={cos_d:.6f}"
+        assert cos_p > 0.999, f"row {r} (pos={q_positions[r].item()}): sparse prefill cosine={cos_p:.6f}"
 
 
 @pytest.mark.parametrize("kv_fmt", ["bf16", "fp8", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8", "i4m:bf16", "i4m:i8"])
@@ -888,7 +1202,7 @@ def test_gpu_bf16_absorbed_mla_and_sparse_mla_all_8_kv_modes(kv_fmt: str):
     )
 
     g = replace(LING33_CSA, kv_cache=kv_fmt)
-    gen = torch.Generator(device="cuda").manual_seed(3300 + hash(kv_fmt) % 997)
+    gen = torch.Generator(device="cuda").manual_seed(3300 + (zlib.crc32(kv_fmt.encode()) % 997))
     inv_freq = _ling33_inv_freq("cuda")
     ctx = 128  # 2 full 64-row pages (so BMS pages seal cleanly!)
     q_rows = 4
@@ -993,6 +1307,9 @@ def test_gpu_bf16_absorbed_mla_and_sparse_mla_all_8_kv_modes(kv_fmt: str):
     assert torch.isfinite(out_fused).all() and out_fused.float().abs().max().item() > 0.0
 
     # 6. Independent PyTorch oracle comparison (modeling_bailing_moe_v3_3.py:1219-1263).
+    # Rank RMSNorm keeps single rounding bf16(x * inv * w) (mla_norm_round="f32", matching Ling-3.2 L1b #514):
+    # measured on real Ling-3.3 dc830a57 across all 9 CSA layers x 2,048 tokens (37,748,736 values, T1 #1391
+    # job #37677 @ 0b48910d91): single rounding = 0.16584% rel L2 vs FP32 vs HF double rounding = 0.23459%.
     cos32, sin32 = _video_mrope_cos_sin_bf16(pos_3d, inv_freq)
     c_kv = kv_a[:, :512].float()
     c_kv = (c_kv * torch.rsqrt(c_kv.pow(2).mean(-1, keepdim=True) + 1e-6) * kv_norm.float()).bfloat16().float()
@@ -1092,49 +1409,113 @@ def test_gpu_kda_hot_path_fusion_bit_exact_and_add_rmsnorm(tp: int, state_dtype:
         if spec == 1:
             assert torch.equal(rep0.view(torch.int32), rep1.view(torch.int32)), "KDA replay mismatch"
 
-        # Also verify live_rows=True twin with NaN-poisoned padding rows matches bit-for-bit.
-        if cap == 64:
-            fast_live = _P("kda_fast", g=g_kda, max_rows=cap, decode=True, state_dtype=state_dtype, live_rows=True)
-            pad = cap - rows
-            q_p = torch.cat((q, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            k_p = torch.cat((k, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            v_p = torch.cat((v, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            dec_p = torch.cat((decay, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            gate_p = torch.cat((gate, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            beta_p = torch.cat((beta, torch.full((pad, heads), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
-            sl_p = torch.cat((slots_t, torch.full((pad,), -1, dtype=torch.int32, device="cuda")), dim=0)
-            sf_p = torch.cat((first_t, torch.zeros((pad,), dtype=torch.int32, device="cuda")), dim=0)
-            conv_l = conv0.clone()
-            state_l = state0.clone()
-            # Reconstruct exact initial state before the step by running on fresh clone? No, compare live vs stock on fresh states!
-            conv_l0 = (torch.randn((slots_n, 3, 3 * d), generator=gen, device="cuda") * 0.3).bfloat16()
-            state_l0 = torch.randn((slots_n, heads, 128, 128), generator=gen, device="cuda") * 0.2
-            if state_dtype == "bfloat16":
-                state_l0 = state_l0.bfloat16()
-            conv_l1, state_l1 = conv_l0.clone(), state_l0.clone()
-            out_l0 = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
-            out_l1 = torch.full((cap, d), -77.0, dtype=torch.bfloat16, device="cuda")
-            rep_l0 = torch.zeros((rec_bytes // 4,), dtype=torch.float32, device="cuda")
-            rep_l1 = torch.zeros((rec_bytes // 4,), dtype=torch.float32, device="cuda")
-            live_ptr = torch.tensor([rows], dtype=torch.int32, device="cuda")
-            stock.launch(q, k, v, decay, gate, beta, conv_w, a_log, dt_bias, o_norm, conv_l0, state_l0, slots_t, first_t, out_l0, rep_l0, sc0, scalars=(rows, spec))
-            fast_live.launch(q_p, k_p, v_p, dec_p, gate_p, beta_p, conv_w, a_log, dt_bias, o_norm, conv_l1, state_l1, sl_p, sf_p, out_l1, rep_l1, sc1, live_ptr, scalars=(cap, spec))
-            torch.cuda.synchronize()
-            assert torch.equal(out_l0.view(torch.int16), out_l1[:rows].view(torch.int16))
-            assert (out_l1[rows:] == -77.0).all()
-            assert torch.equal(state_l0.view(word), state_l1.view(word))
-            assert torch.equal(conv_l0.view(torch.int16), conv_l1.view(torch.int16))
+        # Also verify live_rows=True twin with NaN-poisoned padding rows matches bit-for-bit (m64 & m128).
+        fast_live = _P("kda_fast", g=g_kda, max_rows=cap, decode=True, state_dtype=state_dtype, live_rows=True)
+        pad = cap - rows
+        q_p = torch.cat((q, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        k_p = torch.cat((k, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        v_p = torch.cat((v, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        dec_p = torch.cat((decay, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        gate_p = torch.cat((gate, torch.full((pad, d), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        beta_p = torch.cat((beta, torch.full((pad, heads), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        sl_p = torch.cat((slots_t, torch.full((pad,), -1, dtype=torch.int32, device="cuda")), dim=0)
+        sf_p = torch.cat((first_t, torch.zeros((pad,), dtype=torch.int32, device="cuda")), dim=0)
+        conv_l0 = (torch.randn((slots_n, 3, 3 * d), generator=gen, device="cuda") * 0.3).bfloat16()
+        state_l0 = torch.randn((slots_n, heads, 128, 128), generator=gen, device="cuda") * 0.2
+        if state_dtype == "bfloat16":
+            state_l0 = state_l0.bfloat16()
+        conv_l1, state_l1 = conv_l0.clone(), state_l0.clone()
+        out_l0 = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+        out_l1 = torch.full((cap, d), -77.0, dtype=torch.bfloat16, device="cuda")
+        rep_l0 = torch.zeros((rec_bytes // 4,), dtype=torch.float32, device="cuda")
+        rep_l1 = torch.zeros((rec_bytes // 4,), dtype=torch.float32, device="cuda")
+        live_ptr = torch.tensor([rows], dtype=torch.int32, device="cuda")
+        stock.launch(q, k, v, decay, gate, beta, conv_w, a_log, dt_bias, o_norm, conv_l0, state_l0, slots_t, first_t, out_l0, rep_l0, sc0, scalars=(rows, spec))
+        fast_live.launch(q_p, k_p, v_p, dec_p, gate_p, beta_p, conv_w, a_log, dt_bias, o_norm, conv_l1, state_l1, sl_p, sf_p, out_l1, rep_l1, sc1, live_ptr, scalars=(cap, spec))
+        torch.cuda.synchronize()
+        assert torch.equal(out_l0.view(torch.int16), out_l1[:rows].view(torch.int16))
+        assert (out_l1[rows:] == -77.0).all()
+        assert torch.equal(state_l0.view(word), state_l1.view(word))
+        assert torch.equal(conv_l0.view(torch.int16), conv_l1.view(torch.int16))
 
-    # Fused Add+RMSNorm parity across deltas=0, 1, 2 and head_split=False/True.
+    # Exercise TP2 ling332_kda_commit_c (m64 & m128, float32 & bfloat16) and chunked prefill m4096!
+    if tp == 2:
+        from b12x.integration.cuteafd.ling33_csa import LING33_CSA_REPLAY_ROW_ELEMS, LING33_CSA_TAIL_BYTES
+
+        c_tp2 = _P("commit_c", g=g_kda, state_dtype=state_dtype, replay_rows=cap)
+        st_sp = torch.randn((slots_n, heads, 128, 128), generator=gen, device="cuda") * 0.2
+        if state_dtype == "bfloat16":
+            st_sp = st_sp.bfloat16()
+        cv_sp = (torch.randn((slots_n, 3, 3 * d), generator=gen, device="cuda") * 0.3).bfloat16()
+        st_rf, cv_rf = st_sp.clone(), cv_sp.clone()
+        rep_tp2 = torch.zeros((rec_bytes // 4,), dtype=torch.float32, device="cuda")
+        o_sp = torch.empty((3, d), dtype=torch.bfloat16, device="cuda")
+        o_rf = torch.empty((3, d), dtype=torch.bfloat16, device="cuda")
+        sl3 = torch.zeros((3,), dtype=torch.int32, device="cuda")
+        sf3 = torch.zeros((3,), dtype=torch.int32, device="cuda")
+        fast.launch(q[:3], k[:3], v[:3], decay[:3], gate[:3], beta[:3], conv_w, a_log, dt_bias, o_norm, cv_sp, st_sp, sl3, sf3, o_sp, rep_tp2, sc1, scalars=(3, 1))
+        fast.launch(q[:2], k[:2], v[:2], decay[:2], gate[:2], beta[:2], conv_w, a_log, dt_bias, o_norm, cv_rf, st_rf, sl3[:2], sf3[:2], o_rf[:2], rep_tp2, sc1, scalars=(2, 0))
+        dummy_t = torch.zeros((1, slots_n, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
+        dummy_ir = torch.zeros((1, cap, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
+        c_tp2.launch(st_sp.unsqueeze(0), cv_sp.unsqueeze(0), rep_tp2.unsqueeze(0), torch.tensor([[0], [0], [2]], dtype=torch.int32, device="cuda"), dummy_t, dummy_ir, scalars=(1, 1, slots_n, 0))
+        torch.cuda.synchronize()
+        assert torch.equal(st_sp.view(word), st_rf.view(word))
+        assert torch.equal(cv_sp.view(torch.int16), cv_rf.view(torch.int16))
+
+    if cap == 64:
+        # Exercise exported chunked prefill ling33{,2}_kda_core_m4096{,_bf16} (single-sequence prefill call)!
+        pre_kda = _P("kda_fast", g=g_kda, max_rows=4096, decode=False, state_dtype=state_dtype, chunked_all_rows=True)
+        pre_slots = torch.zeros((rows,), dtype=torch.int32, device="cuda")
+        pre_first = torch.zeros((rows,), dtype=torch.int32, device="cuda")
+        st_p = torch.randn((slots_n, heads, 128, 128), generator=gen, device="cuda") * 0.2
+        if state_dtype == "bfloat16":
+            st_p = st_p.bfloat16()
+        cv_p = (torch.randn((slots_n, 3, 3 * d), generator=gen, device="cuda") * 0.3).bfloat16()
+        st_d, cv_d = st_p.clone(), cv_p.clone()
+        o_p = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+        o_d = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+        sc_p = torch.empty((pre_kda.scratch_bytes(4096)["scratch"],), dtype=torch.uint8, device="cuda")
+        rep_p = torch.zeros((kda_replay_layout(heads, 3 * d, 64)[2] // 4,), dtype=torch.float32, device="cuda")
+        pre_kda.launch(q, k, v, decay, gate, beta, conv_w, a_log, dt_bias, o_norm, cv_p, st_p, pre_slots, pre_first, o_p, rep_p, sc_p, scalars=(rows, 0))
+        fast.launch(q, k, v, decay, gate, beta, conv_w, a_log, dt_bias, o_norm, cv_d, st_d, pre_slots, pre_first, o_d, rep_p, sc1, scalars=(rows, 0))
+        torch.cuda.synchronize()
+        assert torch.equal(cv_p.view(torch.int16), cv_d.view(torch.int16))
+        assert F.cosine_similarity(o_p.float().flatten(), o_d.float().flatten(), dim=0).item() > 0.9999
+
+    # Fused Add+RMSNorm parity across deltas=0, 1, 2 and head_split=False/True (+ _live!).
     if tp == 1 and state_dtype == "float32" and cap == 64:
         for head_split in (False, True):
             norm_p = _P("add_rmsnorm", g=LING33_CSA, head_split=head_split)
+            norm_live = _P("add_rmsnorm", g=LING33_CSA, head_split=head_split, live_rows=True)
+            glm_ref = _P("glm_norm", g=LING33_CSA, head_split=head_split)
             w_n = (1.0 + torch.randn(4096, generator=gen, device="cuda") * 0.1).bfloat16()
             for deltas in (0, 1, 2):
-                res = (torch.randn((19, 4096), generator=gen, device="cuda") * 0.5).bfloat16()
+                res0 = (torch.randn((19, 4096), generator=gen, device="cuda") * 0.5).bfloat16()
                 d0 = (torch.randn((19, 4096), generator=gen, device="cuda") * 0.3).bfloat16()
                 d1 = (torch.randn((19, 4096), generator=gen, device="cuda") * 0.3).bfloat16()
-                res_ref = res.clone()
+                res, res_glm = res0.clone(), res0.clone()
+                out_got = torch.empty_like(res)
+                out_glm = torch.empty_like(res)
+                norm_p.launch(res, d0, d1, w_n, out_got, scalars=(19, deltas))
+                glm_ref.launch(res_glm, d0, d1, w_n, out_glm, scalars=(19, deltas))
+
+                # Also exercise _live twin with NaN-poisoned padding rows!
+                res_l = torch.cat((res0, torch.full((13, 4096), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+                d0_l = torch.cat((d0, torch.full((13, 4096), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+                d1_l = torch.cat((d1, torch.full((13, 4096), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+                out_l = torch.full((32, 4096), -55.0, dtype=torch.bfloat16, device="cuda")
+                norm_live.launch(res_l, d0_l, d1_l, w_n, out_l, torch.tensor([19], dtype=torch.int32, device="cuda"), scalars=(32, deltas))
+                torch.cuda.synchronize()
+
+                # Bit-exact vs GlmAddRmsNorm and _live!
+                assert torch.equal(res.view(torch.int16), res_glm.view(torch.int16))
+                assert torch.equal(out_got.view(torch.int16), out_glm.view(torch.int16))
+                assert torch.equal(res_l[:19].view(torch.int16), res.view(torch.int16))
+                assert torch.equal(out_l[:19].view(torch.int16), out_got.view(torch.int16))
+                assert (out_l[19:] == -55.0).all()
+
+                # Tight <= 1 BF16 ULP check against PyTorch BailingMoeV3RMSNorm!
+                res_ref = res0.clone()
                 if deltas == 1:
                     res_ref = (res_ref.float() + d0.float()).bfloat16()
                 elif deltas == 2:
@@ -1142,21 +1523,25 @@ def test_gpu_kda_hot_path_fusion_bit_exact_and_add_rmsnorm(tp: int, state_dtype:
                         res_ref = (res_ref.float() + (d0.float() + d1.float())).bfloat16()
                     else:
                         res_ref = (res_ref.float() + (d0.float() + d1.float()).bfloat16().float()).bfloat16()
-                rf = res_ref.float()
-                inv = torch.rsqrt(rf.pow(2).mean(-1, keepdim=True) + 1e-6)
-                out_ref = (w_n.float() * (rf * inv).bfloat16().float()).bfloat16()
-                out_got = torch.empty_like(res)
-                norm_p.launch(res, d0, d1, w_n, out_got, scalars=(19, deltas))
-                torch.cuda.synchronize()
                 assert torch.equal(res.view(torch.int16), res_ref.view(torch.int16))
-                assert torch.allclose(out_got.float(), out_ref.float(), atol=1e-2, rtol=1e-2)
-                assert F.cosine_similarity(out_got.float().flatten(), out_ref.float().flatten(), dim=0).item() > 0.999999
+                rf = res_ref.float()
+                inv = 1.0 / torch.sqrt(rf.pow(2).mean(-1, keepdim=True) + 1e-6)
+                out_ref = (w_n.float() * (rf * inv).bfloat16().float()).bfloat16()
+                got_u16 = out_got.view(torch.uint16).to(torch.int32)
+                ref_u16 = out_ref.view(torch.uint16).to(torch.int32)
+                diff_m = got_u16 != ref_u16
+                assert int(diff_m.sum().item()) <= 32, f"unexpected BF16 diffs: {int(diff_m.sum().item())}"
+                if diff_m.any():
+                    def _bf16_ord(u: torch.Tensor) -> torch.Tensor:
+                        mag = u & 0x7FFF
+                        return torch.where((u & 0x8000) != 0, -mag, mag)
+                    assert (_bf16_ord(got_u16[diff_m]) - _bf16_ord(ref_u16[diff_m])).abs().max().item() <= 1
 
 
 def test_gpu_strict_bitwise_spec_equals_decode_invariance_1_to_128():
     """Prove strict bitwise ``spec == decode`` invariance across ``1..=128`` rows (and ``live_rows=True``)
-    for ``ling33_index_producer_c``, ``ling33_mla_q_absorb_bf16``, ``ling33_mla_gate_uv_bf16``,
-    ``ling33_add_rmsnorm_h4096``, and ``ling33_kda_core``."""
+    for ``ling33_index_producer_c`` (INCLUDING ``index_cache`` pooled keys & ``tails``!),
+    ``ling33_mla_q_absorb_bf16``, and ``ling33_mla_gate_uv_bf16``."""
     require_b12x()
     from b12x.integration.cuteafd.ling33_csa import (
         LING33_CSA,
@@ -1175,48 +1560,69 @@ def test_gpu_strict_bitwise_spec_equals_decode_invariance_1_to_128():
     spos128 = torch.arange(128, dtype=torch.int64, device="cuda")
     pslots128 = torch.where(spos128 % 4 == 3, spos128 // 4, torch.full_like(spos128, -1))
 
-    # 1. CSA index producer invariance across widths 1, 7, 16, 64, 65, 128 + live_rows=True.
+    # 1. CSA index producer invariance across widths 1, 7, 16, 64, 65, 97, 128 + live_rows=True.
+    # Build true serial 1-row-at-a-time ground truth for q_fp8, hw, index_cache, AND tails!
     p128 = _P("index_c", g=LING33_CSA, max_rows=128, verify_rows=128)
     p128_live = _P("index_c", g=LING33_CSA, max_rows=128, verify_rows=128, live_rows=True)
     ref_q, ref_hw = [], []
+    t_serial = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
+    c_serial = torch.full((4, 8448), 0xA5, dtype=torch.uint8, device="cuda")
+    rep_s = torch.zeros((128, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
+    sc = torch.empty((p128.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda")
+    tail_snapshots: dict[int, torch.Tensor] = {}
     for r in range(128):
-        t_one = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
-        rep = torch.zeros((128, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
-        c_one = torch.zeros((4, 8448), dtype=torch.uint8, device="cuda")
         qf = torch.empty((1, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
         hw = torch.empty((1, 32), dtype=torch.float32, device="cuda")
-        sc = torch.empty((p128.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda")
         p128.launch(
             x128[r : r + 1], qr128[r : r + 1], p3d128[r : r + 1], inv_freq,
-            torch.tensor([-1], dtype=torch.int64, device="cuda"),
-            torch.tensor([0], dtype=torch.int64, device="cuda"),
-            torch.tensor([-1], dtype=torch.int32, device="cuda"),
+            pslots128[r : r + 1], spos128[r : r + 1],
+            torch.tensor([0], dtype=torch.int32, device="cuda"),
             torch.tensor([0], dtype=torch.int32, device="cuda"),
             w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
-            t_one, rep, c_one, qf, hw, sc, scalars=(1, 1),
+            t_serial, rep_s, c_serial, qf, hw, sc, scalars=(1, 0),
         )
         ref_q.append(qf)
         ref_hw.append(hw)
+        if (r + 1) in (1, 7, 16, 19, 64, 65, 97, 128):
+            tail_snapshots[r + 1] = t_serial[0].clone()
     ref_q = torch.cat(ref_q, dim=0)
     ref_hw = torch.cat(ref_hw, dim=0)
+    torch.cuda.synchronize()
 
     for width in (1, 7, 16, 64, 65, 97, 128):
-        t_b = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
-        rep = torch.zeros((128, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
-        c_b = torch.zeros((4, 8448), dtype=torch.uint8, device="cuda")
-        qf = torch.empty((width, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
-        hw = torch.empty((width, 32), dtype=torch.float32, device="cuda")
-        sc = torch.empty((p128.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda")
-        p128.launch(
-            x128[:width], qr128[:width], p3d128[:width], inv_freq, pslots128[:width], spos128[:width],
-            torch.full((width,), -1, dtype=torch.int32, device="cuda"),
-            torch.zeros(width, dtype=torch.int32, device="cuda"),
-            w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
-            t_b, rep, c_b, qf, hw, sc, scalars=(width, 1),
-        )
-        torch.cuda.synchronize()
-        assert torch.equal(qf.view(torch.uint8), ref_q[:width].view(torch.uint8)), f"q_fp8 drift at width={width}"
-        assert torch.equal(hw.view(torch.int32), ref_hw[:width].view(torch.int32)), f"hw drift at width={width}"
+        for spec in (0, 1):
+            t_b = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
+            rep = torch.zeros((128, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
+            c_b = torch.full((4, 8448), 0xA5, dtype=torch.uint8, device="cuda")
+            qf = torch.empty((width, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
+            hw = torch.empty((width, 32), dtype=torch.float32, device="cuda")
+            p128.launch(
+                x128[:width], qr128[:width], p3d128[:width], inv_freq, pslots128[:width], spos128[:width],
+                torch.zeros(width, dtype=torch.int32, device="cuda"),
+                torch.zeros(width, dtype=torch.int32, device="cuda"),
+                w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
+                t_b, rep, c_b, qf, hw, sc, scalars=(width, spec),
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(qf.view(torch.uint8), ref_q[:width].view(torch.uint8)), f"q_fp8 drift width={width} spec={spec}"
+            assert torch.equal(hw.view(torch.int32), ref_hw[:width].view(torch.int32)), f"hw drift width={width} spec={spec}"
+            # Verify EVERY completed pool in index_cache `c_b` is BIT-IDENTICAL to 1-row serial!
+            n_pools = width // 4
+            for p_i in range(n_pools):
+                assert torch.equal(
+                    c_b[0, p_i * 128 : (p_i + 1) * 128],
+                    c_serial[0, p_i * 128 : (p_i + 1) * 128],
+                ), f"index_cache E4M3 drift width={width} spec={spec} pool={p_i}"
+                assert torch.equal(
+                    c_b[0, 64 * 128 + p_i * 4 : 64 * 128 + (p_i + 1) * 4],
+                    c_serial[0, 64 * 128 + p_i * 4 : 64 * 128 + (p_i + 1) * 4],
+                ), f"index_cache scale drift width={width} spec={spec} pool={p_i}"
+            # Sentinel pools past n_pools must stay untouched 0xA5!
+            assert (c_b[0, n_pools * 128 : 64 * 128] == 0xA5).all()
+            if spec == 0:
+                assert torch.equal(t_b[0], tail_snapshots[width]), f"tail drift width={width}"
+            else:
+                assert not t_b.any(), f"spec=1 mutated tails at width={width}"
 
     # Check live_rows=True bucketed launch with live=19 inside cap=128 (NaN-poisoned padding!).
     live_ptr = torch.tensor([19], dtype=torch.int32, device="cuda")
@@ -1228,19 +1634,23 @@ def test_gpu_strict_bitwise_spec_equals_decode_invariance_1_to_128():
     hw_live = torch.full((128, 32), -999.0, dtype=torch.float32, device="cuda")
     t_live = torch.zeros((2, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
     rep_live = torch.zeros((128, LING33_CSA_REPLAY_ROW_ELEMS), dtype=torch.bfloat16, device="cuda")
-    c_live = torch.zeros((4, 8448), dtype=torch.uint8, device="cuda")
+    c_live = torch.full((4, 8448), 0xA5, dtype=torch.uint8, device="cuda")
     sc_live = torch.empty((p128_live.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda")
     p128_live.launch(
         x_nan, qr_nan, p3d128, inv_freq, pslots128, spos128,
-        torch.full((128,), -1, dtype=torch.int32, device="cuda"),
+        torch.zeros(128, dtype=torch.int32, device="cuda"),
         torch.zeros(128, dtype=torch.int32, device="cuda"),
         w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
         t_live, rep_live, c_live, qf_live, hw_live, sc_live, live_ptr,
-        scalars=(128, 1),
+        scalars=(128, 0),
     )
     torch.cuda.synchronize()
     assert torch.equal(qf_live[:19].view(torch.uint8), ref_q[:19].view(torch.uint8))
     assert torch.equal(hw_live[:19].view(torch.int32), ref_hw[:19].view(torch.int32))
+    assert torch.equal(t_live[0], tail_snapshots[19])
+    assert torch.equal(c_live[0, : 4 * 128], c_serial[0, : 4 * 128])
+    assert torch.equal(c_live[0, 64 * 128 : 64 * 128 + 4 * 4], c_serial[0, 64 * 128 : 64 * 128 + 4 * 4])
+    assert (c_live[0, 4 * 128 : 64 * 128] == 0xA5).all()
     assert (qf_live[19:].view(torch.uint8) == 0x5A).all()
     assert (hw_live[19:] == -999.0).all()
 
@@ -1265,6 +1675,235 @@ def test_gpu_strict_bitwise_spec_equals_decode_invariance_1_to_128():
         torch.cuda.synchronize()
         assert torch.equal(q_w.view(torch.int16), q_full_128[:width].view(torch.int16))
         assert torch.equal(uv_w.view(torch.int16), uv_full_128[:width].view(torch.int16))
+
+
+def test_gpu_all_exported_mla_variants_live_m128_prefill_and_tp2_h32():
+    """Launch EVERY remaining exported MLA program on live GPU (Review #4963 I5):
+    - ``q_absorb``, ``uv``, ``gate_uv`` in ``prefill`` AND ``decode_live`` modes for BOTH ``h64`` & ``h32`` (TP2)
+    - ``rank_norm_pack_*_live`` across all 8 KV modes (with NaN-poisoned padding rows)
+    - ``bms_open_write_{i4m,i4m_i8}``
+    - ``sparse_mla`` decode ``_live`` (m64 & m128), non-live ``m128``, ``fp8_bf16`` precision, AND
+      every ``h32`` (TP2) sparse MLA route (decode m64/m64_live/m128/m128_live + prefill m4096)!
+    """
+    require_b12x()
+    from b12x.integration.cuteafd.ling33_csa import (
+        LING33_CSA,
+        LING33_CSA_TP2,
+        LING33_MLA_ALL_KV_FORMATS,
+        pack_ling33_w_kc_bf16,
+        pack_ling33_w_vc_bf16,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(496305)
+    inv_freq = _ling33_inv_freq("cuda")
+    ctx = 128  # 2 full 64-row pages
+    num_pages = 2
+    live_n = 7
+    p3d_ctx = torch.arange(ctx, dtype=torch.int64, device="cuda").unsqueeze(-1).expand(ctx, 3).contiguous()
+    slots_ctx = torch.arange(ctx, dtype=torch.int64, device="cuda")
+
+    # 1. All 8 KV modes: rank_norm_pack_*_live (NaN-poisoned inactive rows) + bms_open_write.
+    q_a = (torch.randn((ctx, 1536), generator=gen, device="cuda") * 0.35).bfloat16()
+    kv_a = (torch.randn((ctx, 576), generator=gen, device="cuda") * 0.35).bfloat16()
+    qn = (1.0 + torch.randn(1536, generator=gen, device="cuda") * 0.05).bfloat16()
+    kvn = (1.0 + torch.randn(512, generator=gen, device="cuda") * 0.05).bfloat16()
+    kv_caches_by_fmt: dict[str, torch.Tensor] = {}
+
+    for fmt in LING33_MLA_ALL_KV_FORMATS:
+        g = replace(LING33_CSA, kv_cache=fmt)
+        pack = _P("rank_norm_pack", g=g)
+        pack_live = _P("rank_norm_pack", g=g, live_rows=True)
+        cap = 64 if g.is_bms else 128
+        pad = cap - live_n
+        qa_p = torch.cat((q_a[:live_n], torch.full((pad, 1536), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        kva_p = torch.cat((kv_a[:live_n], torch.full((pad, 576), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        sl_p = torch.cat((slots_ctx[:live_n], torch.full((pad,), -1, dtype=torch.int64, device="cuda")), dim=0)
+        p3_p = torch.cat((p3d_ctx[:live_n], torch.zeros((pad, 3), dtype=torch.int64, device="cuda")), dim=0)
+        qr_ref = torch.empty((live_n, 1536), dtype=torch.bfloat16, device="cuda")
+        qr_live = torch.full((cap, 1536), -33.0, dtype=torch.bfloat16, device="cuda")
+        live_ptr = torch.tensor([live_n], dtype=torch.int32, device="cuda")
+
+        if g.is_bms:
+            kv_ref = torch.zeros((num_pages, g.page_stride_bytes), dtype=torch.uint8, device="cuda")
+            kv_live = torch.zeros_like(kv_ref)
+            st_ref = torch.zeros((num_pages, 64, 512), dtype=torch.bfloat16, device="cuda")
+            st_live = torch.zeros_like(st_ref)
+            lr_ref = torch.zeros((live_n, 512), dtype=torch.bfloat16, device="cuda")
+            lr_live = torch.full((cap, 512), -44.0, dtype=torch.bfloat16, device="cuda")
+            sts_ref = torch.zeros((live_n,), dtype=torch.int32, device="cuda")
+            sts_p = torch.cat((sts_ref, torch.full((pad,), -1, dtype=torch.int32, device="cuda")), dim=0)
+            pack.launch(q_a[:live_n], kv_a[:live_n], qn, kvn, slots_ctx[:live_n], p3d_ctx[:live_n], inv_freq, qr_ref, kv_ref, st_ref, sts_ref, lr_ref, scalars=(live_n, 64 * 512, 512, 1.0))
+            pack_live.launch(qa_p, kva_p, qn, kvn, sl_p, p3_p, inv_freq, qr_live, kv_live, st_live, sts_p, lr_live, live_ptr, scalars=(cap, 64 * 512, 512, 1.0))
+            torch.cuda.synchronize()
+            assert torch.equal(kv_ref, kv_live), f"{fmt}: rank_norm_pack_live KV mismatch"
+            assert torch.equal(st_ref.view(torch.int16), st_live.view(torch.int16))
+            assert torch.equal(lr_ref.view(torch.int16), lr_live[:live_n].view(torch.int16))
+            assert (lr_live[live_n:] == -44.0).all()
+
+            # Also launch exported ling33_mla_bms_open_write and verify byte-exact match!
+            ow = _P("bms_open_write", g=g)
+            cos32, sin32 = _video_mrope_cos_sin_bf16(p3d_ctx[:live_n], inv_freq)
+            c_lat = (kv_a[:live_n, :512].float() * torch.rsqrt(kv_a[:live_n, :512].float().pow(2).mean(-1, keepdim=True) + 1e-6) * kvn.float()).bfloat16()
+            c_rope = _rotate_interleaved_leading64(kv_a[:live_n, 512:], cos32, sin32).bfloat16()
+            kv_ow = torch.zeros_like(kv_ref)
+            st_ow = torch.zeros_like(st_ref)
+            ow.launch(c_lat, c_rope, kv_ow, st_ow, slots_ctx[:live_n], sts_ref, scalars=(64 * 512, num_pages, live_n))
+            torch.cuda.synchronize()
+            assert torch.equal(st_ow[0, :live_n].view(torch.int16), c_lat.view(torch.int16))
+            assert torch.any(kv_ow[0, : live_n * g.record_bytes] != 0)
+
+            # Build full sealed 2-page KV cache for sparse_mla checks below.
+            kv_full = torch.zeros((num_pages, g.page_stride_bytes), dtype=torch.uint8, device="cuda")
+            st_full = torch.zeros((num_pages, 64, 512), dtype=torch.bfloat16, device="cuda")
+            lr_full = torch.zeros((ctx, 512), dtype=torch.bfloat16, device="cuda")
+            qr_tmp = torch.empty((ctx, 1536), dtype=torch.bfloat16, device="cuda")
+            for pg in range(num_pages):
+                sl = slice(pg * 64, (pg + 1) * 64)
+                pack.launch(q_a[sl], kv_a[sl], qn, kvn, slots_ctx[sl], p3d_ctx[sl], inv_freq, qr_tmp[sl], kv_full, st_full, torch.full((64,), pg, dtype=torch.int32, device="cuda"), lr_full[sl], scalars=(64, 64 * 512, 512, 1.0))
+            _P("bms_seal", g=g).launch(st_full, kv_full, torch.arange(num_pages, dtype=torch.int32, device="cuda"), torch.arange(num_pages, dtype=torch.int32, device="cuda"), scalars=(64 * 512, num_pages, num_pages))
+            kv_caches_by_fmt[fmt] = kv_full
+        else:
+            if fmt == "bf16":
+                kv_ref = torch.zeros((num_pages, 64, 576), dtype=torch.bfloat16, device="cuda")
+                kv_live = torch.zeros_like(kv_ref)
+                kv_full = torch.zeros_like(kv_ref)
+            else:
+                kv_ref = torch.zeros((num_pages, 64, g.record_bytes), dtype=torch.uint8, device="cuda")
+                kv_live = torch.zeros_like(kv_ref)
+                kv_full = torch.zeros_like(kv_ref)
+            pack.launch(q_a[:live_n], kv_a[:live_n], qn, kvn, slots_ctx[:live_n], p3d_ctx[:live_n], inv_freq, qr_ref, kv_ref, scalars=(live_n, 1.0))
+            pack_live.launch(qa_p, kva_p, qn, kvn, sl_p, p3_p, inv_freq, qr_live, kv_live, live_ptr, scalars=(cap, 1.0))
+            pack.launch(q_a, kv_a, qn, kvn, slots_ctx, p3d_ctx, inv_freq, torch.empty((ctx, 1536), dtype=torch.bfloat16, device="cuda"), kv_full, scalars=(ctx, 1.0))
+            torch.cuda.synchronize()
+            assert torch.equal(kv_ref.view(torch.uint8), kv_live.view(torch.uint8)), f"{fmt}: rank_norm_pack_live KV mismatch"
+            kv_caches_by_fmt[fmt] = kv_full.view(torch.uint8).reshape(num_pages, g.page_stride_bytes)
+        assert torch.equal(qr_ref.view(torch.int16), qr_live[:live_n].view(torch.int16))
+        assert (qr_live[live_n:] == -33.0).all()
+
+    # 2. Both h64 (TP1) and h32 (TP2): q_absorb, uv, gate_uv (decode, decode_live, prefill)
+    #    AND sparse_mla (m64_live, m128, m128_live, fp8_bf16, prefill_m4096)!
+    indices_live = torch.full((live_n, 2112), -1, dtype=torch.int32, device="cuda")
+    indices_live[:, :ctx] = torch.arange(ctx, dtype=torch.int32, device="cuda").unsqueeze(0)
+    lengths_live = torch.full((live_n,), ctx, dtype=torch.int32, device="cuda")
+
+    for g_base in (LING33_CSA, LING33_CSA_TP2):
+        H = g_base.heads
+        w_kc = (torch.randn((H, 128, 512), generator=gen, device="cuda") * 0.04).bfloat16()
+        w_vc = (torch.randn((H, 512, 128), generator=gen, device="cuda") * 0.04).bfloat16()
+        w_kc_t = pack_ling33_w_kc_bf16(w_kc, heads=H)
+        w_vc_t = pack_ling33_w_vc_bf16(w_vc, heads=H)
+        q_raw = (torch.randn((live_n, H, 192), generator=gen, device="cuda") * 0.25).bfloat16()
+        gl = (torch.randn((live_n, H), generator=gen, device="cuda") * 0.4).bfloat16()
+        p3d_q = p3d_ctx[-live_n:].contiguous()
+
+        # Q-absorb: decode == prefill == decode_live!
+        qa_dec = _P("q_absorb", g=g_base, mode="decode")
+        qa_pre = _P("q_absorb", g=g_base, mode="prefill")
+        qa_live = _P("q_absorb", g=g_base, mode="decode", live_rows=True)
+        q_d = torch.empty((live_n, H, 576), dtype=torch.bfloat16, device="cuda")
+        q_p = torch.empty((live_n, H, 576), dtype=torch.bfloat16, device="cuda")
+        q_l = torch.full((16, H, 576), -19.0, dtype=torch.bfloat16, device="cuda")
+        qr_pad = torch.cat((q_raw, torch.full((16 - live_n, H, 192), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        p3_pad = torch.cat((p3d_q, torch.zeros((16 - live_n, 3), dtype=torch.int64, device="cuda")), dim=0)
+        lptr = torch.tensor([live_n], dtype=torch.int32, device="cuda")
+        qa_dec.launch(q_raw, w_kc_t, p3d_q, inv_freq, q_d, scalars=(live_n, 1.0))
+        qa_pre.launch(q_raw, w_kc_t, p3d_q, inv_freq, q_p, scalars=(live_n, 1.0))
+        qa_live.launch(qr_pad, w_kc_t, p3_pad, inv_freq, q_l, lptr, scalars=(16, 1.0))
+        torch.cuda.synchronize()
+        assert torch.equal(q_d.view(torch.int16), q_p.view(torch.int16)), f"h{H}: q_absorb prefill != decode"
+        assert torch.equal(q_d.view(torch.int16), q_l[:live_n].view(torch.int16)), f"h{H}: q_absorb decode_live != decode"
+        assert (q_l[live_n:] == -19.0).all()
+
+        # Sparse MLA across representative KV modes + precision="bf16" + m64_live + m128 + m128_live + prefill_m4096!
+        test_specs = [
+            ("fp8", "fp8"),
+            ("fp8", "bf16"),
+            ("bf16", "fp8"),
+            ("i8:i8", "fp8"),
+            ("i4:i8", "fp8"),
+            ("i4m:i8", "fp8"),
+        ]
+        attn_for_uv = None
+        for fmt, prec in test_specs:
+            g = replace(g_base, kv_cache=fmt)
+            kv_u8 = kv_caches_by_fmt[fmt]
+            # Decode m64 vs m64_live (with NaN-poisoned padding!).
+            s64 = _P("sparse_mla", g=g, route="decode", max_rows=64, precision=prec)
+            s64_live = _P("sparse_mla", g=g, route="decode", max_rows=64, precision=prec, live_rows=True)
+            o64 = torch.empty((live_n, H, 512), dtype=torch.bfloat16, device="cuda")
+            o64_l = torch.full((64, H, 512), -29.0, dtype=torch.bfloat16, device="cuda")
+            q64_p = torch.cat((q_d, torch.full((64 - live_n, H, 576), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+            i64_p = torch.full((64, 2112), -1, dtype=torch.int32, device="cuda")
+            i64_p[:live_n] = indices_live
+            l64_p = torch.zeros((64,), dtype=torch.int32, device="cuda")
+            l64_p[:live_n] = lengths_live
+            s64.launch(q_d, kv_u8, indices_live, lengths_live, o64, torch.empty((s64.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda"), scalars=(live_n, 64))
+            s64_live.launch(q64_p, kv_u8, i64_p, l64_p, o64_l, torch.empty((s64_live.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device="cuda"), lptr, scalars=(64, 64))
+            torch.cuda.synchronize()
+            assert torch.equal(o64.view(torch.int16), o64_l[:live_n].view(torch.int16)), f"h{H} {fmt}/{prec}: m64_live mismatch"
+            assert (o64_l[live_n:] == -29.0).all()
+            if attn_for_uv is None:
+                attn_for_uv = o64
+
+            # Prefill m4096 (matches decode tightly!).
+            s_pre = _P("sparse_mla", g=g, route="prefill", max_rows=4096, precision=prec)
+            o_pre = torch.empty((live_n, H, 512), dtype=torch.bfloat16, device="cuda")
+            s_pre.launch(q_d, kv_u8, indices_live, lengths_live, o_pre, torch.empty((s_pre.scratch_bytes(4096)["scratch"],), dtype=torch.uint8, device="cuda"), scalars=(live_n,))
+            torch.cuda.synchronize()
+            assert F.cosine_similarity(o_pre.float().flatten(), o64.float().flatten(), dim=0).item() > 0.995
+
+            # Non-BMS m128 and m128_live (plan_capacity_rows=64, matching inventory!).
+            if not g.is_bms:
+                s128 = _P("sparse_mla", g=g, route="decode", max_rows=128, precision=prec, plan_capacity_rows=64)
+                s128_live = _P("sparse_mla", g=g, route="decode", max_rows=128, precision=prec, plan_capacity_rows=64, live_rows=True)
+                o128 = torch.empty((live_n, H, 512), dtype=torch.bfloat16, device="cuda")
+                o128_l = torch.full((128, H, 512), -31.0, dtype=torch.bfloat16, device="cuda")
+                q128_p = torch.cat((q_d, torch.full((128 - live_n, H, 576), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+                i128_p = torch.full((128, 2112), -1, dtype=torch.int32, device="cuda")
+                i128_p[:live_n] = indices_live
+                l128_p = torch.zeros((128,), dtype=torch.int32, device="cuda")
+                l128_p[:live_n] = lengths_live
+                s128.launch(q_d, kv_u8, indices_live, lengths_live, o128, torch.empty((s128.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda"), scalars=(live_n, 64))
+                s128_live.launch(q128_p, kv_u8, i128_p, l128_p, o128_l, torch.empty((s128_live.scratch_bytes(128)["scratch"],), dtype=torch.uint8, device="cuda"), lptr, scalars=(128, 64))
+                torch.cuda.synchronize()
+                assert torch.equal(o128.view(torch.int16), o64.view(torch.int16)), f"h{H} {fmt}/{prec}: m128 != m64"
+                assert torch.equal(o128_l[:live_n].view(torch.int16), o64.view(torch.int16)), f"h{H} {fmt}/{prec}: m128_live != m64"
+                assert (o128_l[live_n:] == -31.0).all()
+
+        # UV and Gate-UV: decode == prefill == decode_live, AND gate_uv == uv + HeadGate bitwise!
+        uv_d = _P("uv", g=g_base, mode="decode")
+        uv_p = _P("uv", g=g_base, mode="prefill")
+        uv_l = _P("uv", g=g_base, mode="decode", live_rows=True)
+        guv_d = _P("gate_uv", g=g_base, mode="decode")
+        guv_p = _P("gate_uv", g=g_base, mode="prefill")
+        guv_l = _P("gate_uv", g=g_base, mode="decode", live_rows=True)
+        hg = _P("head_gate", heads=H, dim=128)
+
+        u_d = torch.empty((live_n, H, 128), dtype=torch.bfloat16, device="cuda")
+        u_p = torch.empty_like(u_d)
+        u_l = torch.full((16, H, 128), -37.0, dtype=torch.bfloat16, device="cuda")
+        g_d = torch.empty_like(u_d)
+        g_p = torch.empty_like(u_d)
+        g_l = torch.full((16, H, 128), -41.0, dtype=torch.bfloat16, device="cuda")
+        g_unfused = torch.empty_like(u_d)
+        at_pad = torch.cat((attn_for_uv, torch.full((16 - live_n, H, 512), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+        gl_pad = torch.cat((gl, torch.full((16 - live_n, H), float("nan"), dtype=torch.bfloat16, device="cuda")), dim=0)
+
+        uv_d.launch(attn_for_uv, w_vc_t, u_d, scalars=(live_n,))
+        uv_p.launch(attn_for_uv, w_vc_t, u_p, scalars=(live_n,))
+        uv_l.launch(at_pad, w_vc_t, u_l, lptr, scalars=(16,))
+        hg.launch(u_d, gl, g_unfused, scalars=(live_n,))
+        guv_d.launch(attn_for_uv, w_vc_t, gl, g_d, scalars=(live_n,))
+        guv_p.launch(attn_for_uv, w_vc_t, gl, g_p, scalars=(live_n,))
+        guv_l.launch(at_pad, w_vc_t, gl_pad, g_l, lptr, scalars=(16,))
+        torch.cuda.synchronize()
+        assert torch.equal(u_d.view(torch.int16), u_p.view(torch.int16)), f"h{H}: uv prefill != decode"
+        assert torch.equal(u_d.view(torch.int16), u_l[:live_n].view(torch.int16)), f"h{H}: uv decode_live != decode"
+        assert (u_l[live_n:] == -37.0).all()
+        assert torch.equal(g_d.view(torch.int16), g_unfused.view(torch.int16)), f"h{H}: gate_uv != uv + HeadGate"
+        assert torch.equal(g_d.view(torch.int16), g_p.view(torch.int16)), f"h{H}: gate_uv prefill != decode"
+        assert torch.equal(g_d.view(torch.int16), g_l[:live_n].view(torch.int16)), f"h{H}: gate_uv decode_live != decode"
+        assert (g_l[live_n:] == -41.0).all()
 
 
 def test_gpu_int64_big_pid_past_2gb_all_paged_kernels():
@@ -1296,9 +1935,9 @@ def test_gpu_int64_big_pid_past_2gb_all_paged_kernels():
     high_tails[big_slot].zero_()
     low_tails = torch.zeros((1, LING33_CSA_TAIL_BYTES), dtype=torch.uint8, device="cuda")
 
-    prog = _P("index_proj_c", g=LING33_CSA, max_rows=64)
-    iq = (torch.randn((6, 32, 128), generator=gen, device="cuda") * 0.5).bfloat16()
-    kw = (torch.randn((6, 288), generator=gen, device="cuda") * 0.5).bfloat16()
+    prog = _P("index_c", g=LING33_CSA, max_rows=64)
+    x = (torch.randn((6, 4096), generator=gen, device="cuda") * 0.3).bfloat16()
+    q_resid = (torch.randn((6, 1536), generator=gen, device="cuda") * 0.3).bfloat16()
     pos_3d = torch.arange(6, dtype=torch.int64, device="cuda").unsqueeze(-1).expand(6, 3).contiguous()
     seq_pos = torch.arange(6, dtype=torch.int64, device="cuda")
     seq_first = torch.zeros(6, dtype=torch.int32, device="cuda")
@@ -1315,8 +1954,9 @@ def test_gpu_int64_big_pid_past_2gb_all_paged_kernels():
         qf = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
         hw = torch.empty((6, 32), dtype=torch.float32, device="cuda")
         prog.launch(
-            iq, kw, pos_3d, inv_freq, pools, seq_pos, kslots, seq_first,
-            w["k_norm_w"], w["k_norm_b"], w["ape"], tail_buf, replay, cache_buf, qf, hw, scratch,
+            x, q_resid, pos_3d, inv_freq, pools, seq_pos, kslots, seq_first,
+            w["w_iq"], w["w_ikw"], w["k_norm_w"], w["k_norm_b"], w["ape"],
+            tail_buf, replay, cache_buf, qf, hw, scratch,
             scalars=(6, 0),
         )
         outs.append((qf, hw))
@@ -1342,11 +1982,14 @@ def test_gpu_int64_big_pid_past_2gb_all_paged_kernels():
     assert idx_high[0, :6].tolist() == [big_page * 64 + i for i in range(6)]
     assert idx_low[0, :6].tolist() == list(range(6))
 
-    # Exercise ling33_index_tail_commit on big_slot past 2^31 // 1680!
-    tc = _P("tail_commit", replay_rows=64)
+    # Exercise ling33_kda_commit_c CSA tail commit on big_slot past 2^31 // 1680!
+    commit = _P("commit_c", g=LING3_KDA, state_dtype="float32", replay_rows=64)
+    dummy_st = torch.zeros((1, 1, 1, 1, 1), dtype=torch.float32, device="cuda")
+    dummy_cv = torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16, device="cuda")
+    dummy_kr = torch.zeros((1, 4), dtype=torch.float32, device="cuda")
     rep_hi = (torch.randn((1, 64, LING33_CSA_REPLAY_ROW_ELEMS), generator=gen, device="cuda") * 0.2).bfloat16()
-    tc.launch(low_tails.view(1, 1, LING33_CSA_TAIL_BYTES), rep_hi, torch.tensor([[0], [0], [1]], dtype=torch.int32, device="cuda"), scalars=(1, 1, 1))
-    tc.launch(high_tails.view(1, big_slot + 1, LING33_CSA_TAIL_BYTES), rep_hi, torch.tensor([[big_slot], [0], [1]], dtype=torch.int32, device="cuda"), scalars=(1, 1, big_slot + 1))
+    commit.launch(dummy_st, dummy_cv, dummy_kr, torch.tensor([[0], [0], [1]], dtype=torch.int32, device="cuda"), low_tails.view(1, 1, LING33_CSA_TAIL_BYTES), rep_hi, scalars=(1, 0, 1, 1))
+    commit.launch(dummy_st, dummy_cv, dummy_kr, torch.tensor([[big_slot], [0], [1]], dtype=torch.int32, device="cuda"), high_tails.view(1, big_slot + 1, LING33_CSA_TAIL_BYTES), rep_hi, scalars=(1, 0, big_slot + 1, 1))
     torch.cuda.synchronize()
     assert torch.equal(low_tails[0], high_tails[big_slot])
     assert low_tails[0, :16].view(torch.int32).tolist() == [3, 0, 0, 0]

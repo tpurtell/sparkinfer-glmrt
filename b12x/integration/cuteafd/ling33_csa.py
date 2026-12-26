@@ -5,7 +5,7 @@ Implements the complete Ling-3.3-flash coordinator kernel suite per RFC R2
 ``modeling_bailing_moe_v3_3.py`` (``inclusionAI/Ling-3.3-flash``):
 
 1. **K1 — ``BailingCSAIndexer`` Compact Producer**
-   (``compile_ling33_index_producer_c_aot``, ``compile_ling33_projected_index_c_aot``):
+   (``compile_ling33_index_producer_c_aot``):
    - Post-pooling ``LayerNorm(k_norm, eps=1e-6)`` (NOT pre-pooling as in GLM-5.3-Flash):
      weighted FP32 pooling ``sum_t(raw_wk[t] * softmax_t(wk_gate[t] + ape[t]))`` ->
      single BF16 round -> ``LayerNorm(128, eps=1e-6)`` -> BF16.
@@ -25,15 +25,14 @@ Implements the complete Ling-3.3-flash coordinator kernel suite per RFC R2
      repeated/negative H/W coordinates).
 
 2. **K2 — Verify-by-Replay KDA + CSA Open Tail Commit**
-   (``compile_ling33_kda_commit_c_aot``, ``compile_ling33_index_tail_commit_aot``):
+   (``compile_ling33_kda_commit_c_aot``):
    - Single-launch atomic commit of KDA recurrent state (FP32 or BF16), KDA conv
      state, and all 9 CSA layers' ``1,680 B`` open tails (including block-0 BF16
      ``(cos, sin)``) across partial verify rollbacks straddling 4-token pool and
      64-pool page boundaries.
 
 3. **K3 — CSA Index Top-K & Index Expand**
-   (``compile_ling33_index_topk_aot``, ``compile_ling33_index_expand_aot``,
-   ``compile_ling33_index_expand_owned_aot``):
+   (``compile_ling33_index_topk_aot``, ``compile_ling33_index_expand_aot``):
    - Top-512 pools over 32 heads and ``8448 B/page`` E4M3 index cache.
    - Expands 512 pools x 4 + up to 3 open tail tokens -> ``2112`` padded indices
      (``dense_limit = 2051``), with masked-row (``pos < 0``) and masked-pool
@@ -136,7 +135,6 @@ from ._glmf_kernels import (
     CONV_TAPS,
     KDA_HEAD,
     REPLAY_ROWS,
-    GlmfIndexExpandOwned,
     GlmfKdaCommit,
     GlmfKdaConvCommit,
     _conv_state,
@@ -978,12 +976,6 @@ class Ling33PoolKeysTail:
                 self._advance(tail, step, seq_first, seq_positions, token, first, start, held, live, c)
 
 
-def ling33_projected_index_c_scratch_bytes(rows: int) -> int:
-    """Scratch bytes for ``ling33_projected_index_c``: step raw rows ``[rows, 320]`` BF16 (640 B/row)."""
-    rows = max(int(rows), 1)
-    return _align(rows * LING33_CSA_REPLAY_ROW_BYTES)
-
-
 def ling33_index_producer_c_scratch_bytes(g: Ling33CsaGeometry = LING33_CSA, rows: int = 64) -> int:
     """Scratch bytes for ``ling33_index_producer_c``: ``iq [rows,32,128]`` + ``kw [rows,288]`` +
     step raw rows ``[rows, 320]`` BF16."""
@@ -1114,7 +1106,11 @@ def compile_ling33_index_producer_c_aot(
     _check_ling33_csa(g)
     _check_live_rows(live_rows)
     max_rows = _check_max_rows(max_rows, prog="ling33_index_producer_c")
-    replay_rows = REPLAY_ROWS if verify_rows is None else _check_max_rows(verify_rows, prog="verify_rows")
+    replay_rows = (
+        max(REPLAY_ROWS, min(max_rows, 128))
+        if verify_rows is None
+        else _check_max_rows(verify_rows, prog="verify_rows")
+    )
     launch = _Ling33IndexProducerCompact(g, max_rows)
     h, q, i = g.hidden, g.q_lora_rank, g.index_heads
     operands = with_live_rows(
@@ -1176,164 +1172,6 @@ def compile_ling33_index_producer_c_aot(
         },
         scratch={"scratch": lambda rows: ling33_index_producer_c_scratch_bytes(g, rows)},
         doc=compile_ling33_index_producer_c_aot.__doc__,
-    )
-
-
-class _Ling33ProjectedIndexCompact:
-    def __init__(self, g: Ling33CsaGeometry, max_rows: int = 64):
-        self.post = Ling33IndexPostRows(
-            heads=g.index_heads,
-            weight_scale=g.index_weight_scale,
-            mrope_section=g.mrope_section,
-        )
-        self.pool = Ling33PoolKeysTail(
-            kpool=g.index_kpool,
-            eps=g.index_norm_eps,
-            page_rows=g.page_rows,
-            max_rows=max_rows,
-        )
-
-    @cute.jit
-    def __call__(
-        self,
-        iq: cute.Pointer,
-        kw: cute.Pointer,
-        positions_3d: cute.Pointer,
-        inv_freq: cute.Pointer,
-        pool_slots: cute.Pointer,
-        seq_positions: cute.Pointer,
-        kda_slots: cute.Pointer,
-        seq_first: cute.Pointer,
-        k_norm_w: cute.Pointer,
-        k_norm_b: cute.Pointer,
-        ape: cute.Pointer,
-        tails: cute.Pointer,
-        replay: cute.Pointer,
-        index_cache: cute.Pointer,
-        q_fp8: cute.Pointer,
-        head_weights: cute.Pointer,
-        scratch: cute.Pointer,
-        rows: Int32,
-        spec: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            keys = cute.recast_ptr(scratch, dtype=BFloat16)
-            self.post(
-                iq, kw, positions_3d, inv_freq, q_fp8, head_weights, keys, replay,
-                spec, rows, stream, live_rows_ptr=live_rows_ptr,
-            )
-            self.pool(
-                pool_slots, seq_positions, kda_slots, seq_first, k_norm_w, k_norm_b, ape,
-                keys, replay, tails, index_cache, spec, rows, stream, live_rows_ptr=live_rows_ptr,
-            )
-
-
-class _Ling33ProjectedIndexCompactLive:
-    def __init__(self, inner: _Ling33ProjectedIndexCompact):
-        self.inner = inner
-
-    @cute.jit
-    def __call__(
-        self,
-        iq: cute.Pointer,
-        kw: cute.Pointer,
-        positions_3d: cute.Pointer,
-        inv_freq: cute.Pointer,
-        pool_slots: cute.Pointer,
-        seq_positions: cute.Pointer,
-        kda_slots: cute.Pointer,
-        seq_first: cute.Pointer,
-        k_norm_w: cute.Pointer,
-        k_norm_b: cute.Pointer,
-        ape: cute.Pointer,
-        tails: cute.Pointer,
-        replay: cute.Pointer,
-        index_cache: cute.Pointer,
-        q_fp8: cute.Pointer,
-        head_weights: cute.Pointer,
-        scratch: cute.Pointer,
-        live_rows_ptr: cute.Pointer,
-        rows: Int32,
-        spec: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.inner(
-            iq, kw, positions_3d, inv_freq, pool_slots, seq_positions, kda_slots, seq_first,
-            k_norm_w, k_norm_b, ape, tails, replay, index_cache, q_fp8, head_weights, scratch,
-            rows, spec, stream, live_rows_ptr=live_rows_ptr,
-        )
-
-
-def compile_ling33_projected_index_c_aot(
-    g: Ling33CsaGeometry = LING33_CSA,
-    *,
-    max_rows: int = 64,
-    verify_rows: int | None = None,
-    live_rows: bool = False,
-    name: str | None = None,
-) -> AotProgram:
-    """Compile projection-free Ling-3.3 CSA compact indexer post + pool stage over pre-projected
-    ``iq [rows, 32, 128]`` and ``kw [rows, 288]`` BF16 rows."""
-    _check_ling33_csa(g)
-    _check_live_rows(live_rows)
-    max_rows = _check_max_rows(max_rows, prog="ling33_projected_index_c")
-    replay_rows = REPLAY_ROWS if verify_rows is None else _check_max_rows(verify_rows, prog="verify_rows")
-    inner = _Ling33ProjectedIndexCompact(g, max_rows)
-    i = g.index_heads
-    operands = with_live_rows(
-        (
-            Operand("iq", torch.bfloat16, f"[rows,{i},128]"),
-            Operand("kw", torch.bfloat16, f"[rows,{256 + i}]"),
-            Operand("positions_3d", torch.int64, "[rows,3]", align=8),
-            Operand("inv_freq", torch.float32, "[32]", align=4),
-            Operand("pool_slots", torch.int64, "[rows]", align=8),
-            Operand("seq_positions", torch.int64, "[rows]", align=8),
-            Operand("kda_slots", torch.int32, "[rows]", align=4),
-            Operand("seq_first", torch.int32, "[rows]", align=4),
-            Operand("k_norm_w", torch.bfloat16, "[128]"),
-            Operand("k_norm_b", torch.bfloat16, "[128]"),
-            Operand("ape", torch.bfloat16, f"[{g.index_kpool},128]"),
-            Operand("tails", torch.uint8, f"[slots,{LING33_CSA_TAIL_BYTES}]", "inout"),
-            Operand("replay", torch.bfloat16, f"[{replay_rows},{LING33_CSA_REPLAY_ROW_ELEMS}]", "out"),
-            Operand("index_cache", torch.uint8, f"[pool_pages,{g.index_page_bytes}]", "inout"),
-            Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{i},128]", "out"),
-            Operand("head_weights", torch.float32, f"[rows,{i}]", "out"),
-            Operand("scratch", torch.uint8, "[ling33_projected_index_c_scratch_bytes]", "scratch"),
-        ),
-        live_rows,
-    )
-    launch = _Ling33ProjectedIndexCompactLive(inner) if live_rows else inner
-    sym = f"ling33_projected_index_c_m{max_rows}" + ("_live" if live_rows else "") if name is None else name
-    return compile_program(
-        launch,
-        name=sym,
-        operands=operands,
-        scalars=(Scalar("rows"), Scalar("spec")),
-        key=("ling33_projected_index_c", max_rows, replay_rows, g.index_heads, g.index_norm_eps,
-             g.index_weight_scale, g.mrope_section, inner.pool.search_steps)
-        + (("live_rows",) if live_rows else ()),
-        geometry={
-            "family": "ling33",
-            "projected_inputs": True,
-            "index_heads": i,
-            "max_rows": max_rows,
-            "kpool": g.index_kpool,
-            "eps": g.index_norm_eps,
-            "k_norm_order": "post_pool",
-            "weight_scale": g.index_weight_scale,
-            "mrope_layout": "video_rope",
-            "mrope_section": list(g.mrope_section),
-            "rope_pairing": "interleaved_leading_64",
-            "rope_phase_round": "bf16",
-            "tail_bytes": LING33_CSA_TAIL_BYTES,
-            "replay_row_bytes": LING33_CSA_REPLAY_ROW_BYTES,
-            "replay_rows": replay_rows,
-            **({"live_rows": True} if live_rows else {}),
-        },
-        scratch={"scratch": lambda rows: ling33_projected_index_c_scratch_bytes(rows)},
-        doc=compile_ling33_projected_index_c_aot.__doc__,
     )
 
 
@@ -1551,36 +1389,6 @@ def compile_ling33_kda_commit_c_aot(
             **_state_geometry(state_dtype, "window"),
         },
         doc=compile_ling33_kda_commit_c_aot.__doc__,
-    )
-
-
-def compile_ling33_index_tail_commit_aot(
-    *,
-    replay_rows: int = REPLAY_ROWS,
-    name: str | None = None,
-) -> AotProgram:
-    """Compile standalone Ling-3.3 ``1,680 B`` CSA open-tail commit."""
-    if isinstance(replay_rows, bool) or not isinstance(replay_rows, int) or replay_rows not in (64, 128):
-        raise ValueError(f"Ling-3.3 index tail commit replay_rows must be 64 or 128, got {replay_rows!r}")
-    launch = Ling33IndexTailCommit(kpool=4, replay_rows=replay_rows)
-    sym = f"ling33_index_tail_commit_m{replay_rows}" if name is None else name
-    return compile_program(
-        launch,
-        name=sym,
-        operands=(
-            Operand("tails", torch.uint8, f"[index_layers,slots,{LING33_CSA_TAIL_BYTES}]", "inout"),
-            Operand("index_replay", torch.bfloat16, f"[index_layers,{replay_rows},{LING33_CSA_REPLAY_ROW_ELEMS}]"),
-            Operand("tables", torch.int32, "[3,sequences]", align=4),
-        ),
-        scalars=(Scalar("sequences"), Scalar("index_layers"), Scalar("slots")),
-        key=("ling33_index_tail_commit", replay_rows, LING33_CSA_TAIL_BYTES),
-        geometry={
-            "family": "ling33",
-            "replay_rows": replay_rows,
-            "tail_bytes": LING33_CSA_TAIL_BYTES,
-            "index_replay_row_bytes": LING33_CSA_REPLAY_ROW_BYTES,
-        },
-        doc=compile_ling33_index_tail_commit_aot.__doc__,
     )
 
 
@@ -1826,108 +1634,6 @@ def compile_ling33_index_expand_aot(
     )
 
 
-class _Ling33IndexExpandOwned:
-    def __init__(self, inner: GlmfIndexExpandOwned):
-        self.inner = inner
-
-    @cute.jit
-    def __call__(
-        self,
-        positions: cute.Pointer,
-        local_pools: cute.Pointer,
-        local_lengths: cute.Pointer,
-        units: cute.Pointer,
-        indices: cute.Pointer,
-        lengths: cute.Pointer,
-        rows: Int32,
-        stride: Int32,
-        rank: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            self.inner(
-                positions, local_pools, local_lengths, units, indices, lengths,
-                rows, stride, rank, stream, live_rows_ptr=live_rows_ptr,
-            )
-
-
-class _Ling33IndexExpandOwnedLive:
-    def __init__(self, inner: _Ling33IndexExpandOwned):
-        self.inner = inner
-
-    @cute.jit
-    def __call__(
-        self,
-        positions: cute.Pointer,
-        local_pools: cute.Pointer,
-        local_lengths: cute.Pointer,
-        units: cute.Pointer,
-        indices: cute.Pointer,
-        lengths: cute.Pointer,
-        live_rows_ptr: cute.Pointer,
-        rows: Int32,
-        stride: Int32,
-        rank: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.inner(
-            positions, local_pools, local_lengths, units, indices, lengths,
-            rows, stride, rank, stream, live_rows_ptr=live_rows_ptr,
-        )
-
-
-def compile_ling33_index_expand_owned_aot(
-    g: Ling33CsaGeometry = LING33_CSA,
-    *,
-    live_rows: bool = False,
-    name: str | None = None,
-) -> AotProgram:
-    """Compile token-split (context-parallel) Ling-3.3 CSA index expansion."""
-    _check_ling33_csa(g)
-    _check_live_rows(live_rows)
-    unit_rows = g.index_kpool * g.page_rows
-    inner = _Ling33IndexExpandOwned(
-        GlmfIndexExpandOwned(
-            pools=g.index_pools,
-            width=g.sparse_topk,
-            dense_limit=g.dense_limit,
-            kpool=g.index_kpool,
-            unit_rows=unit_rows,
-        )
-    )
-    launch = _Ling33IndexExpandOwnedLive(inner) if live_rows else inner
-    sym = ("ling33_index_expand_owned_live" if live_rows else "ling33_index_expand_owned") if name is None else name
-    return compile_program(
-        launch,
-        name=sym,
-        operands=with_live_rows(
-            (
-                Operand("positions", torch.int64, "[rows]", align=8),
-                Operand("local_pools", torch.int32, f"[rows,{g.index_pools}]", align=4),
-                Operand("local_lengths", torch.int32, "[rows]", align=4),
-                Operand("units", torch.int32, "[rows,stride]", align=4),
-                Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
-                Operand("lengths", torch.int32, "[rows]", "out", align=4),
-            ),
-            live_rows,
-        ),
-        scalars=(Scalar("rows"), Scalar("stride"), Scalar("rank")),
-        key=("ling33_index_expand_owned", g.index_pools, g.sparse_topk, g.dense_limit, g.index_kpool, unit_rows)
-        + (("live_rows",) if live_rows else ()),
-        geometry={
-            "family": "ling33",
-            "pools": g.index_pools,
-            "kpool": g.index_kpool,
-            "width": g.sparse_topk,
-            "dense_limit": g.dense_limit,
-            "unit_rows": unit_rows,
-            **({"live_rows": True} if live_rows else {}),
-        },
-        doc=compile_ling33_index_expand_owned_aot.__doc__,
-    )
-
-
 # ---------------------------------------------------------------------------
 # K4: Split Rank-Norm-Pack (q_a + kv_a), BF16 Absorbed w_kc / w_vc & Sparse MLA
 # ---------------------------------------------------------------------------
@@ -2078,6 +1784,11 @@ class _Ling33RankNormPack:
         qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
         ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
 
+        # Single-rounding rank RMSNorm: bf16(x * inv * w), matching Ling-3.2's frozen L1b (#514)
+        # mla_norm_round="f32" contract rather than HF double BF16 rounding (modeling_bailing_moe_v3_3.py:211-223).
+        # Measured on real Ling-3.3 dc830a57 weights across all 9 CSA layers x 2,048 tokens (37,748,736 values,
+        # T1 #1391 job #37677 @ 0b48910d91): single rounding = 0.16584% rel L2 vs FP32 vs HF double rounding =
+        # 0.23459% rel L2 vs FP32 (26.1934% elements differ by <= 1 BF16 ULP, L2 delta 0.28159%); T1 frozen at f32.
         for j in cutlass.range_constexpr(self.q_iters):
             d = Int64(j * 256) + Int64(tid)
             q_resid[qa_base + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
@@ -4104,9 +3815,7 @@ __all__ = [
     "Ling33PoolKeysTail",
     "compile_ling33_add_rmsnorm_aot",
     "compile_ling33_index_expand_aot",
-    "compile_ling33_index_expand_owned_aot",
     "compile_ling33_index_producer_c_aot",
-    "compile_ling33_index_tail_commit_aot",
     "compile_ling33_index_topk_aot",
     "compile_ling33_kda_commit_c_aot",
     "compile_ling33_kda_core_aot",
@@ -4117,13 +3826,11 @@ __all__ = [
     "compile_ling33_mla_q_absorb_bf16_aot",
     "compile_ling33_mla_rank_norm_pack_aot",
     "compile_ling33_mla_uv_bf16_aot",
-    "compile_ling33_projected_index_c_aot",
     "compile_ling33_sparse_mla_aot",
     "ling33_core_program_inventory",
     "ling33_index_producer_c_scratch_bytes",
     "ling33_index_topk_scratch_bytes",
     "ling33_kda_fast_scratch_bytes",
-    "ling33_projected_index_c_scratch_bytes",
     "pack_ling33_w_ikw_bf16",
     "pack_ling33_w_kc_bf16",
     "pack_ling33_w_vc_bf16",

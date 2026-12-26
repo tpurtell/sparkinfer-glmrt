@@ -116,30 +116,51 @@ def main() -> None:
     expected_machine = {"x86_64": 62, "aarch64": 183}[host]
     for name in chosen:
         cap, thunk = inventory[name]
-        print(f"exporting sm{args.arch} ({host}) {name} (cap={cap})", flush=True)
-        with exportable_compilation():
-            program = thunk()
-            program.export_to_c(str(args.output), name, name, host_machine=host)
-        header = validate_exported_header(program, args.output / f"{name}.h", name)
-        blob = (args.output / f"{name}.o").read_bytes()
-        machine = int.from_bytes(blob[18:20], "little")
-        if blob[:6] != b"\x7fELF\x02\x01" or machine != expected_machine:
-            raise ValueError(f"{name}: expected {host} ELF64 (e_machine={expected_machine}), got {machine}")
-        flags = cuda_elf_flags(blob)
-        if not flags or any((flag >> 8) & 0xFF != args.arch for flag in flags):
-            raise ValueError(f"{name}: unexpected embedded CUDA ELF flags {[hex(f) for f in flags]}")
-        entry = {
-            "name": name,
-            "capacity_rows": cap,
-            "abi": program.abi,
-            "geometry": program.geometry,
-            "scratch_bytes": program.scratch_bytes(cap),
-            "header": header,
-            "cuda_elf_flags": [hex(f) for f in flags],
-            "object_sha256": hashlib.sha256(blob).hexdigest(),
-        }
-        receipt["programs"].append(entry)
-        (args.output / f"{name}.json").write_text(json.dumps(entry, indent=2) + "\n")
+        # Follow CuteAFD's One-SM120-Build contract (export_b12x_dsv4_aot.py:5076):
+        # non-BMS sparse_mla_decode emits explicit card plans (_sm170 and _sm188) on SM120
+        # so the build never bakes the build host's SM count, while BMS decode and every other
+        # program emit a single card-independent .o. On SM121, pass explicit 48 SMs.
+        is_non_bms_sparse_decode = (
+            name.startswith("ling33_sparse_mla_decode_") and "_i4m" not in name
+        )
+        if is_non_bms_sparse_decode and args.sparse_mla_sm_count is None:
+            if args.arch == 120:
+                plan_specs = [(f"{name}_sm170", 170), (f"{name}_sm188", 188)]
+            else:
+                plan_specs = [(name, 48)]
+        else:
+            plan_specs = [(name, args.sparse_mla_sm_count if is_non_bms_sparse_decode else None)]
+
+        for label, card_sm in plan_specs:
+            print(f"exporting sm{args.arch} ({host}) {label} (cap={cap})", flush=True)
+            with exportable_compilation():
+                if card_sm is None:
+                    program = thunk()
+                else:
+                    program = thunk(sm_count=card_sm, name=label)
+                program.export_to_c(str(args.output), label, label, host_machine=host)
+            header = validate_exported_header(program, args.output / f"{label}.h", label)
+            blob = (args.output / f"{label}.o").read_bytes()
+            machine = int.from_bytes(blob[18:20], "little")
+            if blob[:6] != b"\x7fELF\x02\x01" or machine != expected_machine:
+                raise ValueError(f"{label}: expected {host} ELF64 (e_machine={expected_machine}), got {machine}")
+            flags = cuda_elf_flags(blob)
+            if not flags or any((flag >> 8) & 0xFF != args.arch for flag in flags):
+                raise ValueError(f"{label}: unexpected embedded CUDA ELF flags {[hex(f) for f in flags]}")
+            entry = {
+                "name": label,
+                "base_program": name,
+                "capacity_rows": cap,
+                **({"card_sm_count": card_sm} if card_sm is not None else {}),
+                "abi": program.abi,
+                "geometry": program.geometry,
+                "scratch_bytes": program.scratch_bytes(cap),
+                "header": header,
+                "cuda_elf_flags": [hex(f) for f in flags],
+                "object_sha256": hashlib.sha256(blob).hexdigest(),
+            }
+            receipt["programs"].append(entry)
+            (args.output / f"{label}.json").write_text(json.dumps(entry, indent=2) + "\n")
     (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline CPU-only export initialized CUDA")

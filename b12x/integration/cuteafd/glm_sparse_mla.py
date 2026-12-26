@@ -473,15 +473,10 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
         Operand("scratch", torch.uint8, "[sparse_mla_scratch_bytes]", "scratch"),
     ), live_rows)
     program_launch = _DecodeLive(launch) if live_rows else launch
-    extra_key = ()
-    if float(g.softmax_scale) != 256.0 ** -0.5:
-        extra_key += ("softmax_scale", float(g.softmax_scale))
-    if _qk(g) != (512 if isinstance(g, GLMFGeometry) else 576):
-        extra_key += ("qk", _qk(g))
     return compile_program(
         program_launch, name=f"{name}_{route}", operands=operands,
         scalars=(Scalar("rows"), Scalar("plan_rows")) if route == "decode" else (Scalar("rows"),),
-        key=(n, k, int(max_rows), launch.key) + extra_key + (("live_rows",) if live_rows else ()),
+        key=(n, k, int(max_rows), launch.key) + (("live_rows",) if live_rows else ()),
         geometry={"heads": n, "route": route, "max_rows": int(max_rows), "topk": k,
                   "softmax_scale": g.softmax_scale, "decode_buckets": [list(b) for b in buckets],
                   **({"attention_plan_capacity_rows": buckets[-1][0],
