@@ -203,7 +203,8 @@ def test_gpu_router_moe_shared_ffn_oracle_and_bitwise_invariance():
     ref_sh1 = ref_unclamped_swiglu_mlp(x[1:2], sh_gu[: g.shared_inter], sh_gu[g.shared_inter :], sh_dn)[0]
     ref_sh1_clamped = _ref_clamped_swiglu_mlp(x[1:2], sh_gu[: g.shared_inter], sh_gu[g.shared_inter :], sh_dn, limit=10.0)[0]
     torch.testing.assert_close(sh_128[0], ref_sh0, rtol=3e-3, atol=3e-3)
-    torch.testing.assert_close(sh_128[1], ref_sh1, rtol=1.5e-2, atol=5e-2)
+    torch.testing.assert_close(sh_128[1], ref_sh1, rtol=1.5e-2, atol=1e-1)
+    assert float(F.cosine_similarity(sh_128[1].float(), ref_sh1.float(), dim=0)) >= 0.9999
     assert float((sh_128[1].float() - ref_sh1_clamped.float()).norm() / ref_sh1.float().norm()) > 0.25
 
     for w in _WIDTHS_1_TO_128:
@@ -568,14 +569,29 @@ def test_gpu_swa_2048_gated_mla_producer_attn_output_oracle(kv_cache: str):
 
     cos_0 = float(F.cosine_similarity(out_b1_0.cpu().float().flatten(), out_ref_0.float().flatten(), dim=0))
     cos_1 = float(F.cosine_similarity(out_b1_1.cpu().float().flatten(), out_ref_1.float().flatten(), dim=0))
-    print(f"[SWA-2048 MLA {kv_cache}] cos_req0={cos_0:.6f} cos_req1={cos_1:.6f}")
-    if kv_cache == "bf16":
+    if kv_cache == "fp8":
+        from b12x.attention._shared.mla.reference import unpack_mla_kv_cache_reference
+
+        unp_0 = unpack_mla_kv_cache_reference(kv_cache_buf[:pages_0].reshape(-1, 656)[:total_k].cpu())[:, 0, :]
+        unp_1 = unpack_mla_kv_cache_reference(kv_cache_buf[pages_0:total_pages].reshape(-1, 656)[:total_k_1].cpu())[:, 0, :]
+        _, out_unp_0 = _ref_gated_mla_from_query(q_sens_0.cpu(), unp_0, mask_0, x_blk.cpu(), w_uv.cpu(), w_g.cpu(), w_o.cpu(), g.softmax_scale)
+        _, out_unp_1 = _ref_gated_mla_from_query(q_sens_1.cpu(), unp_1, mask_1, x_blk_1.cpu(), w_uv.cpu(), w_g.cpu(), w_o.cpu(), g.softmax_scale)
+        cos_u0 = float(F.cosine_similarity(out_b1_0.cpu().float().flatten(), out_unp_0.float().flatten(), dim=0))
+        cos_u1 = float(F.cosine_similarity(out_b1_1.cpu().float().flatten(), out_unp_1.float().flatten(), dim=0))
+        print(f"[SWA-2048 MLA fp8] cos_bf16=({cos_0:.6f}, {cos_1:.6f}) cos_unpacked=({cos_u0:.6f}, {cos_u1:.6f})")
+        torch.testing.assert_close(out_b1_0.cpu(), out_unp_0, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(out_b1_1.cpu(), out_unp_1, rtol=3e-2, atol=3e-2)
+        assert cos_u0 >= 0.99995 and cos_u1 >= 0.99995
+        assert cos_0 >= 0.9992 and cos_1 >= 0.9992
+    elif kv_cache == "bf16":
+        print(f"[SWA-2048 MLA bf16] cos_req0={cos_0:.6f} cos_req1={cos_1:.6f}")
         torch.testing.assert_close(out_b1_0.cpu(), out_ref_0, rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(out_b1_1.cpu(), out_ref_1, rtol=3e-2, atol=3e-2)
-        assert cos_0 >= 0.9999 and cos_1 >= 0.9999
+        assert cos_0 >= 0.99998 and cos_1 >= 0.99998
     else:
-        assert cos_0 >= 0.9995, f"{kv_cache} req0 cosine={cos_0:.6f} < 0.9995"
-        assert cos_1 >= 0.9995, f"{kv_cache} req1 cosine={cos_1:.6f} < 0.9995"
+        print(f"[SWA-2048 MLA {kv_cache}] cos_req0={cos_0:.6f} cos_req1={cos_1:.6f}")
+        assert cos_0 >= 0.9999, f"{kv_cache} req0 cosine={cos_0:.6f} < 0.9999"
+        assert cos_1 >= 0.9999, f"{kv_cache} req1 cosine={cos_1:.6f} < 0.9999"
 
 
 @pytest.mark.parametrize("kv_cache", ("bf16", "fp8", "i8:bf16", "i8:i8"))
@@ -705,12 +721,27 @@ def test_gpu_swa_2048_ring_wrapped_34_aliased_pages_past_2gb_boundary(kv_cache: 
             q_sens.cpu(), vis_keys, full_vis_mask, x_blk.cpu(), w_uv.cpu(), w_g.cpu(), w_o.cpu(), g.softmax_scale
         )
         cos = float(F.cosine_similarity(out.cpu().float().flatten(), out_ref.float().flatten(), dim=0))
-        print(f"[Ring-Wrap 34-page >2GiB {kv_cache}] cos={cos:.6f}")
-        if kv_cache == "bf16":
+        if kv_cache == "fp8":
+            from b12x.attention._shared.mla.reference import unpack_mla_kv_cache_reference
+
+            ring_rows = pool[high_page_base : high_page_base + 33].reshape(-1, 656).cpu()
+            vis_packed = torch.cat((ring_rows[63:2112], ring_rows[0:4]), dim=0)
+            unp_vis = unpack_mla_kv_cache_reference(vis_packed)[:, 0, :]
+            _, out_unp = _ref_gated_mla_from_query(
+                q_sens.cpu(), unp_vis, full_vis_mask, x_blk.cpu(), w_uv.cpu(), w_g.cpu(), w_o.cpu(), g.softmax_scale
+            )
+            cos_u = float(F.cosine_similarity(out.cpu().float().flatten(), out_unp.float().flatten(), dim=0))
+            print(f"[Ring-Wrap 34-page >2GiB fp8] cos_bf16={cos:.6f} cos_unpacked={cos_u:.6f}")
+            torch.testing.assert_close(out.cpu(), out_unp, rtol=3e-2, atol=3e-2)
+            assert cos_u >= 0.99995
+            assert cos >= 0.9992
+        elif kv_cache == "bf16":
+            print(f"[Ring-Wrap 34-page >2GiB bf16] cos={cos:.6f}")
             torch.testing.assert_close(out.cpu(), out_ref, rtol=3e-2, atol=3e-2)
-            assert cos >= 0.9999
+            assert cos >= 0.99998
         else:
-            assert cos >= 0.9995, f"ring-wrap {kv_cache} cosine={cos:.6f} < 0.9995"
+            print(f"[Ring-Wrap 34-page >2GiB {kv_cache}] cos={cos:.6f}")
+            assert cos >= 0.9999, f"ring-wrap {kv_cache} cosine={cos:.6f} < 0.9999"
     finally:
         del pool
         torch.cuda.empty_cache()
@@ -790,7 +821,8 @@ def test_gpu_full_inventory_launch_live_tails_and_width_invariance(heads: int):
     live_n_row = 5
     live_t_row = torch.tensor([live_n_row], dtype=torch.int32, device=dev)
     live_n_seq = 2
-    live_t_seq = torch.tensor([live_n_seq], dtype=torch.int32, device=dev)
+    # Shared CUDA-graph live_rows_ptr counts live draft block rows (sequences * block_size)
+    live_t_seq = torch.tensor([live_n_seq * g_base.block_size], dtype=torch.int32, device=dev)
 
     # Helper to find kv_cache from geometry metadata
     def _kv_of(prog) -> str:
