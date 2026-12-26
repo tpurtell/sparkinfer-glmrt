@@ -19,7 +19,8 @@ Architecture (Round 2):
   1 barrier/K128, ``min_blocks_per_mp=4``, 16 warps/SM, 8-tile K128 prefetch,
   coalesced 128-bit A loads, optional ``serial_splits`` fusion for ``qwen_head``).
 - ``decode_smem``: SMEM-A N64/N128 split-K decode (double-buffered 1 barrier/K128 for
-  ``M16``/``M32`` at 4 CTAs/SM; single-buffered 16.6 KiB for ``M48``/``M64`` at
+  ``M16``/``M32`` at 4 CTAs/SM; double-buffered FITQ Q4K6 N64 split-K and otherwise
+  single-buffered for ``M48``/``M64`` at
   3--4 CTAs/SM) with top-level zero-inner-branch ``*d_live_rows`` dispatch and
   ``serial_splits`` fused mode for ``qwen_head`` (eliminating 64--256 MB ``partial``
   DRAM traffic and ``reduce`` launches).
@@ -1848,7 +1849,11 @@ class Sm120Decode:
         # (qwen_head) fits 4 CTAs/SM (21.9 KiB/CTA * 4 = 87.6 KiB <= 99 KiB)!
         grand_m_start = 3 if (serial_splits and active == 4) else active
         use_grand_smem = serial_splits and (grand_m_start < active)
-        stages = 2 if (active <= 2 and not use_grand_smem) else 1
+        # For FITQ K6 split-K N64, two activation tiles still fit three CTAs
+        # at M64 (3 x 33,280 bytes). Alternate them to drop the post-MMA
+        # barrier per K128. Keep the existing fence for partial K1024 splits.
+        dual_fitq = self.fitq == FITQ_Q4K6 and n16_pw == 1 and not serial_splits
+        stages = 2 if ((active <= 2 or dual_fitq) and not use_grand_smem) else 1
         stage_bytes = 16 * M_PAD * 16
         is_live = live_rows_ptr is not None
         # Ensure live_rows fast paths (<=8, <=16, <=32) ALWAYS have room for 2-stage double-buffering!

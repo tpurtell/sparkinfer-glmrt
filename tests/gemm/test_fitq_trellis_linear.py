@@ -420,10 +420,10 @@ def test_core_shapes_against_reference(codebook, k, n, side):
 
 
 @pytest.mark.parametrize("k,n,side", [
-    (4096, 512, 1), (4096, 1536, 1), (3072, 1024, 2), (4096, 2048, 1), (4096, 4096, 1), (4096, 4096, 2), (3072, 6144, 1)])
-def test_k6_decode_buckets_of_three_and_four_splits(k, n, side):
-    """Every decode bucket of the GLM-5.3-Flash input width, static and live, returns the same bits: the buckets take
-    different kernels by output width."""
+    (4096, 512, 1), (4096, 1536, 1), (3072, 1024, 2), (4096, 2048, 1), (4096, 4096, 1), (4096, 4096, 2), (3072, 6144, 1),
+    (6656, 19968, 1), (19968, 6656, 1), (1152, 2048, 1)])
+def test_k6_decode_buckets_with_split_k(k, n, side):
+    """Check static and live buckets for GLM Flash, Glimmer and a one-block final split."""
     c = Case("fitq_q4k6", k=k, n=n, side=side, rows=64)
     c.launch(64)
     expected, exact = c.output.clone(), c.reference(c.x)
