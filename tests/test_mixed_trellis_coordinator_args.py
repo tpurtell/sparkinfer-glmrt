@@ -754,7 +754,7 @@ def test_arm_qualification_does_not_require_control_equality(monkeypatch, defect
     from unittest.mock import patch
     scope = oracle_helpers()
     torch = scope["torch"]
-    noise_module = types.ModuleType("benchmarks.benchmark_exlr8_a16")
+    noise_module = types.ModuleType("benchmarks._moe_route_helpers")
     noise_module.k4_noise_summary = lambda values, control: {"seen": sorted(values)}
     runtime_module = types.ModuleType("b12x._lib.runtime_control")
     runtime_module.kernel_resolution_guard = lambda label: contextlib.nullcontext()

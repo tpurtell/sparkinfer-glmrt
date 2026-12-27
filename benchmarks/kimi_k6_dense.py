@@ -246,7 +246,7 @@ def benchmark_prefill_route(args):
     from b12x.integration.cuteafd.trellis_transform import (
         compile_trellis_input_aot, compile_trellis_output_aot,
     )
-    from benchmarks.benchmark_exlr8_dense import spill_check
+    from benchmarks._dense_bench_helpers import spill_check
 
     class BaseOracle(_native.NativeTrellisLinear):
         @cute.jit

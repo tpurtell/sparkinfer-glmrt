@@ -81,7 +81,7 @@ from b12x._lib.intrinsics import (
     weight_stream_policy,
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
-from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
+from b12x.moe._shared.kernels.w4a16._helpers import _side_value
 from b12x.moe._shared.kernels.w4a16.fitq2_lowbit import FITQ2_LOW_CODES
 from b12x.moe._shared.kernels.w4a16.ws_a8 import A8_MAGIC_BITS, a8_rescale, imma_m16n8k32_s8
 

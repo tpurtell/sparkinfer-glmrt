@@ -434,6 +434,40 @@ def describe_target(
     return resolved
 
 
+def query_optin_shared_memory() -> int | None:
+    """This host's per-CTA opt-in shared memory, or None without a device.
+
+    The CTA budget comes from the described offline target during AOT export,
+    or from the driver (cudaDevAttrMaxSharedMemoryPerBlockOptin) at runtime,
+    so no card's limit is baked into a layout.
+    """
+    offline = active_target()
+    if offline is not None:
+        return offline.shared_memory_per_block_optin
+    try:
+        import cuda.bindings.driver as cuda
+
+        status = cuda.cuInit(0)
+        if isinstance(status, tuple):
+            status = status[0]
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            return None
+        device = cuda.cuDeviceGet(0)
+        if device[0] != cuda.CUresult.CUDA_SUCCESS:
+            return None
+        attribute = (
+            cuda.CUdevice_attribute
+            .CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+        )
+        value = cuda.cuDeviceGetAttribute(attribute, device[1])
+        if value[0] != cuda.CUresult.CUDA_SUCCESS:
+            return None
+        limit = int(value[1])
+    except Exception:
+        return None
+    return limit if limit > 0 else None
+
+
 __all__ = [
     "ARCH_OF_COMPUTE",
     "AotTarget",
@@ -442,6 +476,7 @@ __all__ = [
     "configure_offline_cutlass_device_attributes",
     "describe_target",
     "is_offline",
+    "query_optin_shared_memory",
     "resolve_arch",
     "target_for",
 ]

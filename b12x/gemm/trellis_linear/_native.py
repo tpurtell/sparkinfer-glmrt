@@ -35,7 +35,7 @@ from ._fitq import (
     fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, is_fitq,
 )
 from ._fitq2 import fitq2_a16_codes, fitq2_lane_consts, fitq2_lane_word_offsets, fitq2_split_decode
-from b12x.moe._shared.kernels.w4a16.exlr8 import _e4m3_round_half2, _side_value
+from b12x.moe._shared.kernels.w4a16._helpers import _e4m3_round_half2, _side_value
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,

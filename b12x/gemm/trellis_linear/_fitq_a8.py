@@ -51,7 +51,7 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x._lib.smem import check_mbarriers_clear_of_data
-from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
+from b12x.moe._shared.kernels.w4a16._helpers import _side_value
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a16.ws_a8 import (
     A8_MAGIC_BITS,

@@ -35,7 +35,7 @@ from b12x._lib.intrinsics import (
     ue8m0_to_output_scale,
 )
 from b12x._lib.live_rows import exit_thread, load_live_rows
-from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
+from b12x.moe._shared.kernels.w4a16._helpers import _side_value
 
 M_CTA = 128
 NWARP = 8
