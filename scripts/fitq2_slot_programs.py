@@ -93,7 +93,7 @@ def name(p: dict) -> str:
 
 def work(arch: str, classes, match: str = "", other: bool = False) -> list[dict]:
     """The programs of ``classes`` whose name holds the regular expression ``match``; ``other``: those of
-    :func:`other_programs`. A class written ``4+1035`` is the paired (or flat) program of the two markers."""
+    :func:`other_programs`."""
     source = other_programs(arch) if other else programs(arch)
     return [q for c in classes for p in source
             if re.search(match, name(q := dict(p, cls=c)))]
@@ -105,7 +105,6 @@ def compile_program(p: dict, slot_class: str, target):
 
     from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
     from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
 
     spark, prefill, a8 = p["arch"] == "sm_121a", p["path"].endswith("prefill"), p["path"].startswith("a8")
@@ -122,16 +121,10 @@ def compile_program(p: dict, slot_class: str, target):
         form.update(warp_specialized=True, ws_dynamic_tiles=p["dynamic"])
         if a8:
             form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
-    compile_call = fs.compile_fitq2_slots
-    if "+" in slot_class:
-        tier0, tier1 = map(int, slot_class.split("+"))
-        form.update(tier0_bits=tier0, tier1_bits=tier1, tier0_num_experts=experts, tier1_num_experts=experts)
-        compile_call = compile_mixed_trellis
-    else:
-        form.update(slot_class=slot_class)
-        if not prefill and not a8:
-            form.update(slot_kernel="c6" if p["path"] == "c6_decode" else "generic")
-    return compile_call(
+    form.update(slot_class=slot_class)
+    if not prefill and not a8:
+        form.update(slot_kernel="c6" if p["path"] == "c6_decode" else "generic")
+    return fs.compile_fitq2_slots(
         size_m=cap, hidden_size=p["hidden"], intermediate_size=p["width"], top_k=top_k, route_num_experts=experts,
         max_m_blocks=(slots + block - 1) // block, sms=sms, workspace_sms=sms,
         max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=tile,
@@ -167,16 +160,11 @@ def _worker(arch: str, classes: list[str], match: str, other: bool, index: int, 
     from b12x._lib.aot_target import describe_target
 
     target = describe_target(arch)
-    from b12x.moe._shared.kernels.w4a16 import (
-        fitq2_slots,
-        fitq2_slots_ws_a8_host,
-        fitq2_slots_ws_a16_host,
-        mixed_trellis,
-    )
+    from b12x.moe._shared.kernels.w4a16 import fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host
 
     records = []
     for p in work(arch, classes, match, other)[index::count]:
-        for module in (fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host, mixed_trellis):
+        for module in (fitq2_slots, fitq2_slots_ws_a8_host, fitq2_slots_ws_a16_host):
             module._CACHE.clear()
         start = time.time()
         try:
@@ -259,7 +247,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     a = sub.add_parser("audit")
     a.add_argument("--arch", required=True, choices=sorted(SMS))
-    a.add_argument("--classes", required=True, help="comma-separated slot classes, or marker pairs as 4+1035")
+    a.add_argument("--classes", required=True, help="comma-separated slot classes")
     a.add_argument("--match", default="", help="only programs whose name holds this regular expression")
     a.add_argument("--other", action="store_true", help="the C6 and INT8 decode programs instead")
     a.add_argument("--workers", type=int, default=4)

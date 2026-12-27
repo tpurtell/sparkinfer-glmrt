@@ -13,7 +13,6 @@ pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_module
 from b12x.moe._shared.kernels.w4a16.routed_topk_sum import W4A16RoutedTopKSumKernel
-from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqTopKSumA8Kernel
 from b12x.moe._shared.kernels.w4a16.host import (
     make_w4a16_packed_buffers,
     max_packed_route_slots,
@@ -79,7 +78,7 @@ def test_projection_tier_rate_family_validation() -> None:
 @pytest.mark.parametrize("activations,warp_specialized,codebook,message", [
     ("fp8", True, "mcg", "unsupported EXL3 activations"),
     ("a8", False, "mcg", "requires the warp-specialized"),
-    ("a8", True, "sqg_e4m3", "A8 INT8 weight conversion requires MCG, MUL1, or FITQ"),
+    ("a8", True, "sqg_e4m3", "A8 INT8 weight conversion requires MCG or MUL1"),
 ])
 def test_mixed_a8_rejects_unsupported_plans_before_cuda(
     activations, warp_specialized, codebook, message,
@@ -447,9 +446,8 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
 
     # The fixed arguments bind to the plain 10-argument top-k sum ABI shared by
     # W4A16TopKSumKernel and W4A16RoutedTopKSumKernel when live_rows=False. The
-    # one starred tail carries at most one mutually exclusive trailing runtime
-    # argument: live_rows_ptr for W4A16TopKSumKernel / W4A16RoutedTopKSumKernel
-    # (live_rows=True) or accum_shift for FitqTopKSumA8Kernel.
+    # one starred tail carries at most one trailing runtime argument:
+    # live_rows_ptr (live_rows=True).
     *fixed, extra = calls[0].args
     assert not calls[0].keywords
     assert not any(isinstance(arg, ast.Starred) for arg in fixed)
@@ -471,12 +469,6 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     assert q_signature.parameters["live_rows_ptr"].default is None
     q_signature.bind(None, *fixed)
     q_signature.bind(None, *fixed, "live_rows_ptr")
-    fitq_signature = inspect.signature(FitqTopKSumA8Kernel.__call__)
-    assert list(fitq_signature.parameters) == [
-        *required_sum_parameters,
-        "accum_shift",
-    ]
-    fitq_signature.bind(None, *fixed, "accum_shift")
     assert [ast.unparse(arg) for arg in fixed[-4:]] == [
         "Int32(launch.topk_sum.num_experts)",
         "Int32(launch.topk_sum.route_num_experts)",
