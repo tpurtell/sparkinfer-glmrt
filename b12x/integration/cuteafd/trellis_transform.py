@@ -513,8 +513,9 @@ def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, 
 class _StackedOutput2:
     """``_Transform``'s output kernel over the rows of several matrices side by side, each with its own signs."""
 
-    def __init__(self, widths, max_rows, *, planar=False):
-        self.planar = planar
+    planar = False
+
+    def __init__(self, widths, max_rows):
         self.widths, self.features = widths, sum(widths)
         self.max_rows, self.blocks = max_rows, self.features // 128
         self.plane_size = max_rows * max(widths)
@@ -542,9 +543,9 @@ class _StackedOutput2:
             start = self.widths[0]
             for i in cutlass.range_constexpr(1, len(self.widths)):
                 here = Int64(scales[i].toint()) - Int64(start * 2)
-                signs = Int64(cutlass.select_(block >= Int32(start // 128), here, signs))
+                take = block >= Int32(start // 128)
+                signs = Int64(cutlass.select_(take, here, signs))
                 if cutlass.const_expr(self.planar):
-                    take = block >= Int32(start // 128)
                     dst = Int64(cutlass.select_(take, Int64(output[i].toint()), dst))
                     stride = Int32(cutlass.select_(take, Int32(self.widths[i]), stride))
                     first = Int32(cutlass.select_(take, Int32(start), first))
@@ -606,37 +607,45 @@ class _StackedOutput4Live(_StackedOutput2):
 
 
 class _PlanarOutput2(_StackedOutput2):
+    planar = True
+
     @cute.jit
     def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer,
-                 out_0: cute.Pointer, out_1: cute.Pointer, rows: Int32,
+                 output_0: cute.Pointer, output_1: cute.Pointer, rows: Int32,
                  cta_limit: Int32, stream: cuda.CUstream):
-        self.launch(input, (svh_0, svh_1), (out_0, out_1), rows, cta_limit, stream)
+        self.launch(input, (svh_0, svh_1), (output_0, output_1), rows, cta_limit, stream)
 
 
 class _PlanarOutput2Live(_StackedOutput2):
+    planar = True
+
     @cute.jit
     def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer,
-                 out_0: cute.Pointer, out_1: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 output_0: cute.Pointer, output_1: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
                  cta_limit: Int32, stream: cuda.CUstream):
-        self.launch(input, (svh_0, svh_1), (out_0, out_1), rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+        self.launch(input, (svh_0, svh_1), (output_0, output_1), rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _PlanarOutput4(_StackedOutput2):
+    planar = True
+
     @cute.jit
     def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, svh_2: cute.Pointer,
-                 svh_3: cute.Pointer, out_0: cute.Pointer, out_1: cute.Pointer, out_2: cute.Pointer,
-                 out_3: cute.Pointer, rows: Int32, cta_limit: Int32,
+                 svh_3: cute.Pointer, output_0: cute.Pointer, output_1: cute.Pointer, output_2: cute.Pointer,
+                 output_3: cute.Pointer, rows: Int32, cta_limit: Int32,
                  stream: cuda.CUstream):
-        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (out_0, out_1, out_2, out_3), rows, cta_limit, stream)
+        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (output_0, output_1, output_2, output_3), rows, cta_limit, stream)
 
 
 class _PlanarOutput4Live(_StackedOutput2):
+    planar = True
+
     @cute.jit
     def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, svh_2: cute.Pointer,
-                 svh_3: cute.Pointer, out_0: cute.Pointer, out_1: cute.Pointer, out_2: cute.Pointer,
-                 out_3: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, cta_limit: Int32,
+                 svh_3: cute.Pointer, output_0: cute.Pointer, output_1: cute.Pointer, output_2: cute.Pointer,
+                 output_3: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, cta_limit: Int32,
                  stream: cuda.CUstream):
-        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (out_0, out_1, out_2, out_3), rows, cta_limit, stream,
+        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (output_0, output_1, output_2, output_3), rows, cta_limit, stream,
                     live_rows_ptr=live_rows_ptr)
 
 
@@ -668,7 +677,7 @@ def compile_trellis_output_stacked_aot(*, widths, max_rows=64, live_rows: bool =
         *outputs,
     ), live_rows)
     return compile_program(
-        launches[len(widths)](widths, max_rows, planar=planar), name="trellis_output_stacked",
+        launches[len(widths)](widths, max_rows), name="trellis_output_stacked",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("cta_limit")),
         key=(widths, max_rows) + (("planar",) if planar else ()) + (("live_rows",) if live_rows else ()),
