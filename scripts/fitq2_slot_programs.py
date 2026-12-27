@@ -225,10 +225,14 @@ def spills(records) -> list[str]:
                   if f["stack"] or f["local"] or f["ldl"] or f["stl"]]
 
 
+# The only slot programs that do not exist: the C6 decode has no class X.
+_NO_PROGRAM = "ValueError: c6 A16 decode slots: unknown class 'X'"
+
+
 def refused(base, new) -> list[str]:
-    """Programs that do not exist: both sides refuse the slot class, as for C6 in class X. Any other error counts as
-    a difference, even the same one on both sides, so a broken audit never passes."""
-    a, b = ({name(r) for r in records if "unknown class" in r.get("error", "")} for records in (base, new))
+    """Programs that do not exist on either side (``_NO_PROGRAM``). Any other error counts as a difference, even the
+    same one on both sides, so a mistyped class or a broken audit never passes."""
+    a, b = ({name(r) for r in records if r["cls"] == "X" and r.get("error") == _NO_PROGRAM} for records in (base, new))
     return sorted(a & b)
 
 
