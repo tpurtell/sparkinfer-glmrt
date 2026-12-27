@@ -314,6 +314,18 @@ def inputs(hidden, seed, experts=EXPERTS, top_k=TOP_K, rows=CAP):
     return x, ids, w
 
 
+def group_routes(ids, w, experts=EXPERTS, seed=7):
+    """Routes of the middle one of three expert groups, as a host passes them after subtracting the group's first
+    expert: numbers below 0 and from ``experts`` on belong to other groups; row 1 has no local route. Also the same
+    rows with a local expert of weight 0 in place of every foreign route, which add nothing."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    shift = (torch.randint(-1, 2, tuple(ids.shape), generator=gen) * experts).to(ids)
+    shift[1] = torch.where(torch.arange(ids.shape[1], device=ids.device) % 2 == 0, -experts, experts).to(ids)
+    routes, local = ids + shift, shift == 0
+    assert bool((routes < 0).any()) and bool((routes >= experts).any()) and bool(local.any())
+    return routes, torch.where(local, w, torch.zeros_like(w))
+
+
 def poison(buffers):
     for name in ("rotation_gate", "rotation_up", "fc1", "activated"):
         getattr(buffers, name).view(torch.uint8).fill_(0xFF)
@@ -835,6 +847,26 @@ def test_ws8s_repeat_under_load(set_name, rows):
             bad += (out.view(view) != first.view(view)).any().to(torch.int64)
     torch.cuda.synchronize()
     assert int(bad) == 0, f"{set_name} rows={rows}: {int(bad)} of {n} launches differ from the first"
+
+
+@pytest.mark.parametrize("cap", [64, 4096], ids=["m64", "m128"])
+@pytest.mark.parametrize("set_name", ["T1", "P:fq4+fq5"])
+def test_ws8s_skips_routes_outside_the_group(set_name, cap):
+    """Routes below 0 and at or above the group's expert count add nothing, on both sides of the 64-routes-per-expert
+    bound; a token, and a whole batch, without a local route gives zeros."""
+    codes, fc1, fc2 = make_layer(set_name, "split")
+    layer, _ = build_layer(QWEN, codes, fc1, fc2)
+    launch, buffers = launch_for(ws8s_class_for([MARKERS[c] for c in codes]), cap, QWEN, **layer_kw(layer))
+    b = bind(layer, launch)
+    x, ids, w = inputs(QWEN[0], 1_397_000, rows=cap)
+    routes, local_w = group_routes(ids, w)
+    got = run(x, w, routes, b, buffers)
+    assert not bool(got[1].any()) and bool(got[0].any())
+    assert_same_bits(got, run(x, local_w, ids, b, buffers), f"{set_name} cap={cap}: foreign routes")
+    for foreign in (ids - EXPERTS, ids + EXPERTS):
+        got = run(x, w, foreign, b, buffers)
+        assert not bool(got.any()), f"{set_name} cap={cap}: a batch without a local route"
+    assert_same_bits(run(x, w, routes, b, buffers), run(x, local_w, ids, b, buffers), f"{set_name}: after an empty one")
 
 
 def test_ws8s_refuses_buffers_of_a_smaller_capacity():
