@@ -1,4 +1,4 @@
-"""Generic A16 routed decode for any set of up to four FITQ 2.0 codes per MoE layer (#1053 ticket (d): the slot ABI).
+"""Generic A16 routed decode for up to four FITQ 2.0 or EXL3 widths per MoE layer (#1053, #1479).
 
 This is the cooperative W4A16 mixed-Trellis kernel (:class:`W4A16MixedTrellisKernel`, the "generic decode") on the
 slot ABI of DESIGN-1053 section 1.4(i). It serves every layer the SM120 C6 dedicated decode does not (SM121, and SM120
@@ -25,7 +25,10 @@ Every per-code instruction and the FP32 order are the paired tier's, so an exper
 paired kernel's. The only differences are the shared-memory region (the class maximum, D3) and the launch bound (the
 class minimum ``blocks_per_sm``). The e4m3 scale tensors are never read by ``trellis_t256`` GEMMs; slot 0's binds them.
 
-Width classes (smallest class holding every code of a layer wins): ``L`` = fq0p5..fq2p5, ``M`` = L + fq3, fq3p5,
+EXL3 uses one full menu per codebook. The native GEMM decodes each tile in registers and reads a scalar per
+local expert. The driver applies the combined expert's SUH/SVH rotations without the FITQ permutation.
+
+FITQ classes (smallest class holding every code of a layer wins): ``L`` = fq0p5..fq2p5, ``M`` = L + fq3, fq3p5,
 ``H`` = M + fq4, fq4p5, fq5, fq6, ``X`` = H + fq5p5. fq5p5 has a class of its own so that the programs of every layer
 without it stay as they were.
 
@@ -42,7 +45,7 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32, Int64
 
 from b12x._lib.intrinsics import get_ptr_as_int64, shared_ptr_to_u32
-from b12x.moe._shared.trellis_codebooks import FITQ
+from b12x.moe._shared.trellis_codebooks import EXL3_WIDTHS, FITQ
 
 from .fitq2_routed import fitq2_kind
 from .fitq2_slots_a8_decode import _a8s_trap
@@ -96,6 +99,8 @@ def a16g_marker_kind(marker: int) -> str:
 
 def a16g_class_menu(slot_class: str) -> tuple[int, ...]:
     """Markers of a class menu, in width order."""
+    if slot_class in EXL3_WIDTHS:
+        return EXL3_WIDTHS[slot_class]
     if slot_class not in A16G_CLASSES:
         raise ValueError(f"generic A16 decode slots: unknown class {slot_class!r} (expected one of {A16G_CLASS_ORDER})")
     return tuple(A16G_MARKERS[k] for k in A16G_CLASSES[slot_class])
@@ -134,14 +139,14 @@ def _gemm_geometry(g) -> tuple[int, ...]:
 
 # --------------------------------------------------------------------------------------------- kernel
 class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
-    """Generic A16 routed decode of a FITQ 2.0 layer with up to four slots of runtime codes from one class menu.
+    """Generic A16 routed decode with up to four slots of runtime codes from one class menu.
 
     The compiled entry has the slot ABI (``__call__``): per slot ``s`` the six tier pointers
     ``t{s}_{w13,w2,w13_scales,w2_scales,w13_global,w2_global}_ptr``, the counts ``tier{s}_{gate,up,fc2}_experts``
     and the code ``tier{s}_code``; one ``total_experts = E``.
 
     ``menu_tiers`` are built exactly as ``compile_mixed_trellis`` builds a generic-decode tier (``num_experts = E``,
-    ``trellis_bits`` = :func:`a16g_tier_bits`), one per class-menu code in menu order; ``driver`` the same with
+    ``trellis_bits`` = FITQ marker or EXL3 width key), one per class-menu code in menu order; ``driver`` the same with
     ``num_experts = 2E`` and the first menu code."""
 
     live_rows = False
@@ -158,8 +163,8 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         compact_weights: bool = False,
         warp_specialized: bool = False,
     ):
-        if slot_class not in A16G_CLASSES:
-            raise ValueError(f"generic A16 decode slots: unknown class {slot_class!r}")
+        menu = a16g_class_menu(slot_class)
+        codebook = slot_class if slot_class in EXL3_WIDTHS else FITQ
         if paired_boundary is not None:
             raise ValueError("generic A16 decode slots: paired_boundary is not supported (resident experts only)")
         if compact_weights:
@@ -171,16 +176,20 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         if not menu_tiers:
             raise ValueError("generic A16 decode slots: empty menu")
         for name, moe in (("driver", driver), *((f"menu tier {i}", t) for i, t in enumerate(menu_tiers))):
-            if moe.trellis_codebook != FITQ:
-                raise ValueError(f"generic A16 decode slots: {name} must use the FITQ codebook")
+            if moe.trellis_codebook != codebook:
+                raise ValueError(f"generic A16 decode slots: {name} must use the {codebook} codebook")
             if moe.direct_topk_routes:
                 raise ValueError("generic A16 decode slots: direct_topk_routes is not supported (packed routes only)")
             if moe.fused_input_rotation:
                 raise ValueError("generic A16 decode slots: fused_input_rotation is not supported")
-        kinds = tuple(fitq2_kind(t.fc1.fitq_code) for t in menu_tiers)
-        if kinds != A16G_CLASSES[slot_class]:
-            raise ValueError(f"generic A16 decode slots: class {slot_class} menu is {A16G_CLASSES[slot_class]}, "
-                             f"got tiers {kinds}")
+        if codebook == FITQ:
+            kinds = tuple(fitq2_kind(t.fc1.fitq_code) for t in menu_tiers)
+            markers = tuple(a16g_marker(k) for k in kinds)
+        else:
+            markers = tuple(t.trellis_bits for t in menu_tiers)
+            kinds = markers
+        if markers != menu:
+            raise ValueError(f"generic A16 decode slots: class {slot_class} menu is {menu}, got tiers {markers}")
         for attr in _SHARED_ATTRS:
             values = tuple(getattr(m, attr) for m in (driver, *menu_tiers))
             if values[1:] != values[:-1]:
@@ -201,7 +210,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         self.slot_class = slot_class
         self.menu_tiers = menu_tiers
         self.kinds = kinds
-        self.menu = tuple(a16g_marker(k) for k in kinds)
+        self.menu = menu
         self.tile_words = tuple(int(t.trellis_tile_u32) for t in menu_tiers)
         # Balanced dispatch: menu indices ordered by marker (the runtime code id).
         self.dispatch_order = tuple(sorted((m, ci) for ci, m in enumerate(self.menu)))
@@ -301,9 +310,9 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             else:
                 self._code_dispatch(mid, hi, code, leaf)
 
-    def _code_tensors(self, ci: int, is_fc1: bool, w_base, g_base, plane, w_dtype, g_dtype):
-        """Trace-time: menu code ``ci``'s weight and row-scale tensors at the selected bases, with the extents the
-        paired ``__call__`` gives a tier of that code (FITQ row-scale tables: gate/up x fc1_cols, down x hidden)."""
+    def _code_tensors(self, ci: int, is_fc1: bool, w_base, g_base, plane, limit, w_dtype, g_dtype):
+        """Trace-time views. FITQ's row scales mirror the tight weight planes. EXL3 indexes a shared scalar
+        vector by local expert, so its extent is the current projection's count even when gate and up differ."""
         words = Int64(self.menu_tiers[ci].trellis_tile_u32)
         count = Int64(plane)
         if is_fc1:
@@ -312,6 +321,8 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         else:
             w_extent = count * Int64(self.intermediate_size // 16) * Int64(self.hidden_size // 16) * words
             g_extent = count * Int64(self.hidden_size)
+        if self.driver.trellis_codebook != FITQ:
+            g_extent = Int64(limit)
         b_flat = cute.make_tensor(
             cute.make_ptr(w_dtype, w_base, cute.AddressSpace.gmem, assumed_align=16),
             layout=cute.make_layout((w_extent,), stride=(1,)),
@@ -381,6 +392,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         w_base: Int64,
         g_base: Int64,
         plane: Int32,
+        limit: Int32,
         local_expert: Int32,
         route_block_idx: Int32,
         output_n_tile: Int32,
@@ -393,7 +405,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
     ):
         """Menu code ``ci``'s body: the paired tier GEMM over this code's tensors at the slot's bases."""
         b_flat, g_flat = self._code_tensors(
-            ci, is_fc1, w_base, g_base, plane, w_proto.element_type, g_proto.element_type
+            ci, is_fc1, w_base, g_base, plane, limit, w_proto.element_type, g_proto.element_type
         )
         tier = self.menu_tiers[ci]
         gemm = tier.fc1 if is_fc1 else tier.fc2
@@ -476,7 +488,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
                     self._emit_code_tile,
                     is_fc1, a_flat, a_alt_flat, s0_w, s0_g, scales_flat, c_flat, packed_route_indices,
                     topk_weights, c_tmp, locks, trellis_lut_addr, smem_base, tid, active_size_m, combined_expert,
-                    w_base, g_base, plane, local_expert, route_block_idx, output_n_tile, reduce_k_tile,
+                    w_base, g_base, plane, lim, local_expert, route_block_idx, output_n_tile, reduce_k_tile,
                     reduce_tile_count, reduce_slice_count, reduce_slice_idx, lock_slot,
                 )
                 self._code_dispatch(0, len(self.dispatch_order), code, leaf)
@@ -493,13 +505,16 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         w_base: Int64,
         g_base: Int64,
         plane: Int32,
+        limit: Int32,
         local_expert: Int32,
         route_block_idx: Int32,
         output_n_tile: Int32,
         ci: cutlass.Constexpr[int],
     ):
         """Menu code ``ci``'s L2 prefetch of the tile's first weight K tiles (its own GEMM geometry)."""
-        b_flat, _ = self._code_tensors(ci, is_fc1, w_base, g_base, plane, w_proto.element_type, g_proto.element_type)
+        b_flat, _ = self._code_tensors(
+            ci, is_fc1, w_base, g_base, plane, limit, w_proto.element_type, g_proto.element_type
+        )
         tier = self.menu_tiers[ci]
         gemm = tier.fc1 if is_fc1 else tier.fc2
         gemm._prefetch_tile_b_l2(b_flat, packed_route_indices, tid, route_block_idx, local_expert, output_n_tile)
@@ -536,7 +551,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             if slot < Int32(A16G_SLOTS) and local_expert < lim:
                 leaf = partial(
                     self._prefetch_code_tile,
-                    is_fc1, s0_w, s0_g, packed_route_indices, tid, w_base, g_base, plane, local_expert,
+                    is_fc1, s0_w, s0_g, packed_route_indices, tid, w_base, g_base, plane, lim, local_expert,
                     route_block_idx, output_n_tile,
                 )
                 self._code_dispatch(0, len(self.dispatch_order), code, leaf)

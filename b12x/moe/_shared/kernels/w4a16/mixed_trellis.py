@@ -2962,7 +2962,7 @@ def compile_mixed_trellis(
     tier_bits: Sequence[int] | None = None,
 ) -> MixedTrellisCompileResult:
     if tier_bits is not None:
-        # FITQ 2.0 slot ABI (#1053): one class binary for layers of 1..4 runtime codes (fitq2_slots). No tier
+        # Trellis slot ABI (#1053, #1479): one class binary for layers of 1..4 runtime codes. No tier
         # counts: the descriptor and rotation stride is route_num_experts = E.
         if (int(tier0_bits), int(tier1_bits)) != (3, 4) or tier0_num_experts is not None \
                 or tier1_num_experts is not None:

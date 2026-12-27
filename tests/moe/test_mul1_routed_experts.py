@@ -90,7 +90,7 @@ def _sm12x_available() -> bool:
 class SyntheticExl3Projection:
     """One projection tensor bundle packed identically to GPTQModel's exl3_lib."""
 
-    trellis: torch.Tensor  # int16 [K // 16, N // 16, 16 * bits]
+    trellis: torch.Tensor  # int16 [K // 16, N // 16, 16 * bits] (40 for half-rate key 25)
     suh: torch.Tensor  # float16 [K]
     svh: torch.Tensor  # float16 [N]
     marker_name: str  # "mul1" or "mcg"
@@ -110,7 +110,7 @@ def make_gptqmodel_exl3_projection(
     trellis_np = rng.integers(
         -32768,
         32768,
-        size=(in_features // 16, out_features // 16, 16 * bits),
+        size=(in_features // 16, out_features // 16, 40 if bits == 25 else 16 * bits),
         dtype=np.int16,
     )
     suh_np = (0.75 + 0.5 * rng.random(in_features)) * rng.choice(
@@ -133,7 +133,7 @@ def decode_exl3_projection_cpu(proj: SyntheticExl3Projection, bits: int) -> torc
     """Independent CPU decode of a ``[K/16, N/16, 16*bits]`` int16 ``.trellis`` tensor to FP16 ``[K, N]``."""
     raw = proj.trellis.detach().cpu().contiguous().numpy()
     k16, n16, width = raw.shape
-    assert width == 16 * bits
+    assert width == (40 if bits == 25 else 16 * bits)
     ref = Reference(proj.marker_name)
     tiles = ref.decode_tiles(raw.tobytes(), bits)  # float32 [k16 * n16, 16, 16]
     dense = (

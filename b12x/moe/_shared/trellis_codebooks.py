@@ -33,6 +33,12 @@ CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
 FITQ = "fitq"
 # EXL3 half-rate MUL1 uses 20 u32 words per tile.
 MUL1_K2P5_BITS = 25
+# Native width keys in increasing tile size. The EXL3 slot ABI uses these
+# keys directly, scoped by codebook (in particular, K4 is not FITQ t4).
+EXL3_WIDTHS = {
+    MCG: (2, 3, 4, 5, 6),
+    MUL1: (2, MUL1_K2P5_BITS, 3, 4, 5, 6),
+}
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
 FITQ_CODES: dict[int, str] = {4: "fitq_t4"}
 FITQ_Q_WIDTHS = {
@@ -164,9 +170,9 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     codebooks further narrow that range according to their construction.
     """
 
-    if codebook == MCG and bits not in (2, 3, 4, 5, 6):
+    if codebook == MCG and bits not in EXL3_WIDTHS[MCG]:
         raise ValueError("mcg is defined only for K2/K3/K4/K5/K6")
-    if codebook == MUL1 and bits not in (2, 3, 4, 5, 6, MUL1_K2P5_BITS):
+    if codebook == MUL1 and bits not in EXL3_WIDTHS[MUL1]:
         raise ValueError(
             "mul1 is defined only for K2/K3/K4/K5/K6 or half-rate K2.5 (key 25)"
         )

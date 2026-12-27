@@ -210,7 +210,8 @@ def test_bench_backend_serves_a16_decode():
     (dict(direct_topk_routes=True), "direct_topk_routes"),
     (dict(compact_weights=True), "compact_weights"),
     (dict(decode_schedule="evict_first"), "decode_schedule"),
-    (dict(trellis_codebook="mcg"), "FITQ codebook"),
+    (dict(trellis_codebook="mcg"), "mcg width key 2020"),
+    (dict(trellis_codebook="mul1", tier_bits=(25,), tile_order="n64_major"), "input_major"),
     (dict(tier_bits=(2020, 2)), "stored-width alias"),
 ])
 def test_a16_planner_refusals_before_any_device_work(change, match):
