@@ -274,6 +274,18 @@ def inputs(hidden, seed, experts=EXPERTS, top_k=TOP_K, rows=ROWS):
     return x, ids, w
 
 
+def group_routes(ids, w, experts=EXPERTS, seed=7):
+    """Routes of the middle one of three expert groups, as a host passes them after subtracting the group's first
+    expert: numbers below 0 and from ``experts`` on belong to other groups; row 1 has no local route. Also the same
+    rows with a local expert of weight 0 in place of every foreign route, which add nothing."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    shift = (torch.randint(-1, 2, tuple(ids.shape), generator=gen) * experts).to(ids)
+    shift[1] = torch.where(torch.arange(ids.shape[1], device=ids.device) % 2 == 0, -experts, experts).to(ids)
+    routes, local = ids + shift, shift == 0
+    assert bool((routes < 0).any()) and bool((routes >= experts).any()) and bool(local.any())
+    return routes, torch.where(local, w, torch.zeros_like(w))
+
+
 def poison(buffers):
     for name in ("rotation_gate", "rotation_up", "fc1", "activated"):
         getattr(buffers, name).view(torch.uint8).fill_(0xFF)
@@ -549,6 +561,33 @@ def test_slots_repeat_under_load_bitwise(set_name, cap, order):
             bad += (out.view(torch.int16) != first.view(torch.int16)).any().to(torch.int64)
     torch.cuda.synchronize()
     assert int(bad) == 0, f"{set_name} cap={cap} {order}: {int(bad)} of {n} launches differ from the first"
+
+
+@pytest.mark.parametrize("cap", [16, 64])
+@pytest.mark.parametrize("set_name", ["T1", "T4"])
+def test_slots_skip_routes_outside_the_group(set_name, cap):
+    """Routes below 0 and at or above the group's expert count add nothing; a token, and a whole batch, without a local
+    route gives zeros."""
+    codes, fc1, fc2 = make_layer(set_name, "split")
+    layer, _ = build_layer(QWEN, codes, fc1, fc2)
+    launch, buffers = launch_for(a8s_class_for([MARKERS[c] for c in codes]), cap, QWEN, live_rows=False)
+    b = bind(layer, launch)
+    x, ids, w = inputs(QWEN[0], 1_397_100, rows=cap)
+    routes, local_w = group_routes(ids, w)
+
+    def run(ids, w):
+        poison(buffers)
+        buffers.output.fill_(float("nan"))
+        out = run_bound_mixed_trellis_slots(x, w, ids, b, buffers).clone()
+        torch.cuda.synchronize()
+        return out
+
+    for _ in range(2):
+        got = run(routes, w)
+        assert not bool(got[1].any()) and bool(got[0].any())
+        assert torch.equal(got.view(torch.int16), run(ids, local_w).view(torch.int16)), f"{set_name} cap={cap}"
+        for foreign in (ids - EXPERTS, ids + EXPERTS):
+            assert not bool(run(foreign, w).any()), f"{set_name} cap={cap}: a batch without a local route"
 
 
 def test_slots_refuse_workspace_smaller_than_the_compiled_capacity():
