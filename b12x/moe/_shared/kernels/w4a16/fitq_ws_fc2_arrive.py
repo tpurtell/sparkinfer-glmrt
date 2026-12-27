@@ -37,7 +37,7 @@ from b12x._lib.intrinsics import (
     st_shared_i32,
 )
 
-from .exlr8 import _popc_u32
+from ._helpers import _popc_u32
 from .fitq2_routed import fitq2_ws_transpose_4_f16x2
 from .fitq_ws_a8 import _st_global_v4_f32_l2hint
 from .kernel import (

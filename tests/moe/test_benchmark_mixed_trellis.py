@@ -471,7 +471,7 @@ def test_mixed_codebook_oracle_case_qualifies_own_codebooks_and_reports_deltas(m
     import types
     from types import SimpleNamespace
     bench = _load_benchmark_module()
-    noise_module = types.ModuleType("benchmarks.benchmark_exlr8_a16")
+    noise_module = types.ModuleType("benchmarks._moe_route_helpers")
     noise_module.k4_noise_summary = lambda values, control: {"seen": sorted(values)}
     runtime_module = types.ModuleType("b12x._lib.runtime_control")
     runtime_module.kernel_resolution_guard = lambda label: contextlib.nullcontext()
