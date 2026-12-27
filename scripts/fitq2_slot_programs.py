@@ -80,7 +80,8 @@ def programs(arch: str) -> list[dict]:
         for cap in PREFILL_CAPS:
             if a16:
                 out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=arch == "sm_120a" or cap in dynamic))
-            out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
+            if shape.get("activation") != "clamped_relu2":      # no INT8 prefill slots for ungated layers
+                out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
     return out
 
 
