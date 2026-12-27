@@ -1319,3 +1319,38 @@ def test_a8_decode_live_vmm_unmapped_guard_page(codebook: str):
         )
         assert neg.returncode == 0, f"{neg_mode} STDOUT:\n{neg.stdout}\nSTDERR:\n{neg.stderr}"
         assert "VMM_NEGATIVE_TRAPPED" in neg.stdout, neg_mode
+
+
+@pytest.mark.parametrize("widths", [(4096, 256, 256, 4096), (2048, 128, 128, 2048), (512, 1024)])
+def test_planar_stacked_egress(widths):
+    """The joined and planar kernels must agree through frozen replay and never touch an inactive row."""
+    _require_sm12x()
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot as compile_output
+
+    rng = torch.Generator(device="cuda").manual_seed(1410)
+    x = torch.randn((64, sum(widths)), device="cuda", generator=rng)
+    signs = [torch.randn(w, device="cuda", dtype=torch.float16, generator=rng) for w in widths]
+    reference = torch.empty_like(x, dtype=torch.bfloat16)
+    sentinels = [_make_finite_sentinel((64, w), torch.bfloat16) for w in widths]
+    planes = [s.clone() for s in sentinels]
+    count = torch.full((1,), 64, dtype=torch.int32, device="cuda")
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    exact = compile_output(widths=widths, planar=True)
+    live = compile_output(widths=widths, planar=True, live_rows=True)
+    joined = compile_output(widths=widths)
+    joined.launch(x, *signs, reference, scalars=(64, limit))
+    exact.launch(x, *signs, *planes, scalars=(64, limit))
+    assert _bits_equal(torch.cat(planes, dim=1), reference)
+    live.launch(x, *signs, *planes, count, scalars=(64, limit))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        live.launch(x, *signs, *planes, count, scalars=(64, limit))
+    for rows in (*GRAPH_REPLAY_SEQ, -1, 65):
+        count.fill_(rows)
+        for plane, sentinel in zip(planes, sentinels):
+            plane.copy_(sentinel)
+        graph.replay()
+        n = min(max(rows, 0), 64)
+        assert _bits_equal(torch.cat(planes, dim=1)[:n], reference[:n])
+        for plane, sentinel in zip(planes, sentinels):
+            _assert_sentinel_preserved(plane, n, sentinel, (widths, rows))
