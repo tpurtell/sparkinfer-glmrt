@@ -229,7 +229,7 @@ class FitqMixedTrellisSM120LowWSA8Kernel(FitqMixedTrellisSM120WSA8Kernel):
     """C6's SM120 FITQ WS INT8 prefill for a low code paired with fq2/fq2p5/fq3/fq4/fq6.
 
     The base already runs native tiers at their own width (weight ring slot of the widest tile, ``ws_tile_words``
-    addressing, no cooperative or M128 FC2 for native pairs); this subclass decodes the low tier with lane
+    addressing, no cooperative FC2 for native pairs); this subclass decodes the low tier with lane
     constants hoisted out of the K loop."""
 
     SM120_FITQ_LOW_WS_A8_VERSION = 1

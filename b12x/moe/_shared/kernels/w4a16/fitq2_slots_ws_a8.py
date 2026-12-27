@@ -32,8 +32,7 @@ Kernel families (as the paired planner picks them):
 - SM120 (:class:`FitqWsA8SlotsSM120`): C6's SM120 base (FP16 gate staging, ping-pong FC2 epilogue) with the #1052
   low-code decode hooks. The cooperative 3-CTA/SM FC2 stays in classes whose menu holds fq2 / fq3, with bodies for
   those codes; the host launches it when every slot code is fq2, fq3 or absent (capacity >= 1024, as the paired
-  program), else the WS FC2. The M128 FC1/FC2 kernels are not built: no class can take them (the paired planner turns
-  them off whenever a native or below-2-bit code is present, and every class menu holds one).
+  program), else the WS FC2.
 - SM121, and SM120 with the shared FC1 rotation (:class:`FitqWsA8SlotsGeneric`): the generic WS A8 kernel.
 """
 from __future__ import annotations
@@ -177,7 +176,7 @@ def _opaque_i32(v, *, loc=None, ip=None):
 
 def _surrogate_pair(menu_tiers):
     """The class's narrowest and widest tier: the stock constructor sizes the shared rings by the widest tile and
-    accepts this pair (every menu holds fq0p5, so a native code is present and M128 stays off)."""
+    accepts this pair."""
     words = [int(t.trellis_tile_u32) for t in menu_tiers]
     return menu_tiers[words.index(min(words))], menu_tiers[words.index(max(words))]
 

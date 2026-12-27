@@ -139,8 +139,6 @@ from .fitq2_routed import (
     fitq2_s10_transpose_hi,
     fitq2_ws_transpose_4_f16x2,
 )
-from .fitq2_a8_r2_m128 import Fitq2A8R2M128Mixin
-from .fitq_sm120_a8_m128 import CoopSM120M128A8Mixin
 from .kernel import (
     W4A16TopKSumCompileResult,
     _had_bfly_quad_fma,
@@ -1677,11 +1675,7 @@ def compile_fitq_topk_sum_a8(
 # ---------------------------------------------------------------------------
 
 
-class FitqMixedTrellisWSA8Kernel(
-    Fitq2A8R2M128Mixin,
-    CoopSM120M128A8Mixin,
-    W4A16MixedTrellisKernel,
-):
+class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
     ws_side_claim = 0

@@ -641,7 +641,7 @@ def route_of(kernel, launch, capacity: int) -> dict:
 
         out.update(fc1=pick(kernel.fc1_routes), fc2=pick(kernel.fc2_routes), tile_words=list(kernel.tile_words),
                    routes=[[r[0], list(r[1]), list(r[2])] for r in kernel.routes])
-    for name in ("ws_coop_fc2", "ws_m128_fc1", "ws_m128_fc2", "ws_fp16_gate", "ws_dynamic_tiles"):
+    for name in ("ws_coop_fc2", "ws_fp16_gate", "ws_dynamic_tiles"):
         if kernel is not None and hasattr(kernel, name):
             out[name] = bool(getattr(kernel, name))
     return out
