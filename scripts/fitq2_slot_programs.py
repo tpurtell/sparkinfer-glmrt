@@ -225,8 +225,16 @@ def spills(records) -> list[str]:
                   if f["stack"] or f["local"] or f["ldl"] or f["stl"]]
 
 
+def refused(base, new) -> list[str]:
+    """Programs that do not exist: both sides refuse the slot class, as for C6 in class X. Any other error counts as
+    a difference, even the same one on both sides, so a broken audit never passes."""
+    a, b = ({name(r) for r in records if "unknown class" in r.get("error", "")} for records in (base, new))
+    return sorted(a & b)
+
+
 def differences(base, new) -> list[str]:
-    """Programs of ``base`` whose functions, instructions or binaries are not exactly those of ``new``."""
+    """Programs of ``base`` whose functions, instructions or binaries are not exactly those of ``new``. Those both
+    sides refuse (:func:`refused`) do not count."""
     def key(r):
         functions = r.get("functions")
         return functions and (r["shared_bytes"], sorted(
@@ -234,7 +242,8 @@ def differences(base, new) -> list[str]:
 
     a, b = ({name(r): r for r in records} for records in (base, new))
     bad = [f"{n}: only on one side" for n in sorted(set(a) ^ set(b))]
-    return bad + [f"{n}: differs" for n in sorted(set(a) & set(b)) if not key(a[n]) or key(a[n]) != key(b[n])]
+    both = sorted((set(a) & set(b)) - set(refused(base, new)))
+    return bad + [f"{n}: differs" for n in both if not key(a[n]) or key(a[n]) != key(b[n])]
 
 
 def main() -> int:
@@ -263,7 +272,8 @@ def main() -> int:
         return int(any("error" in r for r in records))
     base, new = (json.loads(Path(p).read_text()) for p in (args.base, args.new))
     bad = differences(base, new)
-    print(f"{len(base)} programs, {len(bad)} different", *bad, sep="\n")
+    none = refused(base, new)
+    print(f"{len(base) - len(none)} programs, {len(bad)} different, {len(none)} refused by both", *bad, sep="\n")
     return int(bool(bad))
 
 
