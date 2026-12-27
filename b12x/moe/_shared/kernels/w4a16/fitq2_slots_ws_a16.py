@@ -1,4 +1,4 @@
-"""WS A16 prefill (BF16 activations, FP16 HMMA) for any set of up to four FITQ 2.0 codes per MoE layer (#1053 (e)).
+"""WS A16 prefill (BF16 activations, FP16 HMMA) for up to four FITQ 2.0 or EXL3 widths per layer (#1053, #1479).
 
 One class binary per (arch, geometry, width class, tile order, planner options) serves every layer whose codes lie in
 the class menu. The compiled entry has the slot ABI of ticket (b) (:mod:`.fitq2_slots`): per slot ``s`` the six tier
@@ -18,13 +18,14 @@ Per tile:
   default leaf (a code outside the menu, including the absent code 0) executes ``trap``. Host validation makes it
   unreachable. Each body gets an opaque copy of ``tid`` / ``base`` (no lane constant is CSE'd across bodies).
 
-Each body is the paired kernel's K loop keyed by a menu index instead of a tier (Q codes: the pipelined FITQ 2.0 loop;
-fq4: t4's native loop), so an expert's bits equal the paired program's (the FP32 order depends only on K). The
+Each body is the paired kernel's K loop keyed by a menu index instead of a tier. Q codes use the pipelined FITQ
+2.0 loop. FITQ t4 and EXL3 use the native fragment decoder of each tier's GEMM. The
 producer, the consumer and the two K loops are the stock methods of :mod:`.mixed_trellis_ws` copied with small edits
 marked ``[slots]``; the paired classes stay untouched (they remain the comparators and the default route until the
 switch-over, ticket (g)).
 
-Width classes (as ticket (c)): ``L`` = fq0p5 .. fq2p5, ``M`` = L + fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6,
+EXL3 uses one full menu per codebook, with a scalar per slot-local expert and H128 rotations by combined expert.
+FITQ width classes (as ticket (c)): ``L`` = fq0p5 .. fq2p5, ``M`` = L + fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6,
 ``X`` = H + fq5p5. A layer runs the smallest class holding all its codes. The weight ring slots are sized by
 the class's widest tile.
 
@@ -53,7 +54,7 @@ from b12x._lib.intrinsics import (
     ldmatrix_m8n8x4_b16,
     st_shared_i32,
 )
-from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, fitq_stored_width, trellis_tile_bytes
+from b12x.moe._shared.trellis_codebooks import EXL3_WIDTHS, FITQ, FITQ_LOW_LAYOUTS, fitq_stored_width, trellis_tile_bytes
 
 from .fitq2_routed import (
     fitq2_codes_to_half2x4,
@@ -126,6 +127,8 @@ def ws16s_canonical_kind(code: int, where: str) -> str:
 
 def ws16s_class_menu(slot_class: str) -> tuple[int, ...]:
     """Markers of a class menu, in width order."""
+    if slot_class in EXL3_WIDTHS:
+        return EXL3_WIDTHS[slot_class]
     if slot_class not in WS16S_CLASSES:
         raise ValueError(f"WS A16 prefill slots: unknown class {slot_class!r} (expected one of {WS16S_CLASS_ORDER})")
     return tuple(WS16S_MARKERS[k] for k in WS16S_CLASSES[slot_class])
@@ -162,9 +165,8 @@ def _opaque_i32(v, *, loc=None, ip=None):
 
 
 def _surrogate_pair(menu_tiers):
-    """The class's narrowest and widest tier: the stock constructor sizes the weight ring by the widest tile and
-    accepts this pair (every menu holds fq0p5, so a code below 2 bits is present: any partner is legal, the FITQ Q
-    policy applies, and the activation runs as its own launch)."""
+    """Size the weight ring for the widest native tile. The paired constructor uses these fixed endpoints
+    for launch policy, independent of the layer's resident widths."""
     words = [int(t.trellis_tile_u32) for t in menu_tiers]
     return menu_tiers[words.index(min(words))], menu_tiers[words.index(max(words))]
 
@@ -173,28 +175,31 @@ class _WsA16SlotsMixin:
     """Slot table, code dispatch, slot-ABI GEMM kernels and the host entry."""
 
     def _slots_setup(self, menu_tiers, slot_class: str) -> None:
-        if slot_class not in WS16S_CLASSES:
-            raise ValueError(f"WS A16 prefill slots: unknown class {slot_class!r}")
         menu = ws16s_class_menu(slot_class)
+        codebook = slot_class if slot_class in EXL3_WIDTHS else FITQ
+        if any(t.trellis_codebook != codebook for t in (self.driver, *menu_tiers)):
+            raise ValueError(f"WS A16 prefill slots: class {slot_class} requires the {codebook} codebook")
+        widths = tuple(map(fitq_stored_width, menu)) if self.ws_fitq else menu
         if len(menu_tiers) != len(menu) or any(
-                int(t.trellis_bits) != fitq_stored_width(m) for t, m in zip(menu_tiers, menu, strict=True)):
+                int(t.trellis_bits) != width for t, width in zip(menu_tiers, widths, strict=True)):
             raise ValueError(f"WS A16 prefill slots: class {slot_class} needs one tier per menu code {menu}")
-        # The class binary runs the FITQ Q schedule with a separate activation launch only.
-        if (not self.ws_q or self.ws_flat_t4 or self.ws_a8 or self.ws_wire or self.ernie_pipe or self.compact_weights
+        # Both the FITQ Q and native EXL3 schedules launch the activation separately.
+        if (self.ws_q != self.ws_fitq or self.ws_flat_t4 or self.ws_a8 or self.ws_wire or self.ernie_pipe
+                or self.compact_weights or (not self.ws_fitq and self.ws_gather_scales)
                 or self.row_addresses or self.ws_fused_fc1_act or self.ws_q_fc1_32x512 or self.ws_wide_a8
-                or self.fc2_is_bf16 or not self.ws_fitq):
-            raise ValueError("WS A16 prefill slots run the FITQ Q WS A16 schedule with a separate activation only")
+                or self.fc2_is_bf16):
+            raise ValueError("WS A16 prefill slots require the FITQ Q or EXL3 schedule with a separate activation")
         self.slot_class = slot_class
         self.menu = menu
-        self.kinds = WS16S_CLASSES[slot_class]
+        self.kinds = WS16S_CLASSES[slot_class] if self.ws_fitq else menu
         self.menu_tiers = tuple(menu_tiers)
         # Per-menu-code tables (the paired kernel's per-tier tables, indexed by menu position).
-        self.ws_bits = tuple(int(t.trellis_bits) for t in menu_tiers)
+        self.ws_bits = widths
         self.ws_codes = tuple(t.fc1.fitq_code for t in menu_tiers)
         self.ws_tile_words = tuple(int(t.trellis_tile_u32) for t in menu_tiers)
         self.menu_static_units = tuple(
             None if t.fc1.fitq_q else float(t.fc1.fitq_output_unit) for t in menu_tiers
-        )
+        ) if self.ws_fitq else ()
         # The stock register rule over the whole menu: a code below 2 bits beside t4 leaves no register to hold the
         # gathered scale pair across the K loop (#1067), so its epilogue loads the scales.
         if "fitq_t4" in self.ws_codes and any(b in FITQ_LOW_LAYOUTS for b in self.ws_bits):
@@ -631,13 +636,15 @@ class _WsA16SlotsMixin:
                 dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
             scale = cutlass.Float32(0.0)
             row_scales = None
-            # [slots] The header scale is the slot's output unit (fq4 / fq6: static; Q codes: the runtime unit header
-            # four bytes before the slot's row-scale table) and the row-scale address is in the slot's table. Every
-            # class binary runs the FITQ Q schedule (_slots_setup), the stock branch for Q codes.
-            row_scales = Int64(0)
-            if ptid == Int32(0):
-                scale = self._slot_unit_dyn(dtier)
-                row_scales = self._slot_row_scales(is_fc1, n_total, dtier, dlocal, dnt)
+            # [slots] FITQ publishes a unit and row-scale address. EXL3 publishes one scalar by local
+            # expert, shared by gate and up even when their counts differ. No unit header precedes it.
+            if cutlass.const_expr(self.ws_fitq):
+                row_scales = Int64(0)
+                if ptid == Int32(0):
+                    scale = self._slot_unit_dyn(dtier)
+                    row_scales = self._slot_row_scales(is_fc1, n_total, dtier, dlocal, dnt)
+            elif ptid == Int32(0):
+                scale = ld_global_nc_f32(self._slot_g(dtier) + Int64(dlocal) * Int64(4))
             live_n = Int32(n_total)
             if cutlass.const_expr(self.compact_weights and is_fc1 and self.ws_n == 192):
                 if ptid == Int32(0) and dcomb >= Int32(0) and dcomb < total_experts:
@@ -829,10 +836,15 @@ class _WsA16SlotsMixin:
         traps. Each body gets an opaque copy of ``base`` and ``tid``."""
         if cutlass.const_expr(hi - lo == 1):
             if code == Int32(self.dispatch_order[lo][0]):
-                step, blk = self._ws_kloop_a16_pair(
-                    is_fc1, self.dispatch_order[lo][1], active, live_k, acc, _opaque_i32(base), lut_addr,
-                    _opaque_i32(tid), step, blk,
-                )
+                ci = self.dispatch_order[lo][1]
+                if cutlass.const_expr(self.ws_fitq):
+                    step, blk = self._ws_kloop_a16_pair(
+                        is_fc1, ci, active, live_k, acc, _opaque_i32(base), lut_addr, _opaque_i32(tid), step, blk,
+                    )
+                else:
+                    step, blk = self._ws_kloop(
+                        is_fc1, ci, active, live_k, acc, _opaque_i32(base), lut_addr, _opaque_i32(tid), step, blk,
+                    )
             else:
                 _ws16s_trap()
         else:
@@ -1107,8 +1119,7 @@ class _WsA16SlotsMixin:
                 for active in cutlass.range_constexpr(1, self.ws_mb + 1):
                     if occupied == Int32(active):
                         # [slots] K-loop factoring: one K-loop call per menu code at this unrolled site, chosen by
-                        # the slot's runtime code (tile header); a code outside the menu traps. The class binary runs
-                        # only the stock FITQ Q branch (no A8, ERNIE pipe or flat-t4 branch: _slots_setup).
+                        # the slot's runtime code (tile header). A code outside the menu traps.
                         step, blk = self._ws_code_dispatch(
                             0, len(self.dispatch_order), is_fc1, code, active, live_k, acc, base, lut_addr, tid,
                             step, blk,
@@ -1349,8 +1360,13 @@ class _WsA16SlotsMixin:
             # Views sized by the widest menu tile: extents only, every access is bounded by the slot's counts.
             w13s.append(flat(slot_ptrs[s][0], p13 * h16 * i16 * wmax))
             w2s.append(flat(slot_ptrs[s][1], p2 * i16 * h16 * wmax))
-            g13s.append(flat(slot_ptrs[s][2], p13 * Int64(self.intermediate_size)))
-            g2s.append(flat(slot_ptrs[s][3], p2 * Int64(self.hidden_size)))
+            if cutlass.const_expr(self.ws_fitq):
+                g13s.append(flat(slot_ptrs[s][2], p13 * Int64(self.intermediate_size)))
+                g2s.append(flat(slot_ptrs[s][3], p2 * Int64(self.hidden_size)))
+            else:
+                nscale = cutlass.select_(gate_counts[s] > up_counts[s], gate_counts[s], up_counts[s])
+                g13s.append(flat(slot_ptrs[s][2], Int64(cutlass.select_(nscale < Int32(1), Int32(1), nscale))))
+                g2s.append(flat(slot_ptrs[s][3], p2))
         descriptor_map = flat(descriptor_map_ptr, Int64(3) * experts64)
         rot_mult = 3 if is_gated else 2
         intermediate_rotations = flat(intermediate_rotations_ptr, experts64 * Int64(rot_mult * self.intermediate_size))

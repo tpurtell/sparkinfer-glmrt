@@ -1,6 +1,7 @@
 """Trellis slot ABI (#1053, DESIGN-1053 section 1.4(i)): planner, binder and runner of the general routed kernel.
 
-EXL3 (#1479) uses the generic A16 decode with a full native width menu per codebook and per-expert scales.
+EXL3 (#1479) uses generic A16 decode and WS A16 prefill with a full native width menu per codebook and
+per-expert scales.
 
 A layer uses ``k`` distinct codes (``1 <= k <= 4``). The general kernel binds all :data:`SLOT_COUNT` = 4 ABI slots:
 
@@ -159,7 +160,7 @@ class FitqSlotsCompileResult:
     path: str = "a8_decode"          # "a8_decode" (ticket (b)) | "a16_decode" (ticket (d))
     activations: str = "a8"
     fitq_a8_decode: bool = True
-    slot_kernel: str = "a8"          # "a8" | "c6" (SM120 C6 dedicated A16 decode) | "generic" (A16 decode)
+    slot_kernel: str = "a8"          # "a8" | "c6" (SM120 dedicated A16 decode) | "generic" (A16)
     direct_topk_routes: bool = False
     broadcast_suh: bool = False
     broadcast_svh: bool = False
@@ -520,6 +521,21 @@ def _exl3_slot_code(code: int, where: str, codebook: str) -> int:
     return marker
 
 
+def _exl3_a16_class(markers: Sequence[int] | None, slot_class: str | None, codebook: str, where: str) -> str:
+    """One full menu per EXL3 codebook for both A16 paths. The resident codes are runtime parameters."""
+    if codebook not in EXL3_WIDTHS:
+        raise ValueError(f"{where} have no menu for {codebook!r}")
+    if slot_class not in (None, codebook):
+        raise ValueError(f"{where} for {codebook} require the generic class {codebook!r}")
+    if markers is None and slot_class is None:
+        raise ValueError(f"{where} need tier_bits or slot_class")
+    if markers is not None:
+        codes = tuple(_exl3_slot_code(m, where, codebook) for m in markers)
+        if not 1 <= len(codes) <= SLOT_COUNT or len(set(codes)) != len(codes):
+            raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} distinct codes per layer, got {codes}")
+    return codebook
+
+
 def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, slot_kernel: str | None = None,
               c6_ok: bool = True, trellis_codebook: str | int = FITQ) -> tuple[str, str]:
     """``(slot_kernel, slot_class)`` of an A16 decode layer: the SM120 C6 class binary when every code has a C6 body,
@@ -531,17 +547,9 @@ def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, s
         raise ValueError(f"slot_kernel must be one of {SLOT_KERNELS}, got {slot_kernel!r}")
     codebook = normalize_mixed_codebook(trellis_codebook)
     if codebook != FITQ:
-        if codebook not in EXL3_WIDTHS:
-            raise ValueError(f"A16 decode slots have no menu for {codebook!r}")
-        if slot_kernel == "c6" or slot_class not in (None, codebook):
+        if slot_kernel == "c6":
             raise ValueError(f"{codebook} A16 decode requires the generic kernel and class {codebook!r}")
-        if markers is None and slot_class is None:
-            raise ValueError("A16 decode slots need tier_bits or slot_class")
-        if markers is not None:
-            codes = tuple(_exl3_slot_code(m, "A16 decode slots", codebook) for m in markers)
-            if not 1 <= len(codes) <= SLOT_COUNT or len(set(codes)) != len(codes):
-                raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} distinct codes per layer, got {codes}")
-        return "generic", codebook
+        return "generic", _exl3_a16_class(markers, slot_class, codebook, "A16 decode slots")
     kinds = None
     if markers is not None:
         kinds = [a16s_canonical_kind(m, "A16 decode slots") for m in markers]
@@ -824,7 +832,7 @@ def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, interme
 
 
 def make_slot_buffers(launch: FitqSlotsCompileResult, *, device: torch.device, sms: int):
-    """The routed INT8 decode's fixed buffers (``make_mixed_trellis_buffers``'s A16 decode set)."""
+    """Fixed buffers for slot decode or WS A16 prefill."""
     from .mixed_trellis import _make_mixed_trellis_buffers
 
     return _make_mixed_trellis_buffers(launch, device=device, sms=sms, route_num_experts=launch.route_num_experts)
@@ -874,8 +882,8 @@ def validate_slot_layer(
 
     - ``1 <= k <= 4`` resident codes, distinct, every one in the binary's class ``menu``;
     - per resident slot ``(gate, up, down)`` counts in ``[0, 2**descriptor_bits]``, at least one nonzero, gate 0
-      when ungated; the A16 prefill also needs gate == up when gated (its FC1 splits a slot's tables at the gate
-      count);
+      when ungated. FITQ A16 prefill requires equal gate and up counts when gated. EXL3 uses independent
+      projection counts and one FC1 scale per local expert;
     - descriptor ``3 x E``: the used rows (gate when gated, up, down) decode every column to ``slot < k`` with
       ``local < count``, and each (row, slot)'s locals are exactly ``0 .. count - 1``; an ungated gate row is
       all ``-1``. (No column is padding at stride E, and every expert is resident.)
@@ -892,7 +900,7 @@ def validate_slot_layer(
     if codebook == FITQ:
         canonical = _DISPATCH_KINDS[path]
     else:
-        if path != "a16_decode" or codebook not in EXL3_WIDTHS:
+        if path not in ("a16_decode", "a16_prefill") or codebook not in EXL3_WIDTHS:
             raise ValueError(f"slot ABI: {path} has no menu for {codebook!r}")
 
         def canonical(code, where):
@@ -917,7 +925,7 @@ def validate_slot_layer(
             raise ValueError(f"slot ABI: slot {s} counts {tuple(triple)} outside [0, {limit}]")
         if not gated and gate:
             raise ValueError(f"slot ABI: ungated slot {s} has gate count {gate}")
-        if path == "a16_prefill" and gated and gate != up:
+        if codebook == FITQ and path == "a16_prefill" and gated and gate != up:
             raise ValueError(f"slot ABI: gated slot {s} has gate count {gate} != up count {up}")
         if gate + up + down == 0:
             raise ValueError(f"slot ABI: resident slot {s} has no expert in any projection")
@@ -1156,7 +1164,7 @@ def run_bound_mixed_trellis_slots(
     *,
     live_rows_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run a graph-safe slot-ABI launch: route pack, rot+quant, FC1, act+quant, FC2, top-k sum."""
+    """Run slot decode or WS A16 prefill with fixed buffers and the shared route pack and top-k sum."""
     launch = binding.launch
     if x.ndim != 2 or int(x.shape[1]) != launch.hidden_size:
         raise ValueError(f"slot ABI input must have shape [M, {launch.hidden_size}], got {tuple(x.shape)}")
@@ -1194,7 +1202,7 @@ def run_bound_mixed_trellis_slots(
             or buffers.block_expert_ids.numel() < blocks:
         raise RuntimeError("slot ABI request exceeds the launch's route-block capacity")
     grid_x = 1                       # the routed INT8 decode sizes its own grids
-    if launch.path == "a16_decode":
+    if launch.path in ("a16_decode", "a16_prefill"):
         grid_x = max(int(launch.blocks_per_sm) * int(launch.sms), 1)
         if launch.slot_kernel == "c6":
             from .mixed_trellis_k4 import _WS_HEADER

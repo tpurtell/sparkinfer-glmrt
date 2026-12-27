@@ -1,6 +1,6 @@
-"""Host side of the WS A16 prefill on the FITQ 2.0 slot ABI (#1053 ticket (e)): compile, bind, buffers, run.
+"""WS A16 prefill for FITQ 2.0 and EXL3 on the four-slot ABI (#1053, #1479).
 
-The kernel is :mod:`.fitq2_slots_ws_a16` (generated). The ABI is ticket (b)'s (:mod:`.fitq2_slots`, DESIGN-1053
+The kernel is :mod:`.fitq2_slots_ws_a16`. The ABI is ticket (b)'s (:mod:`.fitq2_slots`, DESIGN-1053
 section 1.4(i)): all four slots bound, absent slots on the shared sentinel guard with code 0 and zero counts, one
 ``total_experts = E`` for descriptors (``3 x E``) and rotations. :func:`.fitq2_slots.compile_fitq2_slots` delegates
 here for ``activations="a16", warp_specialized=True``.
@@ -30,7 +30,7 @@ from cutlass.cutlass_dsl import Int32
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils import current_cuda_stream, make_ptr
+from b12x._lib.utils import make_ptr
 from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     normalize_moe_activation,
@@ -38,7 +38,6 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
-    FITQ_Q_WIDTHS,
     fitq2_routed_layout_tag,
     normalize_fitq2_tile_order,
     normalize_mixed_codebook,
@@ -49,14 +48,12 @@ from .fitq2_slots import (
     SLOT_COUNT,
     FitqSlotsBinding,
     FitqSlotsCompileResult,
-    check_slot_buffers,
-    slot_buffer_spec,
-    slot_sentinel,
-    validate_abi_slots,
-    validate_slot_layer,
+    _exl3_a16_class,
+    bind_mixed_trellis_slots,
+    make_slot_buffers,
+    run_bound_mixed_trellis_slots,
 )
 from .fitq2_slots_ws_a16 import (
-    WS16S_ABSENT_CODE,
     WS16S_CLASSES,
     WS16S_VERSION,
     FitqWsA16Slots,
@@ -65,9 +62,8 @@ from .fitq2_slots_ws_a16 import (
     ws16s_class_menu,
     ws16s_marker_kind,
 )
-from .host import max_packed_route_slots
 from .k4_mul1_policy import resolve_k4_mul1_ws_policy
-from .kernel import W4A16FusedMoeKernel, _cutlass_element_dtype, _fake_m_for_specialization, pack_topk_routes_by_expert
+from .kernel import W4A16FusedMoeKernel, _cutlass_element_dtype, _fake_m_for_specialization
 from .mixed_trellis_ws import ws_prerotate_default
 
 PATH = "a16_prefill"
@@ -156,8 +152,9 @@ def compile_fitq2_slots_ws_a16(
 ) -> FitqWsA16SlotsCompileResult:
     """Compile the WS A16 prefill class binary serving layers with up to four codes of one class menu.
 
+    EXL3 uses the full MUL1 or MCG menu for every subset of 1..4 native width keys (25 for MUL1 K2.5).
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
-    ``"H"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
+    ``"H"``, ``"X"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). The other planner options are the paired WS A16 program's."""
     if activations != "a16" or not warp_specialized:
         raise ValueError("the WS A16 prefill slot class needs activations='a16' and warp_specialized=True")
@@ -168,8 +165,7 @@ def compile_fitq2_slots_ws_a16(
             raise TypeError(f"WS A16 prefill slots: unexpected option {name!r}")
         if value != _FIXED_OPTIONS[name]:
             raise ValueError(f"WS A16 prefill slots do not support {name}={value!r}")
-    if normalize_mixed_codebook(trellis_codebook) != FITQ:
-        raise ValueError("WS A16 prefill slots require the FITQ codebook")
+    codebook = normalize_mixed_codebook(trellis_codebook)
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
     if not is_gated:
@@ -183,7 +179,11 @@ def compile_fitq2_slots_ws_a16(
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
     if rotation_input_dtype != "bf16" or full_rotation_output_dtype not in ("fp32", "bf16"):
         raise ValueError("WS A16 prefill slots take bf16 input and an fp32 or bf16 output")
-    if tier_bits is not None:
+    if codebook != FITQ:
+        if tile_order != "input_major":
+            raise ValueError("EXL3 WS A16 prefill slots require input_major tiles")
+        slot_class = _exl3_a16_class(tier_bits, slot_class, codebook, "WS A16 prefill slots")
+    elif tier_bits is not None:
         tier_bits = tuple(int(b) for b in tier_bits)
         if not 1 <= len(tier_bits) <= SLOT_COUNT:
             raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} codes per layer, got {len(tier_bits)}")
@@ -197,8 +197,10 @@ def compile_fitq2_slots_ws_a16(
             raise ValueError(f"codes {tier_bits} are not all in class {slot_class!r}")
     elif slot_class is None:
         raise ValueError("compile_fitq2_slots_ws_a16 needs tier_bits or slot_class")
+    elif slot_class not in WS16S_CLASSES:
+        raise ValueError(f"WS A16 prefill slots: unknown FITQ class {slot_class!r}")
     menu = ws16s_class_menu(slot_class)
-    if ws_prerotate is None:
+    if ws_prerotate is None and codebook == FITQ:
         ws_prerotate = ws16s_prerotate_default(
             size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, top_k=top_k,
             activation=activation, has_swiglu_limit=swiglu_limit is not None, moe_block_size=moe_block_size)
@@ -222,14 +224,14 @@ def compile_fitq2_slots_ws_a16(
             fc2_tile_k=fc2_tile_k, moe_block_size=moe_block_size, max_m_blocks=max_m_blocks,
             fc2_moe_block_size=moe_block_size, fc2_schedule_route_block_factor=1, element_dtype="fp16",
             fc2_dtype="fp16", weight_layout="trellis_t256", scale_format="e4m3_k32", w13_layout="trellis_t256_proj",
-            trellis_bits=int(marker), trellis_codebook=FITQ, mixed_fitq_row_scales=True,
+            trellis_bits=int(marker), trellis_codebook=codebook, mixed_fitq_row_scales=codebook == FITQ,
             tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
             workspace_sms=workspace_sms, rotation_input_dtype=rotation_input_dtype, broadcast_suh=False,
             direct_topk_routes=False, schedule_whole_tiles=True, fused_input_rotation=False,
             activation_output_a8=False,
         )
 
-    # Expert counts are runtime data: the paired constructor's driver/tier count check sees E = E + 0 placeholders.
+    # The paired constructor sees 2E = E + E placeholders. Each launch passes E and the per-slot counts.
     menu_tiers = tuple(make_kernel(route_num_experts, m) for m in menu)
     driver = make_kernel(2 * route_num_experts, menu[0])
     kernel = FitqWsA16Slots(
@@ -313,15 +315,15 @@ def compile_fitq2_slots_ws_a16(
     lay = kernel._ws_layout_default
     result = FitqWsA16SlotsCompileResult(
         compiled=compiled, topk_sum=topk_sum,
-        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), FITQ), kernel=kernel,
+        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), codebook), kernel=kernel,
         size_m=int(size_m), hidden_size=int(hidden_size), intermediate_size=int(intermediate_size),
         top_k=int(top_k), total_experts=route_num_experts, route_num_experts=route_num_experts,
-        trellis_codebook=FITQ, moe_block_size=int(moe_block_size), max_m_blocks=int(max_m_blocks), sms=int(sms),
+        trellis_codebook=codebook, moe_block_size=int(moe_block_size), max_m_blocks=int(max_m_blocks), sms=int(sms),
         shared_memory_bytes=int(kernel.shared_words * 4), rotation_input_dtype=str(rotation_input_dtype),
         route_ids_dtype=route_ids_dtype, tile_order=tile_order,
-        fitq2_routed_layout=fitq2_routed_layout_tag(FITQ, tile_order), activation=activation, live_rows=False,
-        slot_class=slot_class, code_menu=tuple(menu), fitq_code_menu=fitq2_code_menu_mask_ws_a16(menu),
-        path=PATH, activations="a16", fitq_a8_decode=False, workspace_sms=workspace_sms,
+        fitq2_routed_layout=fitq2_routed_layout_tag(codebook, tile_order), activation=activation, live_rows=False,
+        slot_class=slot_class, code_menu=tuple(menu), fitq_code_menu=fitq2_code_menu_mask_ws_a16(menu) if codebook == FITQ else 0,
+        path=PATH, activations="a16", slot_kernel="generic", fitq_a8_decode=False, workspace_sms=workspace_sms,
         blocks_per_sm=int(kernel.blocks_per_sm), fc1_tile_k=fc1_tile_k, fc1_tile_n=int(kernel.ws_tiles[0]),
         fc2_tile_k=fc2_tile_k, fc2_tile_n=int(kernel.ws_tiles[1]), warp_specialized=True,
         ws_prerotate=bool(kernel.ws_prerotate), ws_dynamic=bool(kernel.ws_dynamic),
@@ -343,117 +345,17 @@ def bind_ws_a16_slots(
     counts: Sequence[Sequence[int]],
     fitq_units: Sequence[float | None] | None = None,
 ) -> FitqSlotsBinding:
-    """Validate one layer's resident slots and bind all four ABI slots (DESIGN-1053 section 1.4(i)); the storage
-    contract is :func:`.fitq2_slots.bind_mixed_trellis_slots`'s (``tiers[s]`` projection-tight: ``w13`` = the slot's
-    gate planes then its up planes, ``w2`` its down experts, ``w13_global_scale`` / ``w2_global_scale`` the matching
-    ``fitq_srow`` rows; Q-code slots get their marker's unit header). Host only: bind before graph capture."""
-    from .fitq2_slots import _tier_codebook
-    from .mixed_trellis import (
-        _descriptor_bits,
-        _fitq_q_bind_tier,
-        _mixed_trellis_tier_pointers,
-        _validate_mixed_trellis_tier_storage,
-    )
-
-    if tiers and tiers[0].w13.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("slot ABI binding validates on the host; bind before graph capture")
+    """Bind FITQ row tables or EXL3 local expert scales with the same storage checks as A16 decode."""
     if not isinstance(launch, FitqWsA16SlotsCompileResult):
         raise TypeError("bind_ws_a16_slots needs a WS A16 slot launch (compile_fitq2_slots_ws_a16)")
-    k = len(codes)
-    if len(tiers) != k:
-        raise ValueError(f"slot ABI: {k} codes but {len(tiers)} tiers")
-    if fitq_units is not None and len(fitq_units) != k:
-        raise ValueError(f"slot ABI: fitq_units must hold {k} entries")
-    if not tiers:
-        raise ValueError("slot ABI: a layer binds at least one code")
-    gated = is_gated_moe_activation(launch.activation)
-    E = int(launch.route_num_experts)
-    descriptor_bits = _descriptor_bits(E)
-    counts = tuple(tuple(int(v) for v in c) for c in counts)
-    device = tiers[0].w13.device
-    for name, mapping in (("global_to_combined", global_to_combined), ("descriptor_map", descriptor_map)):
-        expected = E if name == "global_to_combined" else 3 * E
-        if (mapping.dtype != torch.int32 or mapping.device != device or not mapping.is_contiguous()
-                or int(mapping.numel()) != expected):
-            raise ValueError(f"slot ABI: {name} must be contiguous int32 on {device} with {expected} elements")
-    if sorted(global_to_combined.detach().cpu().tolist()) != list(range(E)):
-        raise ValueError("slot ABI: global_to_combined must be a permutation of [0, E) (every expert resident)")
-    rows = descriptor_map.detach().cpu().view(3, E).tolist()
-    validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
-                        experts=E, path=PATH)
-
-    bound = []
-    for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts, strict=True)):
-        if _tier_codebook(tier) != FITQ:
-            raise ValueError(f"slot ABI: slot {s} uses codebook {_tier_codebook(tier)!r}, expected 'fitq'")
-        tier_order = normalize_fitq2_tile_order(getattr(tier, "tile_order", "input_major"))
-        if tier_order != launch.tile_order:
-            raise ValueError(f"slot ABI: slot {s} uses tile_order {tier_order!r}, the binary {launch.tile_order!r}")
-        q_code = FITQ_Q_WIDTHS.get(int(code))
-        unit = None if fitq_units is None else fitq_units[s]
-        tier, _ = _fitq_q_bind_tier(tier, q_code, unit)
-        fc2 = _validate_mixed_trellis_tier_storage(
-            name=f"slot{s}", tier=tier, expected_experts=max(gate, up, 1), bits=int(code),
-            hidden_size=launch.hidden_size, intermediate_size=launch.intermediate_size, device=device,
-            gate_experts=gate, up_experts=up, fitq=True,
-        )
-        if fc2 != down:
-            raise ValueError(f"slot ABI: slot {s} W2 holds {fc2} down experts, counts say {down}")
-        bound.append((tier, q_code))
-
-    inter_cols = (3 if gated else 2) * launch.intermediate_size
-    checks = [("intermediate rotations", rotations.intermediate, E * inter_cols),
-              ("up SUH", rotations.up_suh, E * launch.hidden_size),
-              ("down SVH", rotations.down_svh, E * launch.hidden_size)]
-    if gated:
-        if rotations.gate_suh is None:
-            raise ValueError("slot ABI: gate SUH is required for gated activations")
-        checks.append(("gate SUH", rotations.gate_suh, E * launch.hidden_size))
-    elif rotations.gate_suh is not None:
-        raise ValueError("slot ABI: gate SUH must be None for ungated activations")
-    for name, table, n in checks:
-        if (table.dtype != torch.float16 or table.device != device or not table.is_contiguous()
-                or int(table.numel()) != n or int(table.data_ptr()) % 16):
-            raise ValueError(f"slot ABI: {name} must be contiguous fp16 on {device}, {n} elements, 16-B aligned")
-
-    guard = slot_sentinel(device)
-    gaddr = int(guard.data_ptr())
-
-    def absent_pointers():
-        w = make_ptr(cutlass.Int32, gaddr, cute.AddressSpace.gmem, assumed_align=16)
-        g = make_ptr(cutlass.Float32, gaddr + 16, cute.AddressSpace.gmem, assumed_align=16)
-        return (w, w, w, w, g, g)
-
-    pointers = tuple(_mixed_trellis_tier_pointers(t, q_headers=q is not None) for t, q in bound)
-    pointers += tuple(absent_pointers() for _ in range(SLOT_COUNT - k))
-    abi_codes = tuple(int(c) for c in codes) + (WS16S_ABSENT_CODE,) * (SLOT_COUNT - k)
-    abi_counts = counts + ((0, 0, 0),) * (SLOT_COUNT - k)
-    validate_abi_slots(abi_codes, abi_counts, k)
-
-    def f16_ptr(t):
-        return make_ptr(cutlass.Float16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-
-    return FitqSlotsBinding(
-        launch=launch, k=k, codes=abi_codes, counts=abi_counts, tiers=tuple(t for t, _ in bound),
-        global_to_combined=global_to_combined, descriptor_map=descriptor_map, rotations=rotations,
-        total_experts=E, route_num_experts=E, device=device, sentinel=guard, tier_pointers=pointers,
-        descriptor_map_ptr=make_ptr(cutlass.Int32, descriptor_map.data_ptr(), cute.AddressSpace.gmem,
-                                    assumed_align=4),
-        intermediate_rotations_ptr=f16_ptr(rotations.intermediate),
-        gate_suh_ptr=f16_ptr(rotations.gate_suh if gated else rotations.up_suh),
-        up_suh_ptr=f16_ptr(rotations.up_suh),
-        global_to_combined_ptr=make_ptr(cutlass.Int32, global_to_combined.data_ptr(), cute.AddressSpace.gmem,
-                                        assumed_align=4),
-        down_svh_ptr=f16_ptr(rotations.down_svh),
-    )
+    return bind_mixed_trellis_slots(tiers, codes, global_to_combined, descriptor_map, rotations, launch,
+                                    counts=counts, fitq_units=fitq_units)
 
 
 # ----------------------------------------------------------------------------------------------- run
 def make_ws_a16_slot_buffers(launch: FitqWsA16SlotsCompileResult, *, device: torch.device, sms: int):
     """The paired WS A16 program's fixed buffers (``make_mixed_trellis_buffers``)."""
-    from .mixed_trellis import _make_mixed_trellis_buffers
-
-    return _make_mixed_trellis_buffers(launch, device=device, sms=sms, route_num_experts=launch.route_num_experts)
+    return make_slot_buffers(launch, device=device, sms=sms)
 
 
 def run_bound_ws_a16_slots(
@@ -472,97 +374,7 @@ def run_bound_ws_a16_slots(
         raise TypeError("run_bound_ws_a16_slots needs a WS A16 slot binding")
     if live_rows_ptr is not None:
         raise ValueError("WS A16 slot launches run exact rows (no live_rows_ptr), as the paired WS A16 programs")
-    if x.ndim != 2 or int(x.shape[1]) != launch.hidden_size:
-        raise ValueError(f"slot ABI input must have shape [M, {launch.hidden_size}], got {tuple(x.shape)}")
-    m = int(x.shape[0])
-    if not 0 < m <= launch.size_m:
-        raise ValueError(f"slot ABI: active rows {m} outside 1..{launch.size_m}")
-    expected = (m, launch.top_k)
-    for name, t, dtype in (("input", x, torch.bfloat16), ("topk_ids", topk_ids, launch.route_ids_dtype),
-                           ("topk_weights", topk_weights, torch.float32)):
-        if name != "input" and tuple(t.shape) != expected:
-            raise ValueError(f"slot ABI {name} must have shape {expected}, got {tuple(t.shape)}")
-        if t.dtype != dtype or t.device != binding.device or not t.is_contiguous():
-            raise ValueError(f"slot ABI {name} must be contiguous {dtype} on {binding.device}")
-    if int(x.data_ptr()) % 16:
-        raise ValueError("slot ABI input must have at least 16-byte alignment")
-    out_dtype = torch.bfloat16 if launch.topk_sum.full_rotation_output_dtype == "bf16" else torch.float32
-    if (tuple(buffers.output.shape) not in {(m, launch.hidden_size), (launch.size_m, launch.hidden_size)}
-            or buffers.output.dtype != out_dtype or buffers.output.device != binding.device
-            or not buffers.output.is_contiguous() or int(buffers.output.data_ptr()) % 16):
-        raise ValueError("slot ABI output buffer has the wrong shape, dtype, device or alignment")
-    check_slot_buffers(slot_buffer_spec(launch, binding.route_num_experts, launch.sms), buffers, binding.device,
-                       others=(("output", buffers.output), ("input", x), ("topk_ids", topk_ids),
-                               ("topk_weights", topk_weights)))
-    live_routes = m * launch.top_k
-    slots = max_packed_route_slots(live_routes, launch.moe_block_size, binding.route_num_experts)
-    blocks = (slots + launch.moe_block_size - 1) // launch.moe_block_size
-    if blocks > launch.max_m_blocks or buffers.packed_route_indices.numel() < slots \
-            or buffers.block_expert_ids.numel() < blocks:
-        raise RuntimeError("slot ABI request exceeds the launch's route-block capacity")
-    packed, block_experts, packed_count = pack_topk_routes_by_expert(
-        topk_ids, launch.moe_block_size, binding.route_num_experts, expert_map=binding.global_to_combined,
-        packed_route_indices=buffers.packed_route_indices, block_expert_ids=buffers.block_expert_ids,
-        packed_route_count=buffers.packed_route_count, expert_offsets=buffers.expert_offsets,
-        expert_counts=buffers.expert_counts, live_rows_ptr=None,
-    )
-    stream = current_cuda_stream()
-    codes = binding.codes
-    gate = tuple(c[0] for c in binding.counts)
-    up = tuple(c[1] for c in binding.counts)
-    down = tuple(c[2] for c in binding.counts)
-    launch.compiled(
-        make_ptr(_cutlass_element_dtype(launch.rotation_input_dtype), x.data_ptr(), cute.AddressSpace.gmem,
-                 assumed_align=16),
-        buffers.rotation_gate.view(-1),
-        buffers.rotation_up.view(-1),
-        *(p for ptrs in binding.tier_pointers for p in ptrs),
-        buffers.fc1.view(-1),
-        buffers.activated.view(-1),
-        buffers.fc2.view(-1),
-        packed,
-        topk_ids.reshape(-1),
-        block_experts,
-        packed_count,
-        binding.descriptor_map_ptr,
-        binding.global_to_combined_ptr,
-        make_ptr(cutlass.Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-        buffers.fc1_scratch,
-        buffers.fc2_scratch,
-        buffers.workspace,
-        binding.intermediate_rotations_ptr,
-        binding.gate_suh_ptr,
-        binding.up_suh_ptr,
-        make_ptr(cutlass.Uint8, launch.trellis_lut.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-        Int32(binding.total_experts),
-        m,
-        max(int(launch.blocks_per_sm) * int(launch.sms), 1),
-        stream,
-        tier0_code=Int32(codes[0]), tier1_code=Int32(codes[1]), tier2_code=Int32(codes[2]),
-        tier3_code=Int32(codes[3]),
-        tier0_gate_experts=Int32(gate[0]), tier1_gate_experts=Int32(gate[1]),
-        tier2_gate_experts=Int32(gate[2]), tier3_gate_experts=Int32(gate[3]),
-        tier0_up_experts=Int32(up[0]), tier1_up_experts=Int32(up[1]),
-        tier2_up_experts=Int32(up[2]), tier3_up_experts=Int32(up[3]),
-        tier0_fc2_experts=Int32(down[0]), tier1_fc2_experts=Int32(down[1]),
-        tier2_fc2_experts=Int32(down[2]), tier3_fc2_experts=Int32(down[3]),
-        route_num_experts=Int32(binding.route_num_experts),
-    )
-    launch.topk_sum.compiled(
-        make_ptr(cutlass.Float16, buffers.fc2.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.BFloat16 if out_dtype == torch.bfloat16 else cutlass.Float32, buffers.output.data_ptr(),
-                 cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Int32 if topk_ids.dtype == torch.int32 else cutlass.Int64, topk_ids.data_ptr(),
-                 cute.AddressSpace.gmem, assumed_align=4 if topk_ids.dtype == torch.int32 else 8),
-        binding.global_to_combined_ptr,
-        binding.down_svh_ptr,
-        Int32(launch.topk_sum.num_experts),
-        Int32(launch.topk_sum.route_num_experts),
-        m,
-        stream,
-    )
-    return buffers.output[:m]
+    return run_bound_mixed_trellis_slots(x, topk_weights, topk_ids, binding, buffers)
 
 
 # ----------------------------------------------------------------------------------------------- bench (f)
