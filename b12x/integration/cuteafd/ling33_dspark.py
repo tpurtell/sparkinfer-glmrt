@@ -3,7 +3,7 @@
 Pinned against upstream SGLang ``607ec2575359ded10e44387b74d92d24b9368f5f``
 (``models/ling_v3_dspark.py``, ``speculative/dspark_components/dspark_config.py``,
 ``models/bailing_moe_v3.py``, ``models/dspark.py``) and the mounted checkpoint
-``inclusionAI/Ling-3.3-flash-dspark`` @ ``209b980dcb8f20f130dabf04f279fdb4ecfe6f0c``
+``inclusionAI/Ling-3.3-flash-dspark`` @ ``75169994ab632375fed7c84011b090390ab04abc``
 (1,204 tensors, 12,857,202,690 bytes / 11.974203 GiB native BF16 + F32 router bias):
 
 * Target feature taps: zero-based post-residual pre-final-norm outputs of target CSA

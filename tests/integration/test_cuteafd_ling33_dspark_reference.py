@@ -2,7 +2,7 @@
 ``inclusionAI/Ling-3.3-flash-dspark`` (``LingV3ForCausalLMDSparkMLA``).
 
 Verifies every equation pinned against SGLang ``607ec2575359ded10e44387b74d92d24b9368f5f``
-and the mounted checkpoint ``209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`` strictly on CPU
+and the mounted checkpoint ``75169994ab632375fed7c84011b090390ab04abc`` strictly on CPU
 (``CUDA_VISIBLE_DEVICES=""``).
 """
 
@@ -22,7 +22,7 @@ from b12x.integration.cuteafd import ling33_dspark as ds
 
 CHECKPOINT_DIR = Path(
     "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark"
-    "/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"
+    "/snapshots/75169994ab632375fed7c84011b090390ab04abc"
 )
 EXPECTED_TOTAL_TENSORS = 1204
 EXPECTED_TOTAL_BYTES = 12_857_202_690
