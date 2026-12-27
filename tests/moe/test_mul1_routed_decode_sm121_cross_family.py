@@ -245,7 +245,6 @@ def test_sm121_mul1_fail_closed_validation_cpu() -> None:
     """Unsupported codebooks, bitrates, alignments, sizes, and feature flags fail closed."""
     bad_cases = (
         dict(codebook="mcg"),
-        dict(codebook="fitq"),
         dict(b1=6),
         dict(b0=6),
         dict(activation="relu2"),

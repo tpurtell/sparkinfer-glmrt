@@ -483,7 +483,6 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
             w13_layout="trellis_t256_proj",
             trellis_bits=bits,
             trellis_codebook=codebook,
-            mixed_fitq_row_scales=(codebook == FITQ),
             intermediate_rotation=True,
             full_rotation=True,
             rotation_input_dtype="bf16",
@@ -496,14 +495,8 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
         tier0=make_moe(2, 25, "mul1", block_m=8),
         tier1=make_moe(2, 3, "mul1", block_m=8),
     )
-    fitq_coop = W4A16MixedTrellisKernel(
-        driver=make_moe(4, 10325, "fitq", block_m=8),
-        tier0=make_moe(2, 10325, "fitq", block_m=8),
-        tier1=make_moe(2, 2030, "fitq", block_m=8),
-    )
     assert mul1_coop.tier0.trellis_tile_u32 == 20
     assert mul1_coop.tier1.trellis_tile_u32 == 24
-    assert mul1_coop.__cache_key__ != fitq_coop.__cache_key__
 
     for precision in ("a16", "a8"):
         ws = W4A16MixedTrellisWSKernel(
@@ -519,14 +512,6 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
         assert ws.ws_max_tile_bytes == 96
         assert ws.ws_bc_slot == 4 * (256 // 16) * 96
         assert ws.__cache_key__ != mul1_coop.__cache_key__
-    with pytest.raises(ValueError, match="FITQ 2.0"):
-        W4A16MixedTrellisWSKernel(
-            driver=make_moe(4, 25, "fitq", block_m=64),
-            tier0=make_moe(2, 25, "fitq", block_m=64),
-            tier1=make_moe(2, 3, "fitq", block_m=64),
-            max_shared_mem=101376,
-            prerotate=False,
-        )
 
     # Reject non-resident payloads, reversed widths and other families before CUDA.
     base_kwargs = dict(
@@ -554,11 +539,6 @@ def test_mul1_k2p5_registry_and_resident_contract_on_cpu() -> None:
                 compile_mixed_trellis(
                     **(base_kwargs | invalid), warp_specialized=True, activations=precision
                 )
-        with pytest.raises(ValueError, match="FITQ 2.0"):
-            compile_mixed_trellis(
-                **(base_kwargs | dict(trellis_codebook="fitq")),
-                warp_specialized=True, activations=precision,
-            )
 
     # MCG still rejects key 25 in W4A16GemmKernel.
     with pytest.raises(ValueError, match="trellis_t256 bits must be one of"):

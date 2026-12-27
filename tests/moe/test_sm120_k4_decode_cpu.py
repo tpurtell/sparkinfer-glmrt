@@ -204,8 +204,6 @@ def test_run_bound_mixed_trellis_validates_live_rows_ptr_on_direct_route():
             input_format="bf16",
             row_addresses=False,
             live_rows=live_rows,
-            fitq_ws_a8_fused_reduce=False,
-            fitq_ws_a16_af_workspace_words=0,
             fc2_dtype="fp16",
         )
 

@@ -1,8 +1,8 @@
 """FITQ 2.0 slot class X on the CPU: registration, menus, planning, refusals and program identity.
 
 X is H + fq5p5, and on the INT8 decode H + fq5 + fq5p5: that path's class H has no fq5, so that its programs stay what
-they were (#1193). fq5p5 has no flat or paired program, fq5 none on the INT8 decode: those paths refuse the codes by
-name, and the default dispatch sends a layer holding one (alone too) to the slot kernels."""
+they were (#1193). The two-tier helpers refuse fq5p5 by name (the INT8 decode's fq5 too), and the default dispatch sends
+a layer holding one (alone too) to the slot kernels."""
 from __future__ import annotations
 
 import ast
@@ -139,29 +139,6 @@ def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
 
 
 # --------------------------------------------------------------------------------- refusals of the old programs
-_FLAT_OR_PAIRED = dict(size_m=16, hidden_size=1536, intermediate_size=768, tier0_num_experts=16, tier1_num_experts=16,
-                       top_k=8, route_num_experts=16, max_m_blocks=32, sms=188, max_shared_mem=101376,
-                       force_tile_config=(64, 256, 64, 256), trellis_codebook="fitq", moe_block_size=8)
-_FORMS = {
-    "a16_decode": {},
-    "a16_prefill": dict(warp_specialized=True, moe_block_size=64),
-    "a8_prefill": dict(warp_specialized=True, moe_block_size=64, activations="a8", a8_schedule="fused",
-                       broadcast_suh=True),
-    "a8_decode": dict(activations="a8", a8_decode=True),
-}
-
-
-@pytest.mark.parametrize("bits", [(FQ5P5, FQ5P5), (1035, FQ5P5), (FQ5P5, 1035), (20050, FQ5P5), (FQ5P5, 1046)],
-                         ids=lambda b: f"{b[0]}+{b[1]}")
-@pytest.mark.parametrize("path", _FORMS)
-def test_flat_and_paired_programs_refuse_fq5p5_by_name(path, bits, monkeypatch):
-    monkeypatch.setattr(mt, "b12x_compile", lambda *a, **k: pytest.fail("compiled"))
-    # The INT8 decode names the first code it refuses, and it refuses fq5 too.
-    named = "fq5 " if path == "a8_decode" and bits[0] == 1035 else "fq5p5"
-    with pytest.raises(ValueError, match=named):
-        mt.compile_mixed_trellis(**{**_FLAT_OR_PAIRED, **_FORMS[path]}, tier0_bits=bits[0], tier1_bits=bits[1])
-
-
 def test_three_tier_programs_and_the_int8_prefill_eligibility_refuse_fq5p5_by_name():
     with pytest.raises(ValueError, match="fq5p5"):
         mt._normalize_mixed_trellis_format("fitq", (2020, 2030, FQ5P5))
@@ -170,20 +147,6 @@ def test_three_tier_programs_and_the_int8_prefill_eligibility_refuse_fq5p5_by_na
     for bits in ((FQ5P5, FQ5P5), (1035, FQ5P5)):
         supported, why = fitq_ws_a8_fused_eligibility(**form, tier0_bits=bits[0], tier1_bits=bits[1])
         assert not supported and "fq5p5" in why
-
-
-@pytest.mark.parametrize("path", PATHS)
-def test_dispatch_runs_fq5p5_on_the_slot_kernels_only(path):
-    def go(*kinds, **kw):
-        return fs.fitq2_slots_dispatch("sm_121", [M[k] for k in kinds], 1536, 384, 1024, path=path, **kw)
-
-    assert go("fq5p5") == go("fq5", "fq5p5") == go("fq0p5", "fq5p5", "fq6") == "general"
-    assert go("fq5p5", force="general") == "general"
-    old = ("general", "general") if path == "a8_decode" else ("flat", "paired")
-    assert (go("fq5"), go("fq4", "fq5")) == old and go("fq4") == "flat"
-    for kinds, program in ((("fq5p5",), "flat"), (("fq4", "fq5p5"), "paired")):
-        with pytest.raises(ValueError, match="fq5p5"):
-            go(*kinds, force=program)
 
 
 # ------------------------------------------------------------------------------------------- INT8 decode

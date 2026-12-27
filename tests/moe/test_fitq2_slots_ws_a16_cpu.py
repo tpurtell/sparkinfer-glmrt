@@ -137,24 +137,6 @@ def test_ws16s_validate_refuses(case, match):
         _check(codes, fc1, fc2, **kw)
 
 
-def test_ws16s_dispatch_keeps_the_old_programs_and_takes_fq5(monkeypatch):
-    """The shared policy on this path: old programs for one and two codes, the slot kernel for three or four; fq5 is an
-    A16 prefill code (the INT8 decode refuses it)."""
-    def go(codes, arch="sm_120", geom=(2048, 512), cap=2048, **kw):
-        return fitq2_slots.fitq2_slots_dispatch(arch, [M[c] for c in codes], *geom, cap, path="a16_prefill", **kw)
-
-    for arch in ("sm_120", "sm_121"):
-        assert go(["fq5"], arch) == "flat" and go(["fq4", "fq5"], arch) == "paired"
-        assert go(["fq1p25", "fq2", "fq5"], arch) == go(["fq0p5", "fq1p25", "fq2", "fq3"], arch) == "general"
-    assert go(["fq5"], slot_package=True) == "general" and go(["fq4", "fq5"], force="general") == "general"
-    monkeypatch.setitem(fitq2_slots.FITQ2_SLOTS_FASTER_CELLS,
-                        ("a16_prefill", "sm_120", ("fq2", "fq3"), (2048, 512), 2048), "test")
-    assert go(["fq3", "fq2"]) == "general" and go(["fq3", "fq2"], cap=4096) == "paired"
-    assert fitq2_slots.fitq2_slots_dispatch("sm_120", [M["fq2"], M["fq3"]], 2048, 512, 2048) == "paired"   # a8_decode
-    with pytest.raises(ValueError, match="alias"):
-        fitq2_slots.fitq2_slots_dispatch("sm_120", [2], 2048, 512, 1024, path="a16_prefill")
-
-
 def test_ws16s_compile_fitq2_slots_delegates(monkeypatch):
     seen = {}
 
@@ -301,18 +283,16 @@ out = []
 for model in ("q4", "glmf", "glmf2"):
     for cap in (1024, 2048, 4096):
         opt = bench.planner_options(model, "a16p", cap, arch)
-        flat = {c: built(mt.compile_mixed_trellis, **dict(opt, tier0_bits=bench.MARKERS[c], tier1_bits=bench.MARKERS[c]))
-                for c in ("fq0p5", "fq1p75", "fq2", "fq3", "fq3p5", "fq4", "fq5")}
         slot = {c: built(host.compile_fitq2_slots_ws_a16, **dict(opt, slot_class=c)) for c in "LMH"}
-        out.append((model, cap, flat, slot))
+        out.append((model, cap, slot))
 print(json.dumps(out))
 """
 
 
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
 def test_ws16s_rotation_placement_is_the_flat_programs(arch):
-    """Every class rotates FC1's input where the flat FITQ Q program of that shape does (the stock policy's measured
-    flat-only rule, which the paired programs miss)."""
+    """Every class rotates FC1's input in the same place, the one the stock policy's rule measured on flat FITQ Q
+    programs gives for the shape."""
     import json
     import os
     import subprocess
@@ -323,9 +303,9 @@ def test_ws16s_rotation_placement_is_the_flat_programs(arch):
                           timeout=900, env=dict(os.environ, PYTHONPATH=root, CUDA_VISIBLE_DEVICES=""))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-3000:]
     got = json.loads(proc.stdout.strip().splitlines()[-1])
-    for model, cap, flat, slot in got:
-        assert set(flat.values()) | set(slot.values()) in ({True}, {False}), (arch, model, cap, flat, slot)
-    choice = {(model, cap): slot["L"] for model, cap, _, slot in got}
+    for model, cap, slot in got:
+        assert set(slot.values()) in ({True}, {False}), (arch, model, cap, slot)
+    choice = {(model, cap): slot["L"] for model, cap, slot in got}
     if arch == "sm_120a":
         assert choice["q4", 1024] and not choice["q4", 2048] and not choice["q4", 4096]
         assert all(choice["glmf", cap] for cap in (1024, 2048, 4096))

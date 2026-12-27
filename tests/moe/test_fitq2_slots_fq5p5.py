@@ -38,7 +38,7 @@ from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots, route_pack_capacity
 from tests._reference import fitq2_routed_a8_decode as a8ref
 from tests._reference import fitq2_trellis as ref2
-from tests.moe import test_fitq2_routed_a8_decode as a8r_test
+from tests.moe import fitq2_slots_helpers as a8r_test
 from tests.moe import test_fitq2_slots_a8_decode as a8t
 from tests.moe import test_fitq2_slots_ws_a8 as ws8
 from tests.moe import test_fitq_q_routed_experts as q

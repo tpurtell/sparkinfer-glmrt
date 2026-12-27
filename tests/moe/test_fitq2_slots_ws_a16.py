@@ -12,8 +12,6 @@ every code alone for F) and every pattern runs through the class binary of its c
 - the engine row counts 2048 / 2752 / 4096 on the capacity-4096 program;
 - the permuted slot order gives the same bits; layers with different code subsets replay in one graph on one binary;
   a layer gives the same bits on every class binary that holds its codes;
-- general == paired: at the engine geometry (bench (f) layers, E = 256), the class binary equals the paired / flat
-  WS A16 program bit for bit;
 - both tile orders (input-major and N64-major).
 Geometry Qwen4-35B-A3B (H2048 I512, top-8 of 16 experts here); GLM Flash and NemoChonk (ungated) spot sets.
 """
@@ -337,86 +335,6 @@ def test_ws16s_compile_mixed_trellis_tier_bits_entry():
         compile_mixed_trellis(tier_bits=[20050, 20075, 20100, 20125, 20150], **common)
     with pytest.raises(ValueError, match="alias"):
         compile_mixed_trellis(tier_bits=[2, 20050], **common)
-
-
-# ----------------------------------------------------------------------------------- general == paired (bench (f))
-def _bench():
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sys.path.insert(0, os.path.join(root, "benchmarks"))
-    import bench_fitq2_general as bench
-
-    return bench
-
-
-_BENCH_W: dict = {}
-_PAIRED: dict = {}
-
-
-def _paired_and_general(model: str, program: tuple[str, str], cap: int):
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_buffers
-
-    bench = _bench()
-    arch = "sm120" if _sm120() else "sm121"
-    key = (model, program, cap)
-    if key not in _PAIRED:
-        device = torch.device("cuda", torch.cuda.current_device())
-        props = torch.cuda.get_device_properties(device)
-        opt = bench.planner_options(model, "a16p", cap, arch)
-        paired = compile_mixed_trellis(**dict(opt, tier0_bits=MARKERS[program[0]], tier1_bits=MARKERS[program[1]]))
-        general = compile_fitq2_slots_ws_a16(**dict(opt, tier_bits=tuple(MARKERS[c] for c in dict.fromkeys(program))))
-        sms = int(props.multi_processor_count)
-        _PAIRED[key] = (paired, make_mixed_trellis_buffers(paired, device=device, sms=sms), general,
-                        make_ws_a16_slot_buffers(general, device=device, sms=sms))
-    return bench, _PAIRED[key]
-
-
-@pytest.mark.parametrize("rows", [1024, 2048, 2752])
-@pytest.mark.parametrize("program", [p for p in PAIRS] + [(c, c) for c in ("fq0p75", "fq1p25", "fq2", "fq2p5", "fq3",
-                                                                            "fq4", "fq5")],
-                         ids=lambda p: "+".join(p))
-def test_ws16s_equals_paired_program_bitwise(program, rows):
-    """At the engine geometry (Qwen4, E = 256, bench (f)'s layers and routes, CuteAFD's legacy binding for the base),
-    the class binary gives the paired (two codes) or flat (one code) WS A16 program's bits, for every pattern the
-    program runs. Where the paired program runs another kernel family (``(fq2, fq3)``'s fused FC1 + activation,
-    ``(fq4, fq6)``'s K46 profile, SM121's arrive-finalize FC2) the bits still have to match: every family keeps the
-    oracle's K order."""
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import run_bound_mixed_trellis
-
-    cap = 4096 if rows > 2048 else rows
-    bench, (paired, pbuf, general, gbuf) = _paired_and_general("q4", program, cap)
-    device = torch.device("cuda", torch.cuda.current_device())
-    w = _BENCH_W.setdefault("q4", bench.Weights("q4", device))
-    E = bench.MODELS["q4"].experts
-    flat = program[0] == program[1]
-    pats = ["one"] if flat else ["hi25", "hi75", "split", f"one:{program[0]}", f"one:{program[1]}"]
-    set_name = None if flat else f"P:{program[0]}+{program[1]}"
-    if set_name is not None and set_name not in bench.SETS:
-        bench.SETS[set_name] = program
-    for dist in ("uniform", "zipf"):
-        x, wt, ids = bench.make_routes("q4", rows, dist, 1)[0]
-        x = x.to(device, torch.bfloat16).contiguous()
-        wt = wt.to(device, torch.float32).contiguous()
-        ids = ids.to(device, torch.int32).contiguous()
-        for pat in pats:
-            if flat or pat.startswith("one:"):
-                # One code: the general binds it alone (k = 1); the paired program takes it in its tier with the
-                # other tier resident-empty (bench (f)'s single-code form; the flat program: [x, x]).
-                code = program[0] if flat else pat[4:]
-                gspec = bench.LayerSpec((code,), (0,) * E, (0,) * E)
-                pspec = gspec if flat else bench.flat_layer(code, program, program.index(code), E)
-            else:
-                gspec = pspec = bench.make_layer(set_name, pat, E)
-            layer = bench.slot_layer(gspec, w)
-            pb = bench.legacy_bind(paired, bench.slot_layer(pspec, w))
-            gb = bind_ws_a16_slots(layer.tiers, layer.markers, layer.global_to_combined, layer.descriptor,
-                                   layer.rotations, general, counts=layer.counts)
-            pbuf.output.fill_(float("nan"))
-            gbuf.output.fill_(float("nan"))
-            want = run_bound_mixed_trellis(x, wt, ids, pb, pbuf).clone()
-            got = run_bound_ws_a16_slots(x, wt, ids, gb, gbuf).clone()
-            torch.cuda.synchronize()
-            assert_bitwise_equal(got, want, f"{program} {pat} {dist} rows={rows}: general vs paired")
-    w.drop()
 
 
 # ----------------------------------------------------------------------------------- trap, stress

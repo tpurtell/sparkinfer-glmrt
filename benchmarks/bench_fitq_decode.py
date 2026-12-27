@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Reproducible FITQ vs MUL1 vs MCG decode/prefill benchmark, resource census, and cubin hash audit.
 
-Shared lockstep duel harness for PeerSwarm #447 covering all three FITQ surfaces on GLM-5.3-Flash:
+Shared lockstep duel harness for PeerSwarm #447 covering these surfaces on GLM-5.3-Flash:
   1. Dense ``trellis_linear`` (``fitq_t4``, ``fitq_q4k6``, ``fitq_plain8`` vs ``mul1`` & ``mcg`` K4/K6/K8)
   2. Fused K8 ``FusedK8TrellisDecode`` (``fitq_plain8`` vs ``mul1`` & ``mcg`` K8, ``bf16`` & ``raw_f32``)
-  3. Routed MoE ``compile_mixed_trellis`` (``fitq`` K4/K6 vs ``mul1`` & ``mcg`` K4/K6 on GLMF TP2/TP1,
-     routed rows 1..2048)
+  3. Routed MoE ``compile_mixed_trellis`` (``mul1`` & ``mcg`` K4/K6 on GLMF TP2/TP1, routed rows 1..2048)
 
 Methodology:
   - CUDA-graph replay of the real launch path with poisoned-output finite/nonzero verification.
@@ -17,7 +16,6 @@ Methodology:
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import hashlib
 import json
 import os
@@ -356,18 +354,14 @@ def run_hashes_mode(out_path: Path | None) -> dict[str, Any]:
 
 
 def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str, Any]:
-    """Export FITQ dense/fused/MoE cubins, audit REG/SHARED/STACK/LOCAL, optionally dump SASS."""
+    """Export FITQ dense/fused cubins, audit REG/SHARED/STACK/LOCAL, optionally dump SASS."""
     from b12x.integration.cuteafd import exportable_compilation
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_linear_aot,
         compile_trellis_linear_fused_aot,
     )
-    from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
 
     props = torch.cuda.get_device_properties(0)
-    sms = int(props.multi_processor_count)
-    optin = int(props.shared_memory_per_block_optin)
 
     results: dict[str, Any] = {"cc": [props.major, props.minor], "programs": {}}
     if sass_dir is not None:
@@ -425,29 +419,6 @@ def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str
             stem = f"r{idx}"
             idx += 1
             prog.export_to_c(str(tdir), stem, f"sym_{stem}")
-            inspect_obj(label, tdir / f"{stem}.o")
-
-        moe_specs = [
-            ("fitq_moe_glmf_tp2_cap1_b8", dict(size_m=1, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap16_b8", dict(size_m=16, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap80_b8", dict(size_m=80, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
-            ("fitq_moe_glmf_tp2_cap256_b64_ws", dict(size_m=256, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=64, tier0_bits=4, tier1_bits=1046, trellis_codebook="fitq", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=True)),
-        ]
-        for label, kw in moe_specs:
-            slots = max_packed_route_slots(kw["size_m"] * kw["top_k"], kw["moe_block_size"], kw["route_num_experts"])
-            max_m_blocks = (slots + kw["moe_block_size"] - 1) // kw["moe_block_size"]
-            with exportable_compilation():
-                launch = compile_mixed_trellis(
-                    **kw,
-                    max_m_blocks=max_m_blocks,
-                    sms=sms,
-                    max_shared_mem=optin,
-                    rotation_input_dtype="bf16",
-                    full_rotation_output_dtype="bf16",
-                )
-            stem = f"r{idx}"
-            idx += 1
-            launch.compiled.export_to_c(str(tdir), stem, f"sym_{stem}")
             inspect_obj(label, tdir / f"{stem}.o")
 
     if out_path is not None:
@@ -701,7 +672,6 @@ def _build_moe_fixture(
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
         MixedTrellisRotations,
         build_projection_tiered_maps,
-        fitq_row_scale_table,
     )
     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
@@ -722,28 +692,17 @@ def _build_moe_fixture(
     for bits, count in ((tier0_bits, half), (tier1_bits, num_experts - half)):
         w13 = torch.randint(-32768, 32768, (2, count, hidden // 16, inter // 16, 16 * bits), dtype=torch.int16, device=device)
         w2 = torch.randint(-32768, 32768, (count, inter // 16, hidden // 16, 16 * bits), dtype=torch.int16, device=device)
-        prep_cb = "mul1" if codebook == "fitq" else codebook
-        prepared = prepare_trellis256_moe_weights(
+        tiers.append(prepare_trellis256_moe_weights(
             w13, w2, hidden_size=hidden, intermediate_size=inter, num_experts=count,
             activation="silu", fc1_tile_n=tile_config[1], fc2_tile_n=tile_config[3],
             params_dtype=torch.float16, w13_layout="trellis_t256_proj", trellis_bits=bits,
-            codebook=prep_cb,
+            codebook=codebook,
             gate_suh=gate_suh[:count].contiguous(),
             up_suh=up_suh[:count].contiguous(),
             intermediate_rotations=inter_rot[:count].contiguous(),
             down_svh=down_svh[:count].contiguous(),
             tile_config=tile_config,
-        )
-        if codebook == "fitq":
-            srow_fc1 = [torch.empty(inter, dtype=torch.float32, device=device).uniform_(0.5, 2.0) for _ in range(2 * count)]
-            srow_fc2 = [torch.empty(hidden, dtype=torch.float32, device=device).uniform_(0.5, 2.0) for _ in range(count)]
-            prepared = replace(
-                prepared,
-                trellis=replace(prepared.trellis, codebook="fitq", bits=1046 if bits == 6 else bits),
-                w13_global_scale=fitq_row_scale_table(srow_fc1, device=device),
-                w2_global_scale=fitq_row_scale_table(srow_fc2, device=device),
-            )
-        tiers.append(prepared)
+        ))
 
     tier_ids = [0] * half + [1] * (num_experts - half)
     mapping, descriptor = build_projection_tiered_maps(
@@ -789,9 +748,9 @@ def bench_moe_surface(
     ]
 
     records: list[dict[str, Any]] = []
-    hdr_mcg = f" {'mcg_us':>8} {'f/mcg':>7}" if has_mcg else ""
-    print("\n=== ROUTED MoE MIXED TRELLIS (FITQ vs MUL1" + (" vs MCG" if has_mcg else "") + " K4/K6) ===")
-    print(f"{'scenario':<24} {'tier':<4} {'m':>3} {'R':>4} | {'fitq_us':>8} {'mul1_us':>8} {'f/mul1':>7}{hdr_mcg} | {'fitq_GBs':>8} {'%ceil':>6}")
+    hdr_mcg = f" {'mcg_us':>8} {'m/mcg':>7}" if has_mcg else ""
+    print("\n=== ROUTED MoE MIXED TRELLIS (MUL1" + (" vs MCG" if has_mcg else "") + " K4/K6) ===")
+    print(f"{'scenario':<24} {'tier':<4} {'m':>3} {'R':>4} | {'mul1_us':>8}{hdr_mcg} | {'mul1_GBs':>8} {'%ceil':>6}")
 
     fixtures: dict[tuple[int, str], Any] = {}
     for inter in sorted({s[1] for s in scenarios}):
@@ -810,13 +769,13 @@ def bench_moe_surface(
             tier0_num_experts=num_experts // 2, tier1_num_experts=num_experts // 2,
             route_num_experts=num_experts, top_k=top_k, max_m_blocks=max_m_blocks,
             sms=sms, max_shared_mem=optin, force_tile_config=tc,
-            tier0_bits=4, moe_block_size=block_m,
+            tier0_bits=4, tier1_bits=6, moe_block_size=block_m,
             activation="silu", swiglu_limit=10.0,
             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
             warp_specialized=ws,
         )
         launches = {
-            arm: compile_mixed_trellis(**common, trellis_codebook=arm, tier1_bits=1046 if arm == "fitq" else 6)
+            arm: compile_mixed_trellis(**common, trellis_codebook=arm)
             for arm in arms
         }
 
@@ -862,12 +821,10 @@ def bench_moe_surface(
 
                 graphs = {arm: _capture(bindings[arm], buffers[arm]) for arm in arms}
                 res = time_interleaved_graphs(graphs, flusher, repeats=repeats)
-                f_us = res["fitq"]["median_us"]
                 m_us = res["mul1"]["median_us"]
                 weight_bytes = distinct_experts * 3 * hidden * inter * active_bits // 8
-                f_gbs = weight_bytes / (f_us * 1e3)
-                pct = 100.0 * f_gbs / dram_gbs
-                ratio_mul1 = f_us / m_us
+                m_gbs = weight_bytes / (m_us * 1e3)
+                pct = 100.0 * m_gbs / dram_gbs
                 rec: dict[str, Any] = {
                     "surface": "moe",
                     "scenario": label,
@@ -882,25 +839,22 @@ def bench_moe_surface(
                     "active_k": active_k,
                     "routed_rows": routed_rows,
                     "distinct_experts": distinct_experts,
-                    "fitq_us": f_us,
                     "mul1_us": m_us,
-                    "ratio_fitq_over_mul1": ratio_mul1,
-                    "fitq_gbs": f_gbs,
+                    "mul1_gbs": m_gbs,
                     "pct_dram_ceiling": pct,
-                    "fitq_stats": res["fitq"],
                     "mul1_stats": res["mul1"],
                 }
                 mcg_str = ""
                 if has_mcg:
                     g_us = res["mcg"]["median_us"]
-                    ratio_mcg = f_us / g_us
+                    ratio_mcg = m_us / g_us
                     rec["mcg_us"] = g_us
-                    rec["ratio_fitq_over_mcg"] = ratio_mcg
+                    rec["ratio_mul1_over_mcg"] = ratio_mcg
                     rec["mcg_stats"] = res["mcg"]
                     mcg_str = f" {g_us:8.2f} {ratio_mcg:6.3f}x"
                 print(
                     f"  {label:<22} {tier_mode:<4} {m:>3} {routed_rows:>4} | "
-                    f"{f_us:8.2f} {m_us:8.2f} {ratio_mul1:6.3f}x{mcg_str} | {f_gbs:8.1f} {pct:5.1f}%"
+                    f"{m_us:8.2f}{mcg_str} | {m_gbs:8.1f} {pct:5.1f}%"
                 )
                 records.append(rec)
         del buffers, bindings, launches, x_full, w_full
@@ -916,7 +870,7 @@ def main() -> None:
     parser.add_argument("--rows", default="1,2,4,8,16,32,64,128",
                         help="Comma-separated dense/fused row counts (e.g. 1,2,4,8,16,32,64,128,512,2048)")
     parser.add_argument("--arms", default="fitq,mul1,mcg",
-                        help="Comma-separated arms to race (fitq,mul1,mcg or fitq,mul1)")
+                        help="Comma-separated arms to race (fitq,mul1,mcg or fitq,mul1; the MoE surface has no fitq arm)")
     parser.add_argument("--max-routed-rows", type=int, default=2048,
                         help="Maximum routed rows for MoE WS surface (1024 or 2048)")
     parser.add_argument("--repeats", type=int, default=21)
@@ -960,7 +914,7 @@ def main() -> None:
     if args.subset in ("all", "fused"):
         records.extend(bench_fused_k8_surface(flusher, dram["gbs"], row_counts, arms, args.repeats))
     if args.subset in ("all", "moe"):
-        records.extend(bench_moe_surface(flusher, dram["gbs"], arms, args.repeats, args.max_routed_rows))
+        records.extend(bench_moe_surface(flusher, dram["gbs"], [a for a in arms if a != "fitq"], args.repeats, args.max_routed_rows))
 
     telem_after = query_gpu_telemetry()
     print(

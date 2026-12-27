@@ -1,9 +1,6 @@
 """#1053 ticket (c): host side of the WS INT8 prefill slot ABI (CPU only): class menus and planning, layer
-validation, the shared default dispatch on this path, and the per-slot fused-reduce weight-scale bound against the
-paired one."""
+validation, the shared default dispatch on this path, and the per-slot fused-reduce weight-scale bound."""
 from __future__ import annotations
-
-import struct
 
 import pytest
 import torch
@@ -18,7 +15,6 @@ from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import (
     ws8s_class_for,
     ws8s_class_menu,
 )
-from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FITQ_WS_A8_CODE_MAX_MAG, compute_fitq_w2_scale_bound
 
 L, M, H, X = (WS8S_CLASSES[c] for c in "LMHX")
 
@@ -83,20 +79,6 @@ def test_validate_layer_accepts_fq5_and_refuses_off_menu_codes():
         check((4, 1035), "H", ((2, 2, 1), (2, 2, 2)))
 
 
-def test_shared_dispatch_serves_the_prefill_path():
-    """The shared policy on ``a8_prefill``: old programs for one and two codes, slots for 3-4; fq5 has a prefill body
-    (and no routed INT8 decode body); stored-width aliases are refused."""
-    from b12x.moe._shared.kernels.w4a16.fitq2_slots import fitq2_slots_dispatch
-
-    def d(*markers, **kw):
-        return fitq2_slots_dispatch((12, 1), markers, 2048, 512, 4096, path="a8_prefill", **kw)
-
-    assert (d(1035), d(4, 1035), d(2020, 2030, 1035)) == ("flat", "paired", "general")
-    assert d(4, 1035, force="general") == d(4, 1035, slot_package=True) == "general"
-    with pytest.raises(ValueError, match="stored-width alias"):
-        d(6)
-
-
 def _bound_case(seed, E=8, Hd=256, k=2):
     g = torch.Generator().manual_seed(seed)
     fc2 = torch.randint(0, k, (E,), generator=g).tolist()
@@ -111,32 +93,6 @@ def _bound_case(seed, E=8, Hd=256, k=2):
     srows = [torch.rand(seen[s] * Hd, generator=g) * 4 for s in range(k)]
     svh = (torch.randint(0, 2, (E * Hd,), generator=g) * 2 - 1).to(torch.float16)
     return fc2, desc, srows, svh
-
-
-@pytest.mark.parametrize("markers", [(2020, 2030), (4, 1046), (2030, 4), (20050, 2020)])
-@pytest.mark.parametrize("seed", [1, 2, 3])
-def test_slot_bound_equals_paired_for_two_codes(markers, seed):
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _fitq_q_code_max_mag, fitq_q_default_unit
-    from b12x.moe._shared.trellis_codebooks import FITQ_Q_WIDTHS
-
-    def mag(m):
-        code = FITQ_Q_WIDTHS.get(m)
-        if code is None:
-            return float(FITQ_WS_A8_CODE_MAX_MAG[m])
-        unit = struct.unpack("<f", struct.pack("<f", fitq_q_default_unit(code)))[0]
-        return _fitq_q_code_max_mag(code, unit)
-
-    mags = [mag(m) for m in markers]
-    E, Hd = 8, 256
-    _, desc, srows, svh = _bound_case(seed, E, Hd)
-    want = compute_fitq_w2_scale_bound(tier0_w2_srow=srows[0], tier1_w2_srow=srows[1], tier0_bits=markers[0],
-                                       tier1_bits=markers[1], down_svh=svh, hidden_size=Hd, broadcast_svh=False,
-                                       descriptor_map=desc, descriptor_bits=9, total_experts=E,
-                                       code_max_mag=tuple(mags))
-    got = host.compute_fitq_w2_scale_bound_slots(w2_srows=srows, code_max_mag=mags, down_svh=svh, hidden_size=Hd,
-                                                 broadcast_svh=False, descriptor_map=desc, descriptor_bits=9,
-                                                 total_experts=E)
-    assert got == want
 
 
 @pytest.mark.parametrize("k", [3, 4])

@@ -1,7 +1,4 @@
-"""FITQ 2.0 codes below 2 bits (#1052), CPU-only: oracle, registry, lane mapping model and paired planning.
-
-The paired duel set (#1052 design section 6) is fixed: never a sweep of all combinations.
-"""
+"""FITQ 2.0 codes below 2 bits (#1052), CPU-only: oracle, registry and lane mapping model."""
 
 from __future__ import annotations
 
@@ -22,14 +19,6 @@ from tests._reference import fitq2_lowbit as lowref  # noqa: E402
 from tests._reference import fitq2_trellis as ref2  # noqa: E402
 
 MARKERS = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175}
-HIGH_MARKERS = {"fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq4": 4}
-# The 8 duel pairs (low, high).
-DUEL_PAIRS = [("fq0p5", "fq2"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"),
-              ("fq1p5", "fq2"), ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq1p5", "fq4")]
-DUEL_IDS = [f"{lo}+{hi}" for lo, hi in DUEL_PAIRS]
-# Half-bit low+low neighbour pairs (the run-2 0.75 bpw package is fq0p5+fq1): generic kernels on both arches.
-LOW_LOW_PAIRS = [("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75")]
-LOW_LOW_IDS = [f"{lo}+{hi}" for lo, hi in LOW_LOW_PAIRS]
 
 
 def test_registry_matches_oracle():
@@ -174,133 +163,6 @@ def test_fragments_fit_int8_and_fp16():
         assert torch.equal(f.to(torch.float16).to(torch.int64), f)
 
 
-@pytest.mark.parametrize(("lo", "hi"), DUEL_PAIRS, ids=DUEL_IDS)
-def test_paired_layers_plan(monkeypatch, lo, hi):
-    """Every duel pair plans on both arches (decode and prefill capacities) with the low code as tier 0."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, mt, _ = _aot_dispatcher(monkeypatch)
-    for target in ("sm120", "sm121"):
-        for capacity in (1, 16, 64):
-            kernel, _ = dispatch(aot_target.TARGETS[target], size_m=capacity,
-                                 tier0_bits=MARKERS[lo], tier1_bits=HIGH_MARKERS[hi])
-            assert kernel.fitq_code_of(MARKERS[lo]) == f"fitq_{lo}"
-        for activations in ("a16", "a8"):
-            kernel, _ = dispatch(aot_target.TARGETS[target], size_m=1024, moe_block_size=64, warp_specialized=True,
-                                 activations=activations, tier0_bits=MARKERS[lo], tier1_bits=HIGH_MARKERS[hi])
-            assert f"fitq_{lo}" in tuple(getattr(kernel, "ws_codes", ()))
-
-
-_DECODE_GEOMS = ((1, (64, 256, 64, 256)), (64, (64, 256, 64, 256)), (80, (64, 256, 64, 256)),
-                 (16, (128, 128, 128, 128)))
-
-
-@pytest.mark.parametrize(("lo", "hi"), DUEL_PAIRS, ids=DUEL_IDS)
-def test_sm120_low_pairs_select_dedicated_subclasses(monkeypatch, lo, hi):
-    """SM120: decode (m <= 80, block 8, K64/K128) on C6's decode at native widths, INT8 prefill on C6's WS A8 at
-    native widths; SM121 keeps the generic kernels. Low rings keep the base's resident CTAs per SM."""
-    from b12x._lib import aot_target
-    from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import (
-        FitqMixedTrellisSM120LowWSA8Kernel,
-        W4A16MixedTrellisSM120FitqLowDecode,
-    )
-    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import W4A16MixedTrellisKernel
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    bits = dict(tier0_bits=MARKERS[lo], tier1_bits=HIGH_MARKERS[hi])
-    a8 = dict(size_m=1024, moe_block_size=64, warp_specialized=True, activations="a8")
-    for capacity, tiles in _DECODE_GEOMS:
-        kernel, _ = dispatch(aot_target.TARGETS["sm120"], size_m=capacity, force_tile_config=tiles, **bits)
-        assert type(kernel) is W4A16MixedTrellisSM120FitqLowDecode
-        assert kernel.chains == tiles[0] // 32
-        low, high = kernel.ring0, kernel.ring1
-        slab = 32 * (kernel.persistent_tile_n // 16)
-        assert low[1] == slab * trellis_tile_u32(MARKERS[lo]) and high[1] == slab * trellis_tile_u32(HIGH_MARKERS[hi])
-        assert 4 <= low[0] <= 8 and high[0] == (3 if hi == "fq4" and kernel.persistent_tile_n == 64 else 4)
-        assert kernel.persistent_ctas_per_sm == 4
-        assert kernel.persistent_layout[-1] * 4 + 1024 <= 102400 // 4
-        sm121, _ = dispatch(aot_target.TARGETS["sm121"], size_m=capacity, force_tile_config=tiles, **bits)
-        assert type(sm121) is W4A16MixedTrellisKernel
-    beyond, _ = dispatch(aot_target.TARGETS["sm120"], size_m=128, **bits)
-    assert not isinstance(beyond, W4A16MixedTrellisSM120FitqLowDecode)
-    kernel, _ = dispatch(aot_target.TARGETS["sm120"], **a8, **bits)
-    assert type(kernel) is FitqMixedTrellisSM120LowWSA8Kernel and not kernel.ws_coop_fc2
-    assert kernel.ws_tile_words == (trellis_tile_u32(MARKERS[lo]), trellis_tile_u32(HIGH_MARKERS[hi]))
-    kernel, _ = dispatch(aot_target.TARGETS["sm121"], **a8, **bits)
-    assert type(kernel) is FitqMixedTrellisWSA8Kernel
-
-
-def test_sm120_low_ring_targets_8k_in_flight(monkeypatch):
-    """At m1 (small A slab) a low ring reaches its 8 KiB target; at m64 it shrinks to keep four CTAs per SM."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    m1, _ = dispatch(aot_target.TARGETS["sm120"], size_m=1, tier0_bits=20050, tier1_bits=2020)
-    assert m1.ring0 == (8, 512) and m1.ring1 == (4, 2048)
-    m64, _ = dispatch(aot_target.TARGETS["sm120"], size_m=64, tier0_bits=20050, tier1_bits=2020)
-    assert m64.ring0 == (6, 512) and m64.ring1 == (4, 2048)
-
-
-_PATHS = {
-    "decode_m8": dict(size_m=8), "decode_m64": dict(size_m=64),
-    "ws_a16": dict(size_m=1024, moe_block_size=64, warp_specialized=True),
-    "ws_a8": dict(size_m=1024, moe_block_size=64, warp_specialized=True, activations="a8"),
-    "a8_decode": dict(size_m=64, activations="a8", a8_decode=True),
-}
-
-
-def _expected_kernels(target: str, sm120_dedicated: bool) -> dict[str, str]:
-    dedicated = sm120_dedicated and target == "sm120"
-    return {
-        "decode_m8": "W4A16MixedTrellisSM120FitqLowDecode" if dedicated else "W4A16MixedTrellisKernel",
-        "decode_m64": "W4A16MixedTrellisSM120FitqLowDecode" if dedicated else "W4A16MixedTrellisKernel",
-        "ws_a16": "W4A16MixedTrellisWSKernel",
-        "ws_a8": "FitqMixedTrellisSM120LowWSA8Kernel" if dedicated else "FitqMixedTrellisWSA8Kernel",
-        "a8_decode": "W4A16MixedTrellisFitqA8Decode",
-    }
-
-
-@pytest.mark.parametrize("bits", [(20150, 1046), (1046, 20075)], ids=["fq1p5+fq6", "fq6+fq0p75"])
-def test_low_fq6_pairs_plan_every_path(monkeypatch, bits):
-    """Review #3786 finding 5: a low code pairs with fq6 (marker 1046) in either tier order. fq6 normalizes to
-    width 6 with the q4k6 codebook and its static unit (as C6 treats it); every path plans it."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    for target in ("sm120", "sm121"):
-        want = _expected_kernels(target, True)
-        for path, kw in _PATHS.items():
-            kernel, _ = dispatch(aot_target.TARGETS[target], tier0_bits=bits[0], tier1_bits=bits[1], **kw)
-            assert type(kernel).__name__ == want[path], (target, path, type(kernel).__name__)
-            fq6 = (kernel.tier0, kernel.tier1)[bits.index(1046)]
-            assert (fq6.trellis_bits, fq6.fc1.fitq_code, fq6.trellis_tile_u32) == (6, "fitq_q4k6", 48)
-            assert not fq6.fc1.fitq_q and fq6.fc1.fitq_output_unit is not None
-
-
-@pytest.mark.parametrize(("lo", "hi"), LOW_LOW_PAIRS, ids=LOW_LOW_IDS)
-def test_low_low_pairs_plan_every_path(monkeypatch, lo, hi):
-    """Two planar low codes (low in the high tier too) plan on every path of both arches; SM120 has no dedicated
-    low+low kernel, so it takes the generic decode and WS A8 kernels as SM121 does."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    bits = (MARKERS[lo], MARKERS[hi])
-    for target in ("sm120", "sm121"):
-        want = _expected_kernels(target, False)
-        for path, kw in _PATHS.items():
-            kernel, _ = dispatch(aot_target.TARGETS[target], tier0_bits=bits[0], tier1_bits=bits[1], **kw)
-            assert type(kernel).__name__ == want[path], (target, path, type(kernel).__name__)
-            assert (kernel.tier0.trellis_tile_u32, kernel.tier1.trellis_tile_u32) == tuple(
-                trellis_tile_u32(b) for b in bits)
-            assert (kernel.tier0.fc1.fitq_code, kernel.tier1.fc1.fitq_code) == (f"fitq_{lo}", f"fitq_{hi}")
-
-
 @pytest.mark.parametrize("bits", [(20150, 1046), (1046, 20075), (20150, 6), (6, 20075)],
                          ids=["fq1p5+fq6-marker", "fq6+fq0p75-marker", "fq1p5+fq6-width", "fq6+fq0p75-width"])
 def test_ws_a8_eligibility_takes_fq6_marker_or_width(bits):
@@ -317,66 +179,6 @@ def test_ws_a8_eligibility_takes_fq6_marker_or_width(bits):
     ok, reason = fitq_ws_a8_fused_eligibility(tier0_bits=10325, tier1_bits=bits[1] if bits[0] == 20150 else bits[0],
                                               **common)
     assert not ok and "native pair" in reason, reason
-
-
-def test_fq6_pairs_only_with_a_low_code_and_fq5_refusals(monkeypatch):
-    """fq6 still pairs only with a code below 2 bits (or t4); fq5 with a low code plans everywhere except the
-    INT8 decode, which refuses it by design."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    sm120 = aot_target.TARGETS["sm120"]
-    for bits in ((2020, 1046), (1046, 2030)):
-        with pytest.raises(ValueError, match="fitq Q code tiers"):
-            dispatch(sm120, tier0_bits=bits[0], tier1_bits=bits[1])
-    for path, kw in _PATHS.items():
-        if path == "a8_decode":
-            with pytest.raises(ValueError, match="half-unit"):
-                dispatch(sm120, tier0_bits=20150, tier1_bits=1035, **kw)
-        else:
-            dispatch(sm120, tier0_bits=20150, tier1_bits=1035, **kw)
-
-
-@pytest.mark.parametrize("lo", list(MARKERS))
-def test_flat_low_layers_select_dedicated_on_sm120(monkeypatch, lo):
-    """A flat low layer (C6's uniform "same" form (X, X)) runs the SM120 dedicated subclasses; SM121 keeps the
-    generic kernels."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    marker = MARKERS[lo]
-    for target in ("sm120", "sm121"):
-        want = _expected_kernels(target, True)
-        for path, kw in _PATHS.items():
-            kernel, _ = dispatch(aot_target.TARGETS[target], tier0_bits=marker, tier1_bits=marker, **kw)
-            assert type(kernel).__name__ == want[path], (target, path, type(kernel).__name__)
-            assert kernel.tier0.fc1.fitq_code == kernel.tier1.fc1.fitq_code == f"fitq_{lo}"
-
-
-def test_flat_and_duel_selections_unchanged(monkeypatch):
-    """The fq2/fq2p5/fq3/fq4 flat layers keep C6's selections (fq2p5 flat decode stays cooperative)."""
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    sm120 = aot_target.TARGETS["sm120"]
-    for marker, decode in ((2020, "W4A16MixedTrellisSM120FitqDecode"), (2030, "W4A16MixedTrellisSM120FitqDecode"),
-                           (4, "W4A16MixedTrellisSM120FitqDecode"), (10325, "W4A16MixedTrellisKernel")):
-        kernel, _ = dispatch(sm120, size_m=64, tier0_bits=marker, tier1_bits=marker)
-        assert type(kernel).__name__ == decode
-        kernel, _ = dispatch(sm120, **_PATHS["ws_a8"], tier0_bits=marker, tier1_bits=marker)
-        assert type(kernel).__name__ == "FitqMixedTrellisSM120WSA8Kernel"
-
-
-def test_low_pair_refuses_unknown_high_marker(monkeypatch):
-    from b12x._lib import aot_target
-    from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
-
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    with pytest.raises(ValueError):
-        dispatch(aot_target.TARGETS["sm120"], size_m=16, tier0_bits=20050, tier1_bits=777)
 
 
 def test_oracle_c3_agrees_on_shared_helpers():

@@ -1,14 +1,12 @@
-"""CPU-only verification of R2 FITQ 2.0 WS A8 prefill decoders, layouts, claim scan, opt-out, and planning."""
+"""CPU-only verification of R2 FITQ 2.0 WS A8 prefill decoders and claim scan."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from b12x._lib import aot_target
 from b12x.gemm.trellis_linear._fitq import FITQ_K0, FITQ_K1
 from b12x.gemm.trellis_linear._fitq2 import FITQ2_CODES, fitq2_s8_fragment
-from b12x.moe._shared.kernels.w4a16 import fitq2_a8_r2_ws
 from b12x.moe._shared.kernels.w4a16.fitq2_lowbit import FITQ2_LOW_CODES, fitq2_low_kind
 from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_kind
 from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_decoders import (
@@ -18,7 +16,6 @@ from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_decoders import (
 )
 from tests._reference import fitq2_lowbit as ref_low
 from tests._reference import fitq2_trellis as ref_v4
-from tests.moe.test_fitq_routed_experts_cpu import _aot_dispatcher
 
 M32 = 0xFFFFFFFF
 
@@ -297,122 +294,3 @@ def test_one_source_table_mutation_propagates_to_ptx(monkeypatch):
     ptx_orig = "\n".join(_s8_conv_ptx(2, orig.centre2, ["r0", "r1"]))
     ptx_alt = "\n".join(_s8_conv_ptx(2, FITQ2_LOW_CODES["fq1p5"].centre2, ["r0", "r1"]))
     assert ptx_orig != ptx_alt
-
-
-def test_r2_sm120_and_sm121_planning_and_isolation(monkeypatch):
-    dispatch, _, _ = _aot_dispatcher(monkeypatch)
-    scored = [
-        (20050, 20100), (20075, 20125), (20100, 20150), (20125, 20175),
-        (20150, 2020), (20175, 2020), (20175, 10325),
-        (2020, 2030), (2030, 4), (10235, 10345), (4, 1035),
-    ]
-    kw_1k = dict(
-        size_m=1024, moe_block_size=64, warp_specialized=True, activations="a8",
-        broadcast_suh=True, ws_dynamic_tiles=True,
-    )
-    kw_2k = dict(kw_1k, size_m=2048)
-    for b0, b1 in scored:
-        k120_1k, _ = dispatch(aot_target.TARGETS["sm120"], tier0_bits=b0, tier1_bits=b1, **kw_1k)
-        assert k120_1k._fitq2_r2_a8 and k120_1k.ws_fp16_gate and not k120_1k.ws_m128_fc1
-        k120_2k, _ = dispatch(aot_target.TARGETS["sm120"], tier0_bits=b0, tier1_bits=b1, **kw_2k)
-        assert k120_2k._fitq2_r2_a8 and k120_2k.ws_m128_fc1 and k120_2k.ws_m128_fc2
-        k121_2k, _ = dispatch(
-            aot_target.TARGETS["sm121"], tier0_bits=b0, tier1_bits=b1,
-            ws_shared_fc1_rotation=True, **kw_2k,
-        )
-        assert k121_2k._fitq2_r2_a8 and k121_2k.ws_m128_fc1 and k121_2k.ws_m128_ws_fc2
-
-    # GLM Flash cap=2048 (shared_suh_routes = 56): SM120 uses M=128 for max_tw>=36 (3.5+4.5, 4+5),
-    # SM121 uses M=128 for max_tw>=20 (1.75+2.5 .. 4+5); cap=2752 (76 >= 64) always uses M=128.
-    k_glmf_2k, _ = dispatch(
-        aot_target.TARGETS["sm120"], tier0_bits=20175, tier1_bits=10325,
-        hidden_size=4096, intermediate_size=2048,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, **kw_2k,
-    )
-    assert k_glmf_2k._fitq2_r2_a8 and not k_glmf_2k.ws_m128_fc1 and not k_glmf_2k.ws_m128_fc2
-    k_glmf_2k_45, _ = dispatch(
-        aot_target.TARGETS["sm120"], tier0_bits=4, tier1_bits=1035,
-        hidden_size=4096, intermediate_size=2048,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, **kw_2k,
-    )
-    assert k_glmf_2k_45._fitq2_r2_a8 and k_glmf_2k_45.ws_m128_fc1 and k_glmf_2k_45.ws_m128_ws_fc2
-    k_glmf2_2k_175, _ = dispatch(
-        aot_target.TARGETS["sm121"], tier0_bits=20175, tier1_bits=10325,
-        hidden_size=4096, intermediate_size=1024,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, ws_shared_fc1_rotation=True, **kw_2k,
-    )
-    assert (
-        k_glmf2_2k_175._fitq2_r2_a8
-        and k_glmf2_2k_175.ws_m128_fc1
-        and k_glmf2_2k_175.ws_m128_ws_fc2
-        and k_glmf2_2k_175._m128_fc1_layout["use_fp16_gate"] == 0
-    )
-    kw_2752 = dict(kw_1k, size_m=2752)
-    k_glmf_2752, _ = dispatch(
-        aot_target.TARGETS["sm120"], tier0_bits=20175, tier1_bits=10325,
-        hidden_size=4096, intermediate_size=2048,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, **kw_2752,
-    )
-    assert (
-        k_glmf_2752._fitq2_r2_a8
-        and k_glmf_2752.ws_m128_fc1
-        and k_glmf_2752.ws_m128_ws_fc2
-    )
-    k_glmf2_2752, _ = dispatch(
-        aot_target.TARGETS["sm121"], tier0_bits=20175, tier1_bits=10325,
-        hidden_size=4096, intermediate_size=1024,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, ws_shared_fc1_rotation=True, **kw_2752,
-    )
-    assert (
-        k_glmf2_2752._fitq2_r2_a8
-        and k_glmf2_2752.ws_m128_fc1
-        and k_glmf2_2752.ws_m128_ws_fc2
-        and k_glmf2_2752._m128_fc1_layout["use_fp16_gate"] == 1
-    )
-
-    # FITQ 1.0 (4, 1046) and all 13 single-code flat programs stay strictly off _fitq2_r2_a8!
-    k46, _ = dispatch(aot_target.TARGETS["sm121"], tier0_bits=4, tier1_bits=1046, **kw_2k)
-    assert not k46._fitq2_r2_a8 and not k46.ws_m128_fc1
-    for flat_b in (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1035):
-        k120_f, _ = dispatch(aot_target.TARGETS["sm120"], tier0_bits=flat_b, tier1_bits=flat_b, **kw_2k)
-        k121_f, _ = dispatch(
-            aot_target.TARGETS["sm121"], tier0_bits=flat_b, tier1_bits=flat_b,
-            ws_shared_fc1_rotation=True, **kw_2k,
-        )
-        assert not k120_f._fitq2_r2_a8 and not k121_f._fitq2_r2_a8
-
-    # Per-pair / per-model / per-target opt-out cleanly falls back to the base kernel.
-    assert fitq2_a8_r2_ws._FITQ2_R2_A8_OPTOUT == frozenset()
-    monkeypatch.setattr(
-        fitq2_a8_r2_ws,
-        "_FITQ2_R2_A8_OPTOUT",
-        frozenset({((12, 0), 2048, ("fq2", "fq3")), ((12, 1), 4096, ("fq3", "fq3p5"))}),
-    )
-    k_opt_120, _ = dispatch(aot_target.TARGETS["sm120"], tier0_bits=2020, tier1_bits=2030, **kw_2k)
-    assert not k_opt_120._fitq2_r2_a8
-    k_keep_121, _ = dispatch(
-        aot_target.TARGETS["sm121"], tier0_bits=2020, tier1_bits=2030,
-        ws_shared_fc1_rotation=True, **kw_2k,
-    )
-    assert k_keep_121._fitq2_r2_a8
-    k_opt_glmf, _ = dispatch(
-        aot_target.TARGETS["sm121"], tier0_bits=2030, tier1_bits=10235,
-        hidden_size=4096, intermediate_size=1024,
-        tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288,
-        top_k=8, ws_shared_fc1_rotation=True, **kw_2k,
-    )
-    assert not k_opt_glmf._fitq2_r2_a8
-
-    # Ungated models (e.g. NemoChonk clamped_relu2) stay strictly on the base kernel.
-    k_ungated, _ = dispatch(
-        aot_target.TARGETS["sm120"], tier0_bits=2020, tier1_bits=2030,
-        hidden_size=768, intermediate_size=4096,
-        tier0_num_experts=256, tier1_num_experts=256, route_num_experts=512,
-        top_k=10, activation="clamped_relu2", swiglu_limit=16.0, **kw_1k,
-    )
-    assert not k_ungated._fitq2_r2_a8

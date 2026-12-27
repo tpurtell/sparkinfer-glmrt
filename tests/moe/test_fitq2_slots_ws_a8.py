@@ -12,10 +12,8 @@ shared FC1 rotation), and:
   replayed with poisoned scratch and no allocation, equal the eager run; engine capacities 2048 / 2752 / 4096 / 8192;
 - the permuted slot order gives the same bits; layers of different code subsets replay in one graph on one binary;
   a layer gives the same bits on every class binary holding its codes; N64-major gives the input-major bits;
-- a layer of <= 2 codes equals the paired (or flat) program bitwise where the paired planner picks the same kernel
-  family (SM120: C6's base or the low subclass; SM121 and the shared rotation: the generic kernel);
 - a code outside the menu traps; 2000 launches under load at the checklist rows equal the first.
-Engine geometry Qwen4-35B-A3B (H2048 I512, top-8 of 16 experts here); GLM Flash spot sets; ungated against paired.
+Engine geometry Qwen4-35B-A3B (H2048 I512, top-8 of 16 experts here); GLM Flash spot sets.
 """
 from __future__ import annotations
 
@@ -23,7 +21,7 @@ import math
 import os
 import subprocess
 import sys
-from dataclasses import is_dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -31,7 +29,6 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
-from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 from b12x.moe._shared.kernels.w4a16.fitq2_routed import fitq2_stage_routed_words
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import WS8S_CLASSES, ws8s_class_for
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8_host import (
@@ -43,19 +40,15 @@ from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8_host import (
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots, route_pack_capacity
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     MixedTrellisRotations,
-    bind_mixed_trellis,
-    build_projection_tiered_maps,
     compile_mixed_trellis,
     fitq_q_default_unit,
     fitq_row_scale_table,
-    make_mixed_trellis_buffers,
-    run_bound_mixed_trellis,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 from b12x.moe._shared.trellis_codebooks import FITQ, trellis_tile_u32
 from tests.moe import test_fitq_q_routed_experts as q
 from tests.moe import test_fitq_routed_experts as base
-from tests.moe.test_fitq2_routed_a8_decode import _restage_tier_n64
+from tests.moe.fitq2_slots_helpers import _restage_tier_n64
 from tests.moe.test_mul1_routed_experts import _sm12x_available
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
@@ -413,8 +406,7 @@ def emulator_compare(record, monkeypatch):
     4194304 activations of 1024 rows x top-8 x I512), and block scales within 2e-4 except as many blocks as that
     budget, which stay within ``WS8S_S10_SC_CAP`` (an S10 1-LSB rcp.approx tie on one column moves a block's post-H128
     amax by up to ~7e-4, C6's dc=1.0 bound). FC2 bitwise from the GPU activations and no unexplained output stay exact.
-    Where a paired program of the same family exists, ``test_ws8s_activations_equal_paired_where_the_family_matches`` is
-    the stricter standard (bitwise). The output is compared in the format it was recorded in."""
+    The output is compared in the format it was recorded in."""
     label, inter, top_k = record["label"], record["inter"], record["top_k"]
     kw = dict(record["kw"], output_dtype=record["got"].dtype)
     bits = torch.int16 if record["got"].element_size() == 2 else torch.int32
@@ -600,123 +592,6 @@ def test_ws8s_engine_capacities(set_name):
             assert_same_bits(big[0][:cap], small[0], f"{set_name}: cap 8192 rows vs cap {cap}")
 
 
-# --------------------------------------------------------------------------------------------- paired equality
-def _paired_bind(layer, launch):
-    """bench (f) ``legacy_bind``: tier counts E, stride E x 2, identity map, rotations replicated per tier copy; one
-    code = the flat form [x, x] with tier 1 resident-empty."""
-    E = len(layer.fc1)
-    hidden, inter = int(layer.rotations.up_suh.shape[-1]), int(layer.full_rotations.intermediate.shape[1]) // (
-        3 if layer.gated else 2)
-
-    def with_(tier, **kw):
-        return replace(tier, **kw) if is_dataclass(tier) else SimpleNamespace(**{**vars(tier), **kw})
-
-    tiers = [with_(t, num_experts=E) for t in layer.tiers]
-    if len(tiers) == 1:
-        t0 = tiers[0]
-        plane = (hidden // 16) * (inter // 16) * int(trellis_tile_u32(layer.codes[0]))
-        empty = torch.empty(0, dtype=t0.w13_global_scale.dtype, device=t0.w13.device)
-        tiers.append(with_(t0, w13=t0.w13.reshape(-1)[:plane], w2=t0.w2.reshape(-1)[:plane],
-                           w13_global_scale=empty, w2_global_scale=empty))
-    device = layer.descriptor.device
-    mapping, descriptor = build_projection_tiered_maps(layer.fc1 if layer.gated else None, layer.fc1, layer.fc2,
-                                                       tier_slots=(E, E), device=device)
-    counts = tuple(layer.counts) + ((0, 0, 0),) * (2 - len(layer.counts))
-    rot = layer.full_rotations
-
-    def rep(t):
-        return None if t is None else t.repeat(2, 1).contiguous()
-
-    rotations = MixedTrellisRotations(intermediate=rep(rot.intermediate), gate_suh=layer.rotations.gate_suh,
-                                      up_suh=layer.rotations.up_suh, down_svh=rep(rot.down_svh))
-    if not layer.bcast:
-        rotations = replace(rotations, gate_suh=rep(rot.gate_suh), up_suh=rep(rot.up_suh))
-    return bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-                              gate_experts=(counts[0][0], counts[1][0]), up_experts=(counts[0][1], counts[1][1]))
-
-
-def _paired(layer, capacity, shape, **kw):
-    opt = ws_options(shape, capacity, **kw)
-    E = opt["route_num_experts"]
-    markers = layer.codes if len(layer.codes) == 2 else layer.codes * 2
-    seen = []
-    real = mt.b12x_compile
-
-    def rec(kernel, *a, **k):
-        seen.append(kernel)
-        return real(kernel, *a, **k)
-
-    mt._CACHE.clear()
-    mt.b12x_compile = rec
-    try:
-        launch = compile_mixed_trellis(**dict(opt, tier0_bits=markers[0], tier1_bits=markers[1], tier0_num_experts=E,
-                                              tier1_num_experts=E))
-    finally:
-        mt.b12x_compile = real
-    kernel = next(k for k in seen if hasattr(k, "ws_tiles"))
-    buffers = make_mixed_trellis_buffers(launch, device=layer.descriptor.device, sms=opt["sms"])
-    return launch, kernel, _paired_bind(layer, launch), buffers
-
-
-def _same_family(slot_launch, paired_kernel) -> bool:
-    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_sm120 import FitqMixedTrellisSM120WSA8Kernel
-
-    if getattr(paired_kernel, "ws_m128_fc1", False) or getattr(paired_kernel, "ws_m128_fc2", False):
-        return False
-    paired_sm120 = isinstance(paired_kernel, FitqMixedTrellisSM120WSA8Kernel)
-    return paired_sm120 == (slot_launch.slot_kernel == "sm120")
-
-
-@pytest.mark.parametrize("pattern", ["hi25", "split", "one:lo", "one:hi"])
-@pytest.mark.parametrize("pair", PAIRS, ids=[f"{a}+{b}" for a, b in PAIRS])
-def test_ws8s_equals_paired_where_the_family_matches(pair, pattern):
-    """A layer of <= 2 codes on its class binary vs the paired (flat for one code) program at the engine options and
-    output dtype, capacity 1024: bitwise wherever the paired planner picks the slot binary's kernel family (same
-    numerics, same per-slot shift); elsewhere (SM120 pairs the paired planner sends to the generic kernel) within the
-    A8 metrics. The binding's shift equals the paired one."""
-    set_name = f"P:{pair[0]}+{pair[1]}"
-    lo_hi = by_bytes(pair)
-    pat = {"one:lo": f"one:{lo_hi[0]}", "one:hi": f"one:{lo_hi[1]}"}.get(pattern, pattern)
-    codes, fc1, fc2 = make_layer(set_name, pat)
-    cls = ws8s_class_for([MARKERS[c] for c in codes])
-    layer, _ = build_layer(QWEN, codes, fc1, fc2)
-    x, ids, w = inputs(QWEN[0], 1_053_700)
-    launch, buffers = launch_for(cls, CAP, QWEN, **layer_kw(layer))
-    b = bind(layer, launch)
-    got = run(x, w, ids, b, buffers)
-    p_launch, p_kernel, p_bind, p_buffers = _paired(layer, CAP, QWEN, **layer_kw(layer))
-    p_buffers.output.fill_(float("nan"))
-    want = run_bound_mixed_trellis(x, w, ids, p_bind, p_buffers).clone()
-    torch.cuda.synchronize()
-    label = f"{set_name} {pat} slot {launch.slot_kernel} vs paired {type(p_kernel).__name__}"
-    assert int(b.fitq_ws_a8_accum_shift) == int(p_bind.fitq_ws_a8_accum_shift), label
-    if _same_family(launch, p_kernel):
-        assert_same_bits(got, want, label)
-    else:
-        rel_l2, cos, kl = q._a8_metrics(got, want)
-        assert rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, (label, rel_l2, cos, kl)
-
-
-@pytest.mark.parametrize("set_name", ["P:fq2+fq3", "P:fq1p5+fq2", "P:fq4+fq5"])
-def test_ws8s_ungated_equals_paired(set_name):
-    """Ungated relu2 (gate row -1, gate counts 0, no broadcast) vs the paired program."""
-    codes, fc1, fc2 = make_layer(set_name, "split")
-    cls = ws8s_class_for([MARKERS[c] for c in codes])
-    layer, _ = build_layer(QWEN, codes, fc1, fc2, gated=False, bcast=False, shared=False)
-    x, ids, w = inputs(QWEN[0], 1_053_750)
-    launch, buffers = launch_for(cls, CAP, QWEN, **layer_kw(layer))
-    got = run(x, w, ids, bind(layer, launch), buffers)
-    p_launch, p_kernel, p_bind, p_buffers = _paired(layer, CAP, QWEN, **layer_kw(layer))
-    want = run_bound_mixed_trellis(x, w, ids, p_bind, p_buffers).clone()
-    torch.cuda.synchronize()
-    label = f"ungated {set_name} slot {launch.slot_kernel} vs paired {type(p_kernel).__name__}"
-    if _same_family(launch, p_kernel):
-        assert_same_bits(got, want, label)
-    else:
-        rel_l2, cos, kl = q._a8_metrics(got, want)
-        assert rel_l2 < 2.5e-2 and cos > 0.9995 and kl < 5e-3, (label, rel_l2, cos, kl)
-
-
 # --------------------------------------------------------------------------------------------- slot ABI invariances
 def test_ws8s_layers_with_different_subsets_share_one_binary_in_one_graph():
     """Three layers of T5's class (four codes; its first and last code; one code) on one binary, replayed in one
@@ -882,40 +757,3 @@ def test_ws8s_refuses_buffers_of_a_smaller_capacity():
         run_fitq2_slots_ws_a8(x, w, ids, b, buffers_small)
     out = run(x, w, ids, b, buffers_big)
     assert bool(torch.isfinite(out).all())
-
-
-@pytest.mark.parametrize(("set_name", "pattern"), [("P:fq1p5+fq2", "aligned"), ("P:fq1p5+fq2", "hi25"),
-                                                   ("P:fq1p5+fq2", "split"), ("P:fq2+fq3", "split"),
-                                                   ("P:fq0p5+fq1", "split"), ("P:fq4+fq5", "aligned")])
-def test_ws8s_activations_equal_paired_where_the_family_matches(set_name, pattern):
-    """The FC1 -> FC2 interface itself: every route's INT8 activations and block scales (and the output) of the slot
-    binary equal the paired program's bit for bit where the paired planner picks the same kernel family, at 1024 rows
-    in the engine options (bf16 output, the emulator tests' form). Separates kernel from emulator: a scale outside the
-    emulator bound with slot == paired is the emulator's, not the slot path's."""
-    codes, fc1, fc2 = make_layer(set_name, pattern)
-    cls = ws8s_class_for([MARKERS[c] for c in codes])
-    layer, _ = build_layer(QWEN, codes, fc1, fc2)
-    x, ids, w = inputs(QWEN[0], 1_053_100 + sum(MARKERS[c] for c in SETS[set_name]))
-    launch, buffers = launch_for(cls, CAP, QWEN, out="bf16", **layer_kw(layer))
-    got = run(x, w, ids, bind(layer, launch), buffers)
-    p_launch, p_kernel, p_bind, p_buffers = _paired(layer, CAP, QWEN, out="bf16", **layer_kw(layer))
-    poison(p_buffers)
-    p_buffers.output.fill_(float("nan"))
-    want = run_bound_mixed_trellis(x, w, ids, p_bind, p_buffers).clone()
-    torch.cuda.synchronize()
-    label = f"{set_name} {pattern} slot {launch.slot_kernel}/{cls} vs paired {type(p_kernel).__name__}"
-    if not _same_family(launch, p_kernel):
-        pytest.skip(f"{label}: different kernel families")
-    inter, routes = QWEN[1], CAP * TOP_K
-    stride = (inter + inter // 16 + 15) & ~15
-    width = inter + (inter // 128) * 8
-
-    def acts(buf):
-        return buf.activated.view(torch.uint8).reshape(-1)[: routes * stride].reshape(routes, stride)[:, :width].cpu()
-
-    a, b = acts(buffers), acts(p_buffers)
-    bad_rows = (a != b).any(dim=1)
-    assert not bool(bad_rows.any()), (
-        f"{label}: {int(bad_rows.sum())} of {routes} routes' activations differ (q {int((a[:, :inter] != b[:, :inter]).sum())}"
-        f" bytes, scale words {int((a[:, inter:] != b[:, inter:]).sum())} bytes)")
-    assert_same_bits(got, want, f"{label} output")

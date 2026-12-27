@@ -30,7 +30,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis_k4_decode_sm120 import (
 from b12x.moe._shared.kernels.w4a16.prepare import (
     prepare_trellis256_moe_weights,
 )
-from b12x.moe._shared.trellis_codebooks import FITQ, MCG, MUL1
+from b12x.moe._shared.trellis_codebooks import MCG, MUL1
 
 
 def _require_sm120() -> torch.device:
@@ -106,40 +106,6 @@ def _make_bundle(
     up_suh = _rand_scales((active_experts, hidden), gen, device)
     inter_rot = _rand_scales((active_experts, 3 * inter), gen, device)
     down_svh = _rand_scales((active_experts, hidden), gen, device)
-
-    if codebook == FITQ:
-        from tests.moe.test_fitq_routed_experts import _tiered_fixture
-
-        # Build FITQ tiers with mixed per-projection tiers across active_experts!
-        gate_tiers = [0] * n0 + [1] * n1
-        up_tiers = [1] * n1 + [0] * n0
-        down_tiers = [e % 2 for e in range(active_experts)]
-        assign = (gate_tiers, up_tiers, down_tiers)
-        tiers_list, g2c_active, desc, rotations, _g, _u, _d, counts = _tiered_fixture(
-            hidden,
-            inter,
-            tile_cfg,
-            activation,
-            device,
-            seed=seed,
-            bits=bits,
-            assign=assign,
-        )
-        g2c_full = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
-        g2c_full[:active_experts] = g2c_active
-        return {
-            "tier0": tiers_list[0],
-            "tier1": tiers_list[1],
-            "t0_n": counts[0][0],
-            "t1_n": counts[1][0],
-            "gate_counts": (counts[0][1], counts[1][1]),
-            "up_counts": (counts[0][2], counts[1][2]),
-            "g2c": g2c_full,
-            "desc": desc,
-            "rotations": rotations,
-            "tile_cfg": tile_cfg,
-            "active_experts": active_experts,
-        }
 
     t0_raw = prepare_trellis256_moe_weights(
         hidden_size=hidden,
@@ -294,9 +260,6 @@ def _compile_pair(
 @pytest.mark.parametrize(
     "codebook,bits,hidden,inter,num_experts,top_k,activation,swiglu_limit,output_dtype,tile_k,tile_n_ovr",
     [
-        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 64, 32),
-        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 64, 64),
-        (FITQ, (4, 1046), 512, 256, 32, 8, "silu", None, "bf16", 128, 64),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 64, 32),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 64, 64),
         (MUL1, (4, 5), 512, 256, 32, 8, "silu", None, "bf16", 128, 64),
@@ -416,7 +379,7 @@ def test_sm120_k4_decode_edge_routes_and_zero_weights():
     """Masked (-1), OOB, unmapped, duplicate expert routes, zero weights, and all-invalid rows."""
     device = _require_sm120()
     hidden, inter, num_experts, active_experts, top_k = 512, 256, 32, 12, 8
-    for codebook, bits in ((FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))):
+    for codebook, bits in ((MUL1, (4, 5)), (MCG, (4, 5))):
         bundle = _make_bundle(
             codebook=codebook,
             bits=bits,
@@ -563,7 +526,7 @@ def test_sm120_k4_decode_compact_weights_and_kimi_desc10_cap80():
     _assert_bitwise_equal(act_k, exp_k, "kimi E=896 topk=16 cap=80")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(MUL1, (4, 5)), (MCG, (4, 5))])
 def test_sm120_k4_decode_live_rows_cuda_graph_twin(codebook, bits):
     """One captured cap=64 live_rows CUDA graph serves live M=0..64 with zero writes past live_m."""
     device = _require_sm120()
@@ -685,9 +648,8 @@ def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
     assert k16_stock.cta_threads == 256 and k16_stock.pdl_route_stride == 8
 
     device = _require_sm120()
-    # 2. Verify wave_c3_throttle (True/False) and 1-word vs 2-block ws_state on FITQ (4, 1046) + MUL1 topk=16.
+    # 2. Verify wave_c3_throttle (True/False) and 1-word vs 2-block ws_state on MUL1 topk=16.
     for codebook, bits, top_k, out_dtype in (
-        (FITQ, (4, 1046), 8, "bf16"),
         (MUL1, (4, 5), 16, "fp32"),
     ):
         hidden, inter, num_experts, active_experts = 512, 256, 64, 24
@@ -738,7 +700,7 @@ def test_sm120_k4_decode_r2_smem_4cta_wave_throttle_and_topk16_sum():
                 _assert_bitwise_equal(actual, expected[:m], f"r2 {codebook} k={top_k} ovr={ovr} m={m}")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5)), (MCG, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(MUL1, (4, 5)), (MCG, (4, 5))])
 def test_sm120_k4_decode_deadlock_free_low_residency_ctas(codebook, bits):
     """Review #2797 Blocker #1: low-residency serialized persistent CTAs complete deadlock-free and bitwise exact."""
     device = _require_sm120()
@@ -807,7 +769,7 @@ def test_sm120_k4_decode_deadlock_free_low_residency_ctas(codebook, bits):
         _assert_bitwise_equal(actual, expected, f"low_residency_2cta {codebook}{bits}")
 
 
-@pytest.mark.parametrize("codebook,bits", [(FITQ, (4, 1046)), (MUL1, (4, 5))])
+@pytest.mark.parametrize("codebook,bits", [(MUL1, (4, 5))])
 def test_sm120_k4_decode_asymmetric_chunk_mode(codebook, bits):
     """Review #2797 Important #5: asymmetric FC1 N32 / FC2 N64 chunk mode is exact with no OOB writes."""
     device = _require_sm120()

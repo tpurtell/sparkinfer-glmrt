@@ -1,5 +1,5 @@
-"""CPU checks of the routed INT8 FITQ 2.0 decode (#1052): its reference, route table, scratch plan, refusals and
-default-off planning. The GPU half is tests/moe/test_fitq2_routed_a8_decode.py."""
+"""CPU checks of the routed INT8 FITQ 2.0 decode (#1052): its reference, code tables, route table, scratch plan and
+launch bounds. The GPU half is tests/moe/test_fitq2_slots_a8_decode.py."""
 from __future__ import annotations
 
 import inspect
@@ -20,16 +20,23 @@ LOW = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75")
 MARKERS = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
            "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
            "fq6": 1046}
-# The GPU test's fixed set: the 8 low duel pairs, one fq2 + fq3 pair, uniform fq4.
+# The 8 low duel pairs, one fq2 + fq3 pair, uniform fq4.
 CASES = [("fq0p5", "fq2"), ("fq0p75", "fq3"), ("fq1", "fq2p5"), ("fq1p25", "fq3"), ("fq1p5", "fq2"),
          ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq1p5", "fq4"), ("fq2", "fq3"), ("fq4", "fq4")]
 SHAPES = [(128, 128), (256, 256), (2048, 512), (4096, 1536), (4096, 2048), (7168, 2048)]
 
 
+def _fragment_bound(kind: str) -> int:
+    """Largest ``|mul * q - offset|`` over the code's ``q`` range ``[0, 2*centre]`` (fq6: ``q <= 240``)."""
+    mul, off = a8r.a8r_fragment(kind)
+    qmax = (lowref.CODES if kind in LOW else ref2.CODES)[kind].centre2
+    return max(off, mul * qmax - off)
+
+
 def _frag(rng, kind: str, k: int, n: int) -> np.ndarray:
     """Random exact fragments over the code's whole q range."""
     mul, off = a8r.a8r_fragment(kind)
-    qmax = (a8r.a8r_fragment_bound(kind) + off) // mul
+    qmax = (_fragment_bound(kind) + off) // mul
     return (mul * rng.integers(0, qmax + 1, size=(k, n)) - off).astype(np.int64)
 
 
@@ -67,7 +74,7 @@ def test_reference_quantizer_is_round_to_nearest_even():
 @pytest.mark.parametrize("kind", a8r.A8R_CODES)
 def test_fragments_fit_int8_and_the_magic_range(kind):
     mul, off = a8r.a8r_fragment(kind)
-    bound = a8r.a8r_fragment_bound(kind)
+    bound = _fragment_bound(kind)
     assert bound <= 127 and 128 * 127 * bound < 2 ** 22
     if kind in LOW:
         assert (mul, off) == (2, lowref.CODES[kind].centre2)
@@ -230,38 +237,8 @@ def test_route_table_refuses_capacity_above_the_decode_cap():
 
 
 # ------------------------------------------------------------------------------------------------- planner
-_PLAN = dict(size_m=64, hidden_size=2048, intermediate_size=512, tier0_num_experts=128, tier1_num_experts=128,
-             route_num_experts=256, top_k=8, max_m_blocks=128, sms=188, max_shared_mem=101376,
-             force_tile_config=(64, 256, 64, 256), tier0_bits=20050, tier1_bits=2020, trellis_codebook="fitq",
-             rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", moe_block_size=8)
-
-
 def test_a8_decode_is_default_off():
     assert inspect.signature(compile_mixed_trellis).parameters["a8_decode"].default is False
-    # Without the opt-in, INT8 on a decode plan keeps today's refusal.
-    with pytest.raises(ValueError, match="warp-specialized"):
-        compile_mixed_trellis(**_PLAN, activations="a8")
-
-
-@pytest.mark.parametrize(("override", "match"), [
-    (dict(activations="a16"), "activations='a8'"),
-    (dict(warp_specialized=True), "warp_specialized"),
-    (dict(size_m=65), "1..64"),
-    (dict(moe_block_size=16), "moe_block_size"),
-    (dict(activation="swigluoai_uninterleave"), "a8_decode supports"),
-    (dict(tier0_bits=1035, tier1_bits=4), "half-unit"),
-    (dict(trellis_codebook="mcg", tier0_bits=3, tier1_bits=4), "FITQ"),
-    (dict(direct_topk_routes=True), "direct_topk_routes"),
-    (dict(broadcast_suh=True), "broadcast_suh"),
-    (dict(fused_input_rotation=True), "fused_input_rotation"),
-    (dict(decode_schedule="evict_first"), "decode_schedule"),
-    (dict(hidden_size=2000), "multiples of 128"),
-])
-def test_a8_decode_refusals(override, match):
-    """Every refusal fires in the planner before any kernel or device work (this runs without a GPU)."""
-    plan = {**_PLAN, "activations": "a8", **override}
-    with pytest.raises(ValueError, match=match):
-        compile_mixed_trellis(**plan, a8_decode=True)
 
 
 @pytest.mark.parametrize("activation", ["silu", "silu_post_clamp", "situ", "relu2", "clamped_relu2"])
@@ -290,22 +267,21 @@ def test_a8_decode_route_min_blocks_per_mp_targets():
         tw = trellis_tile_u32(MARKERS[c])
         # Coop nt=8 (256 threads): always 3 CTAs/SM (REG <= 80).
         mb8 = a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (tw, tw))
-        assert mb8 == 3 and a8r.a8r_route_reg_cap(mb8, 256) == 80
+        assert mb8 == 3
         # Coop nt=4 (128 threads): 7 CTAs/SM for <= fq2 (REG <= 72), 6 for fq2p5 (<= 80),
         # 5 for fq3/fq3p5/fq4p5 (<= 96), 4 for fq4/fq6 (<= 128).
         mb4 = a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (tw, tw))
         if tw <= 16:
-            assert mb4 == 7 and a8r.a8r_route_reg_cap(mb4, 128) == 72, (c, tw, mb4)
+            assert mb4 == 7, (c, tw, mb4)
         elif tw == 20:
-            assert mb4 == 6 and a8r.a8r_route_reg_cap(mb4, 128) == 80, (c, tw, mb4)
+            assert mb4 == 6, (c, tw, mb4)
         elif tw in (24, 28, 36):
-            assert mb4 == 5 and a8r.a8r_route_reg_cap(mb4, 128) == 96, (c, tw, mb4)
+            assert mb4 == 5, (c, tw, mb4)
         else:
-            assert mb4 == 4 and a8r.a8r_route_reg_cap(mb4, 128) == 128, (c, tw, mb4)
+            assert mb4 == 4, (c, tw, mb4)
         # Split-K q4 FC1@1 (nt=2, splits=2, b_sub=2 -> 256 threads): 3 CTAs/SM when smem fits, else 2.
         mb_sp = a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (tw, tw))
         assert mb_sp in (2, 3)
-        assert a8r.a8r_route_reg_cap(mb_sp, 256) >= 80
 
     # Mixed pairs: max SMEM across both tiers governs residency.
     assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (4, 8)) == 7     # fq0p5 + fq1
@@ -314,74 +290,6 @@ def test_a8_decode_route_min_blocks_per_mp_targets():
     assert a8r.a8r_route_min_blocks_per_mp(2048, 4, a8r.A8R_COOP_BSUB, (32, 36)) == 4   # fq4 + fq4p5
     assert a8r.a8r_route_min_blocks_per_mp(2048, 8, a8r.A8R_COOP_BSUB, (32, 48)) == 3
     assert a8r.a8r_route_min_blocks_per_mp(2048, 2, 2, (32, 48)) == 2
-
-
-@pytest.mark.parametrize(
-    ("hidden", "inter", "activation", "tile_n"),
-    [
-        (2048, 512, "silu", 256),
-        (4096, 1536, "clamped_relu2", 256),
-        (5120, 1152, "silu", 128),
-    ],
-    ids=["qwen4", "nemo_nano_ungated", "non_pow2_h5120_i1152"],
-)
-@pytest.mark.parametrize("live_rows", [False, True])
-def test_a8_decode_kernel_tile_order_axis_and_cache_keys(hidden, inter, activation, tile_n, live_rows):
-    """W4A16MixedTrellisFitqA8Decode wires tile_order / fitq_n64_major / fitq2_routed_layout cleanly across
-    gated, ungated, non-pow2, and live_rows=True shapes with zero input_major cache-key drift."""
-    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
-
-    def _mk(n_exp, bits, **kw):
-        return W4A16FusedMoeKernel(
-            size_m=64, hidden_size=hidden, intermediate_size=inter, num_experts=n_exp, top_k=8,
-            activation=activation, apply_router_weight_on_input=False, zero_fc2_output=False,
-            fc1_tile_n=tile_n, fc1_tile_k=64, fc2_tile_n=tile_n, fc2_tile_k=64,
-            moe_block_size=8, max_m_blocks=64, element_dtype="fp16", weight_layout="trellis_t256",
-            scale_format="e4m3_k32", w13_layout="trellis_t256_proj", trellis_bits=bits,
-            trellis_codebook="fitq", mixed_fitq_row_scales=True, intermediate_rotation=True,
-            full_rotation=True, rotation_input_dtype="bf16", schedule_whole_tiles=True, **kw,
-        )
-
-    k_def = a8r.W4A16MixedTrellisFitqA8Decode(
-        driver=_mk(8, 20175), tier0=_mk(4, 20175), tier1=_mk(4, 10325), live_rows=live_rows,
-    )
-    k_in = a8r.W4A16MixedTrellisFitqA8Decode(
-        driver=_mk(8, 20175, tile_order="option_c_input_major"),
-        tier0=_mk(4, 20175, tile_order="input_major"),
-        tier1=_mk(4, 10325, fitq_n64_major=False),
-        live_rows=live_rows,
-        tile_order="option_c_input_major",
-        fitq_n64_major=False,
-    )
-    k_n64 = a8r.W4A16MixedTrellisFitqA8Decode(
-        driver=_mk(8, 20175, tile_order="option_c_n64_major"),
-        tier0=_mk(4, 20175, tile_order="n64_major"),
-        tier1=_mk(4, 10325, fitq_n64_major=True),
-        live_rows=live_rows,
-        tile_order="option_c_n64_major",
-        fitq_n64_major=True,
-    )
-    assert not k_def.fitq_n64_major and k_def.tile_order == "input_major"
-    assert k_def.fitq2_routed_layout == "option_c_input_major"
-    assert k_def.__cache_key__ == k_in.__cache_key__
-    assert k_n64.fitq_n64_major and k_n64.tile_order == "n64_major"
-    assert k_n64.fitq2_routed_layout == "option_c_n64_major"
-    assert k_n64.__cache_key__ != k_in.__cache_key__
-    with pytest.raises(ValueError, match="conflicting"):
-        a8r.W4A16MixedTrellisFitqA8Decode(
-            driver=_mk(8, 20175, tile_order="option_c_n64_major"),
-            tier0=_mk(4, 20175, tile_order="option_c_n64_major"),
-            tier1=_mk(4, 10325, tile_order="option_c_n64_major"),
-            tile_order="option_c_n64_major",
-            fitq_n64_major=False,
-        )
-    with pytest.raises(ValueError, match="disagrees with driver tile_order"):
-        a8r.W4A16MixedTrellisFitqA8Decode(
-            driver=_mk(8, 20175, tile_order="option_c_n64_major"),
-            tier0=_mk(4, 20175, tile_order="option_c_n64_major"),
-            tier1=_mk(4, 10325, tile_order="option_c_n64_major"),
-            tile_order="option_c_input_major",
-        )
 
 
 @pytest.mark.parametrize("code", a8r.A8R_CODES)
@@ -611,19 +519,13 @@ def test_paired_launch_shape_splitk_and_n128_bounds():
     # 3. N128 coop restores Round 1's 99 KiB // smem_bytes bound (5 CTAs/SM -> 96-reg cap on fq1, fq1p75, etc.).
     for c0, c1 in (("fq1", "fq1"), ("fq1p75", "fq1p75"), ("fq0p5", "fq1"), ("fq1", "fq1p5")):
         thr, mb, smem = a8r.a8r_paired_launch_shape(2048, 8, a8r.A8R_COOP_BSUB, (tw[c0], tw[c1]), sm121=False)
-        assert (thr, mb) == (128, 5) and a8r.a8r_route_reg_cap(mb, thr) == 96, (c0, c1, thr, mb, smem)
+        assert (thr, mb) == (128, 5), (c0, c1, thr, mb, smem)
     for c0, c1 in (("fq1", "fq1"), ("fq0p5", "fq1")):
         thr, mb, smem = a8r.a8r_paired_launch_shape(2048, 8, a8r.A8R_COOP_BSUB, (tw[c0], tw[c1]), sm121=True)
-        assert (thr, mb) == (128, 5) and a8r.a8r_route_reg_cap(mb, thr) == 96, (c0, c1, thr, mb, smem)
+        assert (thr, mb) == (128, 5), (c0, c1, thr, mb, smem)
     # Odd-nkb FC2 (I=384, nkb=3 -> k_step=1) for fq1p25+fq1p75 restores 5 CTAs/SM too.
     thr, mb, _ = a8r.a8r_paired_launch_shape(384, 8, a8r.A8R_COOP_BSUB, (tw["fq1p25"], tw["fq1p75"]), sm121=False)
     assert (thr, mb) == (128, 5)
-
-    # 4. _launch_one_gemm wires a8r_paired_launch_shape for both coop and split-K (never hardcodes min_blocks=1).
-    launch_src = inspect.getsource(a8r.W4A16MixedTrellisFitqA8Decode._launch_one_gemm)
-    assert "a8r_paired_launch_shape" in launch_src
-    assert "min_blocks_per_mp=min_blocks" in launch_src
-    assert "min_blocks_per_mp=1" not in launch_src
 
 
 def test_the_slot_classes_run_the_paired_bodies():
@@ -650,7 +552,7 @@ def test_the_slot_classes_run_the_paired_bodies():
 
 def test_cache_key_includes_code_constants(monkeypatch):
     """Review #4301 regression guard (c): mutating FITQ_K0, FITQ_K1, FITQ2_LOW_CODES, or FITQ2_CODES
-    changes __cache_key__ on both paired and slot decode kernels."""
+    changes __cache_key__ of the slot decode kernel."""
     from b12x.gemm.trellis_linear import _fitq as fitq_mod
     from b12x.gemm.trellis_linear import _fitq2 as fitq2_mod
     from b12x.moe._shared.kernels.w4a16 import fitq2_lowbit as lb
@@ -658,42 +560,29 @@ def test_cache_key_includes_code_constants(monkeypatch):
 
     _mk = _make_cpu_kernel_fixture(2048, 512)
 
-    def _paired_key(b0: int, b1: int):
-        return a8r.W4A16MixedTrellisFitqA8Decode(
-            driver=_mk(8, b0), tier0=_mk(4, b0), tier1=_mk(4, b1)
-        ).__cache_key__
-
     def _slot_key():
         tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES["L"])
         return a8s.W4A16MixedTrellisFitqA8DecodeSlots(
             driver=_mk(8, MARKERS["fq2p5"]), menu_tiers=tiers, slot_class="L", sm121=False
         ).__cache_key__
 
-    base_low = _paired_key(20050, 20100)  # fq0p5 + fq1
-    base_hi = _paired_key(2020, 2030)     # fq2 + fq3
     base_slot = _slot_key()
 
-    # 1. Mutate _fitq.FITQ_K0 -> key changes for paired (low & high) and slots.
+    # 1. Mutate _fitq.FITQ_K0 -> key changes.
     monkeypatch.setattr(fitq_mod, "FITQ_K0", tuple(v ^ 1 for v in fitq_mod.FITQ_K0))
-    assert _paired_key(20050, 20100) != base_low
-    assert _paired_key(2020, 2030) != base_hi
     assert _slot_key() != base_slot
     monkeypatch.undo()
 
-    # 2. Mutate _fitq.FITQ_K1 -> key changes for paired and slots.
+    # 2. Mutate _fitq.FITQ_K1 -> key changes.
     monkeypatch.setattr(fitq_mod, "FITQ_K1", tuple(v ^ 1 for v in fitq_mod.FITQ_K1))
-    assert _paired_key(20050, 20100) != base_low
-    assert _paired_key(2020, 2030) != base_hi
     assert _slot_key() != base_slot
     monkeypatch.undo()
 
     # 3. Mutate FITQ2_LOW_CODES[kind] (centre2 and unit_bits) -> key changes for affected code.
     orig_fq0p5 = lb.FITQ2_LOW_CODES["fq0p5"]
     monkeypatch.setitem(lb.FITQ2_LOW_CODES, "fq0p5", orig_fq0p5._replace(centre2=orig_fq0p5.centre2 + 1))
-    assert _paired_key(20050, 20100) != base_low
     assert _slot_key() != base_slot
     monkeypatch.setitem(lb.FITQ2_LOW_CODES, "fq0p5", orig_fq0p5._replace(unit_bits=orig_fq0p5.unit_bits ^ 1))
-    assert _paired_key(20050, 20100) != base_low
     assert _slot_key() != base_slot
     monkeypatch.undo()
 
@@ -704,7 +593,7 @@ def test_cache_key_includes_code_constants(monkeypatch):
         "fq2",
         type(orig_fq2)(*(orig_fq2._asdict() | {"centre2": orig_fq2.centre2 + 2}).values()),
     )
-    assert _paired_key(2020, 2030) != base_hi
+    assert _slot_key() != base_slot
     monkeypatch.undo()
 
     # 5. _lane_consts_a8r reads _fitq_mod.FITQ_K0/K1 dynamically even on the low_std fallback (fq0p5, fq1).

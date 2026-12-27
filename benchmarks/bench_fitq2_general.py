@@ -1,44 +1,34 @@
 #!/usr/bin/env python3
 """General multi-code routed FITQ 2.0 kernel (#1053 ticket f): the fixed test set and the M/E bench.
 
-Measures a routed MoE layer whose experts use up to four FITQ 2.0 codes against TJ's mix-weighted expectation and
-against the base's paired and flat programs, per path (``a8d`` routed INT8 decode, ``a16d`` A16 decode, ``a8p``
-WS INT8 prefill, ``a16p`` WS A16 prefill), on the CuteAFD layouts as shipped.
+Measures a routed MoE layer whose experts use up to four FITQ 2.0 codes against the mix-weighted expectation from
+its one-code layers, per path (``a8d`` routed INT8 decode, ``a16d`` A16 decode, ``a8p`` WS INT8 prefill, ``a16p``
+WS A16 prefill), on the CuteAFD layouts as shipped.
 
 Fixed set (DESIGN-1053 section 5.1; never a sweep): T1-T6 (three or four codes), P (#1054's 11 scored pairs) and
-F (every code alone). Layer patterns per set: ``hi25/hi50/hi75`` (pairs: share of the higher code, as #1054),
+F (every code alone). Layer patterns per set: ``hi25/hi50/hi75`` (two codes: share of the higher code, as #1054),
 ``run2`` (.55/.35/.10; four codes .40/.30/.20/.10), ``equal``, ``subset`` (the set's lowest and highest code,
-50/50), ``split`` (FC1 at run2's shares, FC2 reversed; pairs 25/75: FC1 and FC2 hold different counts per code),
-``one:<code>`` (S = 1, general arm only), and for correctness runs ``aligned`` (FC1 slot = FC2 slot) and
+50/50), ``split`` (FC1 at run2's shares, FC2 reversed; two codes 25/75: FC1 and FC2 hold different counts per
+code), ``one:<code>`` (S = 1), and for correctness runs ``aligned`` (FC1 slot = FC2 slot) and
 ``perm`` (slot order reversed). FC1 (gate+up) and FC2 (down) codes are drawn separately, so experts mix codes per
 unit as MCQ writes them.
 
-Arms of one group (model, path, set, live rows, routing):
-- ``flat:<c>`` for every code of the set: the base's single-code program. Form ``same`` = the flat program
-  ``(c, c)`` with slot 1 resident-empty (CuteAFD's canonical flat form); where the base refuses it (fq6), the
-  fallback form: a base pair program from the set, bound with every expert in c's tier (#1054 COMMON section 3).
-  The row records the form. ``flat:<c0> again`` repeats the first flat (A/A noise of the cell).
-- ``paired:<pattern>`` for every two-code layer: the base's paired program.
-- ``general:<pattern>`` for every layer, when a general backend is loaded (``--general``).
-All arms of a group run on the same routed inputs, interleaved replay by replay, L2 flushed before each replay.
+Arms of one group (model, path, set, live rows, routing): ``general:<pattern>`` for every layer.
+``general:one:<c0> again`` repeats the first one-code layer (A/A noise of the cell). All arms of a group run on the
+same routed inputs, interleaved replay by replay, L2 flushed before each replay.
 
 Layouts: CuteAFD's identity ``global_to_combined`` and per-unit descriptors (``LP/formats/fitq2.rs:1243-1415``).
-Base arms bind the legacy paired layout: tier counts E per slot, stride E x T, descriptor columns = original
-expert ids, rotations replicated per tier copy, projection-tight slot storage. General arms get the slot ABI form
-(D10): k <= 4 resident slots, one ``total_experts = E`` stride, 3 x E descriptors, E rotation rows.
+Arms bind the slot ABI form (D10): k <= 4 resident slots, one ``total_experts = E`` stride, 3 x E descriptors,
+E rotation rows, projection-tight slot storage.
 
-Scores (TJ Ask #334): ``E = sum_c f_c x T_c`` with ``f_c`` the NOMINAL share of all the layer's experts at code c
-(gated 2/3 gate+up + 1/3 down; ungated 1/2 + 1/2), and ``M/E = T_layer / E``. Report-only columns: the active
-share (experts the routes touch, each once) and the scheduled-work share ``w_c`` (route blocks x output N tiles,
-partial blocks whole), with ``E_active``, ``E_work``. Floors: weight + FP32 row-scale bytes of the touched
-experts at the arch's DRAM bandwidth; ``E/floor``, ``M/floor``; the COMMON safeguard flag ``E < 1.1/1.02 floor``.
+Scores (TJ Ask #334): ``E = sum_c f_c x T_c`` with ``T_c`` the time of ``one:<c>`` and ``f_c`` the NOMINAL share of
+all the layer's experts at code c (gated 2/3 gate+up + 1/3 down; ungated 1/2 + 1/2), and ``M/E = T_layer / E``.
+Report-only columns: the active share (experts the routes touch, each once) and the scheduled-work share ``w_c``
+(route blocks x output N tiles, partial blocks whole), with ``E_active``, ``E_work``. Floors: weight + FP32 row-scale
+bytes of the touched experts at the arch's DRAM bandwidth; ``E/floor``, ``M/floor``; the COMMON safeguard flag
+``E < 1.1/1.02 floor``.
 
-Verdict (TJ Ask #336): the general kernel may replace the paired kernels by default directly only if it is NEVER
-slower in any measured cell; otherwise TJ decides once it is done and dueled. Per cell, general against the paired program (two-code layers) and against the flat program
-(``one:<c>`` against ``flat:<c>``): ``slower`` if the ratio exceeds 1 by more than the cell's A/A noise,
-``within noise`` if above 1 but not beyond it, else ``not slower``. Cells not ``not slower`` are timed again
-(``--confirm``, default 2 more tries: 3 matched pairs only if borderline) and judged on the mean ratio. The
-design's 2% / 5% bar is an info column (``bar_2_5``).
+The design's 2% / 5% bar is an info column (``bar_2_5``).
 
 Capacities (review #3839): every program is compiled at a fixed capacity (CuteAFD's routed ladders below); each
 live row count runs inside a CUDA graph of its capacity's program (INT8 decode: one live_rows graph over
@@ -46,17 +36,12 @@ capacity-sized inputs, the live count in a device word; the other paths: exact r
 the route that capacity resolves to (kernel class, tiles, block, decode schedule; INT8 decode: per GEMM
 ``[nt, b_sub]`` of the capacity's bucket).
 
-Frozen base: ``--write-manifest`` records each base program's machine code (sorted SHA-256 of every function's
-``.text`` in its cached objects); ``--base-manifest`` refuses a run whose base arms differ from it, so entry
-trees time byte-identical base programs in the same pass.
-
-General backend contract (``--general auto|none|paired-proxy|module:factory``; ``auto`` loads
+General backend contract (``--general auto|module:factory``; ``auto`` loads
 ``b12x.moe._shared.kernels.w4a16.fitq2_slots.bench_backend()`` if the tree has it): an object with
 ``name``; ``refuse(path, markers) -> str | None``; ``compile(options, markers) -> launch`` (options: the path's
 planner options without tier bits or tier counts); ``bind(launch, layer: SlotLayer) -> binding``;
 ``buffers(launch, device, sms)``; ``run(x, weights, ids, binding, buffers, live_rows_ptr=None) -> output``;
-optional ``route(launch, capacity) -> dict``. ``paired-proxy`` runs the base paired program as the "general"
-arm (k <= 2): an A/A check of the verdict machinery on hardware, never a result.
+optional ``route(launch, capacity) -> dict``.
 
 Modes:
     --plan-only sm120|sm121   every program's dispatch and route offline (CPU, no compile)
@@ -104,10 +89,6 @@ TRIPLES = {
 PAIRS = [("fq0p5", "fq1"), ("fq0p75", "fq1p25"), ("fq1", "fq1p5"), ("fq1p25", "fq1p75"), ("fq1p5", "fq2"),
          ("fq1p75", "fq2"), ("fq1p75", "fq2p5"), ("fq2", "fq3"), ("fq3", "fq4"), ("fq3p5", "fq4p5"), ("fq4", "fq5")]
 SETS = {**TRIPLES, **{f"P:{lo}+{hi}": (lo, hi) for lo, hi in PAIRS}}
-# Codes the base path refuses outright (cells holding them are not timed on that path).
-REFUSED = {"a8d": ("fq5",)}
-# Last-resort single-code forms after the set's own pairs (a pair the base plans, the code's tier filled).
-EXTRA_FALLBACK = {"fq6": ("fq4", "fq6"), "fq4": ("fq3p5", "fq4"), "fq5": ("fq4", "fq5")}
 RUN2_SHARES = {2: (0.5, 0.5), 3: (0.55, 0.35, 0.10), 4: (0.40, 0.30, 0.20, 0.10)}
 S_ABI = 4
 
@@ -284,7 +265,7 @@ def _assign(E: int, shares: Sequence[float], seed: int) -> tuple[int, ...]:
 
 
 def patterns(set_name: str, general: bool = False, correctness: bool = False) -> list[str]:
-    """Timed patterns of a set (``one:<c>`` only with a general arm; ``aligned``/``perm`` only for correctness)."""
+    """Patterns of a set (``one:<c>`` only with ``general``; ``aligned``/``perm`` only for correctness)."""
     codes = SETS[set_name]
     out = (["hi25", "hi50", "hi75"] if len(codes) == 2 else ["run2", "equal", "subset"]) + ["split"]
     if general:
@@ -305,7 +286,7 @@ def make_layer(set_name: str, pattern: str, E: int, seed: int = 1053, gated: boo
         return LayerSpec((c,), (0,) * E, (0,) * E, gated)
     if pattern.startswith("hi"):
         if len(codes) != 2:
-            raise ValueError(f"{pattern}: pair sets only")
+            raise ValueError(f"{pattern}: two-code sets only")
         hi = int(pattern[2:]) / 100
         shares = (1 - hi, hi)
     elif pattern == "subset":
@@ -329,8 +310,7 @@ def make_layer(set_name: str, pattern: str, E: int, seed: int = 1053, gated: boo
 # -------------------------------------------------------------------------------------------------- planner options
 def planner_options(model: str, path: str, capacity: int, arch: str) -> dict:
     """The exporter's options for one program (kit-v8 harness.compile_one + h2._compile_one, copied): RTX coordinator
-    programs on sm120, Spark expert programs on sm121; FP32 row scales; the model's SwiGLU clamp; tier counts E
-    each (CuteAFD binds ``weight_num_experts = E x T``)."""
+    programs on sm120, Spark expert programs on sm121; FP32 row scales; the model's SwiGLU clamp."""
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe.fused_moe._impl import _projection_mixed_direct_topk_routes, _projection_mixed_tile_config
@@ -376,10 +356,7 @@ def planner_options(model: str, path: str, capacity: int, arch: str) -> dict:
 @dataclass(frozen=True)
 class Arm:
     name: str
-    kind: str                     # flat | paired | general
     layer: LayerSpec
-    program: tuple[str, ...] = ()  # base program codes (tier0, tier1); general: the layer's slot codes
-    form: str = ""
 
 
 @dataclass
@@ -395,60 +372,21 @@ class Group:
     refused: dict[str, str] = field(default_factory=dict)
 
 
-def flat_forms(code: str, set_name: str) -> list[tuple[str, tuple[str, str], int]]:
-    """Single-code program forms in order: ``same`` (c, c) slot 0; then pairs from the set holding c (lowest other
-    code first), then EXTRA_FALLBACK; each (form, program, tier of c)."""
-    forms = [("same", (code, code), 0)]
-    others = [c for c in by_bytes(SETS[set_name]) if c != code]
-    pairs = [by_bytes((code, o)) for o in others]
-    if code in EXTRA_FALLBACK:
-        pairs.append(by_bytes(EXTRA_FALLBACK[code]))
-    for p in dict.fromkeys(pairs):
-        forms.append((f"fallback:{p[0]}+{p[1]}", p, p.index(code)))
-    return forms
-
-
-def flat_layer(code: str, program: tuple[str, str], tier: int, E: int, gated: bool = True) -> LayerSpec:
-    """Every expert in code's tier of the program (``same``: slot 1 resident-empty)."""
-    codes = (code,) if program[0] == program[1] else program
-    s = codes.index(code)
-    del tier      # the tier is the code's index in the program
-    return LayerSpec(codes, (s,) * E, (s,) * E, gated)
-
-
-def plan_group(model: str, path: str, set_name: str, rows: int, dist: str, general=None,
-               resolve=None, correctness: bool = False) -> Group:
-    """Arms and cells of one group. ``resolve(code, set_name) -> (form, program, tier) | str`` picks the flat form
-    (default: ``same``); ``general``: the loaded backend or None."""
+def plan_group(model: str, path: str, set_name: str, rows: int, dist: str, general, correctness: bool = False) -> Group:
+    """Arms and cells of one group. ``general``: the loaded backend."""
     m = MODELS[model]
-    E = m.experts
     g = Group(model, path, set_name, rows, dist, capacity_of(model, path, rows))
-    refused = [c for c in SETS[set_name] if c in REFUSED.get(path, ())]
-    if refused:
-        g.refused["set"] = f"{path} refuses {','.join(refused)}"
-        return g
-    for code in by_bytes(SETS[set_name]):
-        got = resolve(code, set_name) if resolve else flat_forms(code, set_name)[0]
-        if isinstance(got, str):
-            g.refused[f"flat:{code}"] = got
-            continue
-        form, program, tier = got
-        g.arms[f"flat:{code}"] = Arm(f"flat:{code}", "flat", flat_layer(code, program, tier, E, m.gated),
-                                     program, form)
-    if g.arms:
-        first = next(iter(g.arms.values()))
-        g.arms[first.name + " again"] = replace(first, name=first.name + " again")
-    for pat in patterns(set_name, general is not None, correctness):
-        layer = make_layer(set_name, pat, E, gated=m.gated)
+    for pat in patterns(set_name, True, correctness):
+        layer = make_layer(set_name, pat, m.experts, gated=m.gated)
         g.cells[pat] = layer
-        if len(layer.codes) == 2 and not pat.startswith("one:"):
-            g.arms[f"paired:{pat}"] = Arm(f"paired:{pat}", "paired", layer, layer.codes, "pair")
-        if general is not None:
-            why = general.refuse(path, [MARKERS[c] for c in layer.codes])
-            if why:
-                g.refused[f"general:{pat}"] = why
-            else:
-                g.arms[f"general:{pat}"] = Arm(f"general:{pat}", "general", layer, layer.codes, "slots")
+        why = general.refuse(path, [MARKERS[c] for c in layer.codes])
+        if why:
+            g.refused[f"general:{pat}"] = why
+        else:
+            g.arms[f"general:{pat}"] = Arm(f"general:{pat}", layer)
+    first = next((a for a in g.arms.values() if a.name.startswith("general:one:")), None)
+    if first is not None:
+        g.arms[first.name + " again"] = replace(first, name=first.name + " again")
     return g
 
 
@@ -458,15 +396,8 @@ def expected(layer: LayerSpec, flat_us: dict[str, float], shares: dict[str, floa
     return sum(f[c] * flat_us[c] for c in layer.codes if f[c] > 0)
 
 
-def verdict(ratio: float, aa: float) -> str:
-    """TJ Ask #336, per cell: entry time / base time against the cell's A/A noise."""
-    if ratio <= 1.0:
-        return "not slower"
-    return "within noise" if ratio - 1.0 <= aa else "slower"
-
-
 def bar_2_5(m: float, e: float) -> bool:
-    """Info only (the design's bar, dropped from the verdict by Ask #336): M - E <= max(5% E, 1.5 us)."""
+    """Info only (the design's bar): M - E <= max(5% E, 1.5 us)."""
     return m - e <= max(0.05 * e, 1.5)
 
 
@@ -491,7 +422,7 @@ def floor_us(model: str, layer: LayerSpec, ids: torch.Tensor, arch: str) -> floa
 
 def score_cell(layer: LayerSpec, us: dict[str, float], flat_us: dict[str, float], aa: float, pat: str,
                shares_active: dict[str, float], shares_work: dict[str, float], floor: float) -> dict:
-    """One cell's scores from the arm times of its group."""
+    """One cell's scores from the arm times of its group (``flat_us``: its one-code layers' times)."""
     out: dict = {"pattern": pat, "codes": list(layer.codes), "k": len(layer.codes), "aa": round(aa, 5),
                  "f_nominal": {c: round(v, 4) for c, v in layer.nominal().items()},
                  "f_active": {c: round(v, 4) for c, v in shares_active.items()},
@@ -501,31 +432,14 @@ def score_cell(layer: LayerSpec, us: dict[str, float], flat_us: dict[str, float]
         out.update(E=round(E, 3), E_active=round(expected(layer, flat_us, shares_active), 3),
                    E_work=round(expected(layer, flat_us, shares_work), 3), E_over_floor=round(E / floor, 4),
                    E_below_floor_guard=E < 1.1 / 1.02 * floor)
-        for kind in ("paired", "general"):
-            t = us.get(f"{kind}:{pat}")
-            if t is not None:
-                out[f"{kind}_us"] = round(t, 3)
-                out[f"{kind}_M_over_E"] = round(t / E, 4)
-                out[f"{kind}_M_over_E_active"] = round(t / out["E_active"], 4)
-                out[f"{kind}_M_over_E_work"] = round(t / out["E_work"], 4)
-                out[f"{kind}_M_over_floor"] = round(t / floor, 4)
-                out[f"{kind}_bar_2_5"] = bar_2_5(t, E)
-                out[f"{kind}_slower_than_every_flat"] = t > max(flat_us[c] for c in layer.used)
-    gen = us.get(f"general:{pat}")
-    if gen is not None:
-        if f"paired:{pat}" in us:
-            r = gen / us[f"paired:{pat}"]
-            out.update(vs_paired=round(r, 4), verdict_vs_paired=verdict(r, aa))
-        if pat.startswith("one:"):
-            c = pat.split(":", 1)[1]
-            if c in flat_us:
-                r = gen / flat_us[c]
-                out.update(vs_flat=round(r, 4), verdict_vs_flat=verdict(r, aa))
+        t = us.get(f"general:{pat}")
+        if t is not None:
+            out.update(general_us=round(t, 3), general_M_over_E=round(t / E, 4),
+                       general_M_over_E_active=round(t / out["E_active"], 4),
+                       general_M_over_E_work=round(t / out["E_work"], 4), general_M_over_floor=round(t / floor, 4),
+                       general_bar_2_5=bar_2_5(t, E),
+                       general_slower_than_every_flat=t > max(flat_us[c] for c in layer.used))
     return out
-
-
-def needs_confirm(cell: dict) -> bool:
-    return any(cell.get(k) in ("slower", "within noise") for k in ("verdict_vs_paired", "verdict_vs_flat"))
 
 
 # ---------------------------------------------------------------------------------------------- general backends
@@ -552,42 +466,9 @@ class SlotLayer:
         return [(self.markers[s], self.counts[s]) for s in range(k)] + [(0, (0, 0, 0))] * (S_ABI - k)
 
 
-class PairedProxy:
-    """A/A check only: the base paired program as the "general" arm (k <= 2), bound in the legacy layout."""
-
-    name = "paired-proxy"
-
-    def refuse(self, path, markers):
-        return None if len(markers) <= 2 else "paired-proxy: k > 2"
-
-    def compile(self, options, markers):
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
-
-        bits = (markers[0], markers[0]) if len(markers) == 1 else tuple(markers)
-        E = options["route_num_experts"]      # the legacy layout: tier counts E each
-        return compile_mixed_trellis(**dict(options, tier0_bits=bits[0], tier1_bits=bits[1], tier0_num_experts=E,
-                                            tier1_num_experts=E))
-
-    def bind(self, launch, layer: SlotLayer):
-        return legacy_bind(launch, layer)
-
-    def buffers(self, launch, device, sms):
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_buffers
-
-        return make_mixed_trellis_buffers(launch, device=device, sms=sms)
-
-    def run(self, x, weights, ids, binding, buffers, live_rows_ptr=None):
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import run_bound_mixed_trellis
-
-        kw = {"live_rows_ptr": live_rows_ptr} if live_rows_ptr is not None else {}
-        return run_bound_mixed_trellis(x, weights, ids, binding, buffers, **kw)
-
-
 def load_general(spec: str):
     if spec in ("", "none"):
         return None
-    if spec == "paired-proxy":
-        return PairedProxy()
     if spec == "auto":
         try:
             mod = importlib.import_module(GENERAL_MODULE)
@@ -672,7 +553,7 @@ class Weights:
     def slot(self, code: str, fc1_experts: Sequence[int], fc2_experts: Sequence[int]):
         """One slot's prepared tier: projection-tight [gate | up] planes for fc1_experts, down planes for
         fc2_experts (empty projections get one dummy plane / stub, as CuteAFD's resident-empty slots); the tier
-        count is the slot's own FC1 count (legacy_bind widens it to E)."""
+        count is the slot's own FC1 count."""
         from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
         key = (code, tuple(fc1_experts), tuple(fc2_experts))
@@ -712,63 +593,6 @@ class Weights:
 
     def drop(self):
         self._slots.clear()
-
-
-def legacy_layout(layer: LayerSpec, E: int):
-    """(tier ids gate/up/down per expert, tier codes): the base's two-tier legacy form. One code = CuteAFD's canonical
-    flat form [x, x], slot 1 resident-empty."""
-    if len(layer.codes) > 2:
-        raise ValueError("the legacy paired layout holds at most two codes")
-    codes = layer.codes if len(layer.codes) == 2 else (layer.codes[0], layer.codes[0])
-    return (layer.fc1, layer.fc1, layer.fc2), codes
-
-
-def _empty_like(tier, marker: int, experts: int):
-    """A resident-empty slot of the same code (CuteAFD keeps the E stride, counts 0): one dummy W13 plane and one
-    dummy W2 expert viewed from ``tier``, empty row-scale tables."""
-    from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
-
-    H, I = int(tier.hidden_size), int(tier.intermediate_size)
-    words = int(trellis_tile_u32(marker))
-    plane = (H // 16) * (I // 16) * words
-    empty = torch.empty(0, dtype=tier.w13_global_scale.dtype, device=tier.w13.device)
-    return replace(tier, w13=tier.w13.reshape(-1)[:plane], w2=tier.w2.reshape(-1)[:plane], num_experts=experts,
-                   w13_global_scale=empty, w2_global_scale=empty)
-
-
-def legacy_bind(launch, layer: SlotLayer):
-    """Bind a base program on CuteAFD's legacy layout: tier counts E, stride E x T, identity global_to_combined,
-    descriptor columns = expert ids (-1 padding), rotations replicated per tier copy, projection-tight storage.
-    One code = the canonical flat form [x, x] (slot 1 resident-empty)."""
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
-        MixedTrellisRotations,
-        bind_mixed_trellis,
-        build_projection_tiered_maps,
-    )
-
-    spec = layer.spec
-    E = spec.experts
-    (gate, up, down), _ = legacy_layout(spec, E)
-    T = 2
-    tiers = [replace(t, num_experts=E) for t in layer.tiers]
-    if len(tiers) == 1:
-        tiers.append(_empty_like(tiers[0], layer.markers[0], E))
-    device = layer.descriptor.device
-    mapping, descriptor = build_projection_tiered_maps(gate if spec.gated else None, up, down, tier_slots=(E,) * T,
-                                                      device=device)
-    counts = spec.counts() + ((0, 0, 0),) * (T - len(spec.codes))
-    rot = layer.rotations
-
-    def rep(t):
-        return None if t is None else t.repeat(T, 1).contiguous()
-
-    suh = (lambda t: t[:1].contiguous()) if launch.broadcast_suh else rep
-    gate_suh = suh(rot.gate_suh)
-    up_suh = gate_suh if launch.broadcast_suh and rot.gate_suh is not None else suh(rot.up_suh)
-    rotations = MixedTrellisRotations(intermediate=rep(rot.intermediate), gate_suh=gate_suh, up_suh=up_suh,
-                                      down_svh=rep(rot.down_svh))
-    return bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-                              gate_experts=(counts[0][0], counts[1][0]), up_experts=(counts[0][1], counts[1][1]))
 
 
 def slot_layer(spec: LayerSpec, w: Weights) -> SlotLayer:
@@ -859,8 +683,8 @@ def code_hash(launch) -> str | None:
     return h.hexdigest()[:32]
 
 
-def program_key(model, path, capacity, kind, codes) -> str:
-    return f"{model}:{path}:{capacity}:{kind}:{'+'.join(codes)}"
+def program_key(model, path, capacity, codes) -> str:
+    return f"{model}:{path}:{capacity}:general:{'+'.join(codes)}"
 
 
 # -------------------------------------------------------------------------------------------------------- timing
@@ -952,11 +776,10 @@ class Runner:
         self.a = args
         self.arch = args.arch
         self.general = load_general(args.general)
+        if self.general is None:
+            raise SystemExit(f"--general {args.general}: no slot backend")
         self.out = open(args.out, "a") if args.out else None
         self.programs: dict[str, tuple] = {}
-        self.forms: dict[tuple, object] = {}
-        self.manifest_in = json.load(open(args.base_manifest)) if args.base_manifest else None
-        self.manifest_out: dict[str, str] = {}
         self.bufs: dict[str, object] = {}
 
     def write(self, **row):
@@ -967,63 +790,22 @@ class Runner:
             self.out.flush()
 
     # ---------------------------------------------------------------- programs
-    def program(self, model, path, capacity, kind, codes):
-        """(launch, kernel, route) of a base program (codes = tier0, tier1) or a general one (codes = slots)."""
-        key = program_key(model, path, capacity, kind, codes)
+    def program(self, model, path, capacity, codes):
+        """(launch, kernel, route) of the program of a layer's slot codes."""
+        key = program_key(model, path, capacity, codes)
         if key in self.programs:
             return self.programs[key]
         opts = planner_options(model, path, capacity, self.arch)
         with _record_compile() as rec:
-            if kind == "general":
-                base = {k: v for k, v in opts.items() if k not in ("tier0_num_experts", "tier1_num_experts")}
-                launch = self.general.compile(base, [MARKERS[c] for c in codes])
-            else:
-                from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
-
-                launch = compile_mixed_trellis(**dict(opts, tier0_bits=MARKERS[codes[0]],
-                                                      tier1_bits=MARKERS[codes[1]]))
+            base = {k: v for k, v in opts.items() if k not in ("tier0_num_experts", "tier1_num_experts")}
+            launch = self.general.compile(base, [MARKERS[c] for c in codes])
         kernel = next((k for k in rec.seen if type(k).__name__.startswith(("W4A16", "Fitq"))), None)
         route = route_of(kernel, launch, capacity)
-        if kind == "general" and hasattr(self.general, "route"):
+        if hasattr(self.general, "route"):
             route.update(self.general.route(launch, capacity) or {})
-        h = code_hash(launch)
-        if kind != "general":
-            if h is None and (self.a.write_manifest or self.manifest_in is not None):
-                raise SystemExit(f"base program {key}: no machine-code hash (compile cache root or cached objects "
-                                 "missing), so the frozen-base manifest can be neither written nor checked")
-            if self.manifest_in is not None and self.manifest_in.get(key) is None:
-                raise SystemExit(f"base program {key}: the frozen-base manifest has no hash for it")
-            self.manifest_out[key] = h
-            if self.manifest_in is not None and self.manifest_in.get(key) != h:
-                raise SystemExit(f"base program {key}: machine code {h} differs from the frozen base "
-                                 f"{self.manifest_in.get(key)}")
         self.programs[key] = (launch, kernel, route)
-        self.write(kind="program", key=key, route=route, code_hash=h)
+        self.write(kind="program", key=key, route=route, code_hash=code_hash(launch))
         return self.programs[key]
-
-    def resolve(self, model, path):
-        """Flat-form resolver: the first form the base plans (a refusal is a planner ValueError)."""
-        def go(code, set_name):
-            ck = (model, path, code, set_name)
-            if ck not in self.forms:
-                errs = []
-                for form, program, tier in flat_forms(code, set_name):
-                    try:
-                        for cap in capacities(model, path):
-                            self.program(model, path, cap, "base", program)
-                    except ValueError as e:
-                        errs.append(f"{form}: {str(e)[:160]}")
-                        continue
-                    self.forms[ck] = (form, program, tier)
-                    self.write(kind="form", model=model, path=path, set=set_name, code=code, form=form,
-                               program=list(program), rejected=errs)
-                    break
-                else:
-                    self.forms[ck] = "no form plans: " + " | ".join(errs)
-                    self.write(kind="form", model=model, path=path, set=set_name, code=code, form=None,
-                               rejected=errs)
-            return self.forms[ck]
-        return go
 
     def planned(self):
         a = self.a
@@ -1038,20 +820,16 @@ class Runner:
                             yield model, set_name, path, rows, dist
 
     def compile_all(self):
-        """Compile (or, offline, plan) every program the selected groups need; general programs too."""
+        """Compile (or, offline, plan) every program the selected groups need."""
         n_ok = n_bad = 0
         for model, set_name, path, rows, dist in self.planned():
             if dist != self.a.dists.split(",")[0]:
                 continue
             try:
-                g = plan_group(model, path, set_name, rows, dist, self.general, self.resolve(model, path),
-                               self.a.correctness)
+                g = plan_group(model, path, set_name, rows, dist, self.general, self.a.correctness)
                 for arm in g.arms.values():
-                    if arm.kind == "flat":
-                        continue
                     try:
-                        self.program(model, path, g.capacity, "general" if arm.kind == "general" else "base",
-                                     arm.program)
+                        self.program(model, path, g.capacity, arm.layer.codes)
                         n_ok += 1
                     except ValueError as e:
                         n_bad += 1
@@ -1079,7 +857,6 @@ class Runner:
         weights: dict[str, Weights] = {}
         last_set = None
         nvml = Nvml(self.arch)
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_buffers, run_bound_mixed_trellis
 
         for model, set_name, path, rows, dist in self.planned():
             if set_name != last_set:      # fixtures live for one set (all its paths and rows)
@@ -1090,8 +867,7 @@ class Runner:
             w = weights.setdefault(model, Weights(model, dev))
             t0 = time.monotonic()
             try:
-                g = plan_group(model, path, set_name, rows, dist, self.general, self.resolve(model, path),
-                               a.correctness)
+                g = plan_group(model, path, set_name, rows, dist, self.general, a.correctness)
             except Exception as e:  # noqa: BLE001
                 self.write(kind="error", model=model, path=path, set=set_name, rows=rows, dist=dist,
                            error=f"{type(e).__name__}: {str(e)[:400]}")
@@ -1117,31 +893,16 @@ class Runner:
                     alias[name] = name[: -len(" again")]
                     continue
                 try:
-                    kind = "general" if arm.kind == "general" else "base"
-                    launch, kernel, route = self.program(model, path, cap, kind, arm.program)
-                    if arm.kind == "general":
-                        binding = self.general.bind(launch, slot_layer(arm.layer, w))
-                        bkey = program_key(model, path, cap, kind, arm.program)
-                        if bkey not in self.bufs:
-                            self.bufs[bkey] = self.general.buffers(launch, dev, int(props.multi_processor_count))
-                        bufs = self.bufs[bkey]
+                    launch, kernel, route = self.program(model, path, cap, arm.layer.codes)
+                    binding = self.general.bind(launch, slot_layer(arm.layer, w))
+                    bkey = program_key(model, path, cap, arm.layer.codes)
+                    if bkey not in self.bufs:
+                        self.bufs[bkey] = self.general.buffers(launch, dev, int(props.multi_processor_count))
+                    bufs = self.bufs[bkey]
 
-                        def fn(i, b=binding, f=bufs):
-                            xi, wi, ii = dev_inputs[i]
-                            return self.general.run(xi, wi, ii, b, f, live if path == "a8d" else None)
-                    else:
-                        binding = legacy_bind(launch, slot_layer(arm.layer, w))
-                        bkey = program_key(model, path, cap, kind, arm.program)
-                        if bkey not in self.bufs:
-                            self.bufs[bkey] = make_mixed_trellis_buffers(launch, device=dev,
-                                                                         sms=int(props.multi_processor_count))
-                        bufs = self.bufs[bkey]
-
-                        def fn(i, b=binding, f=bufs):
-                            xi, wi, ii = dev_inputs[i]
-                            if path == "a8d":
-                                return run_bound_mixed_trellis(xi, wi, ii, b, f, live_rows_ptr=live)
-                            return run_bound_mixed_trellis(xi, wi, ii, b, f)
+                    def fn(i, b=binding, f=bufs):
+                        xi, wi, ii = dev_inputs[i]
+                        return self.general.run(xi, wi, ii, b, f, live if path == "a8d" else None)
                     for i in range(n):
                         y = fn(i)
                     torch.cuda.synchronize()
@@ -1156,7 +917,7 @@ class Runner:
                             fn(i)
                         gs.append(cg)
                     graphs[name] = gs
-                    meta[name] = dict(form=arm.form, program=list(arm.program), route=route)
+                    meta[name] = dict(program=list(arm.layer.codes), route=route)
                     keep.append((binding, bufs, fn))
                 except Exception as e:  # noqa: BLE001 - one arm fails, the others still time
                     self.write(kind="arm error", model=model, path=path, set=set_name, rows=rows, dist=dist, arm=name,
@@ -1168,26 +929,11 @@ class Runner:
                 for cg in gs:
                     cg.replay()
             torch.cuda.synchronize()
-            tries = []
-            for attempt in range(1 + max(a.confirm, 0)):
-                us, runs = time_arms(graphs, a.replays if not path.endswith("p") else a.prefill_replays, a.runs,
-                                     flush, alias, nvml.sample)
-                cells = self._score(g, us, inputs, rows)
-                tries.append((us, runs, cells))
-                if attempt >= a.confirm or not any(needs_confirm(c) for c in cells.values()):
-                    break
-            us, runs, cells = tries[-1]
-            if len(tries) > 1:      # borderline: judge on the mean ratio over the tries
-                for pat, c in cells.items():
-                    for k in ("vs_paired", "vs_flat"):
-                        if k in c:
-                            vals = [t[2][pat][k] for t in tries if k in t[2][pat]]
-                            aas = [t[2][pat]["aa"] for t in tries]
-                            c[k + "_tries"] = vals
-                            c[k] = round(statistics.mean(vals), 4)
-                            c["verdict_" + k] = verdict(c[k], statistics.mean(aas))
+            us, runs = time_arms(graphs, a.replays if not path.endswith("p") else a.prefill_replays, a.runs, flush, alias,
+                                 nvml.sample)
+            cells = self._score(g, us, inputs, rows)
             head = dict(model=model, path=path, set=set_name, rows=rows, dist=dist, capacity=cap, arch=self.arch,
-                        tries=len(tries), **nvml.take())
+                        **nvml.take())
             for name in list(graphs) + list(alias):
                 self.write(kind="arm", **head, arm=name, us=round(us[name], 3), runs_us=[round(v, 3) for v in runs[name]],
                            **meta.get(alias.get(name, name), {}))
@@ -1197,7 +943,7 @@ class Runner:
             del graphs, keep
 
     def _score(self, g: Group, us: dict, inputs, rows) -> dict:
-        flat_us = {name.split(":", 1)[1]: t for name, t in us.items() if name.startswith("flat:")
+        flat_us = {name.split(":", 2)[2]: t for name, t in us.items() if name.startswith("general:one:")
                    and not name.endswith(" again")}
         again = [k for k in us if k.endswith(" again")]
         aa = abs(us[again[0]] - us[again[0][: -len(" again")]]) / us[again[0][: -len(" again")]] if again else 0.0
@@ -1213,14 +959,6 @@ class Runner:
             fl = statistics.mean(floor_us(g.model, layer, ids, self.arch) for _, _, ids in inputs)
             out[pat] = score_cell(layer, us, flat_us, aa, pat, mean(act), mean(wk), fl)
         return out
-
-    def finish(self):
-        if self.a.write_manifest:
-            missing = sorted(k for k, v in self.manifest_out.items() if v is None)
-            if missing:
-                raise SystemExit(f"manifest not written: {len(missing)} base programs without a hash, e.g. {missing[0]}")
-            with open(self.a.write_manifest, "w") as f:
-                json.dump(self.manifest_out, f, indent=1, sort_keys=True)
 
 
 # --------------------------------------------------------------------------------------------------- plan-only
@@ -1252,7 +990,7 @@ _WORKER: dict = {}
 
 def _compile_worker(job):
     """One program in a pool process (offline target set once per process)."""
-    model, path, cap, kind, codes, arch, general = job
+    model, path, cap, codes, arch, general = job
     t0 = time.monotonic()
     if "ready" not in _WORKER:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -1261,17 +999,11 @@ def _compile_worker(job):
         describe_target(arch)
         _WORKER["ready"] = True
         _WORKER["general"] = load_general(general)
-    key = program_key(model, path, cap, kind, codes)
+    key = program_key(model, path, cap, codes)
     try:
         opts = planner_options(model, path, cap, arch)
-        if kind == "general":
-            base = {k: v for k, v in opts.items() if k not in ("tier0_num_experts", "tier1_num_experts")}
-            launch = _WORKER["general"].compile(base, [MARKERS[c] for c in codes])
-        else:
-            from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
-
-            mt._CACHE.clear()
-            launch = mt.compile_mixed_trellis(**dict(opts, tier0_bits=MARKERS[codes[0]], tier1_bits=MARKERS[codes[1]]))
+        base = {k: v for k, v in opts.items() if k not in ("tier0_num_experts", "tier1_num_experts")}
+        launch = _WORKER["general"].compile(base, [MARKERS[c] for c in codes])
         return dict(kind="compiled program", key=key, code_hash=code_hash(launch), seconds=round(time.monotonic() - t0, 1))
     except BaseException as e:  # noqa: BLE001 - SystemExit too: a lost task would hang the pool
         return dict(kind="compile error", key=key, error=f"{type(e).__name__}: {str(e)[:400]}",
@@ -1285,7 +1017,7 @@ def compile_parallel(a, argv) -> int:
     import subprocess
 
     keep = [x for x in argv if x not in ("--compile-only",)]
-    drop_next = {"--jobs", "--out", "--write-manifest", "--base-manifest"}
+    drop_next = {"--jobs", "--out"}
     plan_argv, skip = [], False
     for x in keep:
         if skip:
@@ -1306,8 +1038,8 @@ def compile_parallel(a, argv) -> int:
     jobs = []
     for r in rows:
         if r.get("kind") == "program":
-            model, path, cap, kind, codes = r["key"].split(":")
-            jobs.append((model, path, int(cap), kind, tuple(codes.split("+")), a.arch, a.general))
+            model, path, cap, _, codes = r["key"].split(":")
+            jobs.append((model, path, int(cap), tuple(codes.split("+")), a.arch, a.general))
     out = open(a.out, "a") if a.out else None
 
     def emit(row):
@@ -1318,7 +1050,7 @@ def compile_parallel(a, argv) -> int:
             out.flush()
 
     for r in rows:
-        if r.get("kind") in ("form", "refused", "error"):
+        if r.get("kind") in ("refused", "error"):
             emit(r)
     emit(dict(kind="head", mode="compile", arch=a.arch, commit=_commit(), programs=len(jobs), jobs=a.jobs))
     bad, t0 = 0, time.monotonic()
@@ -1332,7 +1064,7 @@ def compile_parallel(a, argv) -> int:
 
 # ----------------------------------------------------------------------------------------------------- report
 def report(path: str) -> str:
-    """Markdown base tables per (arch, path, model) from a results file."""
+    """Markdown tables per (arch, path, model) from a results file."""
     rows = [json.loads(line) for line in open(path) if line.strip()]
     cells = [r for r in rows if r.get("kind") == "cell"]
     arms = [r for r in rows if r.get("kind") == "arm"]
@@ -1342,34 +1074,28 @@ def report(path: str) -> str:
     for arch, p, model in keys:
         cs = [c for c in cells if (c["arch"], c["path"], c["model"]) == (arch, p, model)]
         out.append(f"\n### {arch} {p} {model}: {len(cs)} cells\n")
-        out.append("| set | pattern | rows | dist | cap | E us | paired M/E | general M/E | vs paired | vs flat "
-                   "| E/floor | f nominal | w work |")
-        out.append("|---|---|---:|---|---:|---:|---:|---:|---|---|---:|---|---|")
+        out.append("| set | pattern | rows | dist | cap | E us | general M/E | E/floor | f nominal "
+                   "| w work |")
+        out.append("|---|---|---:|---|---:|---:|---:|---:|---|---|")
         for c in sorted(cs, key=lambda c: (c["set"], c["pattern"], c["rows"], c["dist"])):
             fmt = lambda v: "" if v is None else f"{v:.3f}" if isinstance(v, float) else str(v)  # noqa: E731
-            vp = f"{fmt(c.get('vs_paired'))} {c.get('verdict_vs_paired', '')}".strip()
-            vf = f"{fmt(c.get('vs_flat'))} {c.get('verdict_vs_flat', '')}".strip()
             out.append(f"| {c['set']} | {c['pattern']} | {c['rows']} | {c['dist']} | {c['capacity']} "
-                       f"| {fmt(c.get('E'))} | {fmt(c.get('paired_M_over_E'))} | {fmt(c.get('general_M_over_E'))} "
-                       f"| {vp} | {vf} | {fmt(c.get('E_over_floor'))} "
+                       f"| {fmt(c.get('E'))} | {fmt(c.get('general_M_over_E'))} | {fmt(c.get('E_over_floor'))} "
                        f"| {' '.join(f'{k}={v:.2f}' for k, v in c['f_nominal'].items())} "
                        f"| {' '.join(f'{k}={v:.2f}' for k, v in c['w_work'].items())} |")
-        pm = [c["paired_M_over_E"] for c in cs if "paired_M_over_E" in c]
-        gmv = [c["general_M_over_E"] for c in cs if "general_M_over_E" in c]
-        slow = [c for c in cs if c.get("paired_slower_than_every_flat")]
-        verdicts = [c.get(k) for c in cs for k in ("verdict_vs_paired", "verdict_vs_flat") if c.get(k)]
-        out.append(f"\npaired M/E geomean {gm(pm):.4f} (max {max(pm, default=float('nan')):.4f}, {len(pm)} cells); "
-                   f"general M/E geomean {gm(gmv):.4f} ({len(gmv)} cells); verdicts: "
-                   f"{ {v: verdicts.count(v) for v in sorted(set(verdicts))} }; paired slower than every one of its "
-                   f"flats in {len(slow)} cells: {sorted({(c['set'], c['pattern']) for c in slow})[:12]}")
+        gmv = [c["general_M_over_E"] for c in cs if len(c["codes"]) > 1 and "general_M_over_E" in c]
+        slow = [c for c in cs if len(c["codes"]) > 1 and c.get("general_slower_than_every_flat")]
+        out.append(f"\ngeneral M/E geomean {gm(gmv):.4f} (max {max(gmv, default=float('nan')):.4f}, {len(gmv)} cells); "
+                   f"slower than every one of its one-code layers in {len(slow)} cells: "
+                   f"{sorted({(c['set'], c['pattern']) for c in slow})[:12]}")
         fl = {}
         for r in arms:
-            if (r["arch"], r["path"], r["model"]) == (arch, p, model) and r["arm"].startswith("flat:") \
+            if (r["arch"], r["path"], r["model"]) == (arch, p, model) and r["arm"].startswith("general:one:") \
                     and not r["arm"].endswith(" again"):
-                fl.setdefault((r["arm"][5:], r["rows"]), []).append(r["us"])
+                fl.setdefault((r["arm"].split(":", 2)[2], r["rows"]), []).append(r["us"])
         codes = by_bytes({c for c, _ in fl})
         rws = sorted({r for _, r in fl})
-        out.append("\nflat (single-code) times, median over groups (us):\n")
+        out.append("\none-code layer times, median over groups (us):\n")
         out.append("| code | " + " | ".join(str(r) for r in rws) + " |")
         out.append("|---|" + "---:|" * len(rws))
         for c in codes:
@@ -1383,23 +1109,20 @@ def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--models", default="q4,glmf")
     p.add_argument("--paths", default="a8d,a16d,a8p,a16p")
-    p.add_argument("--sets", default="all", help="comma list of T1..T6, P:<lo>+<hi>, 'P' (all pairs), 'all'")
+    p.add_argument("--sets", default="all", help="comma list of T1..T6, P:<lo>+<hi>, 'P' (all two-code sets), 'all'")
     p.add_argument("--rows", default="", help="override the path's live rows")
     p.add_argument("--dists", default="uniform,zipf")
     p.add_argument("--arch", default=os.environ.get("JUDGE_ARCH", "sm120"), choices=("sm120", "sm121"))
-    p.add_argument("--general", default="auto", help="auto | none | paired-proxy | module:factory")
+    p.add_argument("--general", default="auto", help="auto | module:factory")
     p.add_argument("--correctness", action="store_true", help="also the aligned and perm patterns")
     p.add_argument("--replays", type=int, default=40)
     p.add_argument("--prefill-replays", type=int, default=8)
     p.add_argument("--runs", type=int, default=5)
-    p.add_argument("--confirm", type=int, default=2, help="extra tries for borderline or slower cells")
     p.add_argument("--out", default="")
     p.add_argument("--plan-only", action="store_true")
     p.add_argument("--compile-only", action="store_true")
     p.add_argument("--jobs", type=int, default=1, help="compile-only: processes in the compile pool")
     p.add_argument("--cache-only", action="store_true", help="timing: a program missing from the cache ends the run")
-    p.add_argument("--base-manifest", default="")
-    p.add_argument("--write-manifest", default="")
     p.add_argument("--spark-mem-fraction", type=float, default=float(os.environ.get("SPARK_MEM_FRACTION", "0.5")))
     p.add_argument("--report", default="")
     a = p.parse_args(argv)
@@ -1433,7 +1156,6 @@ def main(argv=None):
         r = Runner(a)
         r.write(kind="head", mode="compile", arch=a.arch, commit=_commit(), general=getattr(r.general, "name", None))
         r.compile_all()
-        r.finish()
         return
     torch.cuda.init()
     from b12x._lib import compiler
@@ -1450,10 +1172,9 @@ def main(argv=None):
     r.write(kind="head", mode="time", arch=a.arch, device=props.name, sms=props.multi_processor_count,
             commit=_commit(), general=getattr(r.general, "name", None), args={k: v for k, v in vars(a).items()
                                                                              if k != "sets_list"},
-            sets=a.sets_list, base_manifest=a.base_manifest or None)
+            sets=a.sets_list)
     with torch.inference_mode():
         r.time_all()
-    r.finish()
     r.write(kind="done")
 
 

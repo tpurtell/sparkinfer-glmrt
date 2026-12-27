@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +17,6 @@ from b12x.moe._shared.kernels.w4a16 import fitq2_slots as fs
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a16_decode as a16g
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_a8_decode as a8s
 from b12x.moe._shared.kernels.w4a16 import fitq2_slots_c6_decode as c6s
-from b12x.moe._shared.kernels.w4a16.fitq2_lowbit_sm120 import W4A16MixedTrellisSM120FitqLowDecode
 from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, trellis_tile_u32
 from tests.moe.test_fitq2_slots_cpu import _counts, _rows
 
@@ -57,12 +55,16 @@ def test_generic_classes_cover_every_a16_code():
     assert a16g.a16g_class_for(_markers("fq4", "fq5p5")) == a16g.A16G_CLASS_ORDER[-1] == "X"
 
 
+# Ring depths of one code alone by (tile N, A slab bytes): fq0p5 .. fq1p75, then fq6.
+_FLAT_DEPTHS = {(64, A_SLAB_M1): (8, 8, 8, 7, 6, 5, 3), (64, A_SLAB_FULL): (8, 7, 7, 6, 6, 5, 2),
+                (32, A_SLAB_FULL): (8, 8, 8, 8, 8, 7, 4)}
+
+
 def _flat_ring(bits, tile_n, a_slab):
-    """The ring of the flat (bits, bits) program: #1052 ``_native_rings`` (low codes, fq6) or C6's ``_b_ring``."""
+    """``(depth, slab bytes)`` of the ring of one code alone (#1052 for the low codes and fq6, C6 for the others)."""
     if bits in FITQ_LOW_LAYOUTS or bits == 6:
-        stub = SimpleNamespace(tier0=SimpleNamespace(trellis_bits=bits), tier1=SimpleNamespace(trellis_bits=bits),
-                               _tier_tile_u32=lambda b: trellis_tile_u32(int(b)), persistent_a_slab_bytes=a_slab)
-        return W4A16MixedTrellisSM120FitqLowDecode._native_rings(stub, tile_n, {})[bits]
+        depth = dict(zip((*FITQ_LOW_LAYOUTS, 6), _FLAT_DEPTHS[tile_n, a_slab], strict=True))[bits]
+        return depth, 32 * (tile_n // 16) * trellis_tile_u32(bits)
     return (3 if bits == 4 and tile_n == 64 else 4), 32 * (tile_n // 16) * 8 * bits
 
 
@@ -156,26 +158,6 @@ def test_a16_path_validation_takes_fq5_and_refuses_aliases():
     with pytest.raises(ValueError, match="unknown path"):
         fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=menu, gated=True,
                                descriptor_bits=9, experts=4, path="a8")
-
-
-def test_a16_dispatch_follows_the_shared_policy_with_the_a16_codes(monkeypatch):
-    def go(*kinds, **kw):
-        return fs.fitq2_slots_dispatch("sm_120", _markers(*kinds), 2048, 512, 16, path="a16_decode", **kw)
-
-    assert go("fq2") == "flat" and go("fq1p25", "fq2") == "paired"
-    assert go("fq1p25", "fq1p75", "fq2") == "general" and go("fq2", slot_package=True) == "general"
-    # fq5 has a paired A16 program but no paired INT8 one: the path picks the program.
-    assert go("fq4", "fq5") == "paired" and go("fq3", "fq4", "fq5") == "general"
-    assert fs.fitq2_slots_dispatch("sm_120", _markers("fq4", "fq5"), 2048, 512, 16, path="a8_decode") == "general"
-    with pytest.raises(ValueError, match="stored-width alias"):
-        fs.fitq2_slots_dispatch("sm_120", [2], 2048, 512, 16, path="a16_decode")
-    # Every path has a slot kernel now, under the same policy; a path without one is still refused by name.
-    assert set(fs._DISPATCH_KINDS) == set(fs.SLOT_DISPATCH_PATHS) and not fs.FITQ2_SLOTS_FASTER_CELLS
-    assert fs.fitq2_slots_dispatch("sm_120", _markers("fq2"), 2048, 512, 1024, path="a16_prefill") == "flat"
-    kinds = {p: k for p, k in fs._DISPATCH_KINDS.items() if p != "a16_prefill"}
-    monkeypatch.setattr(fs, "_DISPATCH_KINDS", kinds)
-    with pytest.raises(ValueError, match="no slot kernel in this tree"):
-        fs.fitq2_slots_dispatch("sm_120", _markers("fq2"), 2048, 512, 16, path="a16_prefill")
 
 
 def test_bench_backend_serves_a16_decode():

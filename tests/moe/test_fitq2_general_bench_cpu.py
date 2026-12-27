@@ -1,8 +1,6 @@
-"""#1053 ticket (f), CPU only: the fixed test set, layer patterns, CuteAFD layouts, scores and offline plans of
+"""#1053 ticket (f), CPU only: the fixed test set, layer patterns, CuteAFD layouts and scores of
 ``benchmarks/bench_fitq2_general.py``.
 
-Every set of DESIGN-1053 section 5.1 (T1-T6, P, F) is planned offline on SM120 and SM121 for every path; the only
-refusal at this base is the routed INT8 decode's fq5 (P:fq4+fq5), and fq6 alone takes the fallback pair form.
 A fake slot backend proves the harness takes three- and four-code general arms without edits.
 """
 
@@ -139,7 +137,7 @@ def test_nominal_active_and_work_shares():
 
 
 def test_expected_uses_nominal_shares_and_skips_unused_codes():
-    layer = bench.flat_layer("fq6", ("fq1p75", "fq6"), 1, 8)      # fallback form: every expert in fq6's tier
+    layer = bench.LayerSpec(("fq1p75", "fq6"), (1,) * 8, (1,) * 8)
     assert layer.codes == ("fq1p75", "fq6") and layer.used == ("fq6",)
     assert bench.expected(layer, {"fq6": 10.0}) == pytest.approx(10.0)
     mix = bench.make_layer("T6", "run2", 288)
@@ -201,59 +199,7 @@ def test_split_layer_slots_have_different_projection_counts():
     assert sum(c[1] for c in counts) == sum(c[2] for c in counts) == 256
 
 
-def test_manifest_refuses_missing_hashes(tmp_path, capsys):
-    """Review #3872: a program without a machine-code hash can neither write nor pass a frozen-base manifest."""
-    common = ["--plan-only", "--arch", "sm120", "--models", "q4", "--paths", "a8d", "--sets", "P:fq1p5+fq2",
-              "--rows", "1", "--dists", "uniform", "--general", "none"]
-    with pytest.raises(SystemExit, match="no machine-code hash"):
-        bench.plan_only(bench.parse(common + ["--write-manifest", str(tmp_path / "m.json")]))
-    nulls = tmp_path / "nulls.json"
-    nulls.write_text(json.dumps({"q4:a8d:1:base:fq1p5+fq1p5": None}))
-    with pytest.raises(SystemExit, match="no machine-code hash"):
-        bench.plan_only(bench.parse(common + ["--base-manifest", str(nulls)]))
-    with pytest.MonkeyPatch.context() as mp:      # a hash exists, but the manifest's entry is null
-        mp.setattr(bench, "code_hash", lambda launch: "abc")
-        with pytest.raises(SystemExit, match="manifest has no hash"):
-            bench.plan_only(bench.parse(common + ["--base-manifest", str(nulls)]))
-    capsys.readouterr()
-
-
 # ------------------------------------------------------------------------------------------------- layouts
-def _cuteafd_descriptor(layer, T):
-    """Pass 1 of CuteAFD's staging planner (``LP/formats/fitq2.rs:1243-1300``), ported: stride E x T, -1
-    padding, ``descriptor[slot * stride + expert] = tier << bits | counts[tier][slot]++`` in expert order."""
-    E = layer.experts
-    stride, bits = E * T, 9 if E <= 512 else 10
-    d = [-1] * (3 * stride)
-    counts = [[0, 0, 0] for _ in range(T)]
-    for e in range(E):
-        for slot, tier in ((0, layer.fc1[e]), (1, layer.fc1[e]), (2, layer.fc2[e])):
-            d[slot * stride + e] = (tier << bits) | counts[tier][slot]
-            counts[tier][slot] += 1
-    return d, counts
-
-
-@pytest.mark.parametrize("E", [256, 288])
-@pytest.mark.parametrize("which", ["P:fq1p75+fq2-hi25", "T4-subset", "flat-fq2", "fallback-fq6"])
-def test_legacy_layout_is_cuteafd_identity(which, E):
-    from b12x.moe._shared.kernels.w4a16.mixed_trellis import build_projection_tiered_maps
-
-    if which == "flat-fq2":
-        layer = bench.flat_layer("fq2", ("fq2", "fq2"), 0, E)
-    elif which == "fallback-fq6":
-        layer = bench.flat_layer("fq6", ("fq1p75", "fq6"), 1, E)
-    else:
-        layer = bench.make_layer(*which.rsplit("-", 1), E)
-    (gate, up, down), codes = bench.legacy_layout(layer, E)
-    mapping, descriptor = build_projection_tiered_maps(gate, up, down, tier_slots=(E, E), device=torch.device("cpu"))
-    want, counts = _cuteafd_descriptor(layer, 2)
-    assert mapping.tolist() == list(range(E))                     # identity global_to_combined
-    assert descriptor.tolist() == want
-    assert [list(c) for c in layer.counts()] + [[0, 0, 0]] * (2 - len(layer.codes)) == counts
-    if which == "flat-fq2":
-        assert codes == ("fq2", "fq2") and counts[1] == [0, 0, 0]    # canonical flat [x, x], slot 1 resident-empty
-
-
 def test_slot_descriptor_is_d10_form():
     layer = bench.make_layer("T5", "run2", 288)
     d = layer.slot_descriptor()
@@ -282,9 +228,6 @@ def test_slot_layer_binds_all_four_abi_slots():
 
 # ------------------------------------------------------------------------------------------------- scores
 def test_verdict_and_bar():
-    assert bench.verdict(0.999, 0.01) == "not slower" and bench.verdict(1.0, 0.0) == "not slower"
-    assert bench.verdict(1.005, 0.01) == "within noise" and bench.verdict(1.02, 0.01) == "slower"
-    assert bench.verdict(1.0001, 0.0) == "slower"
     assert bench.bar_2_5(104.9, 100.0) and not bench.bar_2_5(105.1, 100.0)
     assert bench.bar_2_5(11.4, 10.0) and not bench.bar_2_5(11.6, 10.0)      # 1.5 us small-cell allowance
 
@@ -293,31 +236,35 @@ def test_score_cell_columns():
     pair = bench.make_layer("P:fq1p5+fq2", "hi50", 256)
     one = bench.make_layer("P:fq1p5+fq2", "one:fq2", 256)
     flat = {"fq1p5": 90.0, "fq2": 100.0}
-    us = {"paired:hi50": 99.0, "general:hi50": 99.5, "general:one:fq2": 103.0}
+    us = {"general:hi50": 99.5, "general:one:fq2": 103.0}
     shares = pair.nominal()
     c = bench.score_cell(pair, us, flat, 0.003, "hi50", shares, shares, 50.0)
     E = 0.5 * 90 + 0.5 * 100
-    assert c["E"] == pytest.approx(E) and c["paired_M_over_E"] == pytest.approx(round(99 / E, 4))
-    assert c["vs_paired"] == pytest.approx(round(99.5 / 99, 4)) and c["verdict_vs_paired"] == "slower"
-    assert c["paired_slower_than_every_flat"] is False and c["E_over_floor"] == pytest.approx(round(E / 50, 4))
-    assert bench.needs_confirm(c)
+    assert c["E"] == pytest.approx(E) and c["general_M_over_E"] == pytest.approx(round(99.5 / E, 4))
+    assert c["general_slower_than_every_flat"] is False and c["E_over_floor"] == pytest.approx(round(E / 50, 4))
     c1 = bench.score_cell(one, us, flat, 0.05, "one:fq2", one.nominal(), one.nominal(), 50.0)
-    assert c1["vs_flat"] == pytest.approx(1.03) and c1["verdict_vs_flat"] == "within noise"
-    c2 = bench.score_cell(pair, {"paired:hi50": 101.0}, flat, 0.0, "hi50", shares, shares, 50.0)
-    assert c2["paired_slower_than_every_flat"] is True and "verdict_vs_paired" not in c2 and not bench.needs_confirm(c2)
+    assert c1["general_M_over_E"] == pytest.approx(1.03)
+    c2 = bench.score_cell(pair, {"general:hi50": 101.0}, flat, 0.0, "hi50", shares, shares, 50.0)
+    assert c2["general_slower_than_every_flat"] is True
 
 
 # ------------------------------------------------------------------------------------------------- planning
 def test_plan_group_arms():
-    g = bench.plan_group("q4", "a8d", "T1", 16, "uniform")
-    assert g.capacity == 16 and set(g.cells) == {"run2", "equal", "subset", "split"}
-    assert list(g.arms) == ["flat:fq1p25", "flat:fq1p75", "flat:fq2", "flat:fq1p25 again", "paired:subset"]
-    assert g.arms["paired:subset"].program == ("fq1p25", "fq2")
-    p = bench.plan_group("glmf", "a16p", "P:fq3+fq4", 2752, "zipf")
-    assert p.capacity == 4096 and [a for a in p.arms if a.startswith("paired")] == [
-        "paired:hi25", "paired:hi50", "paired:hi75", "paired:split"]
-    r = bench.plan_group("q4", "a8d", "P:fq4+fq5", 4, "uniform")
-    assert not r.arms and r.refused == {"set": "a8d refuses fq5"}
+    class NoFq5(FakeSlots):
+        def refuse(self, path, markers):
+            return "no fq5" if bench.MARKERS["fq5"] in markers else None
+
+    ones = ["one:fq1p25", "one:fq1p75", "one:fq2"]
+    g = bench.plan_group("q4", "a8d", "T1", 16, "uniform", FakeSlots())
+    assert g.capacity == 16 and list(g.cells) == ["run2", "equal", "subset", "split", *ones]
+    assert list(g.arms) == [*(f"general:{p}" for p in g.cells), "general:one:fq1p25 again"]
+    assert g.arms["general:subset"].layer.codes == ("fq1p25", "fq2")
+    p = bench.plan_group("glmf", "a16p", "P:fq3+fq4", 2752, "zipf", FakeSlots())
+    assert p.capacity == 4096 and [a for a in p.arms if ":one:" not in a] == [
+        "general:hi25", "general:hi50", "general:hi75", "general:split"]
+    r = bench.plan_group("q4", "a8d", "P:fq4+fq5", 4, "uniform", NoFq5())
+    assert list(r.arms) == ["general:one:fq4", "general:one:fq4 again"]
+    assert r.refused == {f"general:{p}": "no fq5" for p in ("hi25", "hi50", "hi75", "split", "one:fq5")}
 
 
 class FakeSlots:
@@ -356,7 +303,7 @@ def test_harness_takes_triple_general_arms_without_edits(capsys):
     general = {r["key"]: r["route"] for r in rows if r["kind"] == "program" and ":general:" in r["key"]}
     assert "q4:a8d:64:general:fq1p25+fq1p75+fq2" in general
     assert "q4:a8d:64:general:fq0p5+fq1p25+fq2+fq3" in general                 # four codes: the free fourth slot
-    assert "q4:a8d:64:general:fq2" in general                                  # S = 1 against the flat program
+    assert "q4:a8d:64:general:fq2" in general                                  # S = 1
     assert general["q4:a8d:64:general:fq1p25+fq1p75+fq2"]["slot_class"] == "L"
     opts, markers = next(c for c in FakeSlots.calls if c[1] == [20125, 20175, 2020])
     assert opts["a8_decode"] and opts["live_rows"] and opts["size_m"] == 64
@@ -368,59 +315,21 @@ def test_harness_takes_triple_general_arms_without_edits(capsys):
 
 def test_load_general():
     assert bench.load_general("none") is None
-    assert bench.load_general("paired-proxy").refuse("a8d", [1, 2, 3]) == "paired-proxy: k > 2"
     assert isinstance(bench.load_general("tests.moe.test_fitq2_general_bench_cpu:fake_backend"), FakeSlots)
     try:
         import b12x.moe._shared.kernels.w4a16.fitq2_slots  # noqa: F401
     except ImportError:
-        assert bench.load_general("auto") is None      # no slot kernel on this tree yet: base arms only
-
-
-def _plan(capsys, arch, model):
-    args = bench.parse(["--plan-only", "--arch", arch, "--models", model, "--dists", "uniform", "--general", "none",
-                        "--rows", ",".join(map(str, sorted({c for p in bench.PATHS
-                                                             for c in bench.capacities(model, p)})))])
-    bench.plan_only(args)
-    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
-
-
-@pytest.mark.parametrize(("arch", "model"), [("sm120", "q4"), ("sm120", "glmf"), ("sm121", "q4"), ("sm121", "glmf2")])
-def test_every_set_plans_offline(capsys, arch, model):
-    """CPU plan test of the whole fixed set: every base program of every set, path and capacity dispatches
-    offline; the only refusal is P:fq4+fq5 on the routed INT8 decode; fq6 alone takes (fq1p75, fq6); the INT8
-    decode records a route per capacity."""
-    rows = _plan(capsys, arch, model)
-    refused = sorted({(r["path"], r["set"], r["arm"], r["error"]) for r in rows if r["kind"] in ("refused", "error")})
-    assert refused == [("a8d", "P:fq4+fq5", "set", "a8d refuses fq5")]
-    forms = {(r["path"], r["code"]): r["form"] for r in rows if r["kind"] == "form"}
-    assert {k: v for k, v in forms.items() if v != "same"} == {(p, "fq6"): "fallback:fq1p75+fq6" for p in bench.PATHS}
-    progs = [r for r in rows if r["kind"] == "program"]
-    keys = {r["key"] for r in progs}
-    for path in bench.PATHS:
-        for cap in bench.capacities(model, path):
-            for lo, hi in bench.PAIRS:
-                if path == "a8d" and "fq5" in (lo, hi):
-                    continue
-                assert f"{model}:{path}:{cap}:base:{lo}+{hi}" in keys
-    for r in progs:
-        route = r["route"]
-        assert route["kernel"], r["key"]
-        if r["key"].split(":")[1] == "a8d":
-            assert route["kernel"] == "W4A16MixedTrellisFitqA8Decode" and route["a8_decode"]
-            assert route["fc1"] and route["fc2"] and route["routes"][-1][0] >= route["capacity"]
-    kernels = {r["route"]["kernel"] for r in progs if r["key"].split(":")[1] == "a8p"}
-    assert kernels <= ({"FitqMixedTrellisSM120LowWSA8Kernel", "FitqMixedTrellisSM120WSA8Kernel",
-                        "FitqMixedTrellisWSA8Kernel"} if arch == "sm120" else {"FitqMixedTrellisWSA8Kernel"})
+        assert bench.load_general("auto") is None      # no slot kernel on this tree
 
 
 def test_report_from_a_results_file(tmp_path):
     rows = [dict(kind="cell", arch="sm120", path="a8d", model="q4", set="P:fq1p5+fq2", pattern="hi50", rows=1,
-                 dist="uniform", capacity=1, E=10.0, paired_M_over_E=1.05, E_over_floor=3.0,
+                 dist="uniform", capacity=1, codes=["fq1p5", "fq2"], E=10.0, general_M_over_E=1.05, E_over_floor=3.0,
                  f_nominal={"fq1p5": 0.5, "fq2": 0.5}, w_work={"fq1p5": 0.4, "fq2": 0.6},
-                 paired_slower_than_every_flat=True),
-            dict(kind="arm", arch="sm120", path="a8d", model="q4", rows=1, arm="flat:fq2", us=10.5)]
+                 general_slower_than_every_flat=True),
+            dict(kind="arm", arch="sm120", path="a8d", model="q4", rows=1, arm="general:one:fq2", us=10.5)]
     f = tmp_path / "r.jsonl"
     f.write_text("\n".join(json.dumps(r) for r in rows))
     text = bench.report(str(f))
-    assert "### sm120 a8d q4: 1 cells" in text and "paired M/E geomean 1.0500" in text
+    assert "### sm120 a8d q4: 1 cells" in text and "general M/E geomean 1.0500" in text
     assert "| fq2 | 10.5 |" in text and "('P:fq1p5+fq2', 'hi50')" in text

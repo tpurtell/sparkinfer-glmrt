@@ -895,7 +895,7 @@ def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation
     legacy_args = {k: v for k, v in args.items() if k not in ("swiglu_limit", "route_num_experts")}
     legacy = resolve_k4_mul1_decode_policy(**legacy_args, has_swiglu_limit=limit is not None)
     assert not legacy.profile_id.startswith("ling3_")
-    for key, value in [("route_num_experts", 256), ("compact_weights", True), ("codebook", "fitq"),
+    for key, value in [("route_num_experts", 256), ("compact_weights", True),
                        ("tier1_bits", 6), ("intermediate_size", 192), ("swiglu_limit", 7.0)]:
         with pytest.raises(ValueError, match="Ling fixed64"):
             ling3_fixed64_decode_policy(**{**args, key: value})

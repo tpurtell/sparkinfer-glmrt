@@ -1,6 +1,6 @@
 """#1053 ticket (b): the FITQ 2.0 slot ABI on the routed INT8 decode, bitwise on the GPU.
 
-Oracle: ``test_fitq2_routed_a8_decode.reference_a8_routed_moe`` (the A16 routed oracle with the bit-exact CPU INT8
+Oracle: ``fitq2_slots_helpers.reference_a8_routed_moe`` (the A16 routed oracle with the bit-exact CPU INT8
 GEMM), per expert, so it takes any number of codes. Every layer of the fixed set (DESIGN-1053 section 5.1: T1-T6,
 the INT8 pairs of P, every code alone for F) and every pattern runs through the class binary of its codes:
 
@@ -45,7 +45,7 @@ from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weight
 from b12x.moe._shared.trellis_codebooks import FITQ, trellis_tile_u32
 from tests.moe import test_fitq_q_routed_experts as q
 from tests.moe import test_fitq_routed_experts as base
-from tests.moe.test_fitq2_routed_a8_decode import _restage_tier_n64, reference_a8_routed_moe
+from tests.moe.fitq2_slots_helpers import _restage_tier_n64, reference_a8_routed_moe
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
