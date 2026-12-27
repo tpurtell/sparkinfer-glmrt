@@ -95,7 +95,8 @@ class _Transform:
     @cute.jit
     def _transform_at(self, x: cute.Tensor, y: cute.Tensor, b: cute.Tensor,
                       offset: Int64, row: Int32, block: Int32, lane: Int32,
-                      s0: Float32, s1: Float32, s2: Float32, s3: Float32):
+                      s0: Float32, s1: Float32, s2: Float32, s3: Float32,
+                      dst_offset: Int64 | None = None):
         v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
         v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
         if cutlass.const_expr(self.ingress):
@@ -112,7 +113,8 @@ class _Transform:
             h2 = cutlass.max(BFloat16(h2).to(Float32), Float32(0.0))
             h3 = cutlass.max(BFloat16(h3).to(Float32), Float32(0.0))
             h0, h1, h2, h3 = _mul(h0,h0), _mul(h1,h1), _mul(h2,h2), _mul(h3,h3)
-        lo, hi = _pair_offsets(offset, lane, self.fitq2_order)
+        store = offset if cutlass.const_expr(dst_offset is None) else dst_offset
+        lo, hi = _pair_offsets(store, lane, self.fitq2_order)
         y[lo], y[lo + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
         y[hi], y[hi + Int64(1)] = h2.to(y.element_type), h3.to(y.element_type)
         if cutlass.const_expr(self.ingress):
@@ -511,13 +513,16 @@ def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, 
 class _StackedOutput2:
     """``_Transform``'s output kernel over the rows of several matrices side by side, each with its own signs."""
 
+    planar = False
+
     def __init__(self, widths, max_rows):
         self.widths, self.features = widths, sum(widths)
         self.max_rows, self.blocks = max_rows, self.features // 128
+        self.plane_size = max_rows * max(widths)
         self.core = _Transform(self.features, max_rows, False)
 
     @cute.kernel
-    def kernel(self, source: cute.Pointer, scales, output: cute.Pointer, rows: Int32,
+    def kernel(self, source: cute.Pointer, scales, output, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         tid = Int32(cute.arch.thread_idx()[0])
         lane, warp = tid & Int32(31), tid >> Int32(5)
@@ -525,15 +530,25 @@ class _StackedOutput2:
         step = Int32(cute.arch.grid_dim()[0]) * Int32(4)
         live_rows = load_live_rows(rows, live_rows_ptr)
         x = cute.make_tensor(source, cute.make_layout(self.max_rows * self.features))
-        y = cute.make_tensor(output, cute.make_layout(self.max_rows * self.features))
+        if cutlass.const_expr(not self.planar):
+            y = cute.make_tensor(output, cute.make_layout(self.max_rows * self.features))
         while task < live_rows * Int32(self.blocks):
             row, block = task // Int32(self.blocks), task % Int32(self.blocks)
             # The block's signs: matrix i holds the outputs from start on.
             signs = Int64(scales[0].toint())
+            if cutlass.const_expr(self.planar):
+                dst = Int64(output[0].toint())
+                stride = Int32(self.widths[0])
+                first = Int32(0)
             start = self.widths[0]
             for i in cutlass.range_constexpr(1, len(self.widths)):
                 here = Int64(scales[i].toint()) - Int64(start * 2)
-                signs = Int64(cutlass.select_(block >= Int32(start // 128), here, signs))
+                take = block >= Int32(start // 128)
+                signs = Int64(cutlass.select_(take, here, signs))
+                if cutlass.const_expr(self.planar):
+                    dst = Int64(cutlass.select_(take, Int64(output[i].toint()), dst))
+                    stride = Int32(cutlass.select_(take, Int32(self.widths[i]), stride))
+                    first = Int32(cutlass.select_(take, Int32(start), first))
                 start += self.widths[i]
             col = block * Int32(128) + lane * Int32(4)
             s = cute.make_tensor(cute.make_ptr(Float16, signs, cute.AddressSpace.gmem, assumed_align=2),
@@ -541,11 +556,19 @@ class _StackedOutput2:
             offset = row.to(Int64) * Int64(self.features) + col.to(Int64)
             s0, s1 = s[col].to(Float32), s[col + Int32(1)].to(Float32)
             s2, s3 = s[col + Int32(2)].to(Float32), s[col + Int32(3)].to(Float32)
-            self.core._transform_at(x, y, x, offset, row, block, lane, s0, s1, s2, s3)
+            if cutlass.const_expr(self.planar):
+                # One warp handles an entire H128 block. Its signs and output plane
+                # switch at the same block boundaries, even for unequal widths.
+                dest = row.to(Int64) * stride.to(Int64) + (col - first).to(Int64)
+                plane = cute.make_tensor(cute.make_ptr(BFloat16, dst, cute.AddressSpace.gmem, assumed_align=16),
+                                         cute.make_layout(self.plane_size))
+                self.core._transform_at(x, plane, x, offset, row, block, lane, s0, s1, s2, s3, dest)
+            else:
+                self.core._transform_at(x, y, x, offset, row, block, lane, s0, s1, s2, s3)
             task += step
 
     @cute.jit
-    def launch(self, input: cute.Pointer, svhs, output: cute.Pointer, rows: Int32, cta_limit: Int32,
+    def launch(self, input: cute.Pointer, svhs, output, rows: Int32, cta_limit: Int32,
                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
             grid = (min((rows * Int32(self.blocks) + Int32(3)) // Int32(4), cta_limit), 1, 1)
@@ -583,32 +606,81 @@ class _StackedOutput4Live(_StackedOutput2):
                     live_rows_ptr=live_rows_ptr)
 
 
-def compile_trellis_output_stacked_aot(*, widths, max_rows=64, live_rows: bool = False):
+class _PlanarOutput2(_StackedOutput2):
+    planar = True
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer,
+                 output_0: cute.Pointer, output_1: cute.Pointer, rows: Int32,
+                 cta_limit: Int32, stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1), (output_0, output_1), rows, cta_limit, stream)
+
+
+class _PlanarOutput2Live(_StackedOutput2):
+    planar = True
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer,
+                 output_0: cute.Pointer, output_1: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 cta_limit: Int32, stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1), (output_0, output_1), rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _PlanarOutput4(_StackedOutput2):
+    planar = True
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, svh_2: cute.Pointer,
+                 svh_3: cute.Pointer, output_0: cute.Pointer, output_1: cute.Pointer, output_2: cute.Pointer,
+                 output_3: cute.Pointer, rows: Int32, cta_limit: Int32,
+                 stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (output_0, output_1, output_2, output_3), rows, cta_limit, stream)
+
+
+class _PlanarOutput4Live(_StackedOutput2):
+    planar = True
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer, svh_0: cute.Pointer, svh_1: cute.Pointer, svh_2: cute.Pointer,
+                 svh_3: cute.Pointer, output_0: cute.Pointer, output_1: cute.Pointer, output_2: cute.Pointer,
+                 output_3: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, cta_limit: Int32,
+                 stream: cuda.CUstream):
+        self.launch(input, (svh_0, svh_1, svh_2, svh_3), (output_0, output_1, output_2, output_3), rows, cta_limit, stream,
+                    live_rows_ptr=live_rows_ptr)
+
+
+def compile_trellis_output_stacked_aot(*, widths, max_rows=64, live_rows: bool = False, planar: bool = False):
     """``compile_trellis_output_aot`` (BF16) of 2 or 4 matrices whose F32 rows lie side by side
     (``compile_trellis_linear_a8_decode_stacked_aot``), in one launch: ``svh_i`` holds matrix ``i``'s own signs, and
     ``output`` ``[rows, sum(widths)]`` the matrices' BF16 rows side by side, with the bits of their single programs.
+    ``planar=True`` replaces ``output`` with one contiguous ``output_i[rows, widths[i]]`` per matrix.
     ``live_rows=True`` appends ``live_rows_ptr`` (clamped to ``[0, rows]``: ``< 0`` -> ``0``, ``> rows`` or ``NULL`` ->
     full bucket ``rows``) so bucketed decode graphs bound active rows without reading or writing padded rows;
     ``*live_rows_ptr`` must not change between ``ingress`` and the consuming prequant/stacked/output GEMMs."""
     widths = tuple(int(w) for w in widths)
     launches = ({2: _StackedOutput2Live, 4: _StackedOutput4Live} if live_rows
                 else {2: _StackedOutput2, 4: _StackedOutput4})
+    if planar:
+        launches = ({2: _PlanarOutput2Live, 4: _PlanarOutput4Live} if live_rows
+                    else {2: _PlanarOutput2, 4: _PlanarOutput4})
     if len(widths) not in launches or any(w <= 0 or w % 128 for w in widths):
         raise ValueError(f"trellis_output_stacked takes 2 or 4 widths, multiples of 128, got {widths}")
     # Above 64 rows the single program changes its schedule; the INT8 decode stops there.
     if not 0 < max_rows <= 64:
         raise ValueError(f"trellis_output_stacked supports max_rows 1..64, got {max_rows}")
     n = sum(widths)
+    outputs = ([Operand(f"output_{i}", torch.bfloat16, f"[rows,{w}]", "out") for i, w in enumerate(widths)]
+               if planar else [Operand("output", torch.bfloat16, f"[rows,{n}]", "out")])
     operands = with_live_rows((
         Operand("input", torch.float32, f"[rows,{n}]"),
         *(Operand(f"svh_{i}", torch.float16, f"[{w}]") for i, w in enumerate(widths)),
-        Operand("output", torch.bfloat16, f"[rows,{n}]", "out"),
+        *outputs,
     ), live_rows)
     return compile_program(
         launches[len(widths)](widths, max_rows), name="trellis_output_stacked",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("cta_limit")),
-        key=(widths, max_rows) + (("live_rows",) if live_rows else ()),
+        key=(widths, max_rows) + (("planar",) if planar else ()) + (("live_rows",) if live_rows else ()),
         geometry={"features": n, "widths": list(widths), "output_dtype": "bf16", "max_rows": max_rows,
-                  "exact_row_cap": max_rows, **({"live_rows": True} if live_rows else {})},
+                  "exact_row_cap": max_rows, **({"planar": True} if planar else {}), **({"live_rows": True} if live_rows else {})},
         doc=compile_trellis_output_stacked_aot.__doc__)

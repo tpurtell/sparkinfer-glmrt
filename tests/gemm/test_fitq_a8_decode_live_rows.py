@@ -197,6 +197,8 @@ def test_a8_decode_live_signatures_keys_and_metadata(monkeypatch):
         tl._FitqA8DecodeStackedPointers4,
         tt._StackedOutput2,
         tt._StackedOutput4,
+        tt._PlanarOutput2,
+        tt._PlanarOutput4,
         qs._SharedActJoined,
     ):
         assert "live_rows_ptr" not in inspect.signature(cls.__call__).parameters
@@ -208,6 +210,8 @@ def test_a8_decode_live_signatures_keys_and_metadata(monkeypatch):
         tl._FitqA8DecodeStackedPointers4Live,
         tt._StackedOutput2Live,
         tt._StackedOutput4Live,
+        tt._PlanarOutput2Live,
+        tt._PlanarOutput4Live,
         qs._SharedActJoinedLive,
     ):
         sig = inspect.signature(cls.__call__)
@@ -254,6 +258,12 @@ def test_a8_decode_live_signatures_keys_and_metadata(monkeypatch):
             widths=(512, 512), max_rows=64, live_rows=live)),
         ("output_stacked4", lambda live: tt.compile_trellis_output_stacked_aot(
             widths=(8192, 512, 512, 640), max_rows=64, live_rows=live)),
+        ("planar2", lambda live: tt.compile_trellis_output_stacked_aot(
+            widths=(512, 1024), planar=True, live_rows=live)),
+        ("planar4", lambda live: tt.compile_trellis_output_stacked_aot(
+            widths=(4096, 256, 256, 4096), planar=True, live_rows=live)),
+        ("planar4_tp2", lambda live: tt.compile_trellis_output_stacked_aot(
+            widths=(2048, 128, 128, 2048), planar=True, live_rows=live)),
         ("shared_act_joined", lambda live: qs.compile_qwen4moe_shared_act_joined_aot(live_rows=live)),
     ]
 
@@ -264,6 +274,13 @@ def test_a8_decode_live_signatures_keys_and_metadata(monkeypatch):
         assert live["geometry"].get("live_rows") is True, label
         assert {k: v for k, v in live["geometry"].items() if k != "live_rows"} == exact["geometry"], label
         assert live["key"] == exact["key"] + ("live_rows",), label
+        if label.startswith("planar"):
+            widths = tuple(exact["geometry"]["widths"])
+            assert exact["geometry"]["planar"] is True
+            assert exact["key"] == (widths, 64, "planar")
+            assert [op.name for op in exact["operands"][-len(widths):]] == [
+                f"output_{i}" for i in range(len(widths))]
+            assert exact["key"] != tt.compile_trellis_output_stacked_aot(widths=widths)["key"]
         assert live["scalars"] == exact["scalars"], label
         assert len(live["operands"]) == len(exact["operands"]) + 1, label
         assert live["operands"][:-1] == exact["operands"], label
@@ -406,6 +423,12 @@ cases = [
         widths=(512, 512), max_rows=64, live_rows=live)),
     ("out_stacked4", lambda live: tt.compile_trellis_output_stacked_aot(
         widths=(8192, 512, 512, 640), max_rows=64, live_rows=live)),
+    ("planar2", lambda live: tt.compile_trellis_output_stacked_aot(
+        widths=(512, 1024), planar=True, live_rows=live)),
+    ("planar4", lambda live: tt.compile_trellis_output_stacked_aot(
+        widths=(4096, 256, 256, 4096), planar=True, live_rows=live)),
+    ("planar4_tp2", lambda live: tt.compile_trellis_output_stacked_aot(
+        widths=(2048, 128, 128, 2048), planar=True, live_rows=live)),
     ("shared_act_joined", lambda live: qs.compile_qwen4moe_shared_act_joined_aot(live_rows=live)),
 ]
 
@@ -435,6 +458,8 @@ with exportable_compilation():
         assert len(res_e) == len(res_l), (arch, label, res_e, res_l)
         for (_, er, es, _, el), (lfn, lr, ls, _, ll) in zip(res_e, res_l):
             assert el == 0 and ll == 0, f"{{arch}} {{label}} {{lfn}} LOCAL>0: exact={{el}} live={{ll}}"
+            if label.startswith("planar"):
+                assert es == ls == 0, (arch, label, res_e, res_l)
             if es == 0:
                 assert ls == 0, f"{{arch}} {{label}} {{lfn}} introduced spill: exact={{es}} live={{ls}}"
             else:
@@ -1319,3 +1344,79 @@ def test_a8_decode_live_vmm_unmapped_guard_page(codebook: str):
         )
         assert neg.returncode == 0, f"{neg_mode} STDOUT:\n{neg.stdout}\nSTDERR:\n{neg.stderr}"
         assert "VMM_NEGATIVE_TRAPPED" in neg.stdout, neg_mode
+
+
+@pytest.mark.parametrize("widths,capacity", [
+    ((128,), 64), ((128,) * 3, 64), ((128,) * 5, 64), ((2048, 127, 128, 2048), 64),
+    ((512, 0), 64), ((512, 1024), 65),
+])
+def test_planar_stacked_egress_invalid_shape(widths, capacity):
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot
+
+    with pytest.raises(ValueError, match="trellis_output_stacked"):
+        compile_trellis_output_stacked_aot(widths=widths, max_rows=capacity, planar=True)
+
+
+@pytest.mark.parametrize("widths", [(4096, 256, 256, 4096), (2048, 128, 128, 2048), (512, 1024)])
+def test_planar_stacked_egress(widths):
+    """Check full parent storage against the single-matrix transforms with poisoned padding."""
+    _require_sm12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.trellis_transform import (
+        compile_trellis_output_aot,
+        compile_trellis_output_stacked_aot as compile_output,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(1410)
+    source = torch.randn((64, sum(widths)), device="cuda", generator=rng)
+    x = source.clone()
+    signs = [torch.randn(w, device="cuda", dtype=torch.float16, generator=rng) for w in widths]
+    count = torch.full((1,), 64, dtype=torch.int32, device="cuda")
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    exact = compile_output(widths=widths, planar=True)
+    live = compile_output(widths=widths, planar=True, live_rows=True)
+    joined = compile_output(widths=widths)
+    reference = torch.empty_like(x, dtype=torch.bfloat16)
+    joined.launch(x, *signs, reference, scalars=(64, limit))
+    singles = []
+    for part, scale, width in zip(source.split(widths, dim=1), signs, widths):
+        result = torch.empty((64, width), device="cuda", dtype=torch.bfloat16)
+        one = compile_trellis_output_aot(features=width, max_rows=64)
+        one.launch(part.contiguous(), scale, result, scalars=(64, limit))
+        singles.append(result)
+    assert _bits_equal(torch.cat(singles, dim=1), reference)
+
+    capacity, guard = 80, 128
+    sizes = [capacity * w + guard for w in widths]
+    poison = _make_finite_sentinel((guard + sum(sizes),), torch.bfloat16)
+    parent, expected = poison.clone(), poison.clone()
+
+    def views(buf):
+        return [chunk[:-guard].view(capacity, width) for chunk, width in zip(buf[guard:].split(sizes), widths)]
+
+    planes = views(parent)
+    want = views(expected)
+
+    def check(n, launch):
+        parent.copy_(poison)
+        expected.copy_(poison)
+        x.copy_(source)
+        x[n:].fill_(float("nan"))
+        for plane, result in zip(want, singles):
+            plane[:n].copy_(result[:n])
+        launch()
+        assert _bits_equal(parent, expected), (widths, n)
+
+    live.launch(x, *signs, *planes, count, scalars=(64, limit))
+    with kernel_resolution_guard("planar stacked output"):
+        for rows in (0, 7, 16, 64):
+            check(rows, lambda: exact.launch(x, *signs, *planes, scalars=(rows, limit)))
+        for bucket in (16, 64):
+            check(bucket, lambda: _launch_with_optional_live(
+                live, x, *signs, *planes, None, scalars=(bucket, limit)))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                live.launch(x, *signs, *planes, count, scalars=(bucket, limit))
+            for rows in (*GRAPH_REPLAY_SEQ, -1, 65):
+                count.fill_(rows)
+                check(min(max(rows, 0), bucket), graph.replay)
