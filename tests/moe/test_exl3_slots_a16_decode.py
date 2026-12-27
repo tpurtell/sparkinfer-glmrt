@@ -46,6 +46,19 @@ def test_refuse_foreign_or_invalid_codes(codebook, codes):
         slots.a16s_plan(codes, trellis_codebook=codebook)
 
 
+def test_exl3_slot_validation_normalizes_codebook_and_requires_integer_codes():
+    args = dict(counts=[(1, 1, 1)], descriptor_rows=[[0], [0], [0]], menu=a16g_class_menu("mul1"),
+                gated=True, descriptor_bits=9, experts=1)
+    for codebook in (MUL1_MULTIPLIER, " MUL1 "):
+        slots.validate_slot_layer([25], **args, path="a16_decode", trellis_codebook=codebook)
+    with pytest.raises(ValueError, match="a8_decode has no menu for 'mul1'"):
+        slots.validate_slot_layer([4], **args, path="a8_decode", trellis_codebook="mul1")
+    with pytest.raises(ValueError, match="integer slot code"):
+        slots.validate_slot_layer([0.5], **args, path="a16_decode", trellis_codebook="mul1")
+    with pytest.raises(ValueError, match="absent code 0"):
+        slots.validate_slot_layer([0], **args, path="a16_decode", trellis_codebook="mul1")
+
+
 def test_bind_exl3_scalar_scales_and_independent_projection_counts():
     # No gate in slot 1, no down in slot 0. Slot 1's last up expert uses scalar 2.
     codes = (25, 4)
@@ -78,6 +91,15 @@ def test_bind_exl3_scalar_scales_and_independent_projection_counts():
     assert binding.tiers[1] is tiers[1]
     with pytest.raises(ValueError, match="fitq_units"):
         bind(fitq_units=(1., 1.))
+    tiers[0].trellis_bits = 2
+    with pytest.raises(ValueError, match="slot 0 width 2 disagrees with code 25"):
+        bind()
+    tiers[0].trellis_bits = 25
+    dummy_w2, dummy_scale = tiers[0].w2, tiers[0].w2_global_scale
+    tiers[0].w2, tiers[0].w2_global_scale = dummy_w2.repeat(2), dummy_scale.repeat(2)
+    with pytest.raises(ValueError, match="slot 0 W2 holds 2 down experts, counts say 0"):
+        bind()
+    tiers[0].w2, tiers[0].w2_global_scale = dummy_w2, dummy_scale
     tiers[1].trellis_codebook = "fitq"
     with pytest.raises(ValueError, match="expected 'mul1'"):
         bind()
@@ -85,6 +107,35 @@ def test_bind_exl3_scalar_scales_and_independent_projection_counts():
     tiers[1].w13_global_scale = tiers[1].w13_global_scale[:2]
     with pytest.raises(ValueError, match="w13_global_scale"):
         bind()
+
+
+def _split_projections(experts, **kwargs):
+    # The reference generator prepares balanced gate/up pairs. Give it a complementary second half, then
+    # keep only the first E experts and their exact planes. Slot 0 owns gate, slot 1 owns up and down.
+    gate = (0,) * experts + (1,) * experts
+    (g, u), mapping, desc, _, *oracle = ref._build_projection_tiered_fixture(
+        **kwargs, gate_tiers=gate, up_tiers=gate[::-1], down_tiers=gate[::-1])
+    oracle = tuple(t[:experts] for t in oracle)
+    _, _, _, gate_suh, up_suh, inter, down_svh = oracle
+    rot = MixedTrellisRotations(intermediate=inter, gate_suh=gate_suh, up_suh=up_suh, down_svh=down_svh)
+    desc = desc.view(3, 2 * experts)[:, :experts].contiguous().flatten()
+    local = torch.arange(experts, device=mapping.device, dtype=torch.float32)
+    scales = (0.5 + local / 32, 0.75 + local / 32, 1.125 + local / 32)
+    tiers = (
+        replace(g, w13=g.w13.chunk(2)[0].clone(), w13_global_scale=scales[0],
+                w2=g.w2.view(experts, -1)[0].clone(), w2_global_scale=scales[2].new_full((1,), float("nan"))),
+        replace(u, w13=u.w13.chunk(2)[1].clone(), w13_global_scale=scales[1], w2_global_scale=scales[2]),
+    )
+    counts = ((experts, 0, 0), (0, experts, experts))
+    return tiers, mapping[:experts], desc, rot, oracle, counts, scales
+
+
+def _poison(buffers):
+    # Poison both route metadata and floating-point scratch. Keep the cooperative barrier/lock state intact.
+    for name in slots.SLOT_BUFFER_FIELDS:
+        if name != "workspace":
+            getattr(buffers, name).view(torch.uint8).fill_(0xFF)
+    buffers.output.fill_(float("nan"))
 
 
 @pytest.mark.skipif(not ref._sm12x_available(), reason="requires SM120 or SM121")
@@ -106,31 +157,39 @@ def test_exl3_slots_bitwise_and_graph_replay(codebook):
     x = (torch.randn((cap, hidden), generator=torch.Generator().manual_seed(1479)) * 0.05).to(device, torch.bfloat16)
     ids, weights = ref._make_balanced_routes(cap, top_k, experts, seed=1479, device=device)
     assert ids.unique().numel() == experts
-    for codes in ((6, 2, 4, 5), (25, 3) if codebook == "mul1" else (3,)):
+    cases = [(6, 2, 4, 5), (25, 3) if codebook == "mul1" else (3,)]
+    if codebook == "mul1":
+        cases.append((25, 4))
+    for codes in cases:
         assert compile_mixed_trellis(**args, tier_bits=codes).compiled is launch.compiled
-        n = experts // len(codes)
-        gate = tuple(range(len(codes))) * n
-        tiers, mapping, desc, rot, *oracle = ref._build_projection_tiered_fixture(
-            hidden=hidden, intermediate=inter, tier_bits=codes, gate_tiers=gate, up_tiers=gate[1:] + gate[:1],
-            down_tiers=gate[::-1], codebook=codebook, seed_base=14790, tile_config=tiles,
-            activation="silu", device=device)
-        binding = slots.bind_mixed_trellis_slots(tiers, codes, mapping, desc, rot, launch,
-                                                 counts=[(n, n, n)] * len(codes))
+        fixture = dict(hidden=hidden, intermediate=inter, tier_bits=codes, codebook=codebook, seed_base=14790,
+                       tile_config=tiles, activation="silu", device=device)
+        if codes == (25, 4):
+            tiers, mapping, desc, rot, oracle, counts, scales = _split_projections(experts, **fixture)
+        else:
+            n = experts // len(codes)
+            gate = tuple(range(len(codes))) * n
+            tiers, mapping, desc, rot, *oracle = ref._build_projection_tiered_fixture(
+                **fixture, gate_tiers=gate, up_tiers=gate[1:] + gate[:1], down_tiers=gate[::-1])
+            counts, scales = [(n, n, n)] * len(codes), None
+        binding = slots.bind_mixed_trellis_slots(tiers, codes, mapping, desc, rot, launch, counts=counts)
         warmup_mixed_trellis_route_pack(launch, buffers, expert_map=mapping)
-        want = ref.reference_exl3_routed_moe_bitwise(x, ids, weights, *oracle, output_dtype=torch.bfloat16)
+        want = ref.reference_exl3_routed_moe_bitwise(x, ids, weights, *oracle, output_dtype=torch.bfloat16,
+                                                   projection_scales=scales)
+        _poison(buffers)
         got = slots.run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers)
         ref.assert_bitwise_equal(got, want, f"{codebook} {codes}")
         with kernel_resolution_guard("EXL3 slot decode"):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 slots.run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers)
-            buffers.output.fill_(float("nan"))
+            _poison(buffers)
             before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
             graph.replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
             ref.assert_bitwise_equal(buffers.output, want, f"{codebook} {codes} replay")
-            buffers.output.fill_(float("nan"))
+            _poison(buffers)
             short = slots.run_bound_mixed_trellis_slots(x[:1], weights[:1], ids[:1], binding, buffers)
             ref.assert_bitwise_equal(short, want[:1], f"{codebook} {codes} row 0")
             assert torch.isnan(buffers.output[1:]).all()

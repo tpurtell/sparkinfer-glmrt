@@ -505,12 +505,16 @@ def a16s_c6_eligible(*, arch, activation: str, size_m: int, moe_block_size: int,
             and full_rotation_output_dtype in ("fp32", "bf16"))
 
 
-def _exl3_slot_code(code: int, where: str, codebook: str) -> int:
-    # int(2.5) would silently select K2. Half-rate weights use the integer key 25.
+def _slot_marker(code: int, where: str) -> int:
+    # int(0.5) would look absent, and int(2.5) would silently select K2.
     try:
-        marker = index(code)
+        return index(code)
     except TypeError:
-        raise ValueError(f"{where}: expected an integer EXL3 width key, got {code!r}") from None
+        raise ValueError(f"{where}: expected an integer slot code, got {code!r}") from None
+
+
+def _exl3_slot_code(code: int, where: str, codebook: str) -> int:
+    marker = _slot_marker(code, where)
     if marker not in EXL3_WIDTHS[codebook]:
         raise ValueError(f"{where}: {codebook} width key {marker} outside {EXL3_WIDTHS[codebook]}")
     return marker
@@ -862,7 +866,7 @@ def validate_slot_layer(
     descriptor_bits: int,
     experts: int,
     path: str = "a8_decode",
-    trellis_codebook: str = FITQ,
+    trellis_codebook: str | int = FITQ,
 ) -> None:
     """Host checks of DESIGN-1053 section 1.4(i), on plain lists (CPU-testable). Raises ``ValueError`` naming the
     offending slot or descriptor entry. The one check of every slot path (:data:`SLOT_DISPATCH_PATHS`): ``path`` picks
@@ -884,18 +888,19 @@ def validate_slot_layer(
     kinds = []
     if path not in _DISPATCH_KINDS:
         raise ValueError(f"slot ABI: unknown path {path!r}")
-    if trellis_codebook == FITQ:
+    codebook = normalize_mixed_codebook(trellis_codebook)
+    if codebook == FITQ:
         canonical = _DISPATCH_KINDS[path]
     else:
-        if path != "a16_decode" or trellis_codebook not in EXL3_WIDTHS:
-            raise ValueError(f"slot ABI: {path} has no menu for {trellis_codebook!r}")
+        if path != "a16_decode" or codebook not in EXL3_WIDTHS:
+            raise ValueError(f"slot ABI: {path} has no menu for {codebook!r}")
 
         def canonical(code, where):
-            return _exl3_slot_code(code, where, trellis_codebook)
+            return _exl3_slot_code(code, where, codebook)
 
     menu_kinds = {canonical(m, "slot ABI: menu") for m in menu}
     for s, code in enumerate(codes):
-        if int(code) == A8S_ABSENT_CODE:
+        if _slot_marker(code, f"slot ABI: slot {s}") == A8S_ABSENT_CODE:
             raise ValueError(f"slot ABI: resident slot {s} has the absent code 0")
         kind = canonical(code, f"slot ABI: slot {s}")
         if kind not in menu_kinds:

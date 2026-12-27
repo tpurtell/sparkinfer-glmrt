@@ -146,7 +146,7 @@ def decode_exl3_projection_cpu(proj: SyntheticExl3Projection, bits: int) -> torc
     return torch.from_numpy(dense)
 
 
-_REF_GEMM_CACHE: dict[tuple[int, int], object] = {}
+_REF_GEMM_CACHE: dict[tuple[int, int, int, int, torch.dtype], object] = {}
 _REF_HAD_CACHE: dict[int, object] = {}
 
 
@@ -163,6 +163,7 @@ def _run_exact_fp16_mma_gemm_2chain(
     b_f16: torch.Tensor,
     *,
     tile_k: int = 64,
+    scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Standalone dense FP16 reference GEMM using ``m16n8k16`` (no trellis code).
 
@@ -183,13 +184,15 @@ def _run_exact_fp16_mma_gemm_2chain(
     else:
         a_work = a_f16.contiguous()
     b_work = b_f16.contiguous()
-    c_work = torch.empty((a_pad_rows, n), dtype=torch.float16, device=a_f16.device)
+    # Non-unit EXL3 expert scales multiply the FP32 accumulator before the sole FP16 rounding.
+    c_dtype = torch.float16 if scale is None else torch.float32
+    c_work = torch.empty((a_pad_rows, n), dtype=c_dtype, device=a_f16.device)
 
     a_flat = a_work.reshape(-1)
     b_flat = b_work.reshape(-1)
     c_flat = c_work.reshape(-1)
 
-    key = (k, n, chains, a_pad_rows)
+    key = (k, n, chains, a_pad_rows, c_dtype)
     if key not in _REF_GEMM_CACHE:
         k_iters = k // tile_k
 
@@ -276,10 +279,10 @@ def _run_exact_fp16_mma_gemm_2chain(
 
             out_r0 = m_blk * Int32(8) + Int32(2) * (lane % Int32(4))
             out_r1 = out_r0 + Int32(1)
-            c_t[out_r0 * Int32(n) + n_col0] = s0.to(cutlass.Float16)
-            c_t[out_r1 * Int32(n) + n_col0] = s1.to(cutlass.Float16)
-            c_t[out_r0 * Int32(n) + n_col1] = s2.to(cutlass.Float16)
-            c_t[out_r1 * Int32(n) + n_col1] = s3.to(cutlass.Float16)
+            c_t[out_r0 * Int32(n) + n_col0] = s0.to(c_t.element_type)
+            c_t[out_r1 * Int32(n) + n_col0] = s1.to(c_t.element_type)
+            c_t[out_r0 * Int32(n) + n_col1] = s2.to(c_t.element_type)
+            c_t[out_r1 * Int32(n) + n_col1] = s3.to(c_t.element_type)
 
         @cute.jit
         def _launch_gemm(a_t: cute.Tensor, b_t: cute.Tensor, c_t: cute.Tensor, stream):
@@ -305,6 +308,8 @@ def _run_exact_fp16_mma_gemm_2chain(
         from_dlpack(c_flat),
         stream,
     )
+    if scale is not None:
+        return (c_work[:m] * scale).to(torch.float16)
     return c_work[:m]
 
 
@@ -643,6 +648,7 @@ def reference_exl3_routed_moe_bitwise(
     swiglu_limit: float | None = None,
     output_dtype: torch.dtype = torch.float32,
     tile_k: int = 64,
+    projection_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Bitwise reference MoE over CPU-decoded ``Reference(codebook)`` FP16 expert weights."""
     device = x.device
@@ -673,8 +679,10 @@ def reference_exl3_routed_moe_bitwise(
         w_u = up_weights_f16[expert].to(device=device)
         w_d = down_weights_f16[expert].to(device=device)
 
-        fc1_g = _run_exact_fp16_mma_gemm_2chain(rot_g, w_g, tile_k=tile_k)
-        fc1_u = _run_exact_fp16_mma_gemm_2chain(rot_u, w_u, tile_k=tile_k)
+        g_scale, u_scale, d_scale = ((None, None, None) if projection_scales is None
+                                    else (s[expert] for s in projection_scales))
+        fc1_g = _run_exact_fp16_mma_gemm_2chain(rot_g, w_g, tile_k=tile_k, scale=g_scale)
+        fc1_u = _run_exact_fp16_mma_gemm_2chain(rot_u, w_u, tile_k=tile_k, scale=u_scale)
 
         act_f16 = _run_exact_inter_rot_act_f16(
             fc1_g,
@@ -684,7 +692,7 @@ def reference_exl3_routed_moe_bitwise(
             swiglu_limit=swiglu_limit,
         )
 
-        fc2_f16 = _run_exact_fp16_mma_gemm_2chain(act_f16, w_d, tile_k=tile_k)
+        fc2_f16 = _run_exact_fp16_mma_gemm_2chain(act_f16, w_d, tile_k=tile_k, scale=d_scale)
         d_svh_f16 = down_svh[0 if down_svh.shape[0] == 1 else expert]
         fc2_rot = _run_exact_fc2_rot_f32(fc2_f16, d_svh_f16)
         route_outputs[token_idx, slot_idx] = fc2_rot
