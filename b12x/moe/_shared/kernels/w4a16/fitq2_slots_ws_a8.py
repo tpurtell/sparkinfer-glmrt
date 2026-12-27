@@ -192,8 +192,8 @@ class _WsA8SlotsMixin:
         if len(menu_tiers) != len(menu) or any(
                 int(t.trellis_bits) != fitq_stored_width(m) for t, m in zip(menu_tiers, menu)):
             raise ValueError(f"WS INT8 prefill slots: class {slot_class} needs one tier per menu code {menu}")
-        if self.ws_m128_fc1 or self.ws_m128_fc2 or self.row_addresses:
-            raise ValueError("WS INT8 prefill slots build neither the M128 kernels nor row-address programs")
+        if self.row_addresses:
+            raise ValueError("WS INT8 prefill slots build no row-address programs")
         self.slot_class = slot_class
         self.menu = menu
         self.kinds = WS8S_CLASSES[slot_class]

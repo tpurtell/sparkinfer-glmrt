@@ -88,10 +88,6 @@ def _spec(code: str) -> Fitq2LowCode:
     return FITQ2_LOW_CODES[kind]
 
 
-def fitq2_low_tile_bytes(code: str) -> int:
-    return 4 * _spec(code).words
-
-
 def _sel4(i: Int32, values):
     a, b, d, e = (Uint32(v) for v in values)
     return cutlass.select_(i < Int32(2), cutlass.select_(i == Int32(0), a, b), cutlass.select_(i == Int32(2), d, e))

@@ -17,11 +17,9 @@ Key SM120 optimizations:
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from typing import Any
 
-import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
@@ -32,14 +30,12 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
-    ld_shared_f32,
     ld_shared_i32_relaxed,
     ld_shared_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     pack_f32x2_to_f16x2,
-    st_shared_i32,
     st_shared_v4_u32,
     u32_as_f32,
 )
@@ -74,8 +70,6 @@ from .fitq_ws_a8 import (
     _had128_quad_unscaled_branchless,
     _red_add_s32,
     _red_add_s64,
-    _st_global_s32,
-    _st_release_gpu_u32,
     _tok_exp_to_int_scales,
     _warp_all_i32,
     normalize_fitq_ws_a8_tile_n,
@@ -86,7 +80,6 @@ from .mixed_trellis_ws import (
     _CLAIM_SLOTS,
     _MAX_BC_STAGES,
     _TILE_STAGES,
-    _atom_add_acq_rel_gpu,
     _consumer_bar_sync,
     _consumer_bar_sync_128,
     _fence_proxy_async_shared_cta,
@@ -102,15 +95,6 @@ from .ws_a8 import (
 _SM120_Q_A8_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
     "b12x_sm120_q_a8_override", default=None
 )
-
-
-@contextmanager
-def sm120_q_a8_override(cfg: dict[str, Any] | None) -> Iterator[None]:
-    tok = _SM120_Q_A8_OVERRIDE.set(dict(cfg) if cfg is not None else None)
-    try:
-        yield
-    finally:
-        _SM120_Q_A8_OVERRIDE.reset(tok)
 
 
 @dsl_user_op
@@ -263,45 +247,6 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         eff_in_kern = ovr.get("fc2_in_kernel_finalize", fc2_in_kernel_finalize)
         eff_nt_group = ovr.get("fc2_nt_group", fc2_nt_group)
         eff_ring_slots = ovr.get("fc2_ring_slots", fc2_ring_slots)
-
-        if (
-            tier0.trellis_bits != tier1.trellis_bits
-            and bool(driver.activation_is_gated)
-            and not hasattr(self, "_slots_setup")
-            and not bool(getattr(driver.fc1, "fitq_n64_major", False))
-        ):
-            from .fitq2_a8_r2_ws import fitq2_r2_a8_opted_out
-            from .fitq_ws_a8 import _resolve_target_cc, fitq_ws_a8_code
-
-            r2_codes = (
-                fitq_ws_a8_code(tier0.fc1.fitq_code, int(tier0.trellis_bits)),
-                fitq_ws_a8_code(tier1.fc1.fitq_code, int(tier1.trellis_bits)),
-            )
-            r2_route_experts = int(
-                driver.num_experts if route_num_experts is None else route_num_experts
-            )
-            if not fitq2_r2_a8_opted_out(_resolve_target_cc(), hidden, r2_route_experts, r2_codes):
-                super().__init__(
-                    driver=driver,
-                    tier0=tier0,
-                    tier1=tier1,
-                    max_shared_mem=max_shared_mem,
-                    descriptor_bits=descriptor_bits,
-                    ws_tile_n=eff_ws_tile_n,
-                    dynamic_tiles=eff_dynamic,
-                    prerotate=eff_prerotate,
-                    full_rotation_output_dtype=full_rotation_output_dtype,
-                    broadcast_svh=broadcast_svh,
-                    accum_bits=accum_bits,
-                    fc2_nt_group=eff_nt_group,
-                    fc2_ring_slots=eff_ring_slots,
-                    fc2_in_kernel_finalize=eff_in_kern,
-                    fc2_ep_rows=fc2_ep_rows,
-                    route_num_experts=route_num_experts,
-                )
-                if not (self.ws_native or self.ws_flat_t4 or self.ws_narrow_q):
-                    raise ValueError("FitqMixedTrellisSM120WSA8Kernel requires FITQ Q tiers")
-                return
 
         is_gated = bool(driver.activation_is_gated)
         self.ws_fp16_gate = bool(ovr.get("fp16_gate", True if not is_gated else (block >= 64)))
@@ -493,19 +438,11 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
 
         self.ws_store_matrix = self.ws_gather_routes and self.ws_fc1_up_rows == 8 and is_gated
         self._ws_set_phase(True)
-        fc1_smem = (
-            self._m128_fc1_layout["smem_bytes"]
-            if self.ws_m128_fc1
-            else self._layout_fc1["smem_bytes"]
-        )
+        fc1_smem = self._layout_fc1["smem_bytes"]
         fc2_smem = (
-            self._m128_fc2_layout["smem_bytes"]
-            if self.ws_m128_fc2
-            else (
-                self._coop_fc2_layout["smem_bytes"]
-                if self.ws_coop_fc2
-                else self._layout_fc2["smem_bytes"]
-            )
+            self._coop_fc2_layout["smem_bytes"]
+            if self.ws_coop_fc2
+            else self._layout_fc2["smem_bytes"]
         )
         max_smem = max(fc1_smem, fc2_smem)
         if max_smem > int(max_shared_mem):
@@ -531,316 +468,6 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
     # ------------------------------------------------------------------
     # Host entry: preserves exact FitqMixedTrellisWSA8Kernel AOT ABI
     # ------------------------------------------------------------------
-
-    @cute.jit
-    def __call__(
-        self,
-        rotation_input_ptr: cute.Pointer,
-        rotation_gate: cute.Tensor,
-        rotation_up: cute.Tensor,
-        t0_w13_ptr: cute.Pointer,
-        t0_w2_ptr: cute.Pointer,
-        t0_w13_scales_ptr: cute.Pointer,
-        t0_w2_scales_ptr: cute.Pointer,
-        t0_w13_global_ptr: cute.Pointer,
-        t0_w2_global_ptr: cute.Pointer,
-        t1_w13_ptr: cute.Pointer,
-        t1_w2_ptr: cute.Pointer,
-        t1_w13_scales_ptr: cute.Pointer,
-        t1_w2_scales_ptr: cute.Pointer,
-        t1_w13_global_ptr: cute.Pointer,
-        t1_w2_global_ptr: cute.Pointer,
-        fc1: cute.Tensor,
-        activated: cute.Tensor,
-        fc2: cute.Tensor,
-        packed_route_indices: cute.Tensor,
-        raw_topk_ids: cute.Tensor,
-        block_expert_ids: cute.Tensor,
-        packed_route_count: cute.Tensor,
-        descriptor_map_ptr: cute.Pointer,
-        global_to_combined_ptr: cute.Pointer,
-        topk_weights_ptr: cute.Pointer,
-        fc1_scratch: cute.Tensor,
-        fc2_scratch: cute.Tensor,
-        workspace: cute.Tensor,
-        intermediate_rotations_ptr: cute.Pointer,
-        gate_suh_ptr: cute.Pointer,
-        up_suh_ptr: cute.Pointer,
-        trellis_lut_ptr: cute.Pointer,
-        tier0_num_experts: cutlass.Int32,
-        tier1_num_experts: cutlass.Int32,
-        tier0_fc2_experts: cutlass.Int32,
-        tier1_fc2_experts: cutlass.Int32,
-        active_m: cutlass.Int32,
-        grid_x: cutlass.Int32,
-        stream: cuda.CUstream,
-        tier0_gate_experts: cutlass.Int32,
-        tier1_gate_experts: cutlass.Int32,
-        tier0_up_experts: cutlass.Int32,
-        tier1_up_experts: cutlass.Int32,
-        route_num_experts: cutlass.Int32,
-        down_svh_ptr: cute.Pointer,
-        output_ptr: cute.Pointer,
-        accum_shift: cutlass.Int32,
-    ):
-        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
-            self._launch(
-                rotation_input_ptr, rotation_gate, rotation_up,
-                t0_w13_ptr, t0_w2_ptr, t0_w13_scales_ptr, t0_w2_scales_ptr,
-                t0_w13_global_ptr, t0_w2_global_ptr,
-                t1_w13_ptr, t1_w2_ptr, t1_w13_scales_ptr, t1_w2_scales_ptr,
-                t1_w13_global_ptr, t1_w2_global_ptr,
-                fc1, activated, fc2,
-                packed_route_indices, raw_topk_ids, block_expert_ids, packed_route_count,
-                descriptor_map_ptr, global_to_combined_ptr, topk_weights_ptr,
-                fc1_scratch, fc2_scratch, workspace,
-                intermediate_rotations_ptr, gate_suh_ptr, up_suh_ptr, trellis_lut_ptr,
-                tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
-                active_m, grid_x, stream,
-                tier0_gate_experts, tier1_gate_experts, tier0_up_experts, tier1_up_experts,
-                route_num_experts, down_svh_ptr, output_ptr, accum_shift,
-            )
-            return
-        tier0_experts = Int64(tier0_num_experts)
-        tier1_experts = Int64(tier1_num_experts)
-        tier0_fc2 = Int64(tier0_fc2_experts)
-        tier1_fc2 = Int64(tier1_fc2_experts)
-        tier0_gate = Int64(tier0_gate_experts)
-        tier1_gate = Int64(tier1_gate_experts)
-        total_experts = tier0_experts + tier1_experts
-        h16 = Int64(self.hidden_size // 16)
-        fc1_n16 = Int64(self.driver.fc1_cols // 16)
-        i16 = Int64(self.intermediate_size // 16)
-        b0 = Int64(self.ws_tile_words[0])
-        b1 = Int64(self.ws_tile_words[1])
-        fc1_cols = Int64(self.driver.fc1_cols)
-
-        def flat(ptr, n):
-            return cute.make_tensor(ptr, layout=cute.make_layout((n,), stride=(1,)))
-
-        tier0_fc1_e = (
-            tier0_gate
-            if cutlass.const_expr(self.driver.activation_is_gated)
-            else Int64(tier0_up_experts)
-        )
-        tier1_fc1_e = (
-            tier1_gate
-            if cutlass.const_expr(self.driver.activation_is_gated)
-            else Int64(tier1_up_experts)
-        )
-        t0_w13 = flat(t0_w13_ptr, tier0_fc1_e * h16 * fc1_n16 * b0)
-        t1_w13 = flat(t1_w13_ptr, tier1_fc1_e * h16 * fc1_n16 * b1)
-        t0_w2 = flat(t0_w2_ptr, tier0_fc2 * i16 * h16 * b0)
-        t1_w2 = flat(t1_w2_ptr, tier1_fc2 * i16 * h16 * b1)
-        t0_w13_global = flat(t0_w13_global_ptr, tier0_fc1_e * fc1_cols)
-        t1_w13_global = flat(t1_w13_global_ptr, tier1_fc1_e * fc1_cols)
-        t0_w2_global = flat(t0_w2_global_ptr, tier0_fc2 * Int64(self.hidden_size))
-        t1_w2_global = flat(t1_w2_global_ptr, tier1_fc2 * Int64(self.hidden_size))
-        descriptor_map = flat(descriptor_map_ptr, Int64(3) * total_experts)
-        rot_mult = 3 if self.driver.activation_is_gated else 2
-        intermediate_rotations = flat(
-            intermediate_rotations_ptr, total_experts * Int64(rot_mult * self.intermediate_size)
-        )
-        suh_rows = Int64(1) if cutlass.const_expr(self.broadcast_suh) else total_experts
-        gate_suh = flat(gate_suh_ptr, suh_rows * Int64(self.hidden_size))
-        up_suh = flat(up_suh_ptr, suh_rows * Int64(self.hidden_size))
-        svh_rows = Int64(1) if cutlass.const_expr(self.broadcast_svh) else total_experts
-        down_svh = flat(down_svh_ptr, svh_rows * Int64(self.hidden_size))
-        output_out = flat(output_ptr, active_m.to(Int64) * Int64(self.hidden_size))
-        topk_weights = flat(topk_weights_ptr, active_m.to(Int64) * Int64(self.top_k))
-        rotation_input = flat(rotation_input_ptr, active_m.to(Int64) * Int64(self.hidden_size))
-
-        fc1_a_src = rotation_input
-        fc1_meta_src = fc1
-        if cutlass.const_expr(self.ws_prerotate_a8):
-            global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(Int64))
-            if cutlass.const_expr(self.broadcast_suh):
-                self.ws_token_prerotate_a8_kernel(
-                    rotation_input,
-                    rotation_gate,
-                    fc1,
-                    gate_suh,
-                    up_suh,
-                    active_m,
-                ).launch(
-                    grid=(grid_x * Int32(self.ws_rot_ctas_per_sm), 1, 1),
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-            else:
-                self.ws_route_prerotate_a8_kernel(
-                    rotation_input,
-                    rotation_gate,
-                    fc1,
-                    gate_suh,
-                    up_suh,
-                    raw_topk_ids,
-                    global_to_combined,
-                    route_num_experts,
-                    tier0_num_experts + tier1_num_experts,
-                    active_m,
-                ).launch(
-                    grid=(grid_x * Int32(self.ws_rot_ctas_per_sm), 1, 1),
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-            fc1_a_src = rotation_gate
-
-        # Separate-finalize flat Q uses the otherwise unused FC2 scratch
-        # pointer for the two counters. Scale and accumulator addresses
-        # always use the unshifted workspace.
-        claims = workspace
-        if cutlass.const_expr(self.ws_side_claim != 0):
-            claims = fc2_scratch
-        workspace = self._ws_launch_args(workspace, claims)
-        self._ws_set_phase(True)
-        if cutlass.const_expr(self.ws_m128_fc1):
-            fc1_lay = self._m128_fc1_layout
-            self.m128_fc1_act_a8_kernel(
-                fc1_a_src,
-                fc1_meta_src,
-                t0_w13,
-                t1_w13,
-                t0_w13_global,
-                t1_w13_global,
-                activated,
-                intermediate_rotations,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_gate_experts,
-                tier1_gate_experts,
-                tier0_up_experts,
-                tier1_up_experts,
-                active_m,
-                workspace,
-            ).launch(
-                grid=(grid_x * Int32(fc1_lay["ctas_per_sm"]), 1, 1),
-                block=[fc1_lay["threads"], 1, 1],
-                min_blocks_per_mp=fc1_lay["ctas_per_sm"],
-                stream=stream,
-            )
-        else:
-            self.ws_fc1_act_a8_kernel(
-                fc1_a_src,
-                fc1_meta_src,
-                t0_w13,
-                t1_w13,
-                t0_w13_global,
-                t1_w13_global,
-                activated,
-                intermediate_rotations,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                gate_suh,
-                up_suh,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_gate_experts,
-                tier1_gate_experts,
-                tier0_up_experts,
-                tier1_up_experts,
-                active_m,
-                workspace,
-            ).launch(
-                grid=(grid_x, 1, 1),
-                block=[self.ws_threads, 1, 1],
-                min_blocks_per_mp=1,
-                stream=stream,
-            )
-
-        if cutlass.const_expr(self.ws_m128_fc2):
-            self._ws_set_phase(False)
-            fc2_lay = self._m128_fc2_layout
-            self.m128_fc2_a8_kernel(
-                activated,
-                t0_w2,
-                t1_w2,
-                t0_w2_global,
-                t1_w2_global,
-                down_svh,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-                workspace,
-                accum_shift,
-            ).launch(
-                grid=(grid_x * Int32(fc2_lay["ctas_per_sm"]), 1, 1),
-                block=[fc2_lay["threads"], 1, 1],
-                min_blocks_per_mp=fc2_lay["ctas_per_sm"],
-                stream=stream,
-            )
-        elif cutlass.const_expr(self.ws_coop_fc2):
-            fc2_lay = self._coop_fc2_layout
-            self.coop_fc2_a8_kernel(
-                activated,
-                t0_w2,
-                t1_w2,
-                t0_w2_global,
-                t1_w2_global,
-                down_svh,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-                workspace,
-                accum_shift,
-            ).launch(
-                grid=(grid_x * Int32(fc2_lay["ctas_per_sm"]), 1, 1),
-                block=[fc2_lay["threads"], 1, 1],
-                min_blocks_per_mp=fc2_lay["ctas_per_sm"],
-                stream=stream,
-            )
-        else:
-            self._ws_set_phase(False)
-            self.ws_fc2_a8_kernel(
-                activated,
-                t0_w2,
-                t1_w2,
-                t0_w2_global,
-                t1_w2_global,
-                output_out,
-                down_svh,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-                workspace,
-                accum_shift,
-            ).launch(
-                grid=(grid_x, 1, 1),
-                block=[self.ws_threads, 1, 1],
-                min_blocks_per_mp=1,
-                stream=stream,
-            )
-        self.ws_smem_bytes = self._ws_max_smem_bytes
-        self.shared_words = self._ws_max_shared_words
 
     # ------------------------------------------------------------------
     # Native (non-k8) tile decode hooks: lane constants hoisted out of the K loop
@@ -1819,262 +1446,3 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
     # ------------------------------------------------------------------
     # Consumer main loop (dispatches FP16 vs s10 gate SMEM)
     # ------------------------------------------------------------------
-
-    @cute.jit
-    def _ws_consumer_a8(
-        self,
-        is_fc1: cutlass.Constexpr,
-        k_size: cutlass.Constexpr,
-        n_total: cutlass.Constexpr,
-        base: Int32,
-        tid: Int32,
-        cta: Int32,
-        grid: Int32,
-        active_m: Int32,
-        c_out: cute.Tensor,
-        intermediate_rotations: cute.Tensor,
-        down_svh: cute.Tensor,
-        topk_weights: cute.Tensor,
-        workspace,
-        accum_shift: Int32,
-    ):
-        if cutlass.const_expr(getattr(self, "_fitq2_r2_a8", False)):
-            self._r2_ws_consumer_a8(
-                is_fc1, k_size, n_total, base, tid, cta, grid, active_m,
-                c_out, intermediate_rotations, down_svh, topk_weights, workspace, accum_shift,
-            )
-            return
-        n_acc = self.ws_mb * 2 * 2 * 4
-        iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
-        acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]
-        valid_rbs = Int32(0)
-        if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
-            valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 8))
-        ws_base = self._ws_base(workspace)
-        slice_done_base = ws_base + Int64(self.WS_SLICE_DONE_OFF)
-        fin_cursor_base = ws_base + Int64(self.WS_FIN_CURSOR_OFF)
-        fin_done_base = ws_base + Int64(self.WS_FIN_DONE_OFF)
-        slot_epoch_base = ws_base + Int64(self.WS_SLOT_EPOCH_OFF)
-        slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
-        tok_exp_base = ws_base + self._ws_token_offset(workspace)
-        cons_done_addr = ws_base + Int64(8)
-        expected_slice_tiles = valid_rbs * Int32(self.ws_fc2_slice_nt)
-        step = Int32(0)
-        blk = Int32(0)
-        ti = Int32(0)
-        done = Int32(0)
-        while done == Int32(0):
-            slot = ti % Int32(_TILE_STAGES)
-            _mbar_wait(
-                base + Int32(self.ws_bar_t_full) + slot * Int32(_BARRIER_BYTES),
-                (ti // Int32(_TILE_STAGES)) & Int32(1),
-            )
-            hdr = base + Int32(self.ws_tile_off) + slot * Int32(self.ws_tile_slot)
-            valid = ld_shared_i32_relaxed(hdr)
-            if valid < Int32(0):
-                done = Int32(1)
-            else:
-                occupied = (valid + Int32(15)) // Int32(16)
-                if occupied < Int32(1):
-                    occupied = Int32(1)
-                if occupied > Int32(self.ws_mb):
-                    occupied = Int32(self.ws_mb)
-
-                if cutlass.const_expr(is_fc1):
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        gtier = ld_shared_i32_relaxed(hdr + Int32(12))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                if gtier == Int32(0):
-                                    step, blk = self._ws_kloop_q_a8(
-                                        0, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                                else:
-                                    step, blk = self._ws_kloop_q_a8(
-                                        1, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        if cutlass.const_expr(self.ws_fp16_gate):
-                            gscale = ld_shared_f32(hdr + Int32(16))
-                            lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                            hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                            grs = lo_grs | (hi_grs << Int64(32))
-                            self._ws_store_gate_fp16_a8(acc, tid, base, valid, gscale, grs)
-                        else:
-                            self._ws_store_gate_s10_a8(acc, tid, base, valid)
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-
-                        utier = ld_shared_i32_relaxed(hdr + Int32(32))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                if utier == Int32(0):
-                                    step, blk = self._ws_kloop_q_a8(
-                                        0, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                                else:
-                                    step, blk = self._ws_kloop_q_a8(
-                                        1, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                        uscale = ld_shared_f32(hdr + Int32(36))
-                        lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
-                        hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
-                        urs = lo_urs | (hi_urs << Int64(32))
-                        if cutlass.const_expr(self.ws_fp16_gate):
-                            self._ws_act_store_fp16_a8(
-                                acc, tid, base, hdr, nt, valid, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
-                            )
-                        else:
-                            gscale = ld_shared_f32(hdr + Int32(16))
-                            lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                            hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                            grs = lo_grs | (hi_grs << Int64(32))
-                            self._ws_act_store_s10_a8(
-                                acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
-                            )
-                    else:
-                        utier = ld_shared_i32_relaxed(hdr + Int32(32))
-                        for i in cutlass.range_constexpr(n_acc):
-                            acc[i][0] = Float32(0.0)
-                        for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                            if occupied == Int32(active):
-                                if utier == Int32(0):
-                                    step, blk = self._ws_kloop_q_a8(
-                                        0, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                                else:
-                                    step, blk = self._ws_kloop_q_a8(
-                                        1, active, k_size, acc, iacc, base, tid, step, blk
-                                    )
-                        valid = ld_shared_i32_relaxed(hdr)
-                        nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                        uscale = ld_shared_f32(hdr + Int32(36))
-                        lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
-                        hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
-                        urs = lo_urs | (hi_urs << Int64(32))
-                        if cutlass.const_expr(self.ws_fp16_gate):
-                            self._ws_act_store_ungated_fp16_a8(
-                                acc, tid, base, hdr, nt, valid, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
-                            )
-                        else:
-                            self._ws_act_store_ungated_a8(
-                                acc, tid, base, hdr, nt, valid, uscale, urs,
-                                c_out, intermediate_rotations, topk_weights, workspace,
-                            )
-                else:
-                    dtier = ld_shared_i32_relaxed(hdr + Int32(12))
-                    for i in cutlass.range_constexpr(n_acc):
-                        acc[i][0] = Float32(0.0)
-                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                        if occupied == Int32(active):
-                            if dtier == Int32(0):
-                                step, blk = self._ws_kloop_q_a8(
-                                    0, active, k_size, acc, iacc, base, tid, step, blk
-                                )
-                            else:
-                                step, blk = self._ws_kloop_q_a8(
-                                    1, active, k_size, acc, iacc, base, tid, step, blk
-                                )
-                    valid = ld_shared_i32_relaxed(hdr)
-                    nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                    dscale = ld_shared_f32(hdr + Int32(16))
-                    lo_drs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                    hi_drs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                    drs = lo_drs | (hi_drs << Int64(32))
-                    if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
-                        slice_id = nt // Int32(self.ws_fc2_slice_nt)
-                        ring_slot = slice_id % Int32(self.ws_fc2_ring_slots)
-                        need_epoch = slice_id // Int32(self.ws_fc2_ring_slots)
-                        if need_epoch > Int32(0):
-                            self._ws_wait_and_help_slot_a8(
-                                n_total, ring_slot, need_epoch, tid, base, active_m, c_out, workspace,
-                                accum_shift,
-                            )
-                    self._ws_store_fc2_direct_a8(
-                        n_total, acc, tid, base, hdr, nt, valid, dscale, drs,
-                        down_svh, topk_weights, workspace, accum_shift,
-                    )
-                    if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-                        if tid == Int32(0):
-                            prev = _atom_add_acq_rel_gpu(
-                                slice_done_base + Int64(slice_id) * Int64(4), Int32(1)
-                            )
-                            is_last = (prev == expected_slice_tiles - Int32(1)).to(Int32)
-                            if is_last != Int32(0):
-                                _st_release_gpu_u32(
-                                    slot_ready_base + Int64(ring_slot) * Int64(4),
-                                    Uint32(need_epoch + Int32(1)),
-                                )
-                            st_shared_i32(base + Int32(self.ws_cons_flag_off), is_last)
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-                        is_last_r = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off))
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-                        if is_last_r != Int32(0):
-                            self._ws_help_finalize_slice_a8(
-                                n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
-                                c_out, workspace, accum_shift,
-                            )
-                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
-                ti += Int32(1)
-
-        if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
-            if valid_rbs == Int32(0):
-                self._ws_zero_output_a8(n_total, tid, cta, grid, active_m, c_out)
-            else:
-                for rs_idx in cutlass.range_constexpr(self.ws_fc2_ring_slots):
-                    n_for_slot = (
-                        self.ws_fc2_n_slices - rs_idx + self.ws_fc2_ring_slots - 1
-                    ) // self.ws_fc2_ring_slots
-                    self._ws_wait_and_help_slot_a8(
-                        n_total, Int32(rs_idx), Int32(n_for_slot), tid, base, active_m, c_out,
-                        workspace, accum_shift,
-                    )
-            if cutlass.const_expr(self.ws_n == 256):
-                _consumer_bar_sync()
-            else:
-                _consumer_bar_sync_128()
-            if tid == Int32(0):
-                cd = _atom_add_acq_rel_gpu(cons_done_addr, Int32(1))
-                st_shared_i32(
-                    base + Int32(self.ws_cons_flag_off),
-                    (cd == grid - Int32(1)).to(Int32),
-                )
-            if cutlass.const_expr(self.ws_n == 256):
-                _consumer_bar_sync()
-            else:
-                _consumer_bar_sync_128()
-            if ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off)) != Int32(0):
-                i_tok = tid
-                while i_tok < active_m:
-                    _st_global_s32(tok_exp_base + Int64(i_tok) * Int64(4), Int32(0))
-                    i_tok += Int32(self.ws_consumer_threads)
-                if tid < Int32(self.ws_fc2_n_slices):
-                    _st_global_s32(slice_done_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(fin_cursor_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(fin_done_base + Int64(tid) * Int64(4), Int32(0))
-                if tid < Int32(self.ws_fc2_ring_slots):
-                    _st_global_s32(slot_epoch_base + Int64(tid) * Int64(4), Int32(0))
-                    _st_global_s32(slot_ready_base + Int64(tid) * Int64(4), Int32(0))
-                if tid == Int32(0):
-                    _st_global_s32(cons_done_addr, Int32(0))

@@ -28,9 +28,7 @@ Numeric contract (FORMAT_2_DEV sections 2.2 and 4; bit-exact to ``tests/_referen
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterator
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -41,7 +39,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     cp_async_u64_shared_global,
-    create_l2_evict_first_policy,
     cvt_bf16x2_to_f16x2_via_f32,
     f16x2_to_f32x2,
     get_ptr_as_int64,
@@ -53,9 +50,7 @@ from b12x._lib.intrinsics import (
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     pack_f32x2_to_f16x2,
-    shared_ptr_to_u32,
     st_global_u32,
-    st_shared_i32,
     st_shared_v4_u32,
     u32_as_f32,
 )
@@ -126,16 +121,6 @@ _HEURISTIC_SMEM = 48 * 1024
 _A8R_ROUTE_OVERRIDE: ContextVar[tuple | None] = ContextVar("b12x_a8r_route_override", default=None)
 
 
-@contextmanager
-def a8r_route_override(routes) -> Iterator[None]:
-    """Temporarily override :func:`a8r_routes` during ``compile_mixed_trellis(..., a8_decode=True)``."""
-    tok = _A8R_ROUTE_OVERRIDE.set(tuple(routes) if routes is not None else None)
-    try:
-        yield
-    finally:
-        _A8R_ROUTE_OVERRIDE.reset(tok)
-
-
 def _smem_allocator():
     mem = getattr(cutlass, "memory", None)
     if mem is not None and hasattr(mem, "SmemAllocator"):
@@ -167,13 +152,6 @@ def a8r_fragment(kind: str) -> tuple[int, int]:
     if kind in FITQ2_LOW_CODES:
         return 2, FITQ2_LOW_CODES[kind].centre2
     return fitq2_s8_fragment(kind)
-
-
-def a8r_fragment_bound(kind: str) -> int:
-    """Largest ``|mul * q - offset|`` over the code's ``q`` range ``[0, 2*centre]`` (fq6: ``q <= 240``)."""
-    mul, off = a8r_fragment(kind)
-    qmax = (FITQ2_LOW_CODES[kind] if kind in FITQ2_LOW_CODES else FITQ2_CODES[kind]).centre2
-    return max(off, mul * qmax - off)
 
 
 def a8r_tier_kinds(tier_keys, *, half_unit: bool = False) -> tuple[str, ...]:
@@ -446,15 +424,6 @@ def a8r_paired_launch_shape(
     # gain +7.5%..+12% and wider codes keep full occupancy.
     mb = 1 if max_tw in (12, 14) else a8r_route_min_blocks_per_mp(k, nt, b_sub, tws)
     return cta_threads, mb, smem_bytes
-
-
-def a8r_route_reg_cap(min_blocks_per_mp: int, threads: int) -> int:
-    """Largest register count/thread that achieves ``min_blocks_per_mp`` CTAs of ``threads`` threads."""
-    warps = (int(threads) + 31) // 32
-    per_smsp = (int(min_blocks_per_mp) * warps + 3) // 4
-    if per_smsp <= 0:
-        return 255
-    return ((16384 // per_smsp) // 256) * 256 // 32 // 8 * 8
 
 
 def _pick_coop_nt(n16: int, target_nt: int, tile_words: int, sm121: bool | None = None) -> int | None:
@@ -1882,17 +1851,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             k, n16, cols = self.intermediate_size, self.hidden_size // 16, self.hidden_size
         return k, k // 128, (k + 1023) // 1024, n16, cols
 
-    def _coop_shape(self, tier: int, is_fc1: bool, nt: int) -> tuple[int, ...]:
-        """``(N16 per warp, warps, K128 blocks per step, ring depth, a_off, asc_off, b_off)`` of one tier's
-        cooperative body."""
-        nkb = self._gemm_geom(is_fc1)[1]
-        shape = (nt, self.tile_words[tier], nkb, self.sm121, max(self.tile_words))
-        return (*a8r_coop_config(*shape), *a8r_coop_smem_layout(*shape)[:3])
-
-    def _split_ring(self, tier: int, is_fc1: bool, nt: int, b_sub: int) -> tuple[int, int]:
-        """``(ring depth, bytes per ring slot)`` of one tier's split-K body."""
-        return min(A8R_STAGES, 8 // b_sub), 32 * max(self.tile_words)
-
     def _smem_storage(self, words: int):
         class Storage:
             pass
@@ -2747,194 +2705,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_u), _mul_rn_f32(grand_a3, fb_u)),
                 )
 
-    @cute.kernel
-    def gemm_coop_kernel(
-        self,
-        is_fc1: cutlass.Constexpr,
-        a_q: cute.Tensor,
-        a_scale: cute.Tensor,
-        t0_w: cute.Tensor,
-        t0_g: cute.Tensor,
-        t1_w: cute.Tensor,
-        t1_g: cute.Tensor,
-        out: cute.Tensor,
-        packed_route_indices: cute.Tensor,
-        block_expert_ids: cute.Tensor,
-        packed_route_count: cute.Tensor,
-        descriptor_map: cute.Tensor,
-        tier0_num_experts: Int32,
-        tier1_num_experts: Int32,
-        t0_bound0: Int32,
-        t1_bound0: Int32,
-        t0_bound1: Int32,
-        t1_bound1: Int32,
-        active_m: Int32,
-        nt: cutlass.Constexpr,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        """Cooperative contiguous-N serial-K GEMM (grid ``(groups [x2 if gated FC1], live blocks)``)."""
-        cute.arch.griddepcontrol_launch_dependents()
-        eff_m = load_live_rows(active_m, live_rows_ptr) if cutlass.const_expr(self.live_rows) else active_m
-        _, nkb, _, n16_proj, _ = self._gemm_geom(is_fc1)
-        tid = Int32(cute.arch.thread_idx()[0])
-        gx = Int32(cute.arch.block_idx()[0])
-        rb = Int32(cute.arch.block_idx()[1])
-        lane = tid & Int32(31)
-        warp = tid >> Int32(5)
-
-        max_tw = max(self.tile_words)
-        smem_bytes = max(
-            a8r_coop_smem_layout(nt, self.tile_words[0], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
-            a8r_coop_smem_layout(nt, self.tile_words[1], nkb, sm121=self.sm121, max_tile_words=max_tw)[4],
-        )
-        smem = _smem_allocator()
-        storage = smem.allocate(self._smem_storage(smem_bytes // 4))
-        smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
-
-        groups = n16_proj // nt
-        proj = Int32(0)
-        group = gx
-        if cutlass.const_expr(is_fc1):
-            if cutlass.const_expr(self.is_gated):
-                if gx >= Int32(groups):
-                    proj = Int32(1)
-                    group = gx - Int32(groups)
-        descriptor_row = (
-            (proj if cutlass.const_expr(self.is_gated) else Int32(1))
-            if cutlass.const_expr(is_fc1)
-            else Int32(2)
-        )
-        actual_blocks = _ld_dep_i32(get_ptr_as_int64(packed_route_count, Int64(0))) >> Int32(3)
-        if rb < actual_blocks:
-            total_experts = tier0_num_experts + tier1_num_experts
-            blk_exp_base = get_ptr_as_int64(block_expert_ids, Int64(0))
-            combined = _ld_dep_i32(blk_exp_base + Int64(rb) * Int64(4))
-            if combined >= Int32(0) and combined < total_experts:
-                d = descriptor_map[Int64(descriptor_row) * Int64(total_experts) + Int64(combined)].to(Int32)
-                if d >= Int32(0):
-                    tier = d >> Int32(self.descriptor_bits)
-                    local = d & Int32((1 << self.descriptor_bits) - 1)
-                    t0_lim = t0_bound0
-                    t1_lim = t1_bound0
-                    if cutlass.const_expr(is_fc1):
-                        if cutlass.const_expr(self.is_gated):
-                            if proj != Int32(0):
-                                t0_lim = t0_bound1
-                                t1_lim = t1_bound1
-                        else:
-                            t0_lim = t0_bound1
-                            t1_lim = t1_bound1
-                    is_t0 = tier == Int32(0) and local < t0_lim
-                    is_t1 = tier == Int32(1) and local < t1_lim
-                    if is_t0 or is_t1:
-                        live_routes = eff_m * Int32(self.top_k)
-                        # Warp 0 resolves block routes, pads invalid rows with the block's first valid route.
-                        if warp == Int32(0):
-                            r_lane = live_routes
-                            if lane < Int32(8):
-                                r_lane = _ld_dep_i32(
-                                    get_ptr_as_int64(packed_route_indices, Int64(rb * Int32(8) + lane))
-                                )
-                            is_v = (lane < Int32(8) and r_lane >= Int32(0) and r_lane < live_routes).to(Int32)
-                            has_any = cute.arch.warp_redux_sync(is_v, "add")
-                            first = cutlass.select_(is_v != Int32(0), lane, Int32(31))
-                            for si in cutlass.range_constexpr(3):
-                                other = cute.arch.shuffle_sync_bfly(first, offset=1 << si)
-                                first = cutlass.select_(other < first, other, first)
-                            first_route = cute.arch.shuffle_sync(r_lane, first)
-                            safe_route = cutlass.select_(is_v != Int32(0), r_lane, first_route)
-                            if lane < Int32(8):
-                                st_shared_i32(smem_base + lane * Int32(4), safe_route)
-                                st_shared_i32(smem_base + Int32(32) + lane * Int32(4), is_v)
-                            if lane == Int32(0):
-                                st_shared_i32(smem_base + Int32(64), has_any)
-                        cute.arch.sync_threads()
-
-                        if ld_shared_i32(smem_base + Int32(64)) != Int32(0):
-                            a_route = Int32(0)
-                            a_valid = Int32(0)
-                            sc_route = Int32(0)
-                            sc_valid = Int32(0)
-                            has_k256 = any(
-                                a8r_coop_config(nt, w, nkb, sm121=self.sm121, max_tile_words=max_tw)[2] == 2
-                                for w in self.tile_words
-                            )
-                            if cutlass.const_expr(has_k256):
-                                a_r = (tid >> Int32(3)) & Int32(7)
-                                a_route = ld_shared_i32(smem_base + a_r * Int32(4))
-                                a_valid = ld_shared_i32(smem_base + Int32(32) + a_r * Int32(4))
-                                if tid < Int32(16):
-                                    sc_r = tid & Int32(7)
-                                    sc_route = ld_shared_i32(smem_base + sc_r * Int32(4))
-                                    sc_valid = ld_shared_i32(smem_base + Int32(32) + sc_r * Int32(4))
-                            else:
-                                if tid < Int32(64):
-                                    a_r = tid >> Int32(3)
-                                    a_route = ld_shared_i32(smem_base + a_r * Int32(4))
-                                    a_valid = ld_shared_i32(smem_base + Int32(32) + a_r * Int32(4))
-                                if tid < Int32(8):
-                                    sc_route = ld_shared_i32(smem_base + tid * Int32(4))
-                                    sc_valid = ld_shared_i32(smem_base + Int32(32) + tid * Int32(4))
-
-                            use_evict_first = Int32(1)
-                            if rb + Int32(1) < actual_blocks:
-                                if _ld_dep_i32(blk_exp_base + Int64(rb + Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            if rb > Int32(0):
-                                if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            b_l2_policy = cutlass.select_(
-                                use_evict_first != Int32(0),
-                                create_l2_evict_first_policy(),
-                                _create_l2_normal_policy(),
-                            )
-
-                            a_base = get_ptr_as_int64(a_q, Int64(0))
-                            s_base = get_ptr_as_int64(a_scale, Int64(0))
-                            if cutlass.const_expr(is_fc1):
-                                if cutlass.const_expr(self.is_gated):
-                                    a_base = a_base + Int64(self.layout["aq_gate"])
-                                    s_base = s_base + Int64(self.layout["asc_gate"])
-                                    if proj != Int32(0):
-                                        a_base = a_base + Int64(self.layout["aq_up"] - self.layout["aq_gate"])
-                                        s_base = s_base + Int64(self.layout["asc_up"] - self.layout["asc_gate"])
-                                else:
-                                    a_base = a_base + Int64(self.layout["aq_up"])
-                                    s_base = s_base + Int64(self.layout["asc_up"])
-                            else:
-                                a_base = a_base + Int64(self.layout["aq_act"])
-                                s_base = s_base + Int64(self.layout["asc_act"])
-                            out_base = get_ptr_as_int64(out, Int64(0))
-
-                            if cutlass.const_expr(self.same_tier_code):
-                                w_base = get_ptr_as_int64(t0_w, Int64(0))
-                                g_base = get_ptr_as_int64(t0_g, Int64(0))
-                                gate_cnt = t0_bound0
-                                if not is_t0:
-                                    w_base = get_ptr_as_int64(t1_w, Int64(0))
-                                    g_base = get_ptr_as_int64(t1_g, Int64(0))
-                                    gate_cnt = t1_bound0
-                                self._coop_tier_tile(
-                                    0, is_fc1, nt, smem_base, w_base, g_base, a_base, s_base, out_base,
-                                    proj, local, gate_cnt, group, a_route, a_valid, sc_route, sc_valid,
-                                    b_l2_policy, tid, warp, lane,
-                                )
-                            else:
-                                if is_t0:
-                                    self._coop_tier_tile(
-                                        0, is_fc1, nt, smem_base, get_ptr_as_int64(t0_w, Int64(0)),
-                                        get_ptr_as_int64(t0_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t0_bound0, group, a_route, a_valid, sc_route, sc_valid,
-                                        b_l2_policy, tid, warp, lane,
-                                    )
-                                else:
-                                    self._coop_tier_tile(
-                                        1, is_fc1, nt, smem_base, get_ptr_as_int64(t1_w, Int64(0)),
-                                        get_ptr_as_int64(t1_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t1_bound0, group, a_route, a_valid, sc_route, sc_valid,
-                                        b_l2_policy, tid, warp, lane,
-                                    )
-
     # ------------------------------------------------------------------ Mode B: Split-K GEMM (low-row latency)
 
     @cute.jit
@@ -3253,189 +3023,6 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     pack_f32x2_to_f16x2(_mul_rn_f32(s1, fa_u), _mul_rn_f32(s3, fb_u)),
                 )
 
-    @cute.kernel
-    def gemm_split_kernel(
-        self,
-        is_fc1: cutlass.Constexpr,
-        a_q: cute.Tensor,
-        a_scale: cute.Tensor,
-        t0_w: cute.Tensor,
-        t0_g: cute.Tensor,
-        t1_w: cute.Tensor,
-        t1_g: cute.Tensor,
-        out: cute.Tensor,
-        packed_route_indices: cute.Tensor,
-        block_expert_ids: cute.Tensor,
-        packed_route_count: cute.Tensor,
-        descriptor_map: cute.Tensor,
-        tier0_num_experts: Int32,
-        tier1_num_experts: Int32,
-        t0_bound0: Int32,
-        t1_bound0: Int32,
-        t0_bound1: Int32,
-        t1_bound1: Int32,
-        active_m: Int32,
-        nt: cutlass.Constexpr,
-        b_sub: cutlass.Constexpr,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        """Split-K GEMM (grid ``(N16 groups [x2 if gated FC1], live blocks)``, ``nt * splits * b_sub`` warps)."""
-        cute.arch.griddepcontrol_launch_dependents()
-        eff_m = load_live_rows(active_m, live_rows_ptr) if cutlass.const_expr(self.live_rows) else active_m
-        k, _, _, n16_proj, _ = self._gemm_geom(is_fc1)
-        tid = Int32(cute.arch.thread_idx()[0])
-        gx = Int32(cute.arch.block_idx()[0])
-        rb = Int32(cute.arch.block_idx()[1])
-        lane = tid & Int32(31)
-        warp = tid >> Int32(5)
-        smem = _smem_allocator()
-        storage = smem.allocate(
-            self._smem_storage(a8r_gemm_smem_bytes(k, nt, b_sub, max(self.tile_words)) // 4)
-        )
-        smem_base = shared_ptr_to_u32(storage.smem.data_ptr())
-        groups = n16_proj // nt
-        proj = Int32(0)
-        group = gx
-        if cutlass.const_expr(is_fc1 and self.is_gated):
-            if gx >= Int32(groups):
-                proj = Int32(1)
-                group = gx - Int32(groups)
-        descriptor_row = (
-            (proj if cutlass.const_expr(self.is_gated) else Int32(1))
-            if cutlass.const_expr(is_fc1)
-            else Int32(2)
-        )
-        actual_blocks = _ld_dep_i32(get_ptr_as_int64(packed_route_count, Int64(0))) >> Int32(3)
-        if rb < actual_blocks:
-            total_experts = tier0_num_experts + tier1_num_experts
-            blk_exp_base = get_ptr_as_int64(block_expert_ids, Int64(0))
-            combined = _ld_dep_i32(blk_exp_base + Int64(rb) * Int64(4))
-            if combined >= Int32(0) and combined < total_experts:
-                live_routes = eff_m * Int32(self.top_k)
-                r_lane = live_routes
-                if lane < Int32(8):
-                    r_lane = _ld_dep_i32(get_ptr_as_int64(packed_route_indices, Int64(rb * Int32(8) + lane)))
-                is_valid = (lane < Int32(8) and r_lane >= Int32(0) and r_lane < live_routes).to(Int32)
-                valid_rows = cute.arch.warp_redux_sync(is_valid, "add")
-                first = cutlass.select_(is_valid != Int32(0), lane, Int32(31))
-                for si in cutlass.range_constexpr(3):
-                    other = cute.arch.shuffle_sync_bfly(first, offset=1 << si)
-                    first = cutlass.select_(other < first, other, first)
-                first_route = cute.arch.shuffle_sync(r_lane, first)
-                route_lane = cutlass.select_(is_valid != Int32(0), r_lane, first_route)
-                if valid_rows > Int32(0):
-                    d = descriptor_map[Int64(descriptor_row) * Int64(total_experts) + Int64(combined)].to(Int32)
-                    if d >= Int32(0):
-                        tier = d >> Int32(self.descriptor_bits)
-                        local = d & Int32((1 << self.descriptor_bits) - 1)
-                        t0_lim = t0_bound0
-                        t1_lim = t1_bound0
-                        if cutlass.const_expr(is_fc1):
-                            if cutlass.const_expr(self.is_gated):
-                                if proj != Int32(0):
-                                    t0_lim = t0_bound1
-                                    t1_lim = t1_bound1
-                            else:
-                                t0_lim = t0_bound1
-                                t1_lim = t1_bound1
-                        is_t0 = tier == Int32(0) and local < t0_lim
-                        is_t1 = tier == Int32(1) and local < t1_lim
-                        if is_t0 or is_t1:
-                            use_evict_first = Int32(1)
-                            if rb + Int32(1) < actual_blocks:
-                                if _ld_dep_i32(blk_exp_base + Int64(rb + Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            if rb > Int32(0):
-                                if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            b_l2_policy = cutlass.select_(
-                                use_evict_first != Int32(0),
-                                create_l2_evict_first_policy(),
-                                _create_l2_normal_policy(),
-                            )
-
-                            a_base = get_ptr_as_int64(a_q, Int64(0))
-                            s_base = get_ptr_as_int64(a_scale, Int64(0))
-                            if cutlass.const_expr(is_fc1):
-                                if cutlass.const_expr(self.is_gated):
-                                    a_base = a_base + Int64(self.layout["aq_gate"])
-                                    s_base = s_base + Int64(self.layout["asc_gate"])
-                                    if proj != Int32(0):
-                                        a_base = a_base + Int64(self.layout["aq_up"] - self.layout["aq_gate"])
-                                        s_base = s_base + Int64(self.layout["asc_up"] - self.layout["asc_gate"])
-                                else:
-                                    a_base = a_base + Int64(self.layout["aq_up"])
-                                    s_base = s_base + Int64(self.layout["asc_up"])
-                            else:
-                                a_base = a_base + Int64(self.layout["aq_act"])
-                                s_base = s_base + Int64(self.layout["asc_act"])
-                            out_base = get_ptr_as_int64(out, Int64(0))
-
-                            if cutlass.const_expr(self.same_tier_code):
-                                w_base = get_ptr_as_int64(t0_w, Int64(0))
-                                g_base = get_ptr_as_int64(t0_g, Int64(0))
-                                gate_cnt = t0_bound0
-                                if not is_t0:
-                                    w_base = get_ptr_as_int64(t1_w, Int64(0))
-                                    g_base = get_ptr_as_int64(t1_g, Int64(0))
-                                    gate_cnt = t1_bound0
-                                self._split_tier_tile(
-                                    0, is_fc1, nt, b_sub, smem_base, w_base, g_base, a_base, s_base, out_base,
-                                    proj, local, gate_cnt, group, route_lane, is_valid,
-                                    b_l2_policy, lane, warp,
-                                )
-                            else:
-                                if is_t0:
-                                    self._split_tier_tile(
-                                        0, is_fc1, nt, b_sub, smem_base, get_ptr_as_int64(t0_w, Int64(0)),
-                                        get_ptr_as_int64(t0_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t0_bound0, group, route_lane, is_valid,
-                                        b_l2_policy, lane, warp,
-                                    )
-                                else:
-                                    self._split_tier_tile(
-                                        1, is_fc1, nt, b_sub, smem_base, get_ptr_as_int64(t1_w, Int64(0)),
-                                        get_ptr_as_int64(t1_g, Int64(0)), a_base, s_base, out_base,
-                                        proj, local, t1_bound0, group, route_lane, is_valid,
-                                        b_l2_policy, lane, warp,
-                                    )
-
-    # ------------------------------------------------------------------ launch
-    @cute.jit
-    def _launch_one_gemm(
-        self,
-        is_fc1: cutlass.Constexpr,
-        args,
-        max_live_blocks: Int32,
-        active_m: Int32,
-        nt: cutlass.Constexpr,
-        b_sub: cutlass.Constexpr,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        k, _, _, n16_proj, _ = self._gemm_geom(is_fc1)
-        proj_mult = 2 if (is_fc1 and self.is_gated) else 1
-        grid_x = proj_mult * (n16_proj // nt)
-        cta_threads, min_blocks, _ = a8r_paired_launch_shape(
-            k, nt, b_sub, self.tile_words, sm121=self.sm121
-        )
-        if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
-            self.gemm_coop_kernel(is_fc1, *args, active_m, nt, live_rows_ptr).launch(
-                grid=(grid_x, max_live_blocks, 1),
-                block=(cta_threads, 1, 1),
-                stream=stream,
-                min_blocks_per_mp=min_blocks,
-                use_pdl=True,
-            )
-        else:
-            self.gemm_split_kernel(is_fc1, *args, active_m, nt, b_sub, live_rows_ptr).launch(
-                grid=(grid_x, max_live_blocks, 1),
-                block=(cta_threads, 1, 1),
-                stream=stream,
-                min_blocks_per_mp=min_blocks,
-                use_pdl=True,
-            )
-
     @cute.jit
     def _launch_gemm(
         self,
@@ -3457,141 +3044,3 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 self._launch_one_gemm(is_fc1, args, max_live_blocks, active_m, nt, b_sub, stream, live_rows_ptr)
             else:
                 self._launch_gemm(is_fc1, args, max_live_blocks, active_m, stream, live_rows_ptr, index + 1)
-
-    @cute.jit
-    def __call__(
-        self,
-        rotation_input_ptr: cute.Pointer,
-        rotation_gate: cute.Tensor,
-        rotation_up: cute.Tensor,
-        t0_w13_ptr: cute.Pointer,
-        t0_w2_ptr: cute.Pointer,
-        t0_w13_scales_ptr: cute.Pointer,
-        t0_w2_scales_ptr: cute.Pointer,
-        t0_w13_global_ptr: cute.Pointer,
-        t0_w2_global_ptr: cute.Pointer,
-        t1_w13_ptr: cute.Pointer,
-        t1_w2_ptr: cute.Pointer,
-        t1_w13_scales_ptr: cute.Pointer,
-        t1_w2_scales_ptr: cute.Pointer,
-        t1_w13_global_ptr: cute.Pointer,
-        t1_w2_global_ptr: cute.Pointer,
-        fc1: cute.Tensor,
-        activated: cute.Tensor,
-        fc2: cute.Tensor,
-        packed_route_indices: cute.Tensor,
-        raw_topk_ids: cute.Tensor,
-        block_expert_ids: cute.Tensor,
-        packed_route_count: cute.Tensor,
-        descriptor_map_ptr: cute.Pointer,
-        global_to_combined_ptr: cute.Pointer,
-        topk_weights_ptr: cute.Pointer,
-        fc1_scratch: cute.Tensor,
-        fc2_scratch: cute.Tensor,
-        workspace: cute.Tensor,
-        intermediate_rotations_ptr: cute.Pointer,
-        gate_suh_ptr: cute.Pointer,
-        up_suh_ptr: cute.Pointer,
-        trellis_lut_ptr: cute.Pointer,
-        tier0_num_experts: cutlass.Int32,
-        tier1_num_experts: cutlass.Int32,
-        tier0_fc2_experts: cutlass.Int32,
-        tier1_fc2_experts: cutlass.Int32,
-        active_m: cutlass.Int32,
-        grid_x: cutlass.Int32,
-        stream: cuda.CUstream,
-        tier0_gate_experts: cutlass.Int32,
-        tier1_gate_experts: cutlass.Int32,
-        tier0_up_experts: cutlass.Int32,
-        tier1_up_experts: cutlass.Int32,
-        route_num_experts: cutlass.Int32,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        """Mixed Trellis ABI (``grid_x``, scale/LUT pointers, and split-K scratch unused)."""
-        total_experts = cutlass.Int64(tier0_num_experts) + cutlass.Int64(tier1_num_experts)
-        h16 = cutlass.Int64(self.hidden_size // 16)
-        i16 = cutlass.Int64(self.intermediate_size // 16)
-
-        def flat(ptr, n):
-            return cute.make_tensor(ptr, layout=cute.make_layout((n,), stride=(1,)))
-
-        w0 = cutlass.Int64(self.tile_words[0])
-        w1 = cutlass.Int64(self.tile_words[1])
-        t0_w13_planes = (
-            cutlass.Int64(tier0_gate_experts) + cutlass.Int64(tier0_up_experts)
-            if cutlass.const_expr(self.is_gated)
-            else cutlass.Int64(tier0_up_experts)
-        )
-        if t0_w13_planes < cutlass.Int64(1):
-            t0_w13_planes = cutlass.Int64(1)
-        t1_w13_planes = (
-            cutlass.Int64(tier1_gate_experts) + cutlass.Int64(tier1_up_experts)
-            if cutlass.const_expr(self.is_gated)
-            else cutlass.Int64(tier1_up_experts)
-        )
-        if t1_w13_planes < cutlass.Int64(1):
-            t1_w13_planes = cutlass.Int64(1)
-        t0_fc2_p = cutlass.Int64(tier0_fc2_experts)
-        if t0_fc2_p < cutlass.Int64(1):
-            t0_fc2_p = cutlass.Int64(1)
-        t1_fc2_p = cutlass.Int64(tier1_fc2_experts)
-        if t1_fc2_p < cutlass.Int64(1):
-            t1_fc2_p = cutlass.Int64(1)
-
-        t0_w13 = flat(t0_w13_ptr, t0_w13_planes * h16 * i16 * w0)
-        t1_w13 = flat(t1_w13_ptr, t1_w13_planes * h16 * i16 * w1)
-        t0_w2 = flat(t0_w2_ptr, t0_fc2_p * i16 * h16 * w0)
-        t1_w2 = flat(t1_w2_ptr, t1_fc2_p * i16 * h16 * w1)
-        t0_w13_global = flat(t0_w13_global_ptr, t0_w13_planes * cutlass.Int64(self.intermediate_size))
-        t1_w13_global = flat(t1_w13_global_ptr, t1_w13_planes * cutlass.Int64(self.intermediate_size))
-        t0_w2_global = flat(t0_w2_global_ptr, t0_fc2_p * cutlass.Int64(self.hidden_size))
-        t1_w2_global = flat(t1_w2_global_ptr, t1_fc2_p * cutlass.Int64(self.hidden_size))
-        descriptor_map = flat(descriptor_map_ptr, cutlass.Int64(3) * total_experts)
-        global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(cutlass.Int64))
-        inter_cols = cutlass.Int64((3 if self.is_gated else 2) * self.intermediate_size)
-        intermediate_rotations = flat(intermediate_rotations_ptr, total_experts * inter_cols)
-        gate_suh = flat(gate_suh_ptr, total_experts * cutlass.Int64(self.hidden_size))
-        up_suh = flat(up_suh_ptr, total_experts * cutlass.Int64(self.hidden_size))
-        rotation_input = flat(rotation_input_ptr, active_m.to(cutlass.Int64) * cutlass.Int64(self.hidden_size))
-
-        live_routes = active_m * Int32(self.top_k)
-        active_experts_bound = live_routes
-        if active_experts_bound > route_num_experts:
-            active_experts_bound = route_num_experts
-        max_live_blocks = (live_routes + Int32(7) * active_experts_bound) // Int32(8)
-        if max_live_blocks > Int32(self.driver.max_m_blocks):
-            max_live_blocks = Int32(self.driver.max_m_blocks)
-        if max_live_blocks < Int32(1):
-            max_live_blocks = Int32(1)
-        combined_experts = tier0_num_experts + tier1_num_experts
-
-        if active_m > Int32(0) and active_m <= Int32(self.size_m):
-            rot_ctas = (live_routes * Int32(self.nkb_h) + Int32(3)) // Int32(4)
-            self.rot_quant_kernel(
-                rotation_input, gate_suh, up_suh, raw_topk_ids, global_to_combined, rotation_gate,
-                rotation_up, route_num_experts, combined_experts, active_m, live_rows_ptr,
-            ).launch(grid=(rot_ctas, 1, 1), block=(128, 1, 1), stream=stream)
-
-            fc1_scale_buf = rotation_up if cutlass.const_expr(self.is_gated) else rotation_gate
-            fc1_args = (
-                rotation_gate, fc1_scale_buf, t0_w13, t0_w13_global, t1_w13, t1_w13_global, fc1,
-                packed_route_indices, block_expert_ids, packed_route_count, descriptor_map,
-                tier0_num_experts, tier1_num_experts, tier0_gate_experts, tier1_gate_experts,
-                tier0_up_experts, tier1_up_experts,
-            )
-            self._launch_gemm(True, fc1_args, max_live_blocks, active_m, stream, live_rows_ptr)
-
-            act_ctas = (live_routes * Int32(self.nkb_i) + Int32(1)) // Int32(2)
-            self.act_quant_kernel(
-                fc1, activated, rotation_up, intermediate_rotations, raw_topk_ids,
-                global_to_combined, route_num_experts, combined_experts, active_m, live_rows_ptr,
-            ).launch(grid=(act_ctas, 1, 1), block=(64, 1, 1), stream=stream, use_pdl=True)
-
-            fc2_scale_buf = rotation_up if cutlass.const_expr(self.is_gated) else activated
-            fc2_args = (
-                activated, fc2_scale_buf, t0_w2, t0_w2_global, t1_w2, t1_w2_global, fc2,
-                packed_route_indices, block_expert_ids, packed_route_count, descriptor_map,
-                tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
-                tier0_fc2_experts, tier1_fc2_experts,
-            )
-            self._launch_gemm(False, fc2_args, max_live_blocks, active_m, stream, live_rows_ptr)

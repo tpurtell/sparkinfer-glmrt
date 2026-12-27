@@ -24,11 +24,9 @@ Structural highlights (100% bitwise identical to ``W4A16MixedTrellisKernel`` & t
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from typing import Any
 
-import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
@@ -64,7 +62,6 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
 )
-from b12x.gemm.trellis_linear._fitq import FITQ_T4
 from b12x.moe._shared.trellis_codebooks import FITQ
 
 from .fitq2_routed import (
@@ -117,15 +114,6 @@ _FC1_CNT_MASK = 0x007FFFFF
 _SM120_Q_DECODE_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
     "b12x_sm120_q_decode_override", default=None
 )
-
-
-@contextmanager
-def sm120_q_decode_override(cfg: dict[str, Any] | None) -> Iterator[None]:
-    tok = _SM120_Q_DECODE_OVERRIDE.set(dict(cfg) if cfg is not None else None)
-    try:
-        yield
-    finally:
-        _SM120_Q_DECODE_OVERRIDE.reset(tok)
 
 
 @cute.jit
@@ -370,27 +358,6 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
     # native-width subclasses (codes below 2 bits, #1052) override these only.
     # ------------------------------------------------------------------
 
-    def _sm120_tier_widths_supported(self) -> bool:
-        return self.tier0.trellis_bits in (2, 3, 4) and self.tier1.trellis_bits in (2, 3, 4)
-
-    def _sm120_static_codes(self) -> tuple[str, ...]:
-        """Tier codes with a static output unit (no runtime unit header) this kernel decodes."""
-        return (FITQ_T4,)
-
-    def _sm120_sizing_bits(self) -> int:
-        """Bits that pick the tile N, the M1 A slab and the T4 ring rules."""
-        return max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
-
-    def _b_ring(self, bits: int, tile_n: int, ovr: dict) -> tuple[int, int]:
-        """(depth, stride bytes) of the B ring of a tier. Four Q3 slabs and three T4 slabs both use 12 KiB at N64."""
-        depth = int(ovr.get("stages", 3 if bits == 4 and tile_n == 64 else 4))
-        stride_bits = bits if self.max_bits == 4 else self.max_bits
-        return depth, 8 * (tile_n // 16) * 32 * stride_bits
-
-    def _tier_tile_u32(self, bits) -> int:
-        """U32 words of one 16x16 tile of a tier."""
-        return 8 * int(bits)
-
     def _b_tile_address(
         self, is_fc1: bool, tile_u32: int, cta_n_blocks: int, proj, local_expert, n_tile, gate_experts
     ):
@@ -591,250 +558,6 @@ class W4A16MixedTrellisSM120FitqDecode(W4A16MixedTrellisKernel):
             self._fetch_b_slab_q_n64(
                 bits, b_stage_base, b_slab_addr,
                 b3_off0, b3_off1, b3_valid1, tid, lane, use_evict_first, b_l2_policy,
-            )
-
-    @cute.jit
-    def __call__(
-        self,
-        rotation_input_ptr: cute.Pointer,
-        rotation_gate: cute.Tensor,
-        rotation_up: cute.Tensor,
-        t0_w13_ptr: cute.Pointer,
-        t0_w2_ptr: cute.Pointer,
-        t0_w13_scales_ptr: cute.Pointer,
-        t0_w2_scales_ptr: cute.Pointer,
-        t0_w13_global_ptr: cute.Pointer,
-        t0_w2_global_ptr: cute.Pointer,
-        t1_w13_ptr: cute.Pointer,
-        t1_w2_ptr: cute.Pointer,
-        t1_w13_scales_ptr: cute.Pointer,
-        t1_w2_scales_ptr: cute.Pointer,
-        t1_w13_global_ptr: cute.Pointer,
-        t1_w2_global_ptr: cute.Pointer,
-        fc1: cute.Tensor,
-        activated: cute.Tensor,
-        fc2: cute.Tensor,
-        packed_route_indices: cute.Tensor,
-        raw_topk_ids: cute.Tensor,
-        block_expert_ids: cute.Tensor,
-        packed_route_count: cute.Tensor,
-        descriptor_map_ptr: cute.Pointer,
-        global_to_combined_ptr: cute.Pointer,
-        topk_weights_ptr: cute.Pointer,
-        fc1_scratch: cute.Tensor,
-        fc2_scratch: cute.Tensor,
-        workspace: cute.Tensor,
-        intermediate_rotations_ptr: cute.Pointer,
-        gate_suh_ptr: cute.Pointer,
-        up_suh_ptr: cute.Pointer,
-        trellis_lut_ptr: cute.Pointer,
-        tier0_num_experts: cutlass.Int32,
-        tier1_num_experts: cutlass.Int32,
-        tier0_fc2_experts: cutlass.Int32,
-        tier1_fc2_experts: cutlass.Int32,
-        active_m: cutlass.Int32,
-        grid_x: cutlass.Int32,
-        stream: cuda.CUstream,
-        tier0_gate_experts: cutlass.Int32,
-        tier1_gate_experts: cutlass.Int32,
-        tier0_up_experts: cutlass.Int32,
-        tier1_up_experts: cutlass.Int32,
-        route_num_experts: cutlass.Int32,
-    ):
-        tier0_experts = cutlass.Int64(tier0_num_experts)
-        tier1_experts = cutlass.Int64(tier1_num_experts)
-        tier0_fc2 = cutlass.Int64(tier0_fc2_experts)
-        tier1_fc2 = cutlass.Int64(tier1_fc2_experts)
-        tier0_gate = cutlass.Int64(tier0_gate_experts)
-        tier1_gate = cutlass.Int64(tier1_gate_experts)
-        total_experts = tier0_experts + tier1_experts
-
-        h16 = cutlass.Int64(self.hidden_size // 16)
-        fc1_n16 = cutlass.Int64(self.driver.fc1_cols // 16)
-        i16 = cutlass.Int64(self.intermediate_size // 16)
-        b0 = cutlass.Int64(self._tier_tile_u32(self.tier0.trellis_bits))
-        b1 = cutlass.Int64(self._tier_tile_u32(self.tier1.trellis_bits))
-
-        def flat(ptr, n):
-            return cute.make_tensor(ptr, layout=cute.make_layout((n,), stride=(1,)))
-
-        t0_w13 = flat(t0_w13_ptr, tier0_gate * h16 * fc1_n16 * b0)
-        t1_w13 = flat(t1_w13_ptr, tier1_gate * h16 * fc1_n16 * b1)
-        t0_w2 = flat(t0_w2_ptr, tier0_fc2 * i16 * h16 * b0)
-        t1_w2 = flat(t1_w2_ptr, tier1_fc2 * i16 * h16 * b1)
-
-        t0_w13_global = flat(t0_w13_global_ptr, tier0_gate * cutlass.Int64(self.driver.fc1_cols))
-        t1_w13_global = flat(t1_w13_global_ptr, tier1_gate * cutlass.Int64(self.driver.fc1_cols))
-        t0_w2_global = flat(t0_w2_global_ptr, tier0_fc2 * cutlass.Int64(self.hidden_size))
-        t1_w2_global = flat(t1_w2_global_ptr, tier1_fc2 * cutlass.Int64(self.hidden_size))
-
-        descriptor_map = flat(descriptor_map_ptr, cutlass.Int64(3) * total_experts)
-        global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(cutlass.Int64))
-        intermediate_rotations = flat(
-            intermediate_rotations_ptr,
-            total_experts * cutlass.Int64(3 * self.intermediate_size),
-        )
-        gate_suh = flat(gate_suh_ptr, total_experts * cutlass.Int64(self.hidden_size))
-        up_suh = flat(up_suh_ptr, total_experts * cutlass.Int64(self.hidden_size))
-        rotation_input = flat(
-            rotation_input_ptr,
-            active_m.to(cutlass.Int64) * cutlass.Int64(self.hidden_size),
-        )
-
-        live_routes = active_m * Int32(self.top_k)
-        active_experts_bound = live_routes
-        if active_experts_bound > route_num_experts:
-            active_experts_bound = route_num_experts
-        max_live_blocks = (live_routes + Int32(7) * active_experts_bound) // Int32(8)
-        if max_live_blocks > Int32(self.driver.max_m_blocks):
-            max_live_blocks = Int32(self.driver.max_m_blocks)
-        if max_live_blocks < Int32(1):
-            max_live_blocks = Int32(1)
-
-        runtime_sms = grid_x // Int32(self.blocks_per_sm)
-        if runtime_sms < Int32(1):
-            runtime_sms = Int32(1)
-        ws_cap = runtime_sms * Int32(4)
-
-        # Strictly static dispatch on compiled capacity (never branches on live active_m).
-        if Int32(_WS_HEADER) + Int32(self.driver.max_m_blocks) <= ws_cap:
-            persistent_ctas = runtime_sms * Int32(self.persistent_ctas_per_sm)
-            self.persistent_decode_kernel(
-                rotation_input,
-                rotation_gate,
-                rotation_up,
-                gate_suh,
-                up_suh,
-                t0_w13,
-                t0_w2,
-                t0_w13_global,
-                t0_w2_global,
-                t1_w13,
-                t1_w2,
-                t1_w13_global,
-                t1_w2_global,
-                fc1,
-                activated,
-                fc2,
-                intermediate_rotations,
-                workspace,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_gate_experts,
-                tier1_gate_experts,
-                tier0_up_experts,
-                tier1_up_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-                max_live_blocks,
-                persistent_ctas,
-            ).launch(
-                grid=(persistent_ctas, 1, 1),
-                block=[self.persistent_threads, 1, 1],
-                min_blocks_per_mp=self.persistent_ctas_per_sm,
-                stream=stream,
-            )
-        else:
-            # Multi-kernel PDL fallback (only if workspace_sms is tiny vs max_m_blocks).
-            do_fused_act = (Int32(self.driver.max_m_blocks) <= ws_cap).to(Int32)
-            rot_units = live_routes * Int32(self.hidden_size // 128)
-            rot_ctas = (rot_units + Int32(7)) // Int32(8)
-            if rot_ctas < Int32(1):
-                rot_ctas = Int32(1)
-            fc1_n_tiles = (2 * self.intermediate_size) // self.fallback_tile_n
-            fc2_n_tiles = self.hidden_size // self.fallback_tile_n
-            act_units = live_routes * Int32(self.intermediate_size // 128)
-            act_ctas = (act_units + Int32(3)) // Int32(4)
-            if act_ctas < Int32(1):
-                act_ctas = Int32(1)
-
-            self.rot_kernel(
-                rotation_input,
-                rotation_gate,
-                rotation_up,
-                gate_suh,
-                up_suh,
-                raw_topk_ids,
-                global_to_combined,
-                route_num_experts,
-                tier0_num_experts + tier1_num_experts,
-                active_m,
-            ).launch(grid=(rot_ctas, 1, 1), block=[256, 1, 1], stream=stream)
-
-            self.fc1_fallback_kernel(
-                rotation_gate,
-                rotation_up,
-                t0_w13,
-                t0_w13_global,
-                t1_w13,
-                t1_w13_global,
-                fc1,
-                activated,
-                intermediate_rotations,
-                workspace,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_gate_experts,
-                tier1_gate_experts,
-                tier0_up_experts,
-                tier1_up_experts,
-                active_m,
-                do_fused_act,
-            ).launch(
-                grid=(fc1_n_tiles, max_live_blocks, 1),
-                block=[32 * self.fc1_fallback_warps, 1, 1],
-                use_pdl=True,
-                stream=stream,
-            )
-
-            if do_fused_act == Int32(0):
-                self.act_kernel(
-                    fc1,
-                    activated,
-                    intermediate_rotations,
-                    raw_topk_ids,
-                    global_to_combined,
-                    descriptor_map,
-                    route_num_experts,
-                    tier0_num_experts + tier1_num_experts,
-                    active_m,
-                ).launch(
-                    grid=(act_ctas, 1, 1),
-                    block=[128, 1, 1],
-                    use_pdl=True,
-                    stream=stream,
-                )
-
-            self.fc2_fallback_kernel(
-                activated,
-                t0_w2,
-                t0_w2_global,
-                t1_w2,
-                t1_w2_global,
-                fc2,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-            ).launch(
-                grid=(fc2_n_tiles, max_live_blocks, 1),
-                block=[128, 1, 1],
-                use_pdl=True,
-                stream=stream,
             )
 
     # ------------------------------------------------------------------
