@@ -757,7 +757,7 @@ def test_gpu_full_inventory_launch_live_tails_and_width_invariance(heads: int):
     torch.manual_seed(61 + heads)
     g_base = ds.Ling33DsparkGeometry(heads=heads)
     inv = ds.ling33_dspark_program_inventory(g_base)
-    assert len(inv) == 79
+    assert len(inv) == 81
 
     # Shared reusable buffers sized for max capacity (4096 rows, 64 sequences)
     max_r = 4096
@@ -1064,6 +1064,17 @@ def test_gpu_full_inventory_launch_live_tails_and_width_invariance(heads: int):
                 assert (id_l[live_n_row:] == -777).all() and (wt_l[live_n_row:] == 42.0).all()
                 live_checked += 1
 
+        elif "_moe_grouped_" in sym:
+            assert not is_live
+            w_g1, w_u1 = w_gu[:, : g_base.moe_inter].contiguous(), w_gu[:, g_base.moe_inter :].contiguous()
+            none = torch.empty(0, dtype=torch.uint8, device=dev)
+            out_c = torch.empty((cap, h), dtype=torch.bfloat16, device=dev)
+            prog.launch(x_buf[:cap], ids_128[:cap], wts_128[:cap], w_g1, none, w_u1, none, w_dn, none, out_c, big_scratch, scalars=(cap,))
+            assert torch.isfinite(out_c).all() and out_c.abs().max() > 0
+            out_1 = torch.empty((1, h), dtype=torch.bfloat16, device=dev)
+            prog.launch(x_buf[:1], ids_128[:1], wts_128[:1], w_g1, none, w_u1, none, w_dn, none, out_1, big_scratch, scalars=(1,))
+            assert torch.equal(out_1[0], out_c[0])
+
         elif "_moe_" in sym:
             if not is_live:
                 out_c = torch.empty((cap, h), dtype=torch.bfloat16, device=dev)
@@ -1150,8 +1161,8 @@ def test_gpu_full_inventory_launch_live_tails_and_width_invariance(heads: int):
             raise AssertionError(f"Unhandled inventory entry: {sym}")
 
     torch.cuda.synchronize()
-    assert launched == 79
+    assert launched == 81
     assert live_checked == 37
-    print(f"[Full Inventory h={heads}] launched={launched}/79 live_poison_checked={live_checked}/37 PASSED")
+    print(f"[Full Inventory h={heads}] launched={launched}/81 live_poison_checked={live_checked}/37 PASSED")
     del kv_pools, w_gu, w_dn, base_logits, big_scratch
     torch.cuda.empty_cache()
