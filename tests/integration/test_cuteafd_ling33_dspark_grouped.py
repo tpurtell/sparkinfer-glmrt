@@ -98,3 +98,37 @@ def test_gpu_grouped_against_the_per_row_program(capacity):
     assert torch.equal(out[: most - 1], whole[: most - 1]) and torch.equal(own[: most - 1], whole_own[: most - 1])
     assert (out[most - 1].float() - own[most - 1].float()).abs().max().item() <= 2 * _bf16_step(own.float().abs().max().item())
     assert not torch.equal(out[most - 1], whole[most - 1])
+
+
+def test_gpu_one_group_across_the_chunk_of_64_rows():
+    """All rows pick the same four experts, so each expert's group passes the kernel's chunk of 64 rows at row 65."""
+    require_b12x()
+    from b12x.integration.cuteafd import ling33_dspark as ds
+    from b12x.integration.cuteafd.fp8_moe import LING33_DSPARK_EXPERTS, fp8_moe_scratch_bytes
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    g, d, capacity = LING33_DSPARK_EXPERTS, ds.Ling33DsparkGeometry(), 128
+    gen = torch.Generator(device="cuda").manual_seed(1514)
+    w1, w3 = [(torch.randn(g.experts, g.slice, g.hidden, device="cuda", generator=gen) * 0.03).bfloat16() for _ in range(2)]
+    w2 = (torch.randn(g.experts, g.hidden, g.slice, device="cuda", generator=gen) * 0.03).bfloat16()
+    x = torch.randn(65, g.hidden, device="cuda", generator=gen).bfloat16()
+    ids = torch.tensor([3, 17, 40, 99], device="cuda", dtype=torch.int32).repeat(65, 1)
+    weights = torch.rand(65, g.top_k, device="cuda", generator=gen)
+    weights = weights / weights.sum(1, keepdim=True) * 2.5
+    unused = torch.empty(0, device="cuda", dtype=torch.uint8)
+    scratch = torch.empty(fp8_moe_scratch_bytes(g, "decode", capacity, False), device="cuda", dtype=torch.uint8)
+    grouped = ds.compile_ling33_dspark_moe_grouped_aot(d, max_rows=capacity)
+
+    def run(rows):
+        out = torch.full_like(x[:rows], 42.0)
+        grouped.launch(x[:rows], ids[:rows], weights[:rows], w1, unused, w3, unused, w2, unused, out, scratch, scalars=(rows,))
+        torch.cuda.synchronize()
+        return out
+
+    below, at, over = run(63), run(64), run(65)
+    assert torch.equal(below, at[:63]) and torch.equal(at, over[:64]), "a row's result depends on its group's chunks"
+    reference = bf16_reference(x, ids, weights, w1, w3, w2, 0, PRE)
+    apart = (over.float() - reference.float()).abs()
+    assert apart.max().item() <= 2 * _bf16_step(reference.float().abs().max().item())
+    assert apart[64].max().item() <= 2 * _bf16_step(reference[64].float().abs().max().item()), "the row of the second chunk"
+    assert int(torch.count_nonzero(over != reference)) <= over.numel() // 20

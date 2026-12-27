@@ -3066,10 +3066,12 @@ def compile_ling33_dspark_moe_aot(
 def compile_ling33_dspark_moe_grouped_aot(g: Ling33DsparkGeometry = LING33_DSPARK, *, max_rows: int = 64) -> AotProgram:
     """The routed experts as ``fp8_moe``'s grouped BF16 decode program (``LING33_DSPARK_EXPERTS``).
 
-    It reads each expert a launch uses once, where :func:`compile_ling33_dspark_moe_aot` reads four experts a row.
-    Gate and up are two ``[E, I, H]`` stacks (no packed pair), and the scratch is ``fp8_moe_scratch_bytes``. It rounds
-    where that program does (gate, up, silu, product and each route's down to BF16, one FP32 sum in slot order), but
-    its sums run on the tensor cores and its silu is one division, so the last BF16 bit may differ.
+    It reads each expert a launch uses once per chunk of 64 of that expert's rows (the weights stream again for the
+    next chunk), where :func:`compile_ling33_dspark_moe_aot` reads four experts a row. Gate and up are two
+    ``[E, I, H]`` stacks (no packed pair), and the scratch is ``fp8_moe_scratch_bytes``. It rounds where that program
+    does (gate, up, silu, product and each route's down to BF16, one FP32 sum in slot order), but its sums run on the
+    tensor cores and its silu is one division, so a value may differ in its last BF16 bit, and where the four routes
+    cancel, an output can be off by more than one BF16 step of its own size.
     """
     from .fp8_moe import LING33_DSPARK_EXPERTS as grouped
     from .fp8_moe import compile_fp8_moe_aot
