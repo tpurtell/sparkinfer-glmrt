@@ -400,7 +400,7 @@ def test_every_prefill_capacity(shape, cap, monkeypatch):
         for rows in (cap, cap - 1):
             got = _run(path, x[:rows], ids[:rows], w[:rows], bound, buffers, fill=FILLS[rows % 2])
             assert_bitwise_equal(got, want[:rows], f"{label} rows={rows}")
-        _LAUNCH.pop((path, cap, "input_major", "X", None, False))
+        _LAUNCH.clear()  # frees the buffers of this capacity
 
 
 # --------------------------------------------------------------------------------- tile order, class, dense kernel
