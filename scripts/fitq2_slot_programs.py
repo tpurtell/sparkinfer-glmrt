@@ -1,4 +1,5 @@
-"""Compile the FITQ 2.0 slot programs of the Hy4-flash, GLM-5.3-Flash, Ling-3.3 and GLM expert shapes offline and audit the binaries.
+"""Compile the FITQ 2.0 slot programs of the Hy4-flash, GLM-5.3-Flash, Ling-3.3, GLM, Qwen4 MoE and NemoChonk expert shapes
+offline and audit the binaries.
 
 No GPU is needed (``CUDA_VISIBLE_DEVICES=""``, ``cuobjdump`` in PATH). The shapes are the slot exports CuteAFD's
 packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121), plus GLM-5.3-Flash at width 256.
@@ -38,7 +39,10 @@ FAMILIES = {
     "hy4f": ((1536, 512, 16), (1536, 768), (1536, 768, 384), (), 10.0, True),
     "glmf": ((4096, 288, 8), (2048, 1024), (1024, 512, 256), (2048, 2752), 10.0, True),
     "glm": ((6144, 256, 8), (2048, 1024), (1024, 768, 512, 256), (), None, False),
+    "qwen4moe": ((2048, 256, 8), (512, 256), (256, 128), (), None, True),
 }
+# NemoChonk Nano and Flash (ungated, clamped at 16): hidden, RTX expert widths, Spark expert widths.
+NEMOCHONK = {"nemochonk_nano": (768, (4096, 2048), (2048, 1024)), "nemochonk_flash": (1536, (7168, 3584), (3584, 1792))}
 SMS = {"sm_120a": 188, "sm_121a": 48}
 PATHS = ("a16_decode", "a16_prefill", "a8_prefill")
 _RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)")
@@ -61,6 +65,10 @@ def _shapes(arch: str):
             shape = dict(family="ling33", arch=arch, hidden=4096, width=width, experts=experts,
                          top_k=8, activation=activation, swiglu_limit=limit)
             yield shape, (2048, 2752), True
+    for family, (hidden, rtx, sparks) in NEMOCHONK.items():
+        for width in sparks if spark else rtx:
+            yield dict(family=family, arch=arch, hidden=hidden, width=width, experts=512, top_k=10,
+                       activation="clamped_relu2", swiglu_limit=16.0), (), True
 
 
 def programs(arch: str) -> list[dict]:
