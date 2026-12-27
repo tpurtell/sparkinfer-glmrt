@@ -22,7 +22,6 @@ Entry points:
   whose codes lie in that class's menu then binds to the same binary); ``slot_class`` names a class directly.
 - :func:`bind_mixed_trellis_slots`: the section 1.4(i) binding of one layer.
 - :func:`run_bound_mixed_trellis_slots`: graph-safe launch from a binding.
-- :func:`fitq2_slots_dispatch`: which program a layer runs by default (the old one for one or two codes).
 - :func:`bench_backend`: the general backend of ``benchmarks/bench_fitq2_general.py`` (#1053 ticket (f)).
 
 Slot kernels: the routed INT8 decode (``activations="a8", a8_decode=True``, ticket (b)); the A16 decode
@@ -56,7 +55,6 @@ from b12x.moe._shared.trellis_codebooks import (
     EXL3_WIDTHS,
     FITQ,
     FITQ_Q_WIDTHS,
-    FITQ_SLOT_ONLY_KEYS,
     fitq2_routed_layout_tag,
     normalize_codebook,
     normalize_fitq2_tile_order,
@@ -67,7 +65,6 @@ from b12x.moe._shared.trellis_codebooks import (
 from .fitq2_slots_a8_decode import (
     A8S_ABSENT_CODE,
     A8S_CLASSES,
-    A8S_ROW_SUM_CODES,
     A8S_SLOTS,
     A8S_VERSION,
     W4A16MixedTrellisFitqA8DecodeSlots,
@@ -767,68 +764,11 @@ def fitq2_code_menu_mask_a16(markers: Sequence[int]) -> int:
     return mask
 
 
-# ----------------------------------------------------------------------------------------------- dispatch
-# Default program of one routed layer, the same policy on every path. TJ's answer to Ask #336: the general slot kernel
-# may replace the old programs directly only if it is never slower; otherwise he decides once it is done and dueled.
-# "Never slower" is not established (#1053 (b): 1-row Qwen4 decode on RTX PRO 6000 measures up to 1.13x in the main
-# run), so a layer an old program can serve keeps it: the flat program for one code, the paired program for two. The
-# slot kernel is the default only where no old program exists: layers of 3-4 codes, and every layer of a slot-class
-# package (one slot program and one slot layout bound for the whole package).
+# ----------------------------------------------------------------------------------------------- paths
 SLOT_DISPATCH_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
-# The paths that have a slot kernel, with the check that maps a marker to its kind (and refuses codes the path has no
-# body for). A path without one is refused by name.
+# The check of each path that maps a marker to its kind (and refuses codes the path has no body for).
 _DISPATCH_KINDS = {"a8_decode": canonical_slot_marker, "a16_decode": a16s_canonical_kind,
                    "a8_prefill": ws8s_canonical_kind, "a16_prefill": ws16s_canonical_kind}
-# One- and two-code cells that run the slot kernel by default: measured more than 2% faster than the old program, with
-# the 95% CI below 1, in the main run AND in the placement-swapped run (the 2% is the coordinator's number, not a TJ
-# ruling). Key: (path, arch, code kinds in ladder order, (hidden, intermediate), capacity); value: both ratios.
-# #1053 (b)'s runs confirm none.
-FITQ2_SLOTS_FASTER_CELLS: dict[tuple[str, str, tuple[str, ...], tuple[int, int], int], str] = {}
-# Codes that only the slot kernels decode on a path, beyond FITQ_SLOT_ONLY_KEYS: the paired INT8 decode refuses fq5.
-_SLOT_ONLY_KINDS = {"a8_decode": A8S_ROW_SUM_CODES}
-
-
-def _dispatch_arch(arch) -> str:
-    """``sm_120`` / ``sm_121`` from an arch string (``sm_120a``, ``sm120``, ``sm_121``) or a capability tuple."""
-    if isinstance(arch, tuple):
-        return f"sm_{int(arch[0])}{int(arch[1])}"
-    digits = "".join(ch for ch in str(arch) if ch.isdigit())
-    if len(digits) != 3:
-        raise ValueError(f"fitq2_slots_dispatch: cannot read an SM arch from {arch!r}")
-    return f"sm_{digits}"
-
-
-def fitq2_slots_dispatch(arch, markers: Sequence[int], hidden_size: int, intermediate_size: int,
-                         capacity: int, *, path: str = "a8_decode", slot_package: bool = False,
-                         force: str | None = None) -> str:
-    """Program of one routed layer on ``path`` (:data:`SLOT_DISPATCH_PATHS`): ``"flat"`` / ``"paired"`` (the old one- /
-    two-code program) or ``"general"`` (the slot class binary).
-
-    Default: the old program for one or two codes unless :data:`FITQ2_SLOTS_FASTER_CELLS` holds the cell, the slot
-    kernel for three or four and for a layer holding a slot-only code (fq5p5, and fq5 on the INT8 decode).
-    ``slot_package``: the layer belongs to a slot-class package, which binds slot programs only, so it is always
-    ``"general"``. ``force`` names the program outright (benches, duels) and is refused where that program cannot
-    serve the layer. A path whose slot kernel this tree does not have is refused."""
-    where = "fitq2_slots_dispatch"
-    if path not in SLOT_DISPATCH_PATHS:
-        raise ValueError(f"{where}: unknown path {path!r} (expected one of {SLOT_DISPATCH_PATHS})")
-    if path not in _DISPATCH_KINDS:
-        raise ValueError(f"{where}: path {path!r} has no slot kernel in this tree (only {tuple(_DISPATCH_KINDS)})")
-    kinds = tuple(sorted({_DISPATCH_KINDS[path](m, where) for m in markers}, key=FITQ2_CODE_LADDER.index))
-    if not 1 <= len(kinds) <= SLOT_COUNT:
-        raise ValueError(f"{where}: a layer holds 1..{SLOT_COUNT} distinct codes, got {list(markers)}")
-    slot_only = sorted(set(kinds) & {*FITQ_SLOT_ONLY_KEYS.values(), *_SLOT_ONLY_KINDS.get(path, ())})
-    old = None if slot_only else {1: "flat", 2: "paired"}.get(len(kinds))
-    if force is not None:
-        if force not in ("flat", "paired", "general"):
-            raise ValueError(f"{where}: unknown program {force!r} (expected 'flat', 'paired' or 'general')")
-        if force != "general" and (force != old or slot_package):
-            raise ValueError(f"{where}: the {force} program cannot serve "
-                             + ("a slot-class package" if slot_package else f"{slot_only[0]} (slot kernels only)"
-                                if slot_only else f"a layer of {len(kinds)} codes"))
-        return force
-    key = (path, _dispatch_arch(arch), kinds, (int(hidden_size), int(intermediate_size)), int(capacity))
-    return "general" if slot_package or old is None or key in FITQ2_SLOTS_FASTER_CELLS else old
 
 
 def make_slot_buffers(launch: FitqSlotsCompileResult, *, device: torch.device, sms: int):
@@ -1386,7 +1326,6 @@ def bench_backend():
 
 __all__ = [
     "FITQ2_CODE_LADDER",
-    "FITQ2_SLOTS_FASTER_CELLS",
     "SLOT_COUNT",
     "SLOT_DISPATCH_PATHS",
     "FitqSlotsBinding",
@@ -1396,7 +1335,6 @@ __all__ = [
     "a16s_plan",
     "compile_fitq2_slots",
     "fitq2_code_menu_mask",
-    "fitq2_slots_dispatch",
     "make_slot_buffers",
     "run_bound_mixed_trellis_slots",
     "slot_sentinel",

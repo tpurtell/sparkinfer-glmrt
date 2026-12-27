@@ -14,8 +14,6 @@ Entry points:
 - :func:`bind_fitq2_slots_ws_a8`: one layer's binding, including the fused-reduce weight-scale certification with
   per-slot code magnitudes (:func:`compute_fitq_w2_scale_bound_slots`; independent of slot order);
 - :func:`make_fitq2_slots_ws_a8_buffers`, :func:`run_fitq2_slots_ws_a8`: the paired WS A8 buffers and a graph-safe run;
-
-The default program of a layer is the shared policy's (:func:`.fitq2_slots.fitq2_slots_dispatch`, path ``a8_prefill``).
 """
 from __future__ import annotations
 

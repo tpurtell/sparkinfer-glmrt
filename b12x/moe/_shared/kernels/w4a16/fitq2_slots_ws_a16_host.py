@@ -13,9 +13,6 @@ Entry points:
   sequence (route pack, FC1, activation, FC2, top-k sum);
 - :func:`bench_backend`: the ``a16p`` backend of ``benchmarks/bench_fitq2_general.py`` (``--general
   b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host:bench_backend``).
-
-Which program a layer runs by default is :func:`.fitq2_slots.fitq2_slots_dispatch` with ``path="a16_prefill"``; nothing
-calls it for a package until the switch-over, ticket (g).
 """
 from __future__ import annotations
 
