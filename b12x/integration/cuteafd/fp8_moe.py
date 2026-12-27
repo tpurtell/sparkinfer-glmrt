@@ -455,6 +455,13 @@ def ling3_fp8_geometry(*, limit: float) -> Fp8MoeGeometry:
 _LING33 = Fp8MoeGeometry("ling33", hidden=4096, experts=512, top_k=8, intermediate=1280,
                          activation=SILU_FP32_ONCE)
 
+# The routed experts of Ling-3.3-flash's dSpark drafter (``ling33_dspark``: 3 layers, checkpoint BF16, no clamp),
+# whole on one card. Unregistered, so no package or default export changes: only the drafter's inventory compiles it.
+# The activation rounds where the checkpoint's reference and the drafter's per-row program do: ``bf16(silu(gate))``,
+# then ``bf16(silu * up)``. The target's experts round once (``SILU_FP32_ONCE``), which is not the drafter's contract.
+LING33_DSPARK_EXPERTS = Fp8MoeGeometry("ling33_dspark", hidden=4096, experts=128, top_k=4, intermediate=1280,
+                                       weights="bf16", activation="silu_bf16_product")
+
 # MiMo V2 Flash (no SwiGLU clamp in its config) and the GLM 5.3 MTP layer.
 GEOMETRIES = {
     "ling33": _LING33,

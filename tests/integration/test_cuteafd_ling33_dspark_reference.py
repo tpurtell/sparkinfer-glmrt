@@ -334,6 +334,9 @@ def test_program_inventory_and_scratch_sizing():
         for cap in (64, 128):
             assert f"ling33_dspark_{base}_m{cap}" in inv
             assert f"ling33_dspark_{base}_m{cap}_live" in inv
+    for cap in (64, 128):
+        assert f"ling33_dspark_moe_grouped_m{cap}" in inv
+        assert f"ling33_dspark_moe_grouped_m{cap}_live" not in inv
     for sym in (
         "ling33_dspark_target_fuse_m4096",
         "ling33_dspark_add_rmsnorm",
