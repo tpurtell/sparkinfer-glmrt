@@ -158,6 +158,20 @@ class _WsA8SlotsM128Mixin:
                 max_shared_mem=int(max_shared_mem),
             )
             if lay_fc1 is not None:
+                lay_fc1 = dict(lay_fc1, bc_k16s=4, slabs_per_kb=2, bc_lead=min(lay_fc1["bc_stages"], 2 * (hidden // 128)))
+            elif max_tw % 2 == 0:
+                lay_fc1 = compute_r2_m128_fc1_layout(
+                    block_m=block,
+                    tile_n=256,
+                    max_tile_words=max_tw // 2,
+                    use_fp16_gate=use_fp16_gate,
+                    max_shared_mem=int(max_shared_mem),
+                )
+                if lay_fc1 is not None:
+                    lay_fc1 = dict(
+                        lay_fc1, bc_k16s=2, slabs_per_kb=4, bc_lead=min(lay_fc1["bc_stages"], 4 * (hidden // 128))
+                    )
+            if lay_fc1 is not None:
                 self.ws_m128_fc1 = True
                 self._m128_fc1_layout = lay_fc1
 
@@ -173,6 +187,7 @@ class _WsA8SlotsM128Mixin:
                 max_shared_mem=int(max_shared_mem),
             )
             if lay_fc2 is not None:
+                lay_fc2 = dict(lay_fc2, bc_k16s=4, slabs_per_kb=2, bc_lead=min(lay_fc2["bc_stages"], 2 * (inter // 128)))
                 self.ws_m128_fc2 = True
                 self.ws_m128_ws_fc2 = True
                 self._m128_fc2_layout = lay_fc2
@@ -481,37 +496,39 @@ class _WsA8SlotsM128Mixin:
         row_bytes: Int32,
         evict_b: Int32,
     ):
-        """Producer (ptid==0): issue K64 x N256 via hardware 1D TMA (both input_major and n64_major)."""
+        """Producer (ptid==0): issue K64 or K32 x N256 via hardware 1D TMA (both input_major and n64_major)."""
+        bc_k16s = lay["bc_k16s"]
         bar = base + Int32(lay["bar_bc_full"]) + slot * Int32(_BARRIER_BYTES)
         dst = base + Int32(lay["bc_off"]) + slot * Int32(lay["bc_slot"])
         if cutlass.const_expr(self.fitq_n64_major):
-            # lay["n16"] == 16 => 4 N64 groups, each group's K64 slab = 16 * tile_bytes = row_bytes.
+            # lay["n16"] == 16 => 4 N64 groups; K64 slab = row_bytes, K32 slab = row_bytes >> 1.
             n_groups = lay["n16"] // 4
-            _mbar_arrive_expect_tx(bar, Int32(n_groups) * row_bytes)
+            slab_bytes = (row_bytes >> Int32(1)) if cutlass.const_expr(bc_k16s == 2) else row_bytes
+            _mbar_arrive_expect_tx(bar, Int32(n_groups) * slab_bytes)
             if evict_b != Int32(0):
                 policy = create_l2_evict_first_policy()
                 for g in cutlass.range_constexpr(n_groups):
                     cp_async_bulk_g2s_mbar_l2hint(
-                        dst + Int32(g) * row_bytes,
-                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(row_bytes),
-                        row_bytes,
+                        dst + Int32(g) * slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(slab_bytes),
+                        slab_bytes,
                         bar,
                         policy,
                     )
             else:
                 for g in cutlass.range_constexpr(n_groups):
                     cp_async_bulk_g2s_mbar(
-                        dst + Int32(g) * row_bytes,
-                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(row_bytes),
-                        row_bytes,
+                        dst + Int32(g) * slab_bytes,
+                        wrow0 + Int64(g) * wstride + Int64(unit) * Int64(slab_bytes),
+                        slab_bytes,
                         bar,
                     )
         else:
-            _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
+            _mbar_arrive_expect_tx(bar, row_bytes * Int32(bc_k16s))
             if evict_b != Int32(0):
                 policy = create_l2_evict_first_policy()
-                for q in cutlass.range_constexpr(4):
-                    k16 = unit * Int32(4) + Int32(q)
+                for q in cutlass.range_constexpr(bc_k16s):
+                    k16 = unit * Int32(bc_k16s) + Int32(q)
                     cp_async_bulk_g2s_mbar_l2hint(
                         dst + Int32(q) * row_bytes,
                         wrow0 + Int64(k16) * wstride,
@@ -520,8 +537,8 @@ class _WsA8SlotsM128Mixin:
                         policy,
                     )
             else:
-                for q in cutlass.range_constexpr(4):
-                    k16 = unit * Int32(4) + Int32(q)
+                for q in cutlass.range_constexpr(bc_k16s):
+                    k16 = unit * Int32(bc_k16s) + Int32(q)
                     cp_async_bulk_g2s_mbar(
                         dst + Int32(q) * row_bytes,
                         wrow0 + Int64(k16) * wstride,
@@ -571,7 +588,9 @@ class _WsA8SlotsM128Mixin:
                 is_fc1, n_total, k_size, nt, proj, local, slot_id, s0_w, s0_w, Int32(0), Int32(0)
             )
 
-        lead = min(nc, 2 * n_kblocks)
+        bc_k16s = lay["bc_k16s"]
+        slabs_per_kb = lay["slabs_per_kb"]
+        lead = lay["bc_lead"]
         if ptid == Int32(0):
             if cutlass.const_expr(is_fc1):
                 for u in cutlass.range_constexpr(lead):
@@ -670,9 +689,9 @@ class _WsA8SlotsM128Mixin:
                 a_step += Int32(1)
 
             if ptid == Int32(0):
-                for bh in cutlass.range_constexpr(2):
-                    u_b = kb * Int32(2) + Int32(lead + bh)
-                    if u_b < Int32(2 * n_kblocks):
+                for bh in cutlass.range_constexpr(slabs_per_kb):
+                    u_b = kb * Int32(slabs_per_kb) + Int32(lead + bh)
+                    if u_b < Int32(slabs_per_kb * n_kblocks):
                         bslot = bc_step % Int32(nc)
                         if bc_step >= Int32(nc):
                             _mbar_wait(
@@ -818,6 +837,9 @@ class _WsA8SlotsM128Mixin:
 
         iacc = cute.make_rmem_tensor((4, 4), Uint32)
         nc = lay["bc_stages"]
+        bc_k16s = lay["bc_k16s"]
+        bc_off = lay["bc_off"]
+        bc_slot = lay["bc_slot"]
         bar_bc_full = lay["bar_bc_full"]
         bar_bc_empty = lay["bar_bc_empty"]
         kind = self.ws_codes[menu_idx]
@@ -836,10 +858,16 @@ class _WsA8SlotsM128Mixin:
         b0_0, b1_0, b0_1, b1_1 = fitq_a8_decode_pair_s8(w_pair, t_consts, kind, prefer_lds4=True)
         _mbar_wait(bar_a_full_addr, a_phase)
 
+        bc_cur = bc0
+        slot_cur = slot0
         for ks in cutlass.range_constexpr(4):
-            q0 = 2 * ks
-            ra0 = (bc0 if cutlass.const_expr(q0 < 4) else bc1) + Int32((q0 % 4) * b_row_bytes)
-            ra1 = ra0 + Int32(b_row_bytes)
+            if cutlass.const_expr(bc_k16s == 2):
+                ra0 = bc_cur
+                ra1 = bc_cur + Int32(b_row_bytes)
+            else:
+                q0 = 2 * ks
+                ra0 = (bc0 if cutlass.const_expr(q0 < 4) else bc1) + Int32((q0 % 4) * b_row_bytes)
+                ra1 = ra0 + Int32(b_row_bytes)
             c_k = Int32(2 * ks) + lchunk
             ar0, ar1, ar2, ar3 = ldmatrix_m8n8x4_b16(
                 a_base + lrow * Int32(128) + ((c_k ^ lrow) & Int32(7)) * Int32(16)
@@ -871,22 +899,37 @@ class _WsA8SlotsM128Mixin:
                 b_reg[ks, 2, 0], b_reg[ks, 2, 1] = c0_0, c0_1
                 b_reg[ks, 3, 0], b_reg[ks, 3, 1] = c1_0, c1_1
 
-            if cutlass.const_expr(ks == 1):
+            if cutlass.const_expr(bc_k16s == 2):
                 _fence_proxy_async_shared_cta()
-                _mbar_arrive(base + Int32(bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
-                _mbar_wait(
-                    base + Int32(bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
-                    ((bc_step + Int32(1)) // Int32(nc)) & Int32(1),
-                )
-            if cutlass.const_expr(ks < 3):
-                nq0 = 2 * (ks + 1)
-                nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * b_row_bytes)
-                w_pair = fitq_a8_load_pair(
-                    nra0, nra0 + Int32(b_row_bytes), t_off0, t_consts, kind, prefer_lds4=True
-                )
+                _mbar_arrive(base + Int32(bar_bc_empty) + slot_cur * Int32(_BARRIER_BYTES))
+                if cutlass.const_expr(ks < 3):
+                    next_step = bc_step + Int32(ks + 1)
+                    slot_cur = next_step % Int32(nc)
+                    _mbar_wait(
+                        base + Int32(bar_bc_full) + slot_cur * Int32(_BARRIER_BYTES),
+                        (next_step // Int32(nc)) & Int32(1),
+                    )
+                    bc_cur = base + Int32(bc_off) + slot_cur * Int32(bc_slot)
+                    w_pair = fitq_a8_load_pair(
+                        bc_cur, bc_cur + Int32(b_row_bytes), t_off0, t_consts, kind, prefer_lds4=True
+                    )
             else:
-                _fence_proxy_async_shared_cta()
-                _mbar_arrive(base + Int32(bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
+                if cutlass.const_expr(ks == 1):
+                    _fence_proxy_async_shared_cta()
+                    _mbar_arrive(base + Int32(bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                    _mbar_wait(
+                        base + Int32(bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                        ((bc_step + Int32(1)) // Int32(nc)) & Int32(1),
+                    )
+                if cutlass.const_expr(ks < 3):
+                    nq0 = 2 * (ks + 1)
+                    nra0 = (bc0 if cutlass.const_expr(nq0 < 4) else bc1) + Int32((nq0 % 4) * b_row_bytes)
+                    w_pair = fitq_a8_load_pair(
+                        nra0, nra0 + Int32(b_row_bytes), t_off0, t_consts, kind, prefer_lds4=True
+                    )
+                else:
+                    _fence_proxy_async_shared_cta()
+                    _mbar_arrive(base + Int32(bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
 
             for h in cutlass.range_constexpr(2):
                 n = 2 + h
@@ -953,8 +996,10 @@ class _WsA8SlotsM128Mixin:
         tile_bytes = 4 * self.ws_tile_words[menu_idx]
         w_n = tid >> Int32(5)
         lane = tid & Int32(31)
+        bc_k16s = lay["bc_k16s"]
+        slabs_per_kb = lay["slabs_per_kb"]
         if cutlass.const_expr(self.fitq_n64_major):
-            t_off0 = fitq2_n64_major_ws_smem_tile_offset(w_n * Int32(2), tile_bytes, slab_k16s=4)
+            t_off0 = fitq2_n64_major_ws_smem_tile_offset(w_n * Int32(2), tile_bytes, slab_k16s=bc_k16s)
         else:
             t_off0 = (w_n * Int32(2)) * Int32(tile_bytes)
         n_kblocks = k_size // 128
@@ -987,7 +1032,7 @@ class _WsA8SlotsM128Mixin:
                 _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(bar_a_empty) + as0 * Int32(_BARRIER_BYTES))
                 a_step += Int32(1)
-                bc_step += Int32(2)
+                bc_step += Int32(slabs_per_kb)
         else:
             b_reg = cute.make_rmem_tensor((4, 4, 2), Uint32)
             for _kb in cutlass.range(n_kblocks, unroll=1):
@@ -1014,7 +1059,7 @@ class _WsA8SlotsM128Mixin:
                 _fence_proxy_async_shared_cta()
                 _mbar_arrive(base + Int32(bar_a_empty) + as0 * Int32(_BARRIER_BYTES))
                 a_step += Int32(1)
-                bc_step += Int32(2)
+                bc_step += Int32(slabs_per_kb)
 
                 if (mb_mask & Int32(0xC)) != Int32(0):
                     as1 = a_step % Int32(na)
@@ -1666,7 +1711,8 @@ class _WsA8SlotsM128Mixin:
                     _st_relaxed_gpu_u32(done_addr, Int32(0))
         else:
             cute.arch.warpgroup_reg_alloc(_WS_M128_CONS_REGS)
-            bc_per_proj = Int32(2 * (k_size // 128))
+            slabs_per_kb_c = lay["slabs_per_kb"]
+            bc_per_proj = Int32(slabs_per_kb_c * (k_size // 128))
             zr_off = lay["zr_off"]
             if _tid_x_barrier() == Int32(0):
                 st_shared_i32(base + Int32(zr_off + 8), Int32(0))
@@ -2165,7 +2211,7 @@ class _WsA8SlotsM128Mixin:
                         em_bits = ld_global_nc_u32(
                             self._ws_base(workspace) + self._ws_token_offset(workspace) + Int64(tok_p) * Int64(4)
                         )
-                        self._m128_fc2_fold_meta(wt_smem, emax_smem, ptid, wt_bits, em_bits, accum_shift)
+                        self._slot_m128_fc2_fold_meta_all(wt_smem, emax_smem, ptid, wt_bits, em_bits, accum_shift)
                     else:
                         st_shared_i32(wt_smem + ptid * Int32(4), Int32(0))
                         st_shared_i32(emax_smem + ptid * Int32(4), Int32(0))
@@ -2384,8 +2430,10 @@ class _WsA8SlotsM128Mixin:
                                     r_full_b = Int32(16 * mb) + r_loc_b
                                     rt_a = ld_shared_i32_relaxed(routes_smem + r_full_a * Int32(4))
                                     rt_b = ld_shared_i32_relaxed(routes_smem + r_full_b * Int32(4))
-                                    do_a = (rt_a >= Int32(0)).to(Int32)
-                                    do_b = (rt_b >= Int32(0)).to(Int32)
+                                    em_a = ld_shared_i32_relaxed(emax_smem + r_full_a * Int32(4))
+                                    em_b = ld_shared_i32_relaxed(emax_smem + r_full_b * Int32(4))
+                                    do_a = (rt_a >= Int32(0) and em_a != Int32(0)).to(Int32)
+                                    do_b = (rt_b >= Int32(0) and em_b != Int32(0)).to(Int32)
                                     if do_a != Int32(0) and do_b != Int32(0):
                                         ua0, ua1, ua2, ua3 = ld_shared_v4_u32(
                                             ep_ld_base + r_loc_a * Int32(ep_row_bytes)
@@ -2403,10 +2451,8 @@ class _WsA8SlotsM128Mixin:
                                             if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                             else rt_b // Int32(self.top_k)
                                         )
-                                        wt_a = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_a * Int32(4))))
-                                        wt_b = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_b * Int32(4))))
-                                        emax_a = Uint32(ld_shared_i32_relaxed(emax_smem + r_full_a * Int32(4)))
-                                        emax_b = Uint32(ld_shared_i32_relaxed(emax_smem + r_full_b * Int32(4)))
+                                        wf_a = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_a * Int32(4))))
+                                        wf_b = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_b * Int32(4))))
                                         ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3 = (
                                             _had128_quad_pair_unscaled_branchless(
                                                 u32_as_f32(ua0), u32_as_f32(ua1), u32_as_f32(ua2), u32_as_f32(ua3),
@@ -2414,13 +2460,13 @@ class _WsA8SlotsM128Mixin:
                                                 sg0, sg1, sg2, sg3, sg4,
                                             )
                                         )
-                                        self._m128_fc2_emit_row(
-                                            ha0, ha1, ha2, ha3, sv0, sv1, sv2, sv3, wt_a, emax_a, tok_a,
-                                            accum_slot_base, tok_stride_b, sub_step, accum_shift,
+                                        self._slot_m128_fc2_reduce_encoded(
+                                            ha0, ha1, ha2, ha3, sv0, sv1, sv2, sv3, wf_a, em_a, tok_a,
+                                            accum_slot_base, tok_stride_b, sub_step,
                                         )
-                                        self._m128_fc2_emit_row(
-                                            hb0, hb1, hb2, hb3, sv0, sv1, sv2, sv3, wt_b, emax_b, tok_b,
-                                            accum_slot_base, tok_stride_b, sub_step, accum_shift,
+                                        self._slot_m128_fc2_reduce_encoded(
+                                            hb0, hb1, hb2, hb3, sv0, sv1, sv2, sv3, wf_b, em_b, tok_b,
+                                            accum_slot_base, tok_stride_b, sub_step,
                                         )
                                     else:
                                         if do_a != Int32(0):
@@ -2432,15 +2478,14 @@ class _WsA8SlotsM128Mixin:
                                                 if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                                 else rt_a // Int32(self.top_k)
                                             )
-                                            wt_a = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_a * Int32(4))))
-                                            emax_a = Uint32(ld_shared_i32_relaxed(emax_smem + r_full_a * Int32(4)))
+                                            wf_a = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_a * Int32(4))))
                                             ha0, ha1, ha2, ha3 = _had128_quad_unscaled_branchless(
                                                 u32_as_f32(ua0), u32_as_f32(ua1), u32_as_f32(ua2), u32_as_f32(ua3),
                                                 sg0, sg1, sg2, sg3, sg4,
                                             )
-                                            self._m128_fc2_emit_row(
-                                                ha0, ha1, ha2, ha3, sv0, sv1, sv2, sv3, wt_a, emax_a, tok_a,
-                                                accum_slot_base, tok_stride_b, sub_step, accum_shift,
+                                            self._slot_m128_fc2_reduce_encoded(
+                                                ha0, ha1, ha2, ha3, sv0, sv1, sv2, sv3, wf_a, em_a, tok_a,
+                                                accum_slot_base, tok_stride_b, sub_step,
                                             )
                                         if do_b != Int32(0):
                                             ub0, ub1, ub2, ub3 = ld_shared_v4_u32(
@@ -2451,15 +2496,14 @@ class _WsA8SlotsM128Mixin:
                                                 if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                                 else rt_b // Int32(self.top_k)
                                             )
-                                            wt_b = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_b * Int32(4))))
-                                            emax_b = Uint32(ld_shared_i32_relaxed(emax_smem + r_full_b * Int32(4)))
+                                            wf_b = u32_as_f32(Uint32(ld_shared_i32_relaxed(wt_smem + r_full_b * Int32(4))))
                                             hb0, hb1, hb2, hb3 = _had128_quad_unscaled_branchless(
                                                 u32_as_f32(ub0), u32_as_f32(ub1), u32_as_f32(ub2), u32_as_f32(ub3),
                                                 sg0, sg1, sg2, sg3, sg4,
                                             )
-                                            self._m128_fc2_emit_row(
-                                                hb0, hb1, hb2, hb3, sv0, sv1, sv2, sv3, wt_b, emax_b, tok_b,
-                                                accum_slot_base, tok_stride_b, sub_step, accum_shift,
+                                            self._slot_m128_fc2_reduce_encoded(
+                                                hb0, hb1, hb2, hb3, sv0, sv1, sv2, sv3, wf_b, em_b, tok_b,
+                                                accum_slot_base, tok_stride_b, sub_step,
                                             )
                                 _consumer_bar_sync()
                     else:
@@ -2572,6 +2616,94 @@ class _WsA8SlotsM128Mixin:
                         _st_global_s32(cons_done_addr, Int32(0))
 
     # ------------------------------------------------------------------
+    @cute.jit
+    def _slot_m128_fc2_fold_meta_all(
+        self,
+        wt_smem_p: Int32,
+        emax_smem_p: Int32,
+        tid: Int32,
+        wt_bits: Uint32,
+        em_bits: Uint32,
+        accum_shift: Int32,
+    ):
+        """Producer (128 threads, 1/row): precompute exact 4-state scaling for BOTH 32-bit & 64-bit accum.
+
+        Encoding in ``(wt_smem, emax_smem)`` (0 extra SMEM bytes, 100% uniform ULDS/UBRA in consumer):
+        - ``em == 0``: dead/zero row;
+        - ``em < 0`` (``0x80000000``): mode 1 (99.9%+ fast path), ``wf = wt * s0``, ``(h * wf) * sv``;
+        - ``em > 0, (em & 1) == 0``: mode 2, ``s0 = u32_as_f32(em)``, ``wf = wt``, ``((h * s0) * sv) * wf``;
+        - ``em > 0, (em & 1) != 0``: mode 3, ``s0 = u32_as_f32(em & ~1)``, ``wf = wt * s1``, ``((h * s0) * wf) * sv``.
+        """
+        from .fitq_ws_a8 import _f32_as_u32, _fabs_f32, _tok_exp_to_int_scales
+
+        wt_f = u32_as_f32(wt_bits)
+        if em_bits == Uint32(0) or wt_f == Float32(0.0):
+            st_shared_i32(wt_smem_p + tid * Int32(4), Int32(0))
+            st_shared_i32(emax_smem_p + tid * Int32(4), Int32(0))
+        else:
+            s0_p, s1_p, q0_p, q1_p = _tok_exp_to_int_scales(em_bits, accum_shift)
+            if q1_p == Int32(0) and (q0_p <= Int32(0) or _fabs_f32(wt_f) <= Float32(1.0)):
+                st_shared_i32(wt_smem_p + tid * Int32(4), Int32(_f32_as_u32(wt_f * s0_p)))
+                st_shared_i32(emax_smem_p + tid * Int32(4), Int32(-2147483648))
+            elif q1_p == Int32(0):
+                st_shared_i32(wt_smem_p + tid * Int32(4), Int32(wt_bits))
+                st_shared_i32(emax_smem_p + tid * Int32(4), Int32(_f32_as_u32(s0_p)))
+            else:
+                st_shared_i32(wt_smem_p + tid * Int32(4), Int32(_f32_as_u32(wt_f * s1_p)))
+                st_shared_i32(emax_smem_p + tid * Int32(4), Int32(_f32_as_u32(s0_p) | Uint32(1)))
+
+    @cute.jit
+    def _slot_m128_fc2_reduce_encoded(
+        self,
+        h0: Float32, h1: Float32, h2: Float32, h3: Float32,
+        sv0: Float32, sv1: Float32, sv2: Float32, sv3: Float32,
+        wf: Float32,
+        em_i32: Int32,
+        tok: Int32,
+        accum_slot_base: Int64,
+        tok_stride_b: Int64,
+        sub_step: Int64,
+    ):
+        """Consumer uniform-datapath FC2 reduction from producer-encoded ``(wf, em_i32)`` (0 SHFL, 0 scale math)."""
+        from .fitq_ws_a8 import _f32_to_s32_rni, _f32_to_s64_rni, _red_add_s32, _red_add_s64
+
+        y0 = Float32(0.0)
+        y1 = Float32(0.0)
+        y2 = Float32(0.0)
+        y3 = Float32(0.0)
+        if em_i32 < Int32(0):
+            y0 = (h0 * wf) * sv0
+            y1 = (h1 * wf) * sv1
+            y2 = (h2 * wf) * sv2
+            y3 = (h3 * wf) * sv3
+        elif (em_i32 & Int32(1)) == Int32(0):
+            s0 = u32_as_f32(Uint32(em_i32))
+            y0 = ((h0 * s0) * sv0) * wf
+            y1 = ((h1 * s0) * sv1) * wf
+            y2 = ((h2 * s0) * sv2) * wf
+            y3 = ((h3 * s0) * sv3) * wf
+        else:
+            s0 = u32_as_f32(Uint32(em_i32 & Int32(-2)))
+            y0 = ((h0 * s0) * wf) * sv0
+            y1 = ((h1 * s0) * wf) * sv1
+            y2 = ((h2 * s0) * wf) * sv2
+            y3 = ((h3 * s0) * wf) * sv3
+        a_ptr = accum_slot_base + Int64(tok) * tok_stride_b
+        if cutlass.const_expr(self.ws_accum_bits == 64):
+            y0 = cutlass.select_(sv0 != Float32(0.0), y0, Float32(0.0))
+            y1 = cutlass.select_(sv1 != Float32(0.0), y1, Float32(0.0))
+            y2 = cutlass.select_(sv2 != Float32(0.0), y2, Float32(0.0))
+            y3 = cutlass.select_(sv3 != Float32(0.0), y3, Float32(0.0))
+            _red_add_s64(a_ptr, _f32_to_s64_rni(y0))
+            _red_add_s64(a_ptr + sub_step, _f32_to_s64_rni(y1))
+            _red_add_s64(a_ptr + Int64(2) * sub_step, _f32_to_s64_rni(y2))
+            _red_add_s64(a_ptr + Int64(3) * sub_step, _f32_to_s64_rni(y3))
+        else:
+            _red_add_s32(a_ptr, _f32_to_s32_rni(y0))
+            _red_add_s32(a_ptr + sub_step, _f32_to_s32_rni(y1))
+            _red_add_s32(a_ptr + Int64(2) * sub_step, _f32_to_s32_rni(y2))
+            _red_add_s32(a_ptr + Int64(3) * sub_step, _f32_to_s32_rni(y3))
+
     # Active-specialized R2 M=64 K-loop (compile-time ``active``, coalesced decoders)
     # ------------------------------------------------------------------
 
@@ -2613,7 +2745,9 @@ class _WsA8SlotsM128Mixin:
         else:
             t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
 
-        t_consts = fitq_a8_tier_consts(lane, kind, lean=True, prefer_lds4=False)
+        use_lean = active >= 4
+        use_lds4 = active < 4
+        t_consts = fitq_a8_tier_consts(lane, kind, lean=use_lean, prefer_lds4=use_lds4)
         n_kblocks = k_size // 128
         # Codes whose single-tile SMEM word bundle has >= 4 regs decode q0 and q1 sequentially
         # in M=64 (168-reg budget) to keep 0 spills at active == 4.
@@ -2635,13 +2769,17 @@ class _WsA8SlotsM128Mixin:
 
             # Overlap (ks=0, jj=0) B load + decode with A arrival!
             if cutlass.const_expr(split_pair_load):
-                wt0 = fitq_a8_load_tile(bc0 + t_off0, t_consts, kind)
-                b0_q0, b1_q0 = fitq_a8_decode_tile_s8(wt0, t_consts, kind)
-                wt1 = fitq_a8_load_tile(bc0 + Int32(row_bytes) + t_off0, t_consts, kind)
-                b0_q1, b1_q1 = fitq_a8_decode_tile_s8(wt1, t_consts, kind)
+                wt0 = fitq_a8_load_tile(bc0 + t_off0, t_consts, kind, prefer_lds4=use_lds4)
+                b0_q0, b1_q0 = fitq_a8_decode_tile_s8(wt0, t_consts, kind, prefer_lds4=use_lds4)
+                wt1 = fitq_a8_load_tile(bc0 + Int32(row_bytes) + t_off0, t_consts, kind, prefer_lds4=use_lds4)
+                b0_q1, b1_q1 = fitq_a8_decode_tile_s8(wt1, t_consts, kind, prefer_lds4=use_lds4)
             else:
-                w_pair = fitq_a8_load_pair(bc0, bc0 + Int32(row_bytes), t_off0, t_consts, kind)
-                b0_q0, b1_q0, b0_q1, b1_q1 = fitq_a8_decode_pair_s8(w_pair, t_consts, kind)
+                w_pair = fitq_a8_load_pair(
+                    bc0, bc0 + Int32(row_bytes), t_off0, t_consts, kind, prefer_lds4=use_lds4
+                )
+                b0_q0, b1_q0, b0_q1, b1_q1 = fitq_a8_decode_pair_s8(
+                    w_pair, t_consts, kind, prefer_lds4=use_lds4
+                )
             _mbar_wait(
                 base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES),
                 (blk // Int32(na)) & Int32(1),
@@ -2665,10 +2803,10 @@ class _WsA8SlotsM128Mixin:
                     if cutlass.const_expr(split_pair_load):
                         if cutlass.const_expr(not (ks == 0 and jj == 0)):
                             t_off_j = t_off0 if cutlass.const_expr(jj == 0) else (t_off0 + Int32(tile_bytes))
-                            wt0 = fitq_a8_load_tile(ra0 + t_off_j, t_consts, kind)
-                            b0_q0, b1_q0 = fitq_a8_decode_tile_s8(wt0, t_consts, kind)
-                            wt1 = fitq_a8_load_tile(ra1 + t_off_j, t_consts, kind)
-                            b0_q1, b1_q1 = fitq_a8_decode_tile_s8(wt1, t_consts, kind)
+                            wt0 = fitq_a8_load_tile(ra0 + t_off_j, t_consts, kind, prefer_lds4=use_lds4)
+                            b0_q0, b1_q0 = fitq_a8_decode_tile_s8(wt0, t_consts, kind, prefer_lds4=use_lds4)
+                            wt1 = fitq_a8_load_tile(ra1 + t_off_j, t_consts, kind, prefer_lds4=use_lds4)
+                            b0_q1, b1_q1 = fitq_a8_decode_tile_s8(wt1, t_consts, kind, prefer_lds4=use_lds4)
                         if cutlass.const_expr(jj == 1 and ks == 1):
                             _fence_proxy_async_shared_cta()
                             _mbar_arrive(
@@ -2680,9 +2818,13 @@ class _WsA8SlotsM128Mixin:
                             )
                     else:
                         if cutlass.const_expr(not (ks == 0 and jj == 0)):
-                            b0_q0, b1_q0, b0_q1, b1_q1 = fitq_a8_decode_pair_s8(w_pair, t_consts, kind)
+                            b0_q0, b1_q0, b0_q1, b1_q1 = fitq_a8_decode_pair_s8(
+                                w_pair, t_consts, kind, prefer_lds4=use_lds4
+                            )
                         if cutlass.const_expr(jj == 0):
-                            w_pair = fitq_a8_load_pair(ra0, ra1, t_off0 + Int32(tile_bytes), t_consts, kind)
+                            w_pair = fitq_a8_load_pair(
+                                ra0, ra1, t_off0 + Int32(tile_bytes), t_consts, kind, prefer_lds4=use_lds4
+                            )
                         else:
                             if cutlass.const_expr(ks == 1):
                                 _fence_proxy_async_shared_cta()
@@ -2699,11 +2841,14 @@ class _WsA8SlotsM128Mixin:
                                     (nq0 % 4) * row_bytes
                                 )
                                 w_pair = fitq_a8_load_pair(
-                                    nra0, nra0 + Int32(row_bytes), t_off0, t_consts, kind
+                                    nra0, nra0 + Int32(row_bytes), t_off0, t_consts, kind, prefer_lds4=use_lds4
                                 )
 
                     if cutlass.const_expr(ks == 3 and jj == 1):
+                        # Pipelined mb-interleaved IMMA + _a8_rescale_x4 + early mbar_arrive (matches base SM120!).
                         meta_base = a_base + Int32(self.ws_a_payload_bytes)
+                        prev_s0 = Float32(0.0)
+                        prev_s1 = Float32(0.0)
                         for mb in cutlass.range_constexpr(active):
                             r0 = Int32(16 * mb) + (lane >> Int32(2))
                             r1 = r0 + Int32(8)
@@ -2736,24 +2881,40 @@ class _WsA8SlotsM128Mixin:
                                 iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = (
                                     d0, d1, d2, d3
                                 )
-                            s0_f = u32_as_f32(su0)
-                            s1_f = u32_as_f32(su1)
-                            for jp in cutlass.range_constexpr(2):
-                                for h in cutlass.range_constexpr(2):
-                                    op = ((mb * 2 + jp) * 2 + h) * 4
-                                    (
-                                        facc[op][0],
-                                        facc[op + 1][0],
-                                        facc[op + 2][0],
-                                        facc[op + 3][0],
-                                    ) = _a8_rescale_x4(
-                                        facc[op][0], facc[op + 1][0], facc[op + 2][0], facc[op + 3][0],
-                                        iacc[op][0], iacc[op + 1][0], iacc[op + 2][0], iacc[op + 3][0],
-                                        s0_f, s1_f,
-                                    )
+                            if cutlass.const_expr(mb > 0):
+                                mb_p = mb - 1
+                                for jp in cutlass.range_constexpr(2):
+                                    for h in cutlass.range_constexpr(2):
+                                        op = ((mb_p * 2 + jp) * 2 + h) * 4
+                                        (
+                                            facc[op][0],
+                                            facc[op + 1][0],
+                                            facc[op + 2][0],
+                                            facc[op + 3][0],
+                                        ) = _a8_rescale_x4(
+                                            facc[op][0], facc[op + 1][0], facc[op + 2][0], facc[op + 3][0],
+                                            iacc[op][0], iacc[op + 1][0], iacc[op + 2][0], iacc[op + 3][0],
+                                            prev_s0, prev_s1,
+                                        )
+                            prev_s0 = u32_as_f32(su0)
+                            prev_s1 = u32_as_f32(su1)
                         _fence_proxy_async_shared_cta()
                         _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
                         _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
+                        mb_last = active - 1
+                        for jp in cutlass.range_constexpr(2):
+                            for h in cutlass.range_constexpr(2):
+                                op = ((mb_last * 2 + jp) * 2 + h) * 4
+                                (
+                                    facc[op][0],
+                                    facc[op + 1][0],
+                                    facc[op + 2][0],
+                                    facc[op + 3][0],
+                                ) = _a8_rescale_x4(
+                                    facc[op][0], facc[op + 1][0], facc[op + 2][0], facc[op + 3][0],
+                                    iacc[op][0], iacc[op + 1][0], iacc[op + 2][0], iacc[op + 3][0],
+                                    prev_s0, prev_s1,
+                                )
                     else:
                         for mb in cutlass.range_constexpr(active):
                             for h in cutlass.range_constexpr(2):

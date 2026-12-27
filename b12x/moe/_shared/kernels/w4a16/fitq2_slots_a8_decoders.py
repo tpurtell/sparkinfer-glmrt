@@ -53,14 +53,13 @@ from .fitq2_routed_a8_decode import (
 
 
 def _a8s_low_quad_lines(fam: str, x: str, k: str, s: str | None, out: str) -> list[str]:
-    """Low-IMAD byte unpack (``(A & 0x0f0f0f0f) + ((A >> 4) & 0x0f0f0f0f)`` for Q2)."""
+    """Low-instruction byte unpack (1-inst ``mad.lo 0xfffffff1`` for Q2)."""
     if fam == "Q2":
         return [
             f"mul.lo.u32 A, {x}, {k};",
             "shr.u32 t, A, 4;",
             "and.b32 t, t, 0x0f0f0f0f;",
-            "and.b32 A, A, 0x0f0f0f0f;",
-            f"add.u32 {out}, A, t;",
+            f"mad.lo.u32 {out}, t, 0xfffffff1, A;",
         ]
     if fam == "U4_V8":
         return [f"mul.lo.u32 A, {x}, {k};", f"shr.u32 A, A, {s};", f"and.b32 {out}, A, 0x0f0f0f0f;"]
@@ -99,9 +98,8 @@ def _a8s_fq5_u8(prev, c0, c1, wa, wb, k0, k1, sh, rot, from_wb, *, loc=None, ip=
             "mul.lo.u32 B, x, $8;",
             "shr.u32 t, A, 4;",
             "and.b32 t, t, 0x0f0f0f0f;",
-            "and.b32 A, A, 0x0f0f0f0f;",
+            "mad.lo.u32 A, t, 0xfffffff1, A;",
             "and.b32 B, B, 0x0f0f0f0f;",
-            "add.u32 A, A, t;",
             "add.u32 A, A, B;",
             "shl.b32 A, A, 2;",
             f"mad.lo.u32 ${step}, f{step}, 7, A;",
@@ -144,11 +142,6 @@ def a8s_lane_consts(lane: Int32, kind: str):
             w1, o1 = _a8r_low_ring_rt(spec, t1)
             n0 = (w0 + Int32(1)) % Int32(spec.words)
             n1 = (w1 + Int32(1)) % Int32(spec.words)
-            odd = w0 & Int32(1)
-            w0_off, n0_off, n1_off = w0 * Int32(4), n0 * Int32(4), n1 * Int32(4)
-            # Even words -> LDS.64 at w0_off + LDS.32 at n1_off; odd words -> LDS.64 at n0_off (always even) + LDS.32 at w0_off.
-            pair_off = cutlass.select_(odd != Int32(0), n0_off, w0_off)
-            sing_off = cutlass.select_(odd != Int32(0), w0_off, n1_off)
             diff = None if all_diff else cutlass.select_(w1 != w0, Int32(1), Int32(0))
             ph0, ph1 = t0 & Int32(3), t1 & Int32(3)
             if spec.family == "Q2":
@@ -160,7 +153,7 @@ def a8s_lane_consts(lane: Int32, kind: str):
                 k0 = _a8r_sel4(ph0, _fitq_mod.FITQ_K0)
                 k1 = _a8r_sel4(ph1, _fitq_mod.FITQ_K0)
                 s0 = ((c & Int32(1)) * Int32(4)) if spec.family == "U4_V8" else (c * Int32(2))
-            return ("low_3lds", all_diff, pair_off, sing_off, odd, o0, o1, k0, k1, s0, diff)
+            return ("low_3lds", all_diff, w0 * Int32(4), n0 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, s0, diff)
         offs, shifts, _, qshifts = fitq2_low_lane_consts(lane, kind)
         if spec.mapping == "c":
             steps = (Int32(8) * g + c, Int32(8) * g + Int32(4) + c)
@@ -186,14 +179,18 @@ def a8s_lane_consts(lane: Int32, kind: str):
         return ("fq5", *_fq5_lane_consts(lane))
     if kind in FITQ2_K8_KINDS:
         if kind in ("fq2", "fq3", "fq4"):
+            prev_g = (g - Int32(1)) & Int32(7)
             k0 = _a8r_sel4(c, _fitq_mod.FITQ_K0)
             sh = Int32(24) - c * Int32(8)
             if kind == "fq2":
-                return ("k8_fq2", g * Int32(8), prev_lane, k0, _a8r_sel4(c, _fitq_mod.FITQ_K1), sh)
+                return ("k8_fq2", g * Int32(8), prev_g * Int32(8) + Int32(4), k0, _a8r_sel4(c, _fitq_mod.FITQ_K1), sh)
             if kind == "fq3":
-                return ("k8_fq3", g * Int32(8), Int32(64) + g * Int32(4), prev_lane, k0, sh, Int32(3) - c, c + Int32(1))
+                return (
+                    "k8_fq3", g * Int32(8), prev_g * Int32(8) + Int32(4),
+                    Int32(64) + g * Int32(4), k0, sh, Int32(3) - c, c + Int32(1),
+                )
             fsh = (Int32(2) - c * Int32(2)) & Int32(31)
-            return ("k8_fq4", g * Int32(16), prev_lane, k0, _a8r_sel4(c, _fitq_mod.FITQ_K1), sh, fsh)
+            return ("k8_fq4", g * Int32(16), prev_g * Int32(16) + Int32(4), k0, _a8r_sel4(c, _fitq_mod.FITQ_K1), sh, fsh)
         return ("k8", fitq2_k8_lane_offsets(lane, kind), fitq2_k8_lane_consts(lane, kind))
     spec = FITQ2_CODES[kind]
     if (
@@ -216,12 +213,8 @@ def a8s_lane_consts(lane: Int32, kind: str):
         f_off = Int32(W * 4) + g * Int32(8) if spec.fine == 2 else None
         fsh = (Int32(2) - c * Int32(2)) & Int32(31) if spec.fine == 2 else None
         if spec.ks == 6:
-            odd = w0 & Int32(1)
-            w0_off, n0_off, n1_off = w0 * Int32(4), n0 * Int32(4), n1 * Int32(4)
-            pair_off = cutlass.select_(odd != Int32(0), n0_off, w0_off)
-            sing_off = cutlass.select_(odd != Int32(0), w0_off, n1_off)
             diff = cutlass.select_(w1 != w0, Int32(1), Int32(0))
-            return ("hi_3lds_k6", pair_off, sing_off, odd, o0, o1, k0, k1, f_off, fsh, diff)
+            return ("hi_3lds_k6", w0 * Int32(4), n0 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, f_off, fsh, diff)
         return ("hi_4lds_k10", w0 * Int32(4), n0 * Int32(4), w1 * Int32(4), n1 * Int32(4), o0, o1, k0, k1, f_off, fsh)
     return ("hi_std",)
 
@@ -233,10 +226,11 @@ def a8s_load_tile(tile_base: Int32, lane: Int32, consts, kind: str):
         _, w0_off, n0_off, *_ = consts
         return (ld_shared_u32(tile_base + w0_off), ld_shared_u32(tile_base + n0_off))
     if tag == "low_3lds":
-        _, _all_diff, pair_off, sing_off, *_ = consts
-        pa, pb = ld_shared_v2_u32(tile_base + pair_off)
-        sc = ld_shared_u32(tile_base + sing_off)
-        return (pa, pb, sc)
+        _, _all_diff, w0_off, n0_off, n1_off, *_ = consts
+        u0 = ld_shared_u32(tile_base + w0_off)
+        u1 = ld_shared_u32(tile_base + n0_off)
+        u2 = ld_shared_u32(tile_base + n1_off)
+        return (u0, u1, u2)
     if tag == "low_std":
         return (tile_base,)
     if tag == "fq5":
@@ -246,27 +240,33 @@ def a8s_load_tile(tile_base: Int32, lane: Int32, consts, kind: str):
         wb = ld_shared_u32(tile_base + off_b)
         return (c0, c1, wa, wb)
     if tag == "k8_fq2":
-        _, c_off, *_ = consts
-        return ld_shared_v2_u32(tile_base + c_off)
-    if tag == "k8_fq3":
-        _, c_off, f_off, *_ = consts
+        _, c_off, prev_off, *_ = consts
         c0, c1 = ld_shared_v2_u32(tile_base + c_off)
+        prev = ld_shared_u32(tile_base + prev_off)
+        return (prev, c0, c1)
+    if tag == "k8_fq3":
+        _, c_off, prev_off, f_off, *_ = consts
+        c0, c1 = ld_shared_v2_u32(tile_base + c_off)
+        prev = ld_shared_u32(tile_base + prev_off)
         f0 = ld_shared_u32(tile_base + f_off)
-        return (c0, c1, f0)
+        return (prev, c0, c1, f0)
     if tag == "k8_fq4":
-        _, c_off, *_ = consts
-        return ld_shared_v4_u32(tile_base + c_off)
+        _, c_off, prev_off, *_ = consts
+        c0, c1, f0, f1 = ld_shared_v4_u32(tile_base + c_off)
+        prev = ld_shared_u32(tile_base + prev_off)
+        return (prev, c0, c1, f0, f1)
     if tag == "k8":
         c_off, f_off = consts[1]
         return fitq2_k8_load_shared(tile_base, c_off, f_off, kind)
     if tag == "hi_3lds_k6":
-        _, pair_off, sing_off, _odd, _o0, _o1, _k0, _k1, f_off, *_ = consts
-        pa, pb = ld_shared_v2_u32(tile_base + pair_off)
-        sc = ld_shared_u32(tile_base + sing_off)
+        _, w0_off, n0_off, n1_off, _o0, _o1, _k0, _k1, f_off, *_ = consts
+        u0 = ld_shared_u32(tile_base + w0_off)
+        u1 = ld_shared_u32(tile_base + n0_off)
+        u2 = ld_shared_u32(tile_base + n1_off)
         if f_off is not None:
             fw0, fw1 = ld_shared_v2_u32(tile_base + f_off)
-            return (pa, pb, sc, fw0, fw1)
-        return (pa, pb, sc)
+            return (u0, u1, u2, fw0, fw1)
+        return (u0, u1, u2)
     if tag == "hi_4lds_k10":
         _, w0_off, n0_off, w1_off, n1_off, _o0, _o1, _k0, _k1, f_off, *_ = consts
         u0 = ld_shared_u32(tile_base + w0_off)
@@ -312,11 +312,11 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
             ],
         )
     if tag == "low_3lds":
-        _, all_diff, _pair_off, _sing_off, odd, o0, o1, k0, k1, s0, diff = consts
-        pa, pb, sc = raw
+        _, all_diff, _w0_off, _n0_off, _n1_off, o0, o1, k0, k1, s0, diff = consts
+        u0, u1, u2 = raw
         spec = FITQ2_LOW_CODES[kind]
-        ins = [pa, pb, sc, odd, o0, o1, k0, k1]
-        idx = 10
+        ins = [u0, u1, u2, o0, o1, k0, k1]
+        idx = 9
         diff_op = None
         if not all_diff:
             ins.append(diff)
@@ -328,27 +328,19 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
             s_op = f"${idx}"
             idx += 1
         lines = [
-            "{ .reg .b32 u0, u1, u2, v0, x0, x1, A, S, t; .reg .pred po, pd;",
-            "setp.ne.u32 po, $5, 0;",
-            "selp.b32 u0, $4, $2, po;",
-            "selp.b32 u1, $2, $3, po;",
-            "shf.l.clamp.b32 x0, u1, u0, $6;",
+            "{ .reg .b32 v0, x0, x1, A, S, t; .reg .pred pd;",
+            "shf.l.clamp.b32 x0, $3, $2, $5;",
         ]
         if all_diff:
-            lines += [
-                "selp.b32 u2, $3, $4, po;",
-                "shf.l.clamp.b32 x1, u2, u1, $7;",
-            ]
+            lines.append("shf.l.clamp.b32 x1, $4, $3, $6;")
         else:
             lines += [
                 f"setp.ne.u32 pd, {diff_op}, 0;",
                 "selp.b32 v0, $3, $2, pd;",
-                "selp.b32 u2, v0, $4, po;",
-                "selp.b32 v0, u1, u0, pd;",
-                "shf.l.clamp.b32 x1, u2, v0, $7;",
+                "shf.l.clamp.b32 x1, $4, v0, $6;",
             ]
-        lines += _a8s_low_quad_lines(spec.family, "x0", "$8", s_op, "$0")
-        lines += _a8s_low_quad_lines(spec.family, "x1", "$9", s_op, "$1")
+        lines += _a8s_low_quad_lines(spec.family, "x0", "$7", s_op, "$0")
+        lines += _a8s_low_quad_lines(spec.family, "x1", "$8", s_op, "$1")
         return _a8r_asm_u32(2, ins, lines + ["}"])
     if tag == "low_std":
         return fitq2_low_decode(raw[0], lane, consts[1], kind, "codes")
@@ -357,9 +349,8 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
         c0, c1, wa, wb = raw
         return _a8s_fq5_u8(_shfl_idx(c1, prev_lane), c0, c1, wa, wb, k0, k1, sh, rot, from_wb)
     if tag == "k8_fq2":
-        _, _c_off, prev_lane, k0, k1, sh = consts
-        c0, c1 = raw
-        prev = _shfl_idx(c1, prev_lane)
+        _, _c_off, _prev_off, k0, k1, sh = consts
+        prev, c0, c1 = raw
         return _a8r_asm_u32(
             2,
             [prev, c0, c1, k0, k1, sh],
@@ -367,19 +358,16 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
                 "{ .reg .b32 x0, x1, A, B, t, r;",
                 "shf.r.wrap.b32 x0, $3, $2, $7;",
                 "shf.r.wrap.b32 x1, $4, $3, $7;",
-                "mul.lo.u32 A, x0, $5; mul.lo.u32 B, x0, $6;",
-                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f; and.b32 B, B, 0x0f0f0f0f;",
-                "add.u32 r, A, t; add.u32 $0, r, B;",
-                "mul.lo.u32 A, x1, $5; mul.lo.u32 B, x1, $6;",
-                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f; and.b32 B, B, 0x0f0f0f0f;",
-                "add.u32 r, A, t; add.u32 $1, r, B;",
+                "mul.lo.u32 A, x0, $5; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x0, $6; and.b32 B, B, 0x0f0f0f0f; add.u32 $0, r, B;",
+                "mul.lo.u32 A, x1, $5; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x1, $6; and.b32 B, B, 0x0f0f0f0f; add.u32 $1, r, B;",
                 "}",
             ],
         )
     if tag == "k8_fq3":
-        _, _c_off, _f_off, prev_lane, k0, sh, fsh0, fsh1 = consts
-        c0, c1, f0 = raw
-        prev = _shfl_idx(c1, prev_lane)
+        _, _c_off, _prev_off, _f_off, k0, sh, fsh0, fsh1 = consts
+        prev, c0, c1, f0 = raw
         return _a8r_asm_u32(
             2,
             [prev, c0, c1, f0, k0, sh, fsh0, fsh1],
@@ -387,17 +375,16 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
                 "{ .reg .b32 x0, x1, A, t, f, r;",
                 "shf.r.wrap.b32 x0, $3, $2, $7;",
                 "shf.r.wrap.b32 x1, $4, $3, $7;",
-                "mul.lo.u32 A, x0, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f;",
-                "shl.b32 f, $5, $8; and.b32 f, f, 0x08080808; add.u32 r, A, t; add.u32 $0, r, f;",
-                "mul.lo.u32 A, x1, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f;",
-                "shr.u32 f, $5, $9; and.b32 f, f, 0x08080808; add.u32 r, A, t; add.u32 $1, r, f;",
+                "mul.lo.u32 A, x0, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "shl.b32 f, $5, $8; and.b32 f, f, 0x08080808; add.u32 $0, r, f;",
+                "mul.lo.u32 A, x1, $6; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
+                "shr.u32 f, $5, $9; and.b32 f, f, 0x08080808; add.u32 $1, r, f;",
                 "}",
             ],
         )
     if tag == "k8_fq4":
-        _, _c_off, prev_lane, k0, k1, sh, fsh = consts
-        c0, c1, f0, f1 = raw
-        prev = _shfl_idx(c1, prev_lane)
+        _, _c_off, _prev_off, k0, k1, sh, fsh = consts
+        prev, c0, c1, f0, f1 = raw
         return _a8r_asm_u32(
             2,
             [prev, c0, c1, f0, f1, k0, k1, sh, fsh],
@@ -405,14 +392,12 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
                 "{ .reg .b32 x0, x1, A, B, t, f, c;",
                 "shf.r.wrap.b32 x0, $3, $2, $9;",
                 "shf.r.wrap.b32 x1, $4, $3, $9;",
-                "mul.lo.u32 A, x0, $7; mul.lo.u32 B, x0, $8; shf.l.wrap.b32 f, $5, $5, $10;",
-                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f;",
-                "and.b32 B, B, 0x0f0f0f0f; and.b32 f, f, 0x0c0c0c0c;",
-                "add.u32 c, A, t; add.u32 c, c, B; add.u32 $0, c, f;",
-                "mul.lo.u32 A, x1, $7; mul.lo.u32 B, x1, $8; shf.l.wrap.b32 f, $6, $6, $10;",
-                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f;",
-                "and.b32 B, B, 0x0f0f0f0f; and.b32 f, f, 0x0c0c0c0c;",
-                "add.u32 c, A, t; add.u32 c, c, B; add.u32 $1, c, f;",
+                "mul.lo.u32 A, x0, $7; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 c, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x0, $8; and.b32 B, B, 0x0f0f0f0f; add.u32 c, c, B;",
+                "shf.l.wrap.b32 f, $5, $5, $10; and.b32 f, f, 0x0c0c0c0c; add.u32 $0, c, f;",
+                "mul.lo.u32 A, x1, $7; shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 c, t, 0xfffffff1, A;",
+                "mul.lo.u32 B, x1, $8; and.b32 B, B, 0x0f0f0f0f; add.u32 c, c, B;",
+                "shf.l.wrap.b32 f, $6, $6, $10; and.b32 f, f, 0x0c0c0c0c; add.u32 $1, c, f;",
                 "}",
             ],
         )
@@ -425,23 +410,18 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
     if tag in ("hi_3lds_k6", "hi_4lds_k10"):
         spec = FITQ2_CODES[kind]
         if tag == "hi_3lds_k6":
-            _, _pair_off, _sing_off, odd, o0, o1, k0, k1, f_off, fsh, diff = consts
-            pa, pb, sc = raw[0], raw[1], raw[2]
-            ins = [pa, pb, sc, odd, o0, o1, k0, diff]
-            idx = 10
+            _, _w0, _n0, _n1, o0, o1, k0, k1, f_off, fsh, diff = consts
+            u0, u1, u2 = raw[0], raw[1], raw[2]
+            ins = [u0, u1, u2, o0, o1, k0, diff]
+            idx = 9
             lines = [
-                "{ .reg .b32 u0, u1, u2, v0, x0, x1, A, B, t, f, r; .reg .pred po, pd;",
-                "setp.ne.u32 po, $5, 0;",
-                "setp.ne.u32 pd, $9, 0;",
-                "selp.b32 u0, $4, $2, po;",
-                "selp.b32 u1, $2, $3, po;",
+                "{ .reg .b32 v0, x0, x1, A, B, t, f, r; .reg .pred pd;",
+                "shf.l.clamp.b32 x0, $3, $2, $5;",
+                "setp.ne.u32 pd, $8, 0;",
                 "selp.b32 v0, $3, $2, pd;",
-                "selp.b32 u2, v0, $4, po;",
-                "shf.l.clamp.b32 x0, u1, u0, $6;",
-                "selp.b32 v0, u1, u0, pd;",
-                "shf.l.clamp.b32 x1, u2, v0, $7;",
+                "shf.l.clamp.b32 x1, $4, v0, $6;",
             ]
-            op_k0 = "$8"
+            op_k0 = "$7"
             fw_base = 3
         else:
             _, _w0, _n0, _w1, _n1, o0, o1, k0, k1, f_off, fsh = consts
@@ -468,8 +448,7 @@ def a8s_decode_tile(raw, lane: Int32, consts, kind: str):
         for s_idx, x_reg in enumerate(("x0", "x1")):
             lines += [
                 f"mul.lo.u32 A, {x_reg}, {op_k0};",
-                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; and.b32 A, A, 0x0f0f0f0f;",
-                "add.u32 r, A, t;",
+                "shr.u32 t, A, 4; and.b32 t, t, 0x0f0f0f0f; mad.lo.u32 r, t, 0xfffffff1, A;",
             ]
             if spec.coarse >= 3:
                 lines += [f"mul.lo.u32 B, {x_reg}, {op_k1};", "and.b32 B, B, 0x0f0f0f0f;", "add.u32 r, r, B;"]
