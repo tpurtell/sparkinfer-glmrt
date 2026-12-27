@@ -305,7 +305,7 @@ import fitq2_slot_programs as fsp
 from b12x._lib.aot_target import describe_target
 arch = sys.argv[1]
 target = describe_target(arch)
-from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots, mixed_trellis as mt
 specs = []
 mt.b12x_compile = lambda kernel, *a, compile_spec, **k: specs.append(compile_spec)
 mt.compile_w4a16_topk_sum = lambda **k: None
@@ -313,10 +313,11 @@ out = []
 for p in fsp.programs(arch) + [p for p in fsp.other_programs(arch) if p["path"] == "a8_decode"]:
     for cls in "LMHX":
         specs.clear()
+        fitq2_slots._CACHE.clear()   # shapes that differ in the expert count alone share a launch there
         launch = fsp.compile_program(p, cls, target)
         assert launch.slot_class == cls and len(specs) == 1
-        out.append(dict(program=fsp.name(dict(p, cls="")), cls=cls, hash=specs[0].hash_key, spec=specs[0].json_key,
-                        menu=launch.code_menu, mask=launch.fitq_code_menu))
+        out.append(dict(program=fsp.name(dict(p, cls="")), code=fsp.name(dict(p, cls=cls, experts=0)), cls=cls,
+                        hash=specs[0].hash_key, spec=specs[0].json_key, menu=launch.code_menu, mask=launch.fitq_code_menu))
 print("RESULT" + json.dumps(out))
 """
 
@@ -324,14 +325,17 @@ print("RESULT" + json.dumps(out))
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
 def test_no_two_classes_share_a_program_fingerprint(arch):
     """The compile fingerprint, the spec it hashes, the code menu and the menu mask of every shape, for all four
-    classes: no class can take another's cached program or menu."""
+    classes: no class can take another's cached program or menu. Only shapes that differ in nothing but the expert count,
+    a runtime argument of the routed decodes, may share a fingerprint."""
     proc = subprocess.run([sys.executable, "-c", _IDENTITY, arch], capture_output=True, text=True, timeout=900,
                           cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     records = json.loads(proc.stdout.split("RESULT", 1)[1])
     assert len(records) >= 4 * {"sm_120a": 56 + 12, "sm_121a": 84 + 18}[arch]
     for field in ("hash", "spec"):
-        assert len({r[field] for r in records}) == len(records), field
+        codes = {}
+        for r in records:
+            assert codes.setdefault(r[field], r["code"]) == r["code"], field
     by_program = {}
     for r in records:
         by_program.setdefault(r["program"], []).append(r)
