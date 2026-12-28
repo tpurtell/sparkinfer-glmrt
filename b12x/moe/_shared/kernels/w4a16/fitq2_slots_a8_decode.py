@@ -25,6 +25,15 @@ Routes come from the class's widest tile (:func:`a8r_routes`), and every route i
 menu, so a graph captured for one layer's slots stays valid for any layer the binary serves (DESIGN section 5.2).
 Launch bounds are pinned per route: the best :func:`a8r_paired_launch_shape` among the class's own codes.
 
+Ragged expert width (``ragged=True``, #1537): every expert has its own intermediate width ``128 * n_blocks`` (0 = no
+neuron on this rank), read per CTA from the bound ``ragged_map`` (``int32[3 * E]``, the descriptor's index, word =
+``offset << 12 | n_blocks``; :func:`.fitq2_slots.ragged_map_words`). An expert computes what the uniform kernel computes
+for a layer of that width: its tiles are that layer's layout, ``offset`` blocks into the slot's region. Launches do not
+depend on the widths (grids of the full width; an FC1 CTA or an activation warp beyond the expert's width returns
+early), so a captured graph replays for any routes. FC2 runs the expert's own K128 blocks, in K128 steps, and fetches
+nothing beyond them; with no block it writes +0.0 and forms no weight or row-scale address. ``ragged=False`` programs
+are byte-identical to those before #1537.
+
 fq5 and fq5p5 (:data:`A8S_ROW_SUM_CODES`, class X only): ``2q - 2*centre`` reaches 229 and 195, too much for an INT8
 weight. Like every code but fq6 they multiply the raw ``q`` and take the centre out per K128 block with the row sum of
 the activations, here ``u8`` times ``s8``. The result is at most ``128 * 127 * 229 = 3722624``, below the ``2^22`` the
@@ -48,6 +57,7 @@ from b12x._lib.intrinsics import (
     ld_shared_i32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_u32,
     st_shared_i32,
     st_shared_v4_u32,
 )
@@ -57,6 +67,7 @@ from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_SMEM_LIMIT
 from .fitq2_routed_a8_decode import (
     A8R_CODES,
     A8R_COOP_BSUB,
+    A8R_RAGGED_MASK,
     A8R_REFUSED,
     A8R_STAGES,
     W4A16MixedTrellisFitqA8Decode,
@@ -73,6 +84,7 @@ from .fitq2_routed_a8_decode import (
 from .kernel import W4A16FusedMoeKernel
 
 A8S_VERSION = 2
+A8S_RAGGED_VERSION = 1   # in the cache key of ragged programs only: ragged=False programs keep their keys
 A8S_SLOTS = 4
 A8S_ABSENT_CODE = 0
 # Width classes of the routed INT8 decode (ticket (p) RESULTS.md section 5): nested menus in width order.
@@ -200,11 +212,15 @@ class A8sRoute:
 
 def a8s_plan_route(
     slot_class: str, menu_kinds, *, k: int, n16: int, nt: int, b_sub: int, sm121: bool, gated: bool, is_fc1: bool,
+    k128_steps: bool = False,
 ) -> A8sRoute:
-    """Budget one GEMM route over the whole class menu; refuses a route some menu code cannot run."""
+    """Budget one GEMM route over the whole class menu; refuses a route some menu code cannot run.
+    ``k128_steps`` (ragged FC2, #1537): the cooperative body steps by K128 whatever the block count's parity."""
     name = "FC1" if is_fc1 else "FC2"
     tws = tuple(_tile_words(kind) for kind in menu_kinds)
     nkb, max_tw = int(k) // 128, max(tws)
+    if k128_steps:
+        nkb = 1          # an odd count: a8r_coop_config then never picks the K256 step
     own = [_tile_words(kind) for kind in _class_own_codes(slot_class)]
     if int(b_sub) == A8R_COOP_BSUB:
         if nt not in (2, 4, 8) or n16 % nt:
@@ -293,7 +309,10 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         live_rows: bool = False,
         tile_order: str | None = None,
         sm121: bool | None = None,
+        ragged: bool = False,
     ):
+        # Ragged expert width (#1537): see the module docstring. Set before the base constructor traces nothing.
+        self.ragged = bool(ragged)
         if slot_class not in A8S_CLASSES:
             raise ValueError(f"routed INT8 decode slots: unknown class {slot_class!r}")
         kinds = tuple(a8r_kind(t.fc1.fitq_code, half_unit=True) for t in menu_tiers)
@@ -331,7 +350,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             for _, (nt, b_sub) in gemm_routes:
                 plans[(is_fc1, int(nt), int(b_sub))] = a8s_plan_route(
                     slot_class, kinds, k=k, n16=n16, nt=int(nt), b_sub=int(b_sub), sm121=self.sm121,
-                    gated=self.is_gated, is_fc1=is_fc1,
+                    gated=self.is_gated, is_fc1=is_fc1, k128_steps=self.ragged and not is_fc1,
                 )
         self.route_plans = plans
         self.shared_words = (max(p.smem for p in plans.values()) + 3) // 4
@@ -346,7 +365,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 self.slot_class,
                 self.menu,
                 tuple(sorted((key, p.ctas, p.stages, p.smem) for key, p in self.route_plans.items())),
-            ),
+            ) + (("ragged", A8S_RAGGED_VERSION),) * int(self.ragged),
         )
 
     def route_launches(self) -> tuple[A8sRoute, ...]:
@@ -359,7 +378,8 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
 
     def _coop_shape(self, tier: int, is_fc1: bool, nt: int) -> tuple[int, ...]:
         """The paired kernel's cooperative body of menu code ``tier``, its ring depth from the route plan."""
-        shape = (nt, self.tile_words[tier], self._gemm_geom(is_fc1)[1], self.sm121, max(self.tile_words))
+        nkb = 1 if (self.ragged and not is_fc1) else self._gemm_geom(is_fc1)[1]   # ragged FC2: K128 steps
+        shape = (nt, self.tile_words[tier], nkb, self.sm121, max(self.tile_words))
         npw, n_warps, k_step, _ = a8r_coop_config(*shape)
         stages = self.route_plans[(bool(is_fc1), int(nt), A8R_COOP_BSUB)].stages[tier]
         return (npw, n_warps, k_step, stages, *a8r_coop_smem_layout(*shape, stages)[:3])
@@ -514,6 +534,30 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                     local, gate_cnt, group, route_lane, is_valid, b_l2_policy, lane, warp,
                 )
 
+    @cute.jit
+    def _ragged_word(self, ragged_map: cute.Tensor, descriptor_row: Int32, total_experts: Int32, combined: Int32):
+        """The expert's ``offset << 12 | n_blocks`` word of one projection row (the descriptor's index)."""
+        return _ld_dep_i32(
+            get_ptr_as_int64(ragged_map, Int64(0))
+            + (Int64(descriptor_row) * Int64(total_experts) + Int64(combined)) * Int64(4)
+        )
+
+    @cute.jit
+    def _zero_block(self, out: cute.Tensor, tid: Int32, group: Int32, nt: cutlass.Constexpr,
+                    threads: cutlass.Constexpr, r_route: Int32, r_valid: Int32, p: cutlass.Constexpr):
+        """Pass ``p`` of the zero result of an expert with no local block (FC2): thread ``tid`` writes +0.0 to two
+        FP16 outputs of row ``w & 7`` (``r_route`` / ``r_valid`` = that row's route and validity). No weight or
+        row-scale address is formed."""
+        w = tid + Int32(p * threads)
+        if w < Int32(64 * nt):
+            if r_valid != Int32(0):
+                col = group * Int32(nt * 16) + (w >> Int32(3)) * Int32(2)
+                st_global_u32(
+                    get_ptr_as_int64(out, Int64(0))
+                    + (Int64(r_route) * Int64(self.hidden_size) + Int64(col)) * Int64(2),
+                    Uint32(0),
+                )
+
     @cute.kernel
     def gemm_coop_kernel(
         self,
@@ -534,6 +578,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         active_m: Int32,
         nt: cutlass.Constexpr,
         live_rows_ptr: cute.Pointer | None = None,
+        ragged_map: cute.Tensor | None = None,
     ):
         """Cooperative ``nt``-warp contiguous-N serial-K GEMM over the slot table (grid ``(groups [x2 if gated FC1],
         live blocks)``)."""
@@ -593,6 +638,13 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                         code0, code1, code2, code3, s0_b0, s1_b0, s2_b0, s3_b0, s0_b1, s1_b1, s2_b1, s3_b1,
                     )
                     ok_w0 = (d >= Int32(0) and slot_w0 < Int32(A8S_SLOTS) and local_w0 < lim_w0).to(Int32)
+                    if cutlass.const_expr(self.ragged):
+                        # The bodies take the ragged word where the paired ones take the gate plane count. An FC1
+                        # CTA beyond the expert's own width has no work (FC2 with no block: zeros, below).
+                        gate_w0 = self._ragged_word(ragged_map, descriptor_row, total_experts, combined)
+                        if cutlass.const_expr(is_fc1):
+                            if group * Int32(nt) >= (gate_w0 & Int32(A8R_RAGGED_MASK)) * Int32(8):
+                                ok_w0 = Int32(0)
                     r_lane = live_routes
                     if lane < Int32(8):
                         r_lane = r_pre
@@ -626,6 +678,18 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                     v_any = Int32(0)
                     for ri in cutlass.range_constexpr(8):
                         v_any = v_any | ld_shared_i32(smem_base + Int32(32 + 4 * ri))
+                    if cutlass.const_expr(self.ragged and not is_fc1):
+                        if (gate_cnt & Int32(A8R_RAGGED_MASK)) == Int32(0):
+                            # No local block on this rank: +0.0 for the valid rows, after the activation kernel
+                            # has released the buffer this GEMM's output aliases.
+                            cute.arch.griddepcontrol_wait()
+                            z_threads = self.route_plans[(False, int(nt), A8R_COOP_BSUB)].threads
+                            z_row = tid & Int32(7)
+                            z_route = ld_shared_i32(smem_base + z_row * Int32(4))
+                            z_valid = ld_shared_i32(smem_base + Int32(32) + z_row * Int32(4))
+                            for zp in cutlass.range_constexpr((64 * nt + z_threads - 1) // z_threads):
+                                self._zero_block(out, tid, group, nt, z_threads, z_route, z_valid, zp)
+                            v_any = Int32(0)
                     if v_any != Int32(0):
                         # One thread per 16 B of the A slab: a K256 step takes all 128 threads, a K128 step 64.
                         a_row = (tid >> Int32(3)) & Int32(7)
@@ -698,6 +762,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         nt: cutlass.Constexpr,
         b_sub: cutlass.Constexpr,
         live_rows_ptr: cute.Pointer | None = None,
+        ragged_map: cute.Tensor | None = None,
     ):
         """Split-K GEMM over the slot table (grid ``(N16 groups [x2 if gated FC1], live blocks)``,
         ``nt * splits * b_sub`` warps)."""
@@ -761,23 +826,67 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                             code0, code1, code2, code3, s0_b0, s1_b0, s2_b0, s3_b0, s0_b1, s1_b1, s2_b1, s3_b1,
                         )
                         if slot < Int32(A8S_SLOTS) and local < lim:
-                            use_evict_first = Int32(1)
-                            if rb + Int32(1) < actual_blocks:
-                                if _ld_dep_i32(blk_exp_base + Int64(rb + Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            if rb > Int32(0):
-                                if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
-                                    use_evict_first = Int32(0)
-                            b_l2_policy = cutlass.select_(
-                                use_evict_first != Int32(0), create_l2_evict_first_policy(), _create_l2_normal_policy()
-                            )
-                            a_base, s_base = self._a_bases(is_fc1, proj, a_q, a_scale)
-                            out_base = get_ptr_as_int64(out, Int64(0))
-                            self._split_dispatch(
-                                0, len(self.dispatch_order), code, is_fc1, nt, b_sub, smem_base, w_base, g_base,
-                                a_base, s_base, out_base, proj, local, gate_cnt, group, route_lane, is_valid,
-                                b_l2_policy, lane, warp,
-                            )
+                            if cutlass.const_expr(self.ragged):
+                                # The bodies take the ragged word where the paired ones take the gate plane count.
+                                gate_cnt = self._ragged_word(ragged_map, descriptor_row, total_experts, combined)
+                                rag_nb = gate_cnt & Int32(A8R_RAGGED_MASK)
+                                if cutlass.const_expr(is_fc1):
+                                    # A CTA beyond the expert's own width has no work.
+                                    if group * Int32(nt) < rag_nb * Int32(8):
+                                        self._split_run(
+                                            is_fc1, nt, b_sub, smem_base, w_base, g_base, a_q, a_scale, out,
+                                            blk_exp_base, rb, actual_blocks, combined, code, proj, local, gate_cnt,
+                                            group, route_lane, is_valid, lane, warp,
+                                        )
+                                else:
+                                    z_row = tid & Int32(7)
+                                    z_route = cute.arch.shuffle_sync(route_lane, z_row)
+                                    z_valid = cute.arch.shuffle_sync(is_valid, z_row)
+                                    if rag_nb == Int32(0):
+                                        # No local block on this rank: +0.0 for the valid rows, after the
+                                        # activation kernel has released the buffer this output aliases.
+                                        cute.arch.griddepcontrol_wait()
+                                        z_threads = self.route_plans[(False, int(nt), int(b_sub))].threads
+                                        for zp in cutlass.range_constexpr((64 * nt + z_threads - 1) // z_threads):
+                                            self._zero_block(out, tid, group, nt, z_threads, z_route, z_valid, zp)
+                                    else:
+                                        self._split_run(
+                                            is_fc1, nt, b_sub, smem_base, w_base, g_base, a_q, a_scale, out,
+                                            blk_exp_base, rb, actual_blocks, combined, code, proj, local, gate_cnt,
+                                            group, route_lane, is_valid, lane, warp,
+                                        )
+                            else:
+                                self._split_run(
+                                    is_fc1, nt, b_sub, smem_base, w_base, g_base, a_q, a_scale, out,
+                                    blk_exp_base, rb, actual_blocks, combined, code, proj, local, gate_cnt,
+                                    group, route_lane, is_valid, lane, warp,
+                                )
+
+    @cute.jit
+    def _split_run(
+        self, is_fc1: cutlass.Constexpr, nt: cutlass.Constexpr, b_sub: cutlass.Constexpr, smem_base: Int32,
+        w_base: Int64, g_base: Int64, a_q: cute.Tensor, a_scale: cute.Tensor, out: cute.Tensor, blk_exp_base: Int64,
+        rb: Int32, actual_blocks: Int32, combined: Int32, code: Int32, proj: Int32, local: Int32, gate_cnt: Int32,
+        group: Int32, route_lane: Int32, is_valid: Int32, lane: Int32, warp: Int32,
+    ):
+        """One live split-K work item: the L2 policy of its weights, then the code dispatch."""
+        use_evict_first = Int32(1)
+        if rb + Int32(1) < actual_blocks:
+            if _ld_dep_i32(blk_exp_base + Int64(rb + Int32(1)) * Int64(4)) == combined:
+                use_evict_first = Int32(0)
+        if rb > Int32(0):
+            if _ld_dep_i32(blk_exp_base + Int64(rb - Int32(1)) * Int64(4)) == combined:
+                use_evict_first = Int32(0)
+        b_l2_policy = cutlass.select_(
+            use_evict_first != Int32(0), create_l2_evict_first_policy(), _create_l2_normal_policy()
+        )
+        a_base, s_base = self._a_bases(is_fc1, proj, a_q, a_scale)
+        out_base = get_ptr_as_int64(out, Int64(0))
+        self._split_dispatch(
+            0, len(self.dispatch_order), code, is_fc1, nt, b_sub, smem_base, w_base, g_base,
+            a_base, s_base, out_base, proj, local, gate_cnt, group, route_lane, is_valid,
+            b_l2_policy, lane, warp,
+        )
 
     # ------------------------------------------------------------------ launch
     @cute.jit
@@ -794,10 +903,17 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
     ):
         n16_proj = self._gemm_geom(is_fc1)[3]
         proj_mult = 2 if (is_fc1 and self.is_gated) else 1
+        # The grid is that of the full width also when ragged (#1537): a launch never depends on the widths, so
+        # a captured graph replays for any routes. CTAs beyond an expert's width return early.
         grid_x = proj_mult * (n16_proj // nt)
         plan = self.route_plans[(bool(is_fc1), int(nt), int(b_sub))]
+        # Ragged: ``args`` ends with the ragged map, which follows ``live_rows_ptr`` in the kernel signature.
+        tail = (live_rows_ptr,)
+        if cutlass.const_expr(self.ragged):
+            tail = (live_rows_ptr, args[-1])
+            args = args[:-1]
         if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
-            self.gemm_coop_kernel(is_fc1, *args, active_m, nt, live_rows_ptr).launch(
+            self.gemm_coop_kernel(is_fc1, *args, active_m, nt, *tail).launch(
                 grid=(grid_x, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
@@ -805,7 +921,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 use_pdl=True,
             )
         else:
-            self.gemm_split_kernel(is_fc1, *args, active_m, nt, b_sub, live_rows_ptr).launch(
+            self.gemm_split_kernel(is_fc1, *args, active_m, nt, b_sub, *tail).launch(
                 grid=(grid_x, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
@@ -882,9 +998,11 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         tier3_fc2_experts: cutlass.Int32,
         route_num_experts: cutlass.Int32,
         live_rows_ptr: cute.Pointer | None = None,
+        ragged_map_ptr: cute.Pointer | None = None,
     ):
         """Slot ABI (``grid_x``, scale/LUT pointers and the split-K scratch unused). Absent slots (code 0, counts 0)
-        bind the shared sentinel guard; the descriptor stride and every rotation table are ``total_experts = E``."""
+        bind the shared sentinel guard; the descriptor stride and every rotation table are ``total_experts = E``.
+        Ragged programs (#1537) take ``ragged_map_ptr`` (``int32[3 * E]``, see :func:`.fitq2_slots.ragged_map_words`)."""
         experts64 = cutlass.Int64(total_experts)
         h16 = cutlass.Int64(self.hidden_size // 16)
         i16 = cutlass.Int64(self.intermediate_size // 16)
@@ -921,6 +1039,10 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             g13s.append(flat(slot_ptrs[s][2], p13 * cutlass.Int64(self.intermediate_size)))
             g2s.append(flat(slot_ptrs[s][3], p2 * cutlass.Int64(self.hidden_size)))
         descriptor_map = flat(descriptor_map_ptr, cutlass.Int64(3) * experts64)
+        rag_tail = ()
+        if cutlass.const_expr(self.ragged):
+            ragged_map = flat(ragged_map_ptr, cutlass.Int64(3) * experts64)
+            rag_tail = (ragged_map,)
         global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(cutlass.Int64))
         inter_cols = cutlass.Int64((3 if self.is_gated else 2) * self.intermediate_size)
         intermediate_rotations = flat(intermediate_rotations_ptr, experts64 * inter_cols)
@@ -953,13 +1075,14 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 tier0_code, tier1_code, tier2_code, tier3_code,
                 tier0_gate_experts, tier1_gate_experts, tier2_gate_experts, tier3_gate_experts,
                 tier0_up_experts, tier1_up_experts, tier2_up_experts, tier3_up_experts,
+                *rag_tail,
             )
             self._launch_gemm(True, fc1_args, max_live_blocks, active_m, stream, live_rows_ptr)
 
             act_ctas = (live_routes * Int32(self.nkb_i) + Int32(1)) // Int32(2)
             self.act_quant_kernel(
                 fc1, activated, rotation_up, intermediate_rotations, raw_topk_ids,
-                global_to_combined, route_num_experts, total_experts, active_m, live_rows_ptr,
+                global_to_combined, route_num_experts, total_experts, active_m, live_rows_ptr, *rag_tail,
             ).launch(grid=(act_ctas, 1, 1), block=(64, 1, 1), stream=stream, use_pdl=True)
 
             fc2_scale_buf = rotation_up if cutlass.const_expr(self.is_gated) else activated
@@ -970,5 +1093,6 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 tier0_code, tier1_code, tier2_code, tier3_code,
                 tier0_fc2_experts, tier1_fc2_experts, tier2_fc2_experts, tier3_fc2_experts,
                 tier0_fc2_experts, tier1_fc2_experts, tier2_fc2_experts, tier3_fc2_experts,
+                *rag_tail,
             )
             self._launch_gemm(False, fc2_args, max_live_blocks, active_m, stream, live_rows_ptr)

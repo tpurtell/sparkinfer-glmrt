@@ -106,6 +106,11 @@ A8R_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
 A8R_STAGES = 3
 A8R_STAGE_STRIDE = 144  # 128 B/row + 16 B padding -> 0-way bank conflicts for LDS.128
 A8R_COOP_BSUB = 0       # b_sub == 0 sentinel: cooperative contiguous N_CTA serial-K GEMM
+# Ragged expert width (#1537, slot kernels only): one word per (projection row, expert), ``offset << 12 | n_blocks``
+# in 128-neuron blocks. The GEMM bodies receive it in ``gate_cnt`` (the plane count is not used when ragged).
+A8R_RAGGED_SHIFT = 12
+A8R_RAGGED_MASK = (1 << A8R_RAGGED_SHIFT) - 1
+A8R_RAGGED_MAX_OFFSET = (1 << (31 - A8R_RAGGED_SHIFT)) - 1
 A8R_TARGET_MAX_REGS = 80       # SM120/SM121 zero-spill occupancy cap (3 CTAs @ 256 thr, 6..12 @ <=128 thr)
 A8R_COOP4_TARGET_MAX_REGS = 72 # Coop nt=4 (128 thr) fits in <=72 regs w/ 0 spills -> 7 CTAs/SM for <= fq2
 A8R_CODES = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
@@ -1400,6 +1405,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
     """Routed INT8 decode of a two-tier FITQ 2.0 layer: rot+quant, FC1, act+quant, FC2 (see module docstring).
     The compiled entry has the mixed Trellis ABI (``W4A16MixedTrellisKernel.__call__`` [+ optional ``live_rows_ptr``])."""
 
+    # Ragged expert width (#1537): set by the slot kernel only. False keeps every program of this class as it was.
+    ragged = False
+
     def __init__(
         self,
         *,
@@ -1537,7 +1545,25 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         n16: Int32,
         tile_words: cutlass.Constexpr,
     ) -> Int64:
-        """Global byte address of K16 row ``k16``, N16 tile ``n16`` of tier-local expert ``local``."""
+        """Global byte address of K16 row ``k16``, N16 tile ``n16`` of tier-local expert ``local``.
+
+        Ragged (#1537): ``gate_cnt`` holds the expert's ``offset << 12 | n_blocks`` word; the expert's tiles are the
+        uniform layout of a layer of intermediate width ``128 * n_blocks``, starting ``offset`` blocks into the
+        region (``local`` and ``proj`` are not used: the offset of an up plane includes the gate planes)."""
+        if cutlass.const_expr(self.ragged):
+            r_off = Int64(gate_cnt >> Int32(A8R_RAGGED_SHIFT))
+            e16 = Int64((gate_cnt & Int32(A8R_RAGGED_MASK)) * Int32(8))     # the expert's own I_e / 16
+            h16 = self.hidden_size // 16
+            base_tiles = r_off * Int64(8 * h16)                             # one 128-block = 8 x H/16 tiles
+            if cutlass.const_expr(self.fitq_n64_major):
+                # [N/64, K/16, 4]: FC1 groups are whole (K = hidden); FC2 groups hold the expert's own K16 rows.
+                k_rows = Int64(h16) if cutlass.const_expr(is_fc1) else e16
+                tile = ((Int64(n16) >> Int64(2)) * k_rows + Int64(k16)) * Int64(4) + (Int64(n16) & Int64(3))
+            elif cutlass.const_expr(is_fc1):
+                tile = Int64(k16) * e16 + Int64(n16)                        # [K/16, I_e/16]
+            else:
+                tile = Int64(k16) * Int64(h16) + Int64(n16)                 # [I_e/16, H/16]
+            return w_base + (base_tiles + tile) * Int64(4 * tile_words)
         if cutlass.const_expr(self.fitq_n64_major):
             if cutlass.const_expr(is_fc1):
                 k_tiles = self.hidden_size // 16
@@ -1780,8 +1806,10 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         total_experts: Int32,
         active_m: Int32,
         live_rows_ptr: cute.Pointer | None = None,
+        ragged_map: cute.Tensor | None = None,
     ):
-        """One warp per ``(route, K128 block)`` (2 warps/CTA): FC1 FP16 -> activation -> FP16 -> INT8 for FC2."""
+        """One warp per ``(route, K128 block)`` (2 warps/CTA): FC1 FP16 -> activation -> FP16 -> INT8 for FC2.
+        Ragged (#1537): a block beyond the expert's own width is skipped (never written, never read by FC2)."""
         cute.arch.griddepcontrol_launch_dependents()
         eff_m = load_live_rows(active_m, live_rows_ptr) if cutlass.const_expr(self.live_rows) else active_m
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1803,7 +1831,16 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 if ge >= Int32(0) and ge < route_num_experts:
                     ce = global_to_combined[ge].to(Int32)
                     if ce >= Int32(0) and ce < total_experts:
-                        ex_lane0 = ce
+                        if cutlass.const_expr(self.ragged):
+                            # The down row's word (index 2 * E + expert); the three rows hold the same count.
+                            rag = _ld_dep_i32(
+                                get_ptr_as_int64(ragged_map, Int64(0))
+                                + (Int64(2) * Int64(total_experts) + Int64(ce)) * Int64(4)
+                            )
+                            if blk < (rag & Int32(A8R_RAGGED_MASK)):
+                                ex_lane0 = ce
+                        else:
+                            ex_lane0 = ce
             expert = cute.arch.shuffle_sync(ex_lane0, Int32(0))
             if expert >= Int32(0):
                 isz = Int64(self.intermediate_size)
@@ -2006,7 +2043,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         kb: Int32,
         n16: Int32,
         lane: Int32,
-        nkb: cutlass.Constexpr,
+        nkb,                                   # K128 blocks: constexpr int, or the expert's own count (#1537)
         tile_words: cutlass.Constexpr,
         b_l2_policy: Uint64,
     ):
@@ -2067,7 +2104,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         n16_base: Int64,
         kb: Int32,
         lane: Int32,
-        nkb: cutlass.Constexpr,
+        nkb,                                   # K128 blocks: constexpr int, or the expert's own count (#1537)
         tile_words: cutlass.Constexpr,
         b_l2_policy: Uint64,
     ):
@@ -2247,7 +2284,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         split_b2: Float32,
         split_b3: Float32,
         eff_stages: cutlass.Constexpr[int],
-        n_steps: cutlass.Constexpr[int],
+        n_steps,                               # constexpr int; ragged FC2 (#1537): the expert's own runtime count
         k_step: cutlass.Constexpr[int],
         npw: cutlass.Constexpr[int],
         nkb: cutlass.Constexpr[int],
@@ -2333,6 +2370,31 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         return split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3
 
     @cute.jit
+    def _coop_prefetch_stage(
+        self, s, use_n64_group_slab, g_tid, tid, b_tile_base, b_stage_stride_bytes, b_group_smem_off,
+        b_hoisted_offs, b_off, b_slab_bytes, group_chunks, group_passes, b_total_chunks, b_passes, cta_threads,
+        b_l2_policy, smem_base, grp_thr, a_base, s_base, a_route, a_valid, sc_route, sc_valid, k, nkb, a_off,
+        asc_off, k_step,
+    ):
+        """Prologue prefetch of ring stage ``s`` (a compile-time index): its weight slab and its A slab."""
+        if cutlass.const_expr(use_n64_group_slab):
+            self._issue_coop_b_slab_n64(
+                Int32(s), g_tid, b_tile_base + Int64(s) * b_stage_stride_bytes, b_group_smem_off,
+                b_off, b_slab_bytes, group_chunks, group_passes,
+                b_l2_policy, smem_base, grp_thr,
+            )
+        else:
+            self._issue_coop_b_slab(
+                Int32(s), tid, b_tile_base + Int64(s) * b_stage_stride_bytes, b_hoisted_offs,
+                b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
+                b_l2_policy, smem_base,
+            )
+        self._issue_coop_a_slab(
+            Int32(s * k_step), Int32(s), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
+            k, nkb, smem_base, a_off, asc_off, 0, k_step,
+        )
+
+    @cute.jit
     def _coop_tier_tile(
         self,
         tier: cutlass.Constexpr[int],
@@ -2367,6 +2429,15 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         npw, n_warps, k_step, stages, a_off, asc_off, b_off = self._coop_shape(tier, is_fc1, nt)
         n_steps = nkb // k_step
         eff_stages = min(stages, n_steps + 1)
+        # Ragged (#1537): FC1 has the expert's own N extent, FC2 its own K extent (K128 steps, >= 1 here: an expert
+        # with no block never reaches a body). ``rag_nb`` = the expert's 128-blocks.
+        rag_k = self.ragged and not is_fc1
+        rag_n = self.ragged and is_fc1
+        rag_nb = None
+        if cutlass.const_expr(self.ragged):
+            rag_nb = gate_cnt & Int32(A8R_RAGGED_MASK)
+        if cutlass.const_expr(rag_k and k_step != 1):
+            raise ValueError("ragged FC2 steps by K128 (an odd block count has no K256 tail)")
         cta_threads = 32 * n_warps
         tile_bytes = 4 * tile_words
         k16_slab_bytes = nt * tile_bytes
@@ -2398,6 +2469,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             b_stage_stride_bytes = Int64(group_slab_bytes)
             if cutlass.const_expr(nt == 8):
                 ng_stride_bytes = Int64(k // 16) * Int64(4 * tile_bytes)
+                if cutlass.const_expr(rag_k):
+                    ng_stride_bytes = Int64(rag_nb * Int32(8)) * Int64(4 * tile_bytes)
                 if cutlass.const_expr(npw == 2):
                     g_idx = tid >> Int32(6)
                     g_tid = tid & Int32(63)
@@ -2425,6 +2498,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 w_base, is_fc1, proj, local, gate_cnt, Int32(0), group * Int32(nt), tile_words
             )
             b_k16_stride_bytes = Int32(4 * tile_bytes) if cutlass.const_expr(self.fitq_n64_major) else Int32(n16_proj * tile_bytes)
+            if cutlass.const_expr(rag_n and not self.fitq_n64_major):
+                b_k16_stride_bytes = rag_nb * Int32(8 * tile_bytes)
             b_stage_stride_bytes = Int64(k16_rows) * b_k16_stride_bytes.to(Int64)
             g_tid = tid
             b_group_smem_off = Int32(0)
@@ -2468,7 +2543,9 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             unit = ld_global_nc_f32(g_base - Int64(4))
         else:
             unit = Float32(self.static_units[tier])
-        if cutlass.const_expr(is_fc1):
+        if cutlass.const_expr(rag_n):
+            rs_idx = (gate_cnt >> Int32(A8R_RAGGED_SHIFT)) * Int32(128) + col
+        elif cutlass.const_expr(is_fc1):
             rs_idx = (
                 (proj * gate_cnt + local) * Int32(self.intermediate_size) + col
                 if cutlass.const_expr(self.is_gated)
@@ -2502,22 +2579,22 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
 
         pre = eff_stages - 1
         for s in cutlass.range_constexpr(1, pre):
-            if cutlass.const_expr(use_n64_group_slab):
-                self._issue_coop_b_slab_n64(
-                    Int32(s), g_tid, b_tile_base + Int64(s) * b_stage_stride_bytes, b_group_smem_off,
-                    b_off, b_slab_bytes, group_chunks, group_passes,
-                    b_l2_policy, smem_base, grp_thr,
-                )
+            if cutlass.const_expr(rag_k):
+                # Safe tail: a step beyond the expert's K is not fetched; its group is committed empty.
+                if Int32(s) < rag_nb:
+                    self._coop_prefetch_stage(
+                        s, use_n64_group_slab, g_tid, tid, b_tile_base, b_stage_stride_bytes, b_group_smem_off,
+                        b_hoisted_offs, b_off, b_slab_bytes, group_chunks, group_passes, b_total_chunks, b_passes,
+                        cta_threads, b_l2_policy, smem_base, grp_thr, a_base, s_base, a_route, a_valid, sc_route,
+                        sc_valid, k, nkb, a_off, asc_off, k_step,
+                    )
             else:
-                self._issue_coop_b_slab(
-                    Int32(s), tid, b_tile_base + Int64(s) * b_stage_stride_bytes, b_hoisted_offs,
-                    b_off, b_slab_bytes, b_total_chunks, b_passes, cta_threads,
-                    b_l2_policy, smem_base,
+                self._coop_prefetch_stage(
+                    s, use_n64_group_slab, g_tid, tid, b_tile_base, b_stage_stride_bytes, b_group_smem_off,
+                    b_hoisted_offs, b_off, b_slab_bytes, group_chunks, group_passes, b_total_chunks, b_passes,
+                    cta_threads, b_l2_policy, smem_base, grp_thr, a_base, s_base, a_route, a_valid, sc_route,
+                    sc_valid, k, nkb, a_off, asc_off, k_step,
                 )
-            self._issue_coop_a_slab(
-                Int32(s * k_step), Int32(s), tid, a_base, s_base, a_route, a_valid, sc_route, sc_valid,
-                k, nkb, smem_base, a_off, asc_off, 0, k_step,
-            )
             cute.arch.cp_async_commit_group()
 
         if cutlass.const_expr(npw == 2):
@@ -2542,7 +2619,54 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         grand_b3 = Float32(0.0)
 
         steps_per_split = 8 // k_step
-        if cutlass.const_expr(splits == 1):
+        if cutlass.const_expr(rag_k):
+            # Bounded K (#1537): the order of today's loops for K = 128 * rag_nb. A K1024 split's total joins the
+            # grand total after its last block (every 8th block, and the expert's last one).
+            split_a0 = Float32(0.0)
+            split_a1 = Float32(0.0)
+            split_a2 = Float32(0.0)
+            split_a3 = Float32(0.0)
+            split_b0 = Float32(0.0)
+            split_b1 = Float32(0.0)
+            split_b2 = Float32(0.0)
+            split_b3 = Float32(0.0)
+            cur_stage = Int32(0)
+            next_stage = Int32(eff_stages - 1)
+            s_idx = Int32(0)
+            while s_idx < rag_nb:
+                split_a0, split_a1, split_a2, split_a3, split_b0, split_b1, split_b2, split_b3 = self._coop_step_body(
+                    s_idx, cur_stage, next_stage,
+                    split_a0, split_a1, split_a2, split_a3,
+                    split_b0, split_b1, split_b2, split_b3,
+                    eff_stages, rag_nb, k_step, npw, nkb, k, kind, tile_words, factored_q, centre2,
+                    a_off, asc_off, b_off, b_slab_bytes, b_row_stride, use_n64_group_slab,
+                    b_total_chunks, b_passes, cta_threads, group_chunks, group_passes, grp_thr,
+                    smem_base, b_tile_base, b_stage_stride_bytes, b_hoisted_offs,
+                    g_tid, b_group_smem_off, b_warp_off, b_l2_policy,
+                    a_base, s_base, a_route, a_valid, sc_route, sc_valid, a_lane_off, consts, tid, lane, c,
+                )
+                if (s_idx & Int32(7)) == Int32(7) or s_idx == rag_nb - Int32(1):
+                    grand_a0 = add_rn_f32(grand_a0, split_a0)
+                    grand_a1 = add_rn_f32(grand_a1, split_a1)
+                    grand_a2 = add_rn_f32(grand_a2, split_a2)
+                    grand_a3 = add_rn_f32(grand_a3, split_a3)
+                    split_a0 = Float32(0.0)
+                    split_a1 = Float32(0.0)
+                    split_a2 = Float32(0.0)
+                    split_a3 = Float32(0.0)
+                    if cutlass.const_expr(npw == 2):
+                        grand_b0 = add_rn_f32(grand_b0, split_b0)
+                        grand_b1 = add_rn_f32(grand_b1, split_b1)
+                        grand_b2 = add_rn_f32(grand_b2, split_b2)
+                        grand_b3 = add_rn_f32(grand_b3, split_b3)
+                        split_b0 = Float32(0.0)
+                        split_b1 = Float32(0.0)
+                        split_b2 = Float32(0.0)
+                        split_b3 = Float32(0.0)
+                cur_stage = cutlass.select_(cur_stage + Int32(1) < Int32(eff_stages), cur_stage + Int32(1), Int32(0))
+                next_stage = cutlass.select_(next_stage + Int32(1) < Int32(eff_stages), next_stage + Int32(1), Int32(0))
+                s_idx = s_idx + Int32(1)
+        elif cutlass.const_expr(splits == 1):
             split_a0 = Float32(0.0)
             split_a1 = Float32(0.0)
             split_a2 = Float32(0.0)
@@ -2753,7 +2877,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         b_sub: cutlass.Constexpr[int],
         bps: cutlass.Constexpr[int],
         rem: cutlass.Constexpr[int],
-        nkb: cutlass.Constexpr[int],
+        nkb,                                   # K128 blocks: constexpr int, or the expert's own count (#1537)
         kind: cutlass.Constexpr[str],
         tile_words: cutlass.Constexpr[int],
         factored_q: cutlass.Constexpr[bool],
@@ -2841,6 +2965,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         factored_q = _use_factored_q(kind)
         centre2 = _a8r_centre2(kind)
         k, nkb, splits, _, cols = self._gemm_geom(is_fc1)
+        # Ragged FC2 (#1537): blocks beyond the expert's own K are neither fetched nor added (``k_lim``); a split
+        # without a block leaves its total at +0.0, and adding that is exact. ``nkb`` stays the scale-table stride.
+        k_lim = nkb
+        if cutlass.const_expr(self.ragged and not is_fc1):
+            k_lim = gate_cnt & Int32(A8R_RAGGED_MASK)
         bps = 8 // b_sub
         stages, blk_bytes = self._split_ring(tier, is_fc1, nt, b_sub)
         rem = 8 - bps
@@ -2865,21 +2994,23 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             )
             for b in cutlass.range_constexpr(stages):
                 self._stage_block_split_n64(
-                    ring + Int32(b * blk_bytes), n16_base, kb0 + Int32(b), lane, nkb,
+                    ring + Int32(b * blk_bytes), n16_base, kb0 + Int32(b), lane, k_lim,
                     tile_words, b_l2_policy,
                 )
         else:
             for b in cutlass.range_constexpr(stages):
                 self._stage_block_split(
                     ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                    kb0 + Int32(b), n16, lane, nkb, tile_words, b_l2_policy,
+                    kb0 + Int32(b), n16, lane, k_lim, tile_words, b_l2_policy,
                 )
         col = n16 * Int32(16) + g * Int32(2)
         fa = Float32(0.0)
         fb = Float32(0.0)
         unit = Float32(0.0) if cutlass.const_expr(self.static_units[tier] is None) else Float32(self.static_units[tier])
         if split == Int32(0) and sub == Int32(0):
-            if cutlass.const_expr(is_fc1):
+            if cutlass.const_expr(self.ragged and is_fc1):
+                rs_idx = (gate_cnt >> Int32(A8R_RAGGED_SHIFT)) * Int32(128) + col
+            elif cutlass.const_expr(is_fc1):
                 rs_idx = (
                     (proj * gate_cnt + local) * Int32(self.intermediate_size) + col
                     if cutlass.const_expr(self.is_gated)
@@ -2907,7 +3038,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 self._split_k128_compute(
                     ring + Int32(b * blk_bytes), kb0 + Int32(b), Int32(b),
                     a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
-                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
+                    splits, b_sub, bps, rem, k_lim, kind, tile_words, factored_q, centre2, consts, lane,
                 )
         elif cutlass.const_expr(bps <= 4):
             # Unrolled 4-step pipeline (qwen r=1): all 3 initial blocks overlap PDL wait, 1 tail stage at b=0.
@@ -2917,19 +3048,19 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 self._split_k128_compute(
                     ring + Int32((b % stages) * blk_bytes), kb0 + Int32(b), Int32(b),
                     a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
-                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
+                    splits, b_sub, bps, rem, k_lim, kind, tile_words, factored_q, centre2, consts, lane,
                 )
                 if cutlass.const_expr(b + stages < bps):
                     cute.arch.sync_warp()
                     if cutlass.const_expr(self.fitq_n64_major):
                         self._stage_block_split_n64(
                             ring + Int32((b % stages) * blk_bytes), n16_base, kb0 + Int32(b + stages),
-                            lane, nkb, tile_words, b_l2_policy,
+                            lane, k_lim, tile_words, b_l2_policy,
                         )
                     else:
                         self._stage_block_split(
                             ring + Int32((b % stages) * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                            kb0 + Int32(b + stages), n16, lane, nkb, tile_words, b_l2_policy,
+                            kb0 + Int32(b + stages), n16, lane, k_lim, tile_words, b_l2_policy,
                         )
         else:
             cur_s = Int32(0)
@@ -2939,7 +3070,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 self._split_k128_compute(
                     ring + cur_s * Int32(blk_bytes), kb0 + b, b,
                     a_row, s_row0, s_row1, total, smem_lane, j, split, sub,
-                    splits, b_sub, bps, rem, nkb, kind, tile_words, factored_q, centre2, consts, lane,
+                    splits, b_sub, bps, rem, k_lim, kind, tile_words, factored_q, centre2, consts, lane,
                 )
                 cute.arch.sync_warp()
                 next_b = b + Int32(stages)
@@ -2947,12 +3078,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     if cutlass.const_expr(self.fitq_n64_major):
                         self._stage_block_split_n64(
                             ring + cur_s * Int32(blk_bytes), n16_base, kb0 + next_b,
-                            lane, nkb, tile_words, b_l2_policy,
+                            lane, k_lim, tile_words, b_l2_policy,
                         )
                     else:
                         self._stage_block_split(
                             ring + cur_s * Int32(blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
-                            kb0 + next_b, n16, lane, nkb, tile_words, b_l2_policy,
+                            kb0 + next_b, n16, lane, k_lim, tile_words, b_l2_policy,
                         )
                 else:
                     cute.arch.cp_async_commit_group()
@@ -2966,7 +3097,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             if sub == Int32(0):
                 for b_rem in cutlass.range_constexpr(rem):
                     kb_rem = split * Int32(8) + Int32(bps + b_rem)
-                    if kb_rem < Int32(nkb):
+                    if kb_rem < Int32(k_lim):
                         s0_b, sa0 = _ld_dep_v2_u32(s_row0 + Int64(kb_rem) * Int64(8))
                         s1_b, sa1 = _ld_dep_v2_u32(s_row1 + Int64(kb_rem) * Int64(8))
                         sc_s0[b_rem] = s0_b
@@ -2977,7 +3108,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             if sub == Int32(0):
                 for b_rem in cutlass.range_constexpr(rem):
                     kb_rem = split * Int32(8) + Int32(bps + b_rem)
-                    if kb_rem < Int32(nkb):
+                    if kb_rem < Int32(k_lim):
                         slot_idx = (j * Int32(splits) + split) * Int32(rem) + Int32(b_rem)
                         r0, r1, r2, r3 = ld_shared_v4_u32(smem_lane + slot_idx * Int32(512))
                         self._rescale_loaded(

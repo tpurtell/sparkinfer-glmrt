@@ -62,6 +62,7 @@ from b12x.moe._shared.trellis_codebooks import (
     trellis_tile_u32,
 )
 
+from .fitq2_routed_a8_decode import A8R_RAGGED_MASK, A8R_RAGGED_MAX_OFFSET, A8R_RAGGED_SHIFT
 from .fitq2_slots_a8_decode import (
     A8S_ABSENT_CODE,
     A8S_CLASSES,
@@ -175,6 +176,8 @@ class FitqSlotsCompileResult:
     fused_input_rotation: bool = False
     # Pinned launch bound and shared bytes per GEMM route, trace order: (is_fc1, nt, b_sub, threads, ctas, smem).
     route_launches: tuple[tuple[int, ...], ...] = field(default=())
+    # Ragged expert width (#1537): the program takes ``ragged_map_ptr`` and a binding made with ``n_blocks``.
+    ragged: bool = False
     # Workspace specs of this compiled program by (route_num_experts, sms, workspace_sms) (slot_buffer_spec). One dict
     # shared by the result and its compile-cache replace() copies, so it holds one entry per workspace geometry.
     buffer_specs: dict = field(default_factory=dict, compare=False, repr=False)
@@ -225,9 +228,14 @@ def compile_fitq2_slots(
     a8_decode: bool | None = None,
     live_rows: bool = False,
     warp_specialized: bool = False,
+    ragged: bool = False,
     **options,
 ) -> FitqSlotsCompileResult:
     """Compile a class binary serving layers with up to four codes of one class menu.
+
+    ``ragged`` (#1537, routed INT8 decode only so far): a program for layers whose experts have their own
+    intermediate widths in 128-neuron blocks (:func:`ragged_map_words`). ``ragged=False`` programs are unchanged;
+    a layer whose experts all have the full width binds those.
 
     For EXL3, use ``activations="a16", a8_decode=False`` with the native integer width keys (25 for MUL1 K2.5).
 
@@ -241,6 +249,9 @@ def compile_fitq2_slots(
     the path's own: 8 for the decodes, ``WS8S_MOE_BLOCK_SIZE`` / ``WS16S_MOE_BLOCK_SIZE`` for the WS prefills."""
     if a8_decode is None:
         a8_decode = not warp_specialized
+    if ragged and not (a8_decode and activations == "a8"):
+        raise ValueError("ragged expert width (#1537) exists for the routed INT8 decode only "
+                         "(activations='a8', a8_decode=True)")
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
     ws_a16 = activations == "a16" and warp_specialized and not a8_decode
     if ws_a8 or ws_a16 or (activations == "a16" and not a8_decode):
@@ -332,7 +343,7 @@ def compile_fitq2_slots(
     driver = make_kernel(2 * route_num_experts, menu[0])
     kernel = W4A16MixedTrellisFitqA8DecodeSlots(
         driver=driver, menu_tiers=menu_tiers, slot_class=slot_class, descriptor_bits=descriptor_bits,
-        live_rows=live_rows, tile_order=tile_order,
+        live_rows=live_rows, tile_order=tile_order, ragged=bool(ragged),
     )
     if kernel.shared_words * 4 > int(max_shared_mem):
         raise ValueError(f"slot class {slot_class} needs {kernel.shared_words * 4} B of shared memory "
@@ -405,12 +416,14 @@ def compile_fitq2_slots(
     )
     if live_rows:
         compile_args = (*compile_args, gptr(cutlass.Int32, 4))
+    compile_kwargs = {"ragged_map_ptr": gptr(cutlass.Int32, 4)} if ragged else {}
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
     compiled = mt.b12x_compile(
         kernel,
         *compile_args,
         compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq2_slots_a8_decode", A8S_VERSION, cache_key),
         dsl_compile_options=OptLevel(2),
+        **compile_kwargs,
     )
     result = FitqSlotsCompileResult(
         compiled=compiled,
@@ -442,9 +455,88 @@ def compile_fitq2_slots(
         fc1_tile_k=int(force_tile_config[0]), fc1_tile_n=int(force_tile_config[1]),
         fc2_tile_k=int(force_tile_config[2]), fc2_tile_n=int(force_tile_config[3]),
         route_launches=launches,
+        ragged=bool(ragged),
     )
     _CACHE[cache_key] = result
     return result
+
+
+# ----------------------------------------------------------------------------------------------- ragged (#1537)
+def ragged_map_words(
+    descriptor_rows: Sequence[Sequence[int]],
+    counts: Sequence[Sequence[int]],
+    n_blocks: Sequence[int],
+    *,
+    gated: bool,
+    descriptor_bits: int,
+    max_blocks: int,
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """The ragged map of one layer on one rank, on plain lists (CPU-testable): ``(words, region blocks)``.
+
+    ``n_blocks[e]`` is the local count of 128-neuron blocks of combined expert ``e`` (``0 .. max_blocks``; 0 = the
+    expert has no neuron on this rank). ``words`` is ``int32[3 * E]``, index ``row * E + e`` with row 0 = gate,
+    1 = up, 2 = down (the descriptor's index); word = ``offset << 12 | n_blocks``, never negative. ``offset`` is the
+    sum of the counts of the experts before ``e`` in the row's slot, in slot-local order, in blocks from the start
+    of that slot's region; an up row of a gated layer adds the slot's whole gate plane (gate planes come first in
+    the W13 region). The gate row of an ungated layer is all 0. ``region blocks[s]`` = the (W13, W2) sizes of
+    resident slot ``s`` in blocks. ``descriptor_rows`` must already have passed :func:`validate_slot_layer`."""
+    E = len(n_blocks)
+    max_blocks = int(max_blocks)
+    if not 1 <= max_blocks <= A8R_RAGGED_MASK:
+        raise ValueError(f"ragged map: a layer holds 1..{A8R_RAGGED_MASK} blocks per expert, got {max_blocks}")
+    blocks = []
+    for e, n in enumerate(n_blocks):
+        if isinstance(n, bool) or int(n) != n or not 0 <= int(n) <= max_blocks:
+            raise ValueError(f"ragged map: expert {e} has {n!r} blocks (0..{max_blocks})")
+        blocks.append(int(n))
+    if len(descriptor_rows) != 3 or any(len(r) != E for r in descriptor_rows):
+        raise ValueError(f"ragged map: descriptor must be 3 rows x E={E}")
+    mask = (1 << descriptor_bits) - 1
+    words = [0] * (3 * E)
+    totals = [[0, 0, 0] for _ in counts]
+    for row in range(3):
+        if row == 0 and not gated:
+            continue
+        members: list[list[tuple[int, int]]] = [[] for _ in counts]
+        for e, value in enumerate(descriptor_rows[row]):
+            members[int(value) >> descriptor_bits].append((int(value) & mask, e))
+        for s, slot_members in enumerate(members):
+            offset = 0
+            for _, e in sorted(slot_members):
+                words[row * E + e] = offset      # the gate plane is added to up rows below
+                offset += blocks[e]
+            totals[s][row] = offset
+    for e in range(E):
+        for row in range(3):
+            if row == 0 and not gated:
+                continue
+            s = int(descriptor_rows[row][e]) >> descriptor_bits
+            offset = words[row * E + e] + (totals[s][0] if row == 1 and gated else 0)
+            if offset > A8R_RAGGED_MAX_OFFSET:
+                raise ValueError(f"ragged map: expert {e} starts {offset} blocks into slot {s}'s region "
+                                 f"(limit {A8R_RAGGED_MAX_OFFSET})")
+            words[row * E + e] = (offset << A8R_RAGGED_SHIFT) | blocks[e]
+    return words, [(t[0] + t[1], t[2]) for t in totals]
+
+
+def _validate_ragged_tier_storage(s: int, tier, code: int, w13_blocks: int, w2_blocks: int, down: int, *,
+                                  hidden_size: int, device: torch.device) -> None:
+    """Sizes of one resident slot's ragged storage: the payloads hold exactly the slot's blocks (one 128-block of a
+    projection = ``8 * H/16`` tiles), the FC1 row scales one value per neuron, the FC2 row scales ``H`` per down
+    expert (also for an expert without a block). A region without a block is any 16-byte stub; it is never read."""
+    block_u32 = 8 * (int(hidden_size) // 16) * trellis_tile_u32(int(code))
+    for name, t, blocks in (("w13", tier.w13, w13_blocks), ("w2", tier.w2, w2_blocks)):
+        want = blocks * block_u32
+        if (t.dtype != torch.int32 or t.device != device or not t.is_contiguous() or int(t.data_ptr()) % 16
+                or (int(t.numel()) != want if blocks else int(t.numel()) < 4)):
+            raise ValueError(f"slot ABI (ragged): slot {s} {name} must be contiguous int32 on {device}, 16-B aligned, "
+                             f"{want} elements for its {blocks} blocks, got {int(t.numel())}")
+    for name, t, want in (("w13_global_scale", tier.w13_global_scale, w13_blocks * 128),
+                          ("w2_global_scale", tier.w2_global_scale, down * int(hidden_size))):
+        if (t.dtype != torch.float32 or t.device != device or not t.is_contiguous() or int(t.numel()) != want
+                or (want and int(t.data_ptr()) % 16)):
+            raise ValueError(f"slot ABI (ragged): slot {s} {name} must be contiguous float32 on {device}, 16-B "
+                             f"aligned, with {want} elements, got {int(t.numel())}")
 
 
 # ----------------------------------------------------------------------------------------------- A16 decode (d)
@@ -802,6 +894,9 @@ class FitqSlotsBinding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    # Ragged (#1537): the layer's int32[3 * E] map (kept alive here) and its pointer; None for uniform layers.
+    ragged_map: torch.Tensor | None = None
+    ragged_map_ptr: object = None
 
 
 def validate_slot_layer(
@@ -927,8 +1022,13 @@ def bind_mixed_trellis_slots(
     *,
     counts: Sequence[Sequence[int]],
     fitq_units: Sequence[float | None] | None = None,
+    n_blocks: Sequence[int] | None = None,
 ) -> FitqSlotsBinding:
     """Validate one layer's resident slots and bind all :data:`SLOT_COUNT` ABI slots (DESIGN-1053 section 1.4(i)).
+
+    Ragged launches (#1537) need ``n_blocks``: the local 128-neuron block count of every combined expert on this
+    rank (:func:`ragged_map_words`). Each slot's storage is then its experts back to back in slot-local order, every
+    expert the uniform layout of a layer of its own width; ``w13_global_scale`` holds one value per neuron.
 
     ``tiers[s]`` is resident slot ``s``'s prepared storage, projection-tight: ``w13`` = its gate planes then its up
     planes (one dummy plane when both are empty), ``w2`` = its down experts (one dummy expert when empty),
@@ -972,6 +1072,18 @@ def bind_mixed_trellis_slots(
     rows = descriptor_map.detach().cpu().view(3, E).tolist()
     validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
                         experts=E, path=launch.path, trellis_codebook=launch.trellis_codebook)
+    ragged = bool(getattr(launch, "ragged", False))
+    if ragged != (n_blocks is not None):
+        raise ValueError("slot ABI: a ragged launch binds with n_blocks, any other launch without"
+                         f" (launch ragged={ragged})")
+    region_blocks = None
+    ragged_map = None
+    if ragged:
+        if len(n_blocks) != E:
+            raise ValueError(f"slot ABI (ragged): n_blocks must hold E={E} entries, got {len(n_blocks)}")
+        words, region_blocks = ragged_map_words(rows, counts, n_blocks, gated=gated, descriptor_bits=descriptor_bits,
+                                                max_blocks=launch.intermediate_size // 128)
+        ragged_map = torch.tensor(words, dtype=torch.int32, device=device)
 
     fitq = launch.trellis_codebook == FITQ
     if not fitq and fitq_units is not None:
@@ -991,6 +1103,11 @@ def bind_mixed_trellis_slots(
             tier, _ = _fitq_q_bind_tier(tier, q_code, unit)
         elif getattr(tier, "trellis_bits", code) != code:
             raise ValueError(f"slot ABI: slot {s} width {tier.trellis_bits} disagrees with code {code}")
+        if ragged:
+            _validate_ragged_tier_storage(s, tier, int(code), *region_blocks[s], down,
+                                          hidden_size=launch.hidden_size, device=device)
+            bound.append((tier, q_code))
+            continue
         fc2 = _validate_mixed_trellis_tier_storage(
             name=f"slot{s}", tier=tier, expected_experts=max(gate, up, 1), bits=int(code),
             hidden_size=launch.hidden_size, intermediate_size=launch.intermediate_size, device=device,
@@ -1045,6 +1162,9 @@ def bind_mixed_trellis_slots(
         global_to_combined_ptr=make_ptr(cutlass.Int32, global_to_combined.data_ptr(), cute.AddressSpace.gmem,
                                         assumed_align=4),
         down_svh_ptr=f16_ptr(rotations.down_svh),
+        ragged_map=ragged_map,
+        ragged_map_ptr=None if ragged_map is None else make_ptr(
+            cutlass.Int32, ragged_map.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
     )
 
 
@@ -1165,6 +1285,10 @@ def run_bound_mixed_trellis_slots(
         live_cute = make_ptr(cutlass.Int32, 0 if live_rows_ptr is None else live_rows_ptr.data_ptr(),
                              cute.AddressSpace.gmem, assumed_align=4)
         extra["live_rows_ptr"] = live_cute
+    if getattr(launch, "ragged", False):
+        if binding.ragged_map_ptr is None:
+            raise ValueError("slot ABI: a ragged launch needs a binding made with n_blocks")
+        extra["ragged_map_ptr"] = binding.ragged_map_ptr
     codes = binding.codes
     gate = tuple(c[0] for c in binding.counts)
     up = tuple(c[1] for c in binding.counts)
@@ -1336,6 +1460,7 @@ __all__ = [
     "compile_fitq2_slots",
     "fitq2_code_menu_mask",
     "make_slot_buffers",
+    "ragged_map_words",
     "run_bound_mixed_trellis_slots",
     "slot_sentinel",
     "trellis_tile_u32",
