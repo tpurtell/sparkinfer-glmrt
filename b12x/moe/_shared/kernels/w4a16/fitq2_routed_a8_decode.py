@@ -116,6 +116,8 @@ A8R_COOP4_TARGET_MAX_REGS = 72 # Coop nt=4 (128 thr) fits in <=72 regs w/ 0 spil
 A8R_CODES = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
              "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq6")
 # q - floor(centre) fragments (half-unit centre): need a -0.5 * S correction this version does not carry.
+# Refused by the PAIRED routed INT8 decode only. The slot kernels are not limited by this list: slot class X decodes
+# both codes (``a8r_kind(half_unit=True)``, :func:`_fq5_u8`, the ``u8 x s8`` multiply), ragged widths included.
 A8R_REFUSED = ("fq5", "fq5p5")
 A8R_GATED_ACTIVATIONS = ("silu", "silu_post_clamp", "situ")
 A8R_UNGATED_ACTIVATIONS = ("relu2", CLAMPED_RELU2)

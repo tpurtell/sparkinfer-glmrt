@@ -528,6 +528,28 @@ def test_every_code_with_regions_that_end_at_an_unmapped_page(slot_class, order,
 
 
 @pytest.mark.parametrize("order", t.ORDERS)
+@pytest.mark.parametrize(("shape", "gated"), [(SMALL, True), (NANO, False)], ids=["qwen4_gated", "nano_ungated"])
+def test_low_and_top_codes_in_one_layer_with_different_widths(shape, gated, order, monkeypatch):
+    """One class X layer that mixes fq2p5 with the three widest codes (fq5 and fq5p5: the ``u8`` multiply with the
+    row-sum correction; fq6: 48-word tiles), every code on both projections and at several widths: the emulator
+    standard for FC1 and FC2 and, gated with input-major tiles, today's program per width."""
+    codes = t.by_bytes(("fq2p5", "fq5", "fq5p5", "fq6"))
+    assert len(codes) == 4
+    fc1 = tuple(e % 4 for e in range(EXPERTS))
+    fc2 = tuple((e // 2 + 1) % 4 for e in range(EXPERTS))
+    mb = shape[1] // 128
+    n = random_blocks(mb, 1_539_000) if gated else random_blocks(mb, 1_539_000, NANO_WIDTHS)
+    for c in range(4):                                   # every code: the maximum, one block and one more width
+        mine = [e for e in range(EXPERTS) if fc1[e] == c]
+        n[mine[0]], n[mine[1]], n[mine[2]] = mb, 1, 3
+    layer, parts = build_ragged_layer(shape, codes, fc1, fc2, n, gated=gated, order=order)
+    x, ids, w = routes_for(layer, 1_539_001, rows=128 if gated else 64)
+    check(layer, parts, "X", x, ids, w, f"fq2p5+fq5+fq5p5+fq6 gated={gated} {order} widths {n}", monkeypatch,
+          uniform=gated and order == "input_major", emulate=True)
+    STATS["layers mixing fq2p5, fq5, fq5p5 and fq6"] += 1
+
+
+@pytest.mark.parametrize("order", t.ORDERS)
 def test_one_expert_in_every_row_at_the_capacity(order, monkeypatch):
     """One 3-block expert routed by all 1024 rows (16 route blocks, every FC1 tile of it a half tile): today's
     program on all of them; rows alone; and its result with other experts beside it."""

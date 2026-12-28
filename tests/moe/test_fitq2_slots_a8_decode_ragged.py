@@ -337,6 +337,27 @@ def test_random_widths_bitwise_and_every_row_count(set_name, order):
 
 
 @pytest.mark.parametrize("order", t.ORDERS)
+@pytest.mark.parametrize(("shape", "gated"), [(SMALL, True), (WIDE, False)], ids=["qwen4_gated", "nemo_ungated"])
+def test_low_and_top_codes_in_one_layer_with_different_widths(shape, gated, order):
+    """One class X layer that mixes fq2p5 with the three widest codes (fq5 and fq5p5: the ``u8`` multiply with the
+    row-sum correction; fq6: 48-word tiles), every code on both projections and at several widths, against the CPU
+    INT8 oracle: every row alone, and every live count of a 1-, 16- and 64-row graph."""
+    codes = t.by_bytes(("fq2p5", "fq5", "fq5p5", "fq6"))
+    assert len(codes) == 4
+    fc1 = tuple(e % 4 for e in range(EXPERTS))
+    fc2 = tuple((e // 2 + 1) % 4 for e in range(EXPERTS))
+    mb = shape[1] // 128
+    n = random_blocks(mb, 1_539_000)
+    for c in range(4):                                   # every code: the maximum, one block and one more width
+        mine = [e for e in range(EXPERTS) if fc1[e] == c]
+        n[mine[0]], n[mine[1]], n[mine[2]] = mb, 1, 3
+    layer, parts = build_ragged_layer(shape, codes, fc1, fc2, n, gated=gated, order=order)
+    x, ids, w = t.inputs(shape[0], 1_539_001)
+    check(layer, parts, "X", shape, x, ids, w, f"fq2p5+fq5+fq5p5+fq6 gated={gated} {order} widths {n}", order=order,
+          gated=gated)
+
+
+@pytest.mark.parametrize("order", t.ORDERS)
 @pytest.mark.parametrize("blocks", ["random", "equal_5", "equal_1", "odd"])
 def test_wide_ungated_layer_split_k_orders(blocks, order):
     """NemoChonk Nano geometry (FC2 of up to four K1024 splits): the order of sums at ragged K, odd counts too."""
