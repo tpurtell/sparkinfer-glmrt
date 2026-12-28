@@ -190,6 +190,60 @@ def test_existing_lfm3_contracts_unchanged(monkeypatch):
     _assert_call_signature_matches_abi(captured[-1])
 
 
+def _commit_reference(history: torch.Tensor, replay: torch.Tensor, first: int, keep: int) -> torch.Tensor:
+    """``lfm3_short_conv_commit`` for one slot: the kernel's own tap traversal, in place."""
+    history = history.clone()
+    if keep > 0:
+        for tap in range(7):
+            source = keep + tap
+            history[tap] = history[source] if source < 7 else replay[first + source - 7]
+    return history
+
+
+def test_short_conv_spec_and_commit_contracts(monkeypatch):
+    """The speculative pair is additive: its own names, and ``lfm3_short_conv`` keeps its ABI."""
+    captured = _capture_compile_program(monkeypatch)
+
+    for channels in (2048, 1024):
+        for live in (False, True):
+            spec = lfm3.compile_short_conv_spec(channels=channels, max_rows=64, live_rows=live)
+            assert spec.name == "lfm3_short_conv_spec"
+            names = ["proj", "weight", "history", "first", "slots", "out", "replay"]
+            assert [o.name for o in spec.operands] == names + (["live_rows_ptr"] if live else [])
+            assert [(s.name, s.ctype) for s in spec.scalars] == [("rows", "int32"), ("history_stride", "int64")]
+            assert spec.key == (channels, 64) + (("live_rows",) if live else ())
+            _assert_call_signature_matches_abi(captured[-1])
+        commit = lfm3.compile_short_conv_commit(channels=channels)
+        assert commit.name == "lfm3_short_conv_commit"
+        assert [o.name for o in commit.operands] == ["history", "replay", "tables"]
+        assert [(s.name, s.ctype) for s in commit.scalars] == [("sequences", "int32"), ("history_stride", "int64")]
+        assert commit.key == (channels,)
+        _assert_call_signature_matches_abi(captured[-1])
+    base = lfm3.compile_short_conv(channels=2048, max_rows=64)
+    assert base.name == "lfm3_short_conv" and [o.name for o in base.operands][-1] == "out"
+    for bad in (lambda: lfm3.compile_short_conv_spec(channels=512, max_rows=64),
+                lambda: lfm3.compile_short_conv_commit(channels=512)):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_short_conv_commit_keeps_exactly_the_accepted_rows():
+    """For every kept count of a 16-row step, the committed history is the one single-row
+    steps leave: the last seven gated inputs, whether they come from the old history, the
+    replay record or both. Nothing kept leaves the history as it was."""
+    gen = torch.Generator().manual_seed(1531)
+    channels = 32
+    old = torch.randn(7, channels, generator=gen).bfloat16()
+    replay = torch.randn(40, channels, generator=gen).bfloat16()
+    for first in (0, 5, 24):
+        for keep in range(0, 17):
+            stepped = old.clone()
+            for row in range(keep):  # one decode step shifts one gated input in
+                stepped = torch.cat([stepped[1:], replay[first + row][None]])
+            got = _commit_reference(old, replay, first, keep)
+            assert torch.equal(got.view(torch.int16), stepped.view(torch.int16)), (first, keep)
+
+
 # ---------------------------------------------------------------------------
 # New fused kernel ABI, zero-dummy-operand & zero-live-M compile-key tests
 # ---------------------------------------------------------------------------

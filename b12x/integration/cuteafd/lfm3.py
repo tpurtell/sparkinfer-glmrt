@@ -197,6 +197,147 @@ def compile_short_conv(*, channels: int, max_rows: int, live_rows: bool = False)
                   **({"live_rows": True} if live_rows else {})}, doc=__doc__)
 
 
+class _ShortConvSpec:
+    """A speculative step: ``convolve`` as ``ShortConv`` runs it, then every row's
+    gated input goes to ``replay`` and ``history`` stays as it was. ``_ShortConvCommit``
+    shifts the accepted rows in."""
+
+    def __init__(self, inner: ShortConv):
+        self.inner = inner
+
+    @cute.jit
+    def _launch(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+                first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
+                rows: Int32, history_stride: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        inner = self.inner
+        grid = (rows, inner.channels // inner.threads, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            inner.convolve(proj, weight, history, first, slots, out, history_stride).launch(
+                grid=grid, block=(inner.threads, 1, 1), stream=stream)
+            self.record(proj, slots, replay).launch(grid=grid, block=(inner.threads, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                inner.convolve(proj, weight, history, first, slots, out, history_stride, rows, live_rows_ptr).launch(
+                    grid=grid, block=(inner.threads, 1, 1), stream=stream)
+                self.record(proj, slots, replay, rows, live_rows_ptr).launch(
+                    grid=grid, block=(inner.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
+                 rows: Int32, history_stride: Int64, stream: cuda.CUstream):
+        self._launch(proj, weight, history, first, slots, out, replay, rows, history_stride, stream)
+
+    @cute.kernel
+    def record(self, proj: cute.Pointer, slots: cute.Pointer, replay: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+        col = Int64(cute.arch.block_idx()[1]) * self.inner.threads + Int64(cute.arch.thread_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            slot = load_row_held(slots, row)
+        else:
+            slot = Int64(slots[row])
+        value = self.inner.gated_input(proj, row, col)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
+        if slot >= 0:
+            replay[row * self.inner.channels + col] = value
+
+
+class _ShortConvSpecLive:
+    def __init__(self, inner: _ShortConvSpec):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, history_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(proj, weight, history, first, slots, out, replay, rows, history_stride, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_short_conv_spec(*, channels: int, max_rows: int, live_rows: bool = False):
+    """``lfm3_short_conv`` for a speculative verify step: the same outputs, the rows'
+    gated inputs to ``replay`` BF16 ``[rows, channels]``, and ``history`` unchanged."""
+    _check_live_rows(live_rows)
+    if channels not in (1024, 2048) or not 1 <= max_rows <= 2**31 - 1:
+        raise ValueError("invalid LFM3 short-convolution channels or row capacity")
+    inner = _ShortConvSpec(ShortConv(channels))
+    launch = _ShortConvSpecLive(inner) if live_rows else inner
+    return compile_program(
+        launch, name="lfm3_short_conv_spec", operands=with_live_rows((
+            Operand("proj", torch.bfloat16, f"[rows,3,{channels}]"),
+            Operand("weight", torch.bfloat16, f"[{channels},7]"),
+            Operand("history", torch.bfloat16, f"[slots,7,{channels}]"),
+            Operand("first", torch.int32, "[rows]"), Operand("slots", torch.int32, "[rows]"),
+            Operand("out", torch.bfloat16, f"[rows,{channels}]", "out"),
+            Operand("replay", torch.bfloat16, f"[rows,{channels}]", "out"),
+        ), live_rows), scalars=(Scalar("rows"), Scalar("history_stride", "int64")),
+        key=(channels, max_rows) + (("live_rows",) if live_rows else ()),
+        geometry={"channels": channels, "taps": 7, "max_rows": max_rows,
+                  "history": "oldest_first", "cache_abi": 1,
+                  **({"live_rows": True} if live_rows else {})}, doc=compile_short_conv_spec.__doc__)
+
+
+class _ShortConvCommit:
+    """history[slot] = the last seven of (history[slot], replay[first .. first + keep))."""
+
+    threads = 128
+    taps = 7
+
+    def __init__(self, channels):
+        self.channels = channels
+
+    @cute.jit
+    def __call__(self, history: cute.Pointer, replay: cute.Pointer, tables: cute.Pointer,
+                 sequences: Int32, history_stride: Int64, stream: cuda.CUstream):
+        self.kernel(history, replay, tables, sequences, history_stride).launch(
+            grid=(sequences, self.channels // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, history: cute.Pointer, replay: cute.Pointer, tables: cute.Pointer,
+               sequences: Int32, history_stride: Int64):
+        seq = Int64(cute.arch.block_idx()[0])
+        col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
+        count = Int64(sequences)
+        slot = Int64(tables[seq])
+        first = Int64(tables[count + seq])
+        keep = Int64(tables[2 * count + seq])
+        if slot >= 0 and keep > 0:
+            for tap in cutlass.range_constexpr(self.taps):
+                # The source is a later history row or a replay row, so the
+                # oldest-first traversal reads nothing it has written.
+                source = keep + tap
+                x = BFloat16(0)
+                if source < self.taps:
+                    x = history[slot * history_stride + source * self.channels + col]
+                else:
+                    x = replay[(first + source - self.taps) * self.channels + col]
+                history[slot * history_stride + tap * self.channels + col] = x
+
+
+def compile_short_conv_commit(*, channels: int):
+    """After ``lfm3_short_conv_spec``: shift each sequence's accepted rows from
+    ``replay`` into its history. ``tables`` i32 ``[3, sequences]``: history slot
+    (negative: skip), the sequence's first step row, and the rows kept (zero: skip)."""
+    if channels not in (1024, 2048):
+        raise ValueError("invalid LFM3 short-convolution channels")
+    return compile_program(
+        _ShortConvCommit(channels), name="lfm3_short_conv_commit", operands=(
+            Operand("history", torch.bfloat16, f"[slots,7,{channels}]", "inout"),
+            Operand("replay", torch.bfloat16, f"[rows,{channels}]"),
+            Operand("tables", torch.int32, "[3,sequences]"),
+        ), scalars=(Scalar("sequences"), Scalar("history_stride", "int64")),
+        key=(channels,), geometry={"channels": channels, "taps": 7, "history": "oldest_first", "cache_abi": 1},
+        doc=compile_short_conv_commit.__doc__)
+
+
 class _Rotary:
     def __init__(self, heads, active_pairs):
         self.heads = heads
