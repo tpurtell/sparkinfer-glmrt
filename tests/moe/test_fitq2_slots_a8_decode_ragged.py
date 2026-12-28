@@ -15,7 +15,9 @@ projections; an expert without a block contributes +0.0. Covered:
   and different counts of one expert on different ranks;
 - one captured graph replayed with new routes, inputs and row counts (no host sync between replays);
 - weight regions that end at an unmapped page (memcheck does not see ``cp.async`` reads, #1131);
-- single rows with a row scale of 2^-126 between normal rows (FORMAT-3b).
+- single rows with a row scale of 2^-126 between normal rows (FORMAT-3b);
+- the FP16 bits of every route before the output rotation and the top-k sum (which can turn a -0.0 into +0.0),
+  including a batch whose selected experts all have a local count of 0.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations, 
 from b12x.moe._shared.trellis_codebooks import FITQ, trellis_tile_u32
 from tests.moe import test_fitq2_slots_a8_decode as t
 from tests.moe import test_fitq_routed_experts as base
+from tests.moe import fitq2_slots_helpers as helpers
 from tests.moe.fitq2_slots_helpers import reference_a8_routed_moe
 from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_equal
 
@@ -177,6 +180,44 @@ def oracle(x, ids, w, parts, *, gated=True, output_dtype=torch.bfloat16):
     return reference_a8_routed_moe(x, ids, w, gate, up, down, rot, output_dtype=output_dtype, **kw)
 
 
+def oracle_routes(x, ids, parts, *, gated=True):
+    """FP16 bits of every route's FC2 result as the kernel stores it, before the output rotation and the top-k sum
+    (``int16 [M * top_k, H]``, row = ``token * top_k + slot``): the CPU INT8 oracle of ``reference_a8_routed_moe``
+    stopped after FC2. A route to an expert without a block is +0.0 (all bits 0). The reduction that follows can
+    turn a -0.0 into +0.0, so the sign of a zero is only visible here (review #50100)."""
+    gate, up, down, rot = parts
+    m, hidden = x.shape
+    top_k = ids.shape[1]
+    kw = {} if gated else dict(activation=CLAMPED_RELU2, swiglu_limit=16.0)
+    want = torch.zeros((m * top_k, hidden), dtype=torch.float16, device=x.device)
+    for expert in sorted(set(ids.reshape(-1).tolist()) & set(up)):
+        where = (ids == expert).nonzero()
+        token, slot = where[:, 0], where[:, 1]
+        x_e = x.index_select(0, token).to(torch.float16).to(torch.float32)
+        rot_u = helpers._run_exact_had128_f32((x_e * rot.up_suh[expert].float()).half().float()).half()
+        if gated:
+            rot_g = helpers._run_exact_had128_f32((x_e * rot.gate_suh[expert].float()).half().float()).half()
+            act = helpers._run_exact_inter_rot_act_f16(
+                helpers._a8_gemm(rot_g, gate[expert]), helpers._a8_gemm(rot_u, up[expert]), rot.intermediate[expert],
+                activation="silu", swiglu_limit=None)
+        else:
+            act = helpers.ungated_fix._run_exact_inter_rot_ungated_f16(
+                helpers._a8_gemm(rot_u, up[expert]), rot.intermediate[expert], **kw)
+        want[token * top_k + slot] = helpers._a8_gemm(act, down[expert]).to(torch.float16)
+    return want.view(torch.int16)
+
+
+def assert_route_bits(buffers, want_routes, rows, label):
+    """The kernel's per-route FC2 FP16 bits of the first ``rows`` tokens against :func:`oracle_routes`."""
+    n = rows * TOP_K
+    got = buffers.fc2.reshape(-1).view(torch.int16)[: n * want_routes.shape[1]].reshape(n, -1)
+    if not torch.equal(got, want_routes[:n]):
+        bad = got != want_routes[:n]
+        neg_zero = int(((got == -32768) & bad).sum())
+        raise AssertionError(f"{label}: {int(bad.sum())} route FP16 values differ before the reduction "
+                             f"({neg_zero} of them are -0.0 in the kernel)")
+
+
 _LAUNCH: dict = {}
 
 
@@ -205,8 +246,9 @@ def bind(layer, launch):
                                     launch, counts=layer.counts, n_blocks=layer.n_blocks if launch.ragged else None)
 
 
-def run(layer, slot_class, shape, x, ids, w, *, capacity=None, order="input_major", gated=True, ragged=True):
-    """One exact-rows launch with poisoned scratch."""
+def run(layer, slot_class, shape, x, ids, w, *, capacity=None, order="input_major", gated=True, ragged=True,
+        want_routes=None, label=""):
+    """One exact-rows launch with poisoned scratch. ``want_routes``: also check the per-route FC2 bits."""
     launch, buffers = launch_for(slot_class, capacity or x.shape[0], shape, order=order, live_rows=False, gated=gated,
                                  ragged=ragged)
     b = bind(layer, launch)
@@ -214,6 +256,8 @@ def run(layer, slot_class, shape, x, ids, w, *, capacity=None, order="input_majo
     buffers.output.fill_(float("nan"))
     out = run_bound_mixed_trellis_slots(x.contiguous(), w.contiguous(), ids.contiguous(), b, buffers).clone()
     torch.cuda.synchronize()
+    if want_routes is not None:
+        assert_route_bits(buffers, want_routes, x.shape[0], label)
     return out
 
 
@@ -221,9 +265,14 @@ def check(layer, parts, slot_class, shape, x, ids, w, label, *, order="input_maj
     """Oracle bits; every row alone on the capacity-1 program; every live count of ``caps`` in one graph each."""
     want = oracle(x, ids, w, parts, gated=gated)
     assert torch.isfinite(want).all(), f"{label}: the oracle is not finite"
-    alone = torch.cat([run(layer, slot_class, shape, x[r:r + 1], ids[r:r + 1], w[r:r + 1], order=order, gated=gated)
+    want_routes = oracle_routes(x, ids, parts, gated=gated)
+    alone = torch.cat([run(layer, slot_class, shape, x[r:r + 1], ids[r:r + 1], w[r:r + 1], order=order, gated=gated,
+                           want_routes=want_routes[r * TOP_K:(r + 1) * TOP_K], label=f"{label} row {r} alone")
                        for r in range(x.shape[0])])
-    assert_bitwise_equal(alone, want, f"{label}: single-row runs vs the CPU INT8 oracle")
+    if want.view(torch.int16).any():
+        assert_bitwise_equal(alone, want, f"{label}: single-row runs vs the CPU INT8 oracle")
+    else:       # an all-empty batch: the helper refuses an all-zero output, and here it is the expected one
+        assert not alone.view(torch.int16).any(), f"{label}: single-row runs are not +0.0 everywhere"
     live = torch.ones(1, dtype=torch.int32, device=x.device)
     for cap in caps:
         launch, buffers = launch_for(slot_class, cap, shape, order=order, live_rows=True, gated=gated)
@@ -244,6 +293,7 @@ def check(layer, parts, slot_class, shape, x, ids, w, label, *, order="input_maj
                 torch.cuda.synchronize()
                 assert torch.equal(buffers.output[:rows].view(torch.int16), want[:rows].view(torch.int16)), \
                     f"{label} cap={cap} rows={rows}: differs from the oracle"
+                assert_route_bits(buffers, want_routes, rows, f"{label} cap={cap} rows={rows}")
                 assert rows == cap or torch.isnan(buffers.output[rows:cap]).all(), f"{label} cap={cap} rows={rows}: tail"
         del graph
     return want
@@ -393,6 +443,38 @@ def test_one_graph_replays_changing_routes(order):
             assert torch.equal(buffers.output[:rows].view(torch.int16), want.view(torch.int16)), \
                 f"replay {step} rows={rows} {order}"
             assert rows == cap or torch.isnan(buffers.output[rows:cap]).all()
+
+
+@pytest.mark.parametrize("order", t.ORDERS)
+@pytest.mark.parametrize("gated", [True, False])
+def test_every_selected_expert_without_a_block_gives_plus_zero(gated, order):
+    """A batch whose routes all go to experts with a local count of 0: every route's FP16 value and every output is
+    +0.0, bit for bit (checked before the reduction, where a -0.0 would still show), beside the same batch with one
+    live expert per row."""
+    shape = SMALL if gated else WIDE
+    codes, fc1, fc2 = t.make_layer("T5", "split")
+    if not gated:
+        codes, fc1, fc2 = ("fq2p5", "fq3p5"), tuple(e % 2 for e in range(EXPERTS)), tuple((e // 2) % 2 for e in range(EXPERTS))
+    cls = a8s_class_for([MARKERS[c] for c in codes])
+    n = random_blocks(shape[1] // 128, 1_538_000)
+    empty = list(range(0, EXPERTS, 2))[:TOP_K] + [1]
+    assert len(empty) > TOP_K
+    for e in empty:
+        n[e] = 0
+    layer, parts = build_ragged_layer(shape, codes, fc1, fc2, n, gated=gated, order=order)
+    x, _, w = t.inputs(shape[0], 1_538_001)
+    gen = torch.Generator().manual_seed(1_538_002)
+    ids = torch.stack([torch.tensor(empty)[torch.randperm(len(empty), generator=gen)[:TOP_K]]
+                       for _ in range(x.shape[0])]).to(x.device, torch.int32)
+    w = -w.abs()                                         # negative weights: a -0.0 route would also flip the sum
+    want = check(layer, parts, cls, shape, x, ids, w, f"all routes empty gated={gated} {order}", order=order,
+                 gated=gated, caps=(1, 64))
+    assert not want.view(torch.int16).any(), "the oracle of an all-empty batch is not +0.0"
+    assert not oracle_routes(x, ids, parts, gated=gated).any()
+    live = next(e for e in range(EXPERTS) if n[e])
+    ids[:, 0] = live
+    check(layer, parts, cls, shape, x, ids, w, f"one live route gated={gated} {order}", order=order, gated=gated,
+          caps=(64,))
 
 
 @pytest.mark.parametrize("order", t.ORDERS)
