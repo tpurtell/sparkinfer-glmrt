@@ -59,6 +59,9 @@ def test_the_audit_reports_failed_compiles_and_different_programs():
     assert fsp.differences([_program()], [_program()]) == []
     assert fsp.differences([_program()], [_program(sass="t")]) and fsp.differences([_program()], [_program(cubin="d")])
     assert fsp.differences([_program()], []) and fsp.differences([broken], [broken])
-    none = dict(broken, error="ValueError: c6 A16 decode slots: unknown class 'X'")
+    none = dict(broken, path="c6_decode", error="ValueError: c6 A16 decode slots: unknown class 'X'")
     assert fsp.refused([none], [none]) and fsp.differences([none], [none]) == []
+    # Only the C6 decode may lack class X: the same error on another path, or on another class, is a difference.
+    for wrong in (dict(none, path="a8_prefill"), dict(none, cls="M")):
+        assert not fsp.refused([wrong], [wrong]) and fsp.differences([wrong], [wrong])
     assert fsp.differences([none], [_program()]) and fsp.differences([none], [broken]) and not fsp.refused([broken], [broken])

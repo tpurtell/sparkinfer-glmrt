@@ -230,7 +230,9 @@ _NO_PROGRAM = "ValueError: c6 A16 decode slots: unknown class 'X'"
 def refused(base, new) -> list[str]:
     """Programs that do not exist on either side (``_NO_PROGRAM``). Any other error counts as a difference, even the
     same one on both sides, so a mistyped class or a broken audit never passes."""
-    a, b = ({name(r) for r in records if r["cls"] == "X" and r.get("error") == _NO_PROGRAM} for records in (base, new))
+    a, b = ({name(r) for r in records
+             if r["cls"] == "X" and r["path"] == "c6_decode" and r.get("error") == _NO_PROGRAM}
+            for records in (base, new))
     return sorted(a & b)
 
 

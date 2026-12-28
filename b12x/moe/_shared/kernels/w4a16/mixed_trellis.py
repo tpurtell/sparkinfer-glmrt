@@ -2944,8 +2944,9 @@ def compile_mixed_trellis(
     # FITQ routed experts and their planner options exist on the slot ABI above only.
     if normalize_mixed_codebook(trellis_codebook) == FITQ:
         raise ValueError("fitq routed experts need the slot ABI (tier_bits)")
-    for option, value in (("a8_decode", a8_decode), ("a8_schedule", a8_schedule),
-                          ("ws_accum_bits", ws_accum_bits), ("ws_shared_fc1_rotation", ws_shared_fc1_rotation),
+    for option, value in (("a8_decode", a8_decode), ("a8_schedule", a8_schedule is not None),
+                          ("ws_accum_bits", ws_accum_bits is not None),
+                          ("ws_shared_fc1_rotation", ws_shared_fc1_rotation),
                           ("tile_order", tile_order != FITQ2_TILE_ORDER_INPUT_MAJOR)):
         if value:
             raise ValueError(f"{option} needs the slot ABI (tier_bits)")
