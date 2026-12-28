@@ -32,6 +32,26 @@ FITQ classes (smallest class holding every code of a layer wins): ``M`` = fq0p5.
 
 The paired class :class:`W4A16MixedTrellisKernel` is untouched: it stays the comparator and the fallback until the
 switch-over (DESIGN-1053 D7).
+
+Ragged expert width (``ragged=True``, #1537; FITQ, input-major tiles, 128-neuron FC1 N tiles): every expert has its
+own intermediate width ``128 * n_blocks`` (0 = no neuron on this rank) from the bound ``ragged_map``
+(:func:`.fitq2_slots.ragged_map_words`) and computes what this kernel computes for a layer of that uniform width. No
+shared file changes for it; the emit hook uses what the paired compact-weight programs use:
+
+- FC1: an N tile beyond the width, or any tile of an expert without a block, is not emitted;
+- weights: the tier GEMM's compact-weight argument ``(offset in words, 128 * n_blocks, is_fc1, False)``, which makes
+  it address the uniform layout of the expert's own width at that offset (``kernel.py``, ``_compact_weight``);
+- FC2: ``reduce_tile_count = 128 * n_blocks // tile_k`` (whole-tile scheduling gives a tile's whole K to one CTA), as
+  the paired compact-weight emit does;
+- FC1 row scales: one value per neuron at ``128 * offset`` in the slot's table. The menu tiers' FC1 GEMMs (objects
+  this kernel owns) get :func:`_ragged_row_scales` in place of ``_fitq_row_scales`` on the instance;
+- the L2 weight prefetch hooks are off (they use the uniform address);
+- an expert without a block: :meth:`W4A16MixedTrellisSlotsKernel.ragged_zero_kernel` writes +0.0 into the FC2 rows of
+  its routes after the cooperative launch (the top-k sum reads every live route's row). Not before it: the FC2 buffer
+  is the rotated gate input's storage, which the cooperative kernel's input rotation writes for every route;
+- the activation runs the full width; columns beyond a width are never read by FC2.
+
+``ragged=False`` programs are those from before #1537.
 """
 from __future__ import annotations
 
@@ -42,10 +62,11 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32, Int64
 
-from b12x._lib.intrinsics import get_ptr_as_int64, shared_ptr_to_u32
+from b12x._lib.intrinsics import get_ptr_as_int64, ld_global_nc_f32, ld_global_nc_u32, shared_ptr_to_u32
 from b12x.moe._shared.trellis_codebooks import EXL3_WIDTHS, FITQ
 
 from .fitq2_routed import fitq2_kind
+from .fitq2_routed_a8_decode import A8R_RAGGED_MASK, A8R_RAGGED_SHIFT
 from .fitq2_slots_a8_decode import _a8s_trap
 from .kernel import (
     _SQG_XOR_CHEB_T12_LUT_ENTRIES,
@@ -55,6 +76,7 @@ from .kernel import (
 from .mixed_trellis import _TOKEN_MAJOR_ROTATION_MIN_ROWS, W4A16MixedTrellisKernel
 
 A16G_VERSION = 1
+A16G_RAGGED_VERSION = 2    # in the cache key of ragged programs only: ragged=False programs keep their keys
 A16G_SLOTS = 4
 A16G_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of the codes the generic A16 decode runs, in ladder order.
@@ -134,6 +156,21 @@ def _gemm_geometry(g) -> tuple[int, ...]:
 
 
 # --------------------------------------------------------------------------------------------- kernel
+def _ragged_row_scales(gemm):
+    """The FC1 GEMM's ``_fitq_row_scales`` for a ragged program: the address of the tile's first ``fitq_srow`` is the
+    slot's table plus the index the emit hook left in ``gemm._rag_scale_index`` (the expert's ``128 * offset`` plus
+    the tile's first neuron inside its projection); the unit header stays in front of the table."""
+
+    def row_scales(global_scale, expert_idx, output_n_tile):
+        # Trace-time Python (no device control flow): called where the GEMM calls its own method.
+        table = get_ptr_as_int64(global_scale, Int32(0))
+        if gemm.fitq_q:
+            return table + gemm._rag_scale_index * Int64(4), ld_global_nc_f32(table - Int64(4))
+        return table + gemm._rag_scale_index * Int64(4)
+
+    return row_scales
+
+
 class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
     """Generic A16 routed decode with up to four slots of runtime codes from one class menu.
 
@@ -146,6 +183,8 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
     ``num_experts = 2E`` and the first menu code."""
 
     live_rows = False
+    ragged = False
+    ragged_zero_threads = 128
 
     def __init__(
         self,
@@ -158,6 +197,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         paired_boundary: str | None = None,
         compact_weights: bool = False,
         warp_specialized: bool = False,
+        ragged: bool = False,
     ):
         menu = a16g_class_menu(slot_class)
         codebook = slot_class if slot_class in EXL3_WIDTHS else FITQ
@@ -215,6 +255,23 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         self.shared_words = max(m.shared_words for m in everyone)
         self.sqg_xor_cheb_t12_smem_off = max(m.sqg_xor_cheb_t12_smem_off for m in everyone)
         self.blocks_per_sm = min(m.blocks_per_sm for m in everyone)
+        self.ragged = bool(ragged)
+        self._rag = None
+        if self.ragged:
+            fc1, fc2 = driver.fc1, driver.fc2
+            if codebook != FITQ or fc1.fitq_n64_major:
+                raise ValueError("generic A16 decode slots: ragged expert width needs FITQ 2.0 with input_major tiles")
+            if fc1.tile_n != 128 or self.intermediate_size % 128 or 128 % fc2.tile_k:
+                raise ValueError("generic A16 decode slots: ragged expert width needs 128-neuron FC1 N tiles, a width "
+                                 f"in 128-blocks and an FC2 K tile dividing 128 (FC1 N tile {fc1.tile_n}, I "
+                                 f"{self.intermediate_size}, FC2 K tile {fc2.tile_k})")
+            if not all(m.fc1.schedule_whole_tiles and m.fc2.schedule_whole_tiles for m in everyone):
+                raise ValueError("generic A16 decode slots: ragged expert width needs whole-tile scheduling")
+            if fc2.moe_block_size * fc2.schedule_route_block_factor != driver.moe_block_size:
+                raise ValueError("generic A16 decode slots: ragged expert width needs FC2 on the FC1 route blocks")
+            for tier in menu_tiers:
+                tier.fc1._rag_scale_index = None
+                tier.fc1._fitq_row_scales = _ragged_row_scales(tier.fc1)
 
     def fitq_code_of(self, bits: int) -> str | None:
         """The FITQ code of the menu tier storing ``bits`` per weight."""
@@ -231,7 +288,12 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
                 self.menu,
                 tuple(t.__cache_key__ for t in self.menu_tiers),
             ),
-        )
+        ) + ((("ragged", A16G_RAGGED_VERSION),) if self.ragged else ())
+
+    def _rag_word(self, row, combined):
+        """The expert's ``offset << 12 | n_blocks`` word of one projection row (the descriptor's index)."""
+        base, total = self._rag
+        return Int32(ld_global_nc_u32(base + (Int64(row) * Int64(total) + Int64(combined)) * Int64(4)))
 
     # ------------------------------------------------------------------ slot select + dispatch
     @cute.jit
@@ -397,19 +459,32 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         reduce_slice_count: Int32,
         reduce_slice_idx: Int32,
         lock_slot: Int32,
+        rag_word: Int32 | None,
+        rag_scale_index: Int64 | None,
         ci: cutlass.Constexpr[int],
     ):
-        """Menu code ``ci``'s body: the paired tier GEMM over this code's tensors at the slot's bases."""
+        """Menu code ``ci``'s body: the paired tier GEMM over this code's tensors at the slot's bases. Ragged: with
+        the compact-weight argument of the expert's own width at its offset (one 128-block of a projection =
+        ``8 * H/16`` tiles) and, for FC1, the row-scale index for :func:`_ragged_row_scales`."""
         b_flat, g_flat = self._code_tensors(
             ci, is_fc1, w_base, g_base, plane, limit, w_proto.element_type, g_proto.element_type
         )
         tier = self.menu_tiers[ci]
         gemm = tier.fc1 if is_fc1 else tier.fc2
+        compact_weight = None
+        if cutlass.const_expr(rag_word is not None):
+            block_words = 8 * (self.hidden_size // 16) * self.tile_words[ci]
+            compact_weight = (
+                Int64(rag_word >> Int32(A8R_RAGGED_SHIFT)) * Int64(block_words),
+                (rag_word & Int32(A8R_RAGGED_MASK)) * Int32(128), is_fc1, False,
+            )
+            if cutlass.const_expr(is_fc1):
+                gemm._rag_scale_index = rag_scale_index
         self._dispatch_bound(
             is_fc1,
             combined_expert,
             gemm,
-            None,
+            compact_weight,
             a_flat,
             a_alt_flat,
             b_flat,
@@ -433,6 +508,8 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             lock_slot,
             active_size_m,
         )
+        if cutlass.const_expr(rag_word is not None and is_fc1):
+            gemm._rag_scale_index = None
 
     @cute.jit
     def _emit_slot_tile(
@@ -480,14 +557,73 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             # Real bounds, as in the paired kernel: FC1 by the slot's gate / up count, FC2 by its down count. An
             # absent slot (counts 0) and a slot field past the table never reach a body.
             if slot < Int32(A16G_SLOTS) and local_expert < lim:
-                leaf = partial(
-                    self._emit_code_tile,
-                    is_fc1, a_flat, a_alt_flat, s0_w, s0_g, scales_flat, c_flat, packed_route_indices,
-                    topk_weights, c_tmp, locks, trellis_lut_addr, smem_base, tid, active_size_m, combined_expert,
-                    w_base, g_base, plane, lim, local_expert, route_block_idx, output_n_tile, reduce_k_tile,
-                    reduce_tile_count, reduce_slice_count, reduce_slice_idx, lock_slot,
-                )
-                self._code_dispatch(0, len(self.dispatch_order), code, leaf)
+                rag_word = None
+                rag_scale_index = None
+                live = Int32(1)
+                k_tile_count = reduce_tile_count
+                if cutlass.const_expr(self.ragged):
+                    # [ragged] the expert's own width: FC1 stops at it, FC2 runs its K tiles only.
+                    row = Int32(2)
+                    if cutlass.const_expr(is_fc1):
+                        row = upper if cutlass.const_expr(self.driver.activation_is_gated) else Int32(1)
+                    rag_word = self._rag_word(row, combined_expert)
+                    blocks = rag_word & Int32(A8R_RAGGED_MASK)
+                    if cutlass.const_expr(is_fc1):
+                        local_tile = output_n_tile
+                        if cutlass.const_expr(self.driver.activation_is_gated):
+                            local_tile = output_n_tile - upper * Int32(self.driver.fc1.n_tiles // 2)
+                        live = (local_tile < blocks).to(Int32)
+                        rag_scale_index = (
+                            Int64(rag_word >> Int32(A8R_RAGGED_SHIFT)) + Int64(local_tile)
+                        ) * Int64(128)
+                    else:
+                        live = (blocks > Int32(0)).to(Int32)
+                        k_tile_count = blocks * Int32(128 // self.driver.fc2.tile_k)
+                if live != Int32(0):
+                    leaf = partial(
+                        self._emit_code_tile,
+                        is_fc1, a_flat, a_alt_flat, s0_w, s0_g, scales_flat, c_flat, packed_route_indices,
+                        topk_weights, c_tmp, locks, trellis_lut_addr, smem_base, tid, active_size_m, combined_expert,
+                        w_base, g_base, plane, lim, local_expert, route_block_idx, output_n_tile, reduce_k_tile,
+                        k_tile_count, reduce_slice_count, reduce_slice_idx, lock_slot, rag_word,
+                        rag_scale_index,
+                    )
+                    self._code_dispatch(0, len(self.dispatch_order), code, leaf)
+
+    @cute.kernel
+    def ragged_zero_kernel(
+        self,
+        c_out: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        ragged_map: cute.Tensor,
+        total_experts: Int32,
+        active_m: Int32,
+    ):
+        """+0.0 into the FC2 rows of every route whose expert has no block on this rank (no FC2 tile stores them;
+        the top-k sum reads every live route). CTA ``b`` takes route blocks ``b, b + grid, ..``."""
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        block = self.driver.moe_block_size
+        hidden = self.hidden_size
+        live = active_m * Int32(self.top_k)
+        route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(block)
+        rb = Int32(bidx)
+        while rb < route_blocks:
+            combined = block_expert_ids[rb].to(Int32)
+            if combined >= Int32(0) and combined < total_experts:
+                word = ragged_map[Int64(2) * Int64(total_experts) + Int64(combined)].to(Int32)
+                if (word & Int32(A8R_RAGGED_MASK)) == Int32(0):
+                    j = Int32(tidx)
+                    while j < Int32(block * hidden):
+                        r = j // Int32(hidden)
+                        route = packed_route_indices[rb * Int32(block) + r].to(Int32)
+                        if route >= Int32(0) and route < live:
+                            c_out[Int64(route) * Int64(hidden) + Int64(j - r * Int32(hidden))] = cutlass.Float16(0.0)
+                        j += Int32(self.ragged_zero_threads)
+            rb += Int32(gdim)
 
     # ------------------------------------------------------------------ L2 weight schedule
     @cute.jit
@@ -621,8 +757,11 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         tier2_fc2_experts: cutlass.Int32,
         tier3_fc2_experts: cutlass.Int32,
         route_num_experts: cutlass.Int32,
+        ragged_map_ptr: cute.Pointer | None = None,
     ):
-        """Slot ABI. ``total_experts = E`` is the descriptor (3 x E) and rotation-table (E rows) stride; ``grid_x``
+        """Slot ABI (ragged programs, #1537, also take ``ragged_map_ptr``, ``int32[3 * E]``, and launch
+        :meth:`ragged_zero_kernel` behind the cooperative kernel). ``total_experts = E`` is the descriptor (3 x E) and rotation-table (E rows)
+        stride; ``grid_x``
         is the cooperative grid (``blocks_per_sm x SMs``). Absent slots (code 0, counts 0) bind the shared sentinel
         guard and are never dereferenced. The weight / row-scale views below carry the slot's base only (extents
         from the counts clamped to >= 1 and the widest menu tile); each code body rebuilds its tensors with the
@@ -686,6 +825,9 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         rotation_input = flat(rotation_input_ptr, active_m.to(cutlass.Int64) * cutlass.Int64(self.hidden_size))
         topk_weights = flat(topk_weights_ptr, active_m.to(cutlass.Int64) * cutlass.Int64(self.top_k))
         trellis_lut = flat(trellis_lut_ptr, cutlass.Int64(_SQG_XOR_CHEB_T12_LUT_ENTRIES))
+        rag_tail = ()
+        if cutlass.const_expr(self.ragged):
+            rag_tail = (flat(ragged_map_ptr, cutlass.Int64(3) * experts64),)
         self.kernel_slots(
             rotation_input,
             rotation_gate,
@@ -718,6 +860,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             tier0_fc2_experts, tier1_fc2_experts, tier2_fc2_experts, tier3_fc2_experts,
             route_num_experts,
             active_m,
+            *rag_tail,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self.cta_threads, 1, 1],
@@ -725,6 +868,17 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
             cooperative=True,
             stream=stream,
         )
+        if cutlass.const_expr(self.ragged):
+            # After the cooperative launch, not before it: the FC2 buffer is the storage of the rotated gate input
+            # (``_make_mixed_trellis_buffers``: ``fc2 = rotation_gate``), which the cooperative kernel's input
+            # rotation writes for every route. A launch on one stream starts after the one before it; a top-k sum
+            # launched with PDL behind this one waits for it (``griddepcontrol.wait``: "until all primary kernels
+            # the secondary kernel is dependent on have completed and flushed results to global memory", CUDA
+            # Programming Guide, Programmatic Dependent Launch), and this kernel never triggers early.
+            self.ragged_zero_kernel(
+                fc2, packed_route_indices, block_expert_ids, packed_route_count, rag_tail[0], total_experts,
+                active_m,
+            ).launch(grid=(grid_x, 1, 1), block=[self.ragged_zero_threads, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel_slots(
@@ -762,6 +916,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         down0: cutlass.Int32, down1: cutlass.Int32, down2: cutlass.Int32, down3: cutlass.Int32,
         route_num_experts: cutlass.Int32,
         active_m: cutlass.Int32,
+        ragged_map: cute.Tensor | None = None,
     ):
         """:meth:`W4A16MixedTrellisKernel.kernel` over the slot table: the same phase assembly (``_moe_body``),
         with the FC1 / FC2 emit and L2-prefetch hooks resolving each tile through the slot select and the code
@@ -772,6 +927,8 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         tid = Int32(tidx)
         cta = Int32(bidx)
         grid_x = Int32(grid_x_raw)
+        if cutlass.const_expr(self.ragged):
+            self._rag = (get_ptr_as_int64(ragged_map, Int64(0)), total_experts)
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -847,7 +1004,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
         # L2 weight schedule hooks (None unless the decode schedule asks).
         fc1_prefetch = None
         fc2_prefetch = None
-        if cutlass.const_expr(self.driver.fc1.l2_prefetch_k_tiles > 0):
+        if cutlass.const_expr(self.driver.fc1.l2_prefetch_k_tiles > 0 and not self.ragged):
             fc1_prefetch = partial(
                 self._prefetch_slot_tile,
                 True,
@@ -860,7 +1017,7 @@ class W4A16MixedTrellisSlotsKernel(W4A16MixedTrellisKernel):
                 *codes,
                 *fc1_counts,
             )
-        if cutlass.const_expr(self.driver.fc2.l2_prefetch_k_tiles > 0):
+        if cutlass.const_expr(self.driver.fc2.l2_prefetch_k_tiles > 0 and not self.ragged):
             fc2_prefetch = partial(
                 self._prefetch_slot_tile,
                 False,

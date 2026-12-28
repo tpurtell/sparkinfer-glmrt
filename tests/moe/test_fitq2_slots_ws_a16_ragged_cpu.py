@@ -28,8 +28,8 @@ def test_shared_entry_passes_ragged_to_the_ws_a16_prefill_only(monkeypatch):
     assert fitq2_slots.compile_fitq2_slots(**ws, ragged=True) == "launch" and seen["ragged"] is True
     seen.clear()
     assert fitq2_slots.compile_fitq2_slots(**ws) == "launch" and "ragged" not in seen
-    with pytest.raises(ValueError, match="ragged expert width .* exists for"):
-        fitq2_slots.compile_fitq2_slots(**dict(ws, warp_specialized=False), ragged=True)      # the A16 decode
+    with pytest.raises(ValueError, match="ragged expert width .* exists for"):          # A16 input, INT8 decode
+        fitq2_slots.compile_fitq2_slots(**dict(ws, warp_specialized=False, a8_decode=True), ragged=True)
 
 
 def test_ws_a16_compile_refuses_ragged_without_fitq_or_whole_blocks():

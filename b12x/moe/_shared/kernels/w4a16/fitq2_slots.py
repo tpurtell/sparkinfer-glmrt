@@ -233,10 +233,9 @@ def compile_fitq2_slots(
 ) -> FitqSlotsCompileResult:
     """Compile a class binary serving layers with up to four codes of one class menu.
 
-    ``ragged`` (#1537, routed INT8 decode, WS INT8 prefill and WS A16 prefill): a program for layers whose experts have their own
-    intermediate widths in 128-neuron blocks (:func:`ragged_map_words`). ``ragged=False`` programs are unchanged;
-    a layer whose experts all have the full width binds those.
-
+    ``ragged`` (#1537, routed INT8 decode, WS INT8 prefill, WS A16 prefill and generic A16 decode): a program for layers
+    whose experts have their own intermediate widths in 128-neuron blocks (:func:`ragged_map_words`). ``ragged=False``
+    programs are unchanged; a layer whose experts all have the full width binds those.
     For EXL3, use ``activations="a16", a8_decode=False`` with the native integer width keys (25 for MUL1 K2.5).
 
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
@@ -251,9 +250,9 @@ def compile_fitq2_slots(
         a8_decode = not warp_specialized
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
     ws_a16 = activations == "a16" and warp_specialized and not a8_decode
-    if ragged and not ((activations == "a8" and (a8_decode or ws_a8)) or ws_a16):
-        raise ValueError("ragged expert width (#1537) exists for the routed INT8 decode and the WS prefills only "
-                         "(activations='a8', or activations='a16' with warp_specialized=True)")
+    if ragged and not ((activations == "a8" and (a8_decode or ws_a8)) or (activations == "a16" and not a8_decode)):
+        raise ValueError("ragged expert width (#1537) exists for the routed INT8 decode, the WS prefills and the "
+                         "generic A16 decode (activations='a8', or activations='a16' with a8_decode=False)")
     if ws_a8 or ws_a16 or (activations == "a16" and not a8_decode):
         if ragged:
             options = dict(options, ragged=True)
@@ -678,11 +677,11 @@ def _compile_fitq2_slots_a16(
     *, size_m, hidden_size, intermediate_size, top_k, route_num_experts, max_m_blocks, sms, max_shared_mem,
     force_tile_config, tier_bits, slot_class, trellis_codebook, tile_order, fitq_n64_major,
     swiglu_limit, activation, moe_block_size, rotation_input_dtype, full_rotation_output_dtype, route_ids_dtype,
-    workspace_sms, live_rows, slot_kernel=None, **options,
+    workspace_sms, live_rows, slot_kernel=None, ragged=False, **options,
 ) -> FitqSlotsCompileResult:
     """The A16 decode class binary (ticket (d)): the SM120 C6 dedicated kernel on slots where every code has a C6
     body and the geometry is C6's, else the generic A16 decode on slots (SM121; fq2p5 / fq3p5 / fq4p5 / fq5 /
-    fq5p5)."""
+    fq5p5). ``ragged`` (#1537): the generic kernel only, FITQ with input_major tiles and 128-neuron FC1 N tiles."""
     from .fitq2_slots_c6_decode import C6S_VERSION, W4A16MixedTrellisSM120FitqDecodeSlots, c6s_class_menu
     from .fitq_ws_a8 import _resolve_target_cc
     from .mixed_trellis import _descriptor_bits
@@ -713,6 +712,17 @@ def _compile_fitq2_slots_a16(
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
     if rotation_input_dtype != "bf16" or full_rotation_output_dtype not in ("fp32", "bf16"):
         raise ValueError("A16 decode slots take bf16 input and an fp32 or bf16 output")
+    ragged = bool(ragged)
+    if ragged:
+        if slot_kernel == "c6":
+            raise ValueError("A16 decode slots: ragged expert width (#1537) runs the generic kernel, not C6")
+        if codebook != FITQ or tile_order != "input_major":
+            raise ValueError("A16 decode slots: ragged expert width (#1537) needs FITQ 2.0 with input_major tiles")
+        if int(force_tile_config[1]) != 128 or int(intermediate_size) % 128:
+            raise ValueError("A16 decode slots: ragged expert width (#1537) needs 128-neuron FC1 N tiles "
+                             "(force_tile_config[1] == 128) and a width in 128-blocks")
+        if slot_kernel is None:                           # (any other value is validated by a16s_plan)
+            slot_kernel = "generic"
     arch = _resolve_target_cc()
     c6_ok = a16s_c6_eligible(arch=arch, activation=activation, size_m=size_m, moe_block_size=moe_block_size,
                              hidden_size=hidden_size, intermediate_size=intermediate_size,
@@ -757,7 +767,7 @@ def _compile_fitq2_slots_a16(
         version, smem_bytes = C6S_VERSION, kernel.smem_bytes()
     else:
         kernel = W4A16MixedTrellisSlotsKernel(driver=driver, menu_tiers=menu_tiers, slot_class=slot_class,
-                                              descriptor_bits=descriptor_bits)
+                                              descriptor_bits=descriptor_bits, **({"ragged": True} if ragged else {}))
         version, smem_bytes = A16G_VERSION, int(kernel.shared_words) * 4
         if smem_bytes > int(max_shared_mem):
             raise ValueError(f"generic A16 slot class {slot_class} needs {smem_bytes} B of shared memory "
@@ -831,6 +841,7 @@ def _compile_fitq2_slots_a16(
         *compile_args,
         compile_spec=KernelCompileSpec.from_key(f"moe.w4a16.fitq2_slots_a16_{slot_kernel}", version, cache_key),
         dsl_compile_options=OptLevel(2),
+        **({"ragged_map_ptr": gptr(cutlass.Int32, 4)} if ragged else {}),
     )
     result = FitqSlotsCompileResult(
         compiled=compiled, topk_sum=topk_sum,
@@ -844,7 +855,7 @@ def _compile_fitq2_slots_a16(
         slot_class=slot_class, code_menu=tuple(menu), fitq_code_menu=fitq2_code_menu_mask_a16(menu) if codebook == FITQ else 0,
         path="a16_decode", activations="a16", fitq_a8_decode=False, slot_kernel=slot_kernel,
         workspace_sms=workspace_sms, blocks_per_sm=int(kernel.blocks_per_sm),
-        fc1_tile_k=fc1_tile_k, fc1_tile_n=fc1_tile_n, fc2_tile_k=fc2_tile_k, fc2_tile_n=fc2_tile_n,
+        fc1_tile_k=fc1_tile_k, fc1_tile_n=fc1_tile_n, fc2_tile_k=fc2_tile_k, fc2_tile_n=fc2_tile_n, ragged=ragged,
     )
     _CACHE[cache_key] = result
     return result
