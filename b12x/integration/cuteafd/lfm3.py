@@ -210,18 +210,18 @@ class _ShortConvSpec:
                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
                 rows: Int32, history_stride: Int64, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None):
-        inner = self.inner
-        grid = (rows, inner.channels // inner.threads, 1)
+        # No local alias of `self.inner`: a Python object cannot cross the run-time `if`.
+        grid = (rows, self.inner.channels // self.inner.threads, 1)
+        block = (self.inner.threads, 1, 1)
         if cutlass.const_expr(live_rows_ptr is None):
-            inner.convolve(proj, weight, history, first, slots, out, history_stride).launch(
-                grid=grid, block=(inner.threads, 1, 1), stream=stream)
-            self.record(proj, slots, replay).launch(grid=grid, block=(inner.threads, 1, 1), stream=stream)
+            self.inner.convolve(proj, weight, history, first, slots, out, history_stride).launch(
+                grid=grid, block=block, stream=stream)
+            self.record(proj, slots, replay).launch(grid=grid, block=block, stream=stream)
         else:
             if rows > Int32(0):
-                inner.convolve(proj, weight, history, first, slots, out, history_stride, rows, live_rows_ptr).launch(
-                    grid=grid, block=(inner.threads, 1, 1), stream=stream)
-                self.record(proj, slots, replay, rows, live_rows_ptr).launch(
-                    grid=grid, block=(inner.threads, 1, 1), stream=stream)
+                self.inner.convolve(proj, weight, history, first, slots, out, history_stride, rows,
+                                    live_rows_ptr).launch(grid=grid, block=block, stream=stream)
+                self.record(proj, slots, replay, rows, live_rows_ptr).launch(grid=grid, block=block, stream=stream)
 
     @cute.jit
     def __call__(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
