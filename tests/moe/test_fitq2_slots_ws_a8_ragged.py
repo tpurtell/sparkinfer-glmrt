@@ -14,8 +14,9 @@ ragged layer's fixed-point shift. Three checks carry it:
   live block; ``test_fitq2_slots_ws_a8_ragged_cpu.py`` shows it on the CPU). FC1 within the emulator's rcp/ex2
   budget, FC2 bit for bit from the GPU's own activations. Ungated layers have no FC1 emulator: FC2 only.
 - **nothing is stored beyond a width** (:func:`assert_dead_regions_untouched`): the activation rows are filled with
-  0xFF before a run; the bytes of every block an expert does not have, and whole rows of experts without a block,
-  must still hold 0xFF.
+  0x5A before a run; the bytes of every block an expert does not have, and whole rows of experts without a block,
+  must still hold 0x5A. (Not 0xFF: a warp that wrongly stored the half of a tile that does not exist would write
+  the low byte of a NaN there, which is 0xFF.)
 
 Covered: all widths at the maximum (today's storage bytes and today's bits); random widths with 0, 1 and the
 maximum; every code of M and X with every weight region and row-scale table ending at an unmapped page (memcheck does
@@ -66,6 +67,7 @@ NANO = (768, 2048)                           # NemoChonk Nano: H768, up to 16 bl
 NANO_CODES = ("fq2p5", "fq3p5")
 NANO_WIDTHS = (0, 1, 2, 5, 16)               # the widths of the wide ungated layers (one uniform program each)
 ROWS = 256
+POISON = 0x5A                                # fill of the activation rows before a run (see the module docstring)
 STATS: Counter = Counter()
 NO_UNIFORM: dict = {}
 
@@ -229,6 +231,14 @@ def bind(layer, launch):
     return guard_bound_tables(b, layer.guarded) if layer.guarded is not None else b
 
 
+def run(x, w, ids, b, buffers):
+    """``t.run`` with the activation rows filled with :data:`POISON`."""
+    t.poison(buffers)
+    buffers.activated.view(torch.uint8).fill_(POISON)
+    buffers.output.fill_(float("nan"))
+    return t.run(x, w, ids, b, buffers, fresh=False)
+
+
 def act_rows(buffers, launch, m: int) -> torch.Tensor:
     """The FC1 result per route: ``[I]`` INT8 activations, then 8 bytes per 128-block (its scale first)."""
     inter = launch.intermediate_size
@@ -253,10 +263,10 @@ def dead_masks(layer, launch, ids):
 def assert_dead_regions_untouched(layer, launch, act, ids, label):
     imax, nb = launch.intermediate_size, launch.intermediate_size // 128
     dead_q, dead_sc = dead_masks(layer, launch, ids)
-    bad_q = int((act[:, :imax][dead_q] != 0xFF).sum())
+    bad_q = int((act[:, :imax][dead_q] != POISON).sum())
     assert bad_q == 0, f"{label}: {bad_q} activation bytes written beyond an expert's width"
     sc = act[:, imax: imax + 8 * nb].reshape(-1, nb, 8)
-    bad_sc = int((sc[dead_sc] != 0xFF).sum())
+    bad_sc = int((sc[dead_sc] != POISON).sum())
     assert bad_sc == 0, f"{label}: {bad_sc} block-scale bytes written beyond an expert's width"
     STATS["blocks beyond a width found untouched"] += int(dead_sc.sum())
 
@@ -391,7 +401,7 @@ def routes_for(layer, seed: int, rows: int = ROWS):
 def check(layer, parts, cls, x, ids, w, label, monkeypatch, *, uniform=True, emulate=True):
     launch, buffers = launch_for(cls, layer.shape, order=layer.order, gated=layer.gated)
     b = bind(layer, launch)
-    got = t.run(x, w, ids, b, buffers)
+    got = run(x, w, ids, b, buffers)
     act = act_rows(buffers, launch, int(x.shape[0])).clone()
     assert torch.isfinite(got.float()).all(), f"{label}: not finite"
     assert_dead_regions_untouched(layer, launch, act, ids, label)
@@ -603,6 +613,7 @@ def test_one_graph_replays_changing_routes(order, monkeypatch):
             x.copy_(xn), ids.copy_(idn), w.copy_(wn)
             want = t.run(x, w, ids, b, buffers)
             t.poison(buffers)
+            buffers.activated.view(torch.uint8).fill_(POISON)
             buffers.output.fill_(float("nan"))
             before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
             graph.replay()
@@ -646,7 +657,7 @@ def test_experts_without_a_block_on_the_token_accumulator(shape, gated, order, m
     label = f"experts without a block gated={gated} {order}"
     r = check(layer, parts, cls, x, ids, w, f"{label}: all routes", monkeypatch, uniform=False, emulate=False)
     assert not r.got.view(torch.int16).any(), f"{label}: a token of experts without a block is not +0.0"
-    assert bool((r.act == 0xFF).all()), f"{label}: activation bytes were written for experts without a block"
+    assert bool((r.act == POISON).all()), f"{label}: activation bytes were written for experts without a block"
     STATS["tokens of experts without a block that are +0.0"] += rows
     # Mixed tokens: random routes over all experts; row 5 again only experts without a block.
     _, ids_m, _ = t.inputs(shape[0], 1_538_003, rows=rows)

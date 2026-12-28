@@ -161,53 +161,74 @@ def _victim_block(buffers, launch, ids, rows):
     return q8, sc, others
 
 
-@pytest.mark.parametrize("exponent", [126, 125, 124, 122, 120, 116])
-def test_fc1_block_maximum_below_the_reciprocal_range(exponent, capsys):
-    """Today's kernel with one gate block of an expert at a row scale of ``2^-exponent`` under normal up rows: the
-    block's activations before the INT8 quantiser are of the order 1e-37. For a block maximum ``amax`` in
-    (2^-126, 3.7e-37] the quantiser multiplies by ``126.9995 / amax = inf``: a nonzero element becomes +-inf (low
-    byte 0), an element that is exactly 0 becomes 0 * inf = NaN (low byte of the GPU's NaN).
+def test_fc1_block_maximum_below_the_reciprocal_range(capsys):
+    """Today's kernel with one gate block of an expert at a row scale of 2^-126 under normal up rows, the input scaled
+    down in steps of 2 until the block's maximum before the INT8 quantiser (``amax``) passes through
+    (2^-126, 3.7e-37]. There the quantiser multiplies by ``126.9995 / amax = inf``: a nonzero element becomes +-inf
+    (low byte 0), an element that is exactly 0 becomes 0 * inf = NaN (low byte of the GPU's NaN).
 
-    Asserted: the output stays finite; nothing outside the block changes (the other blocks of the same routes, and
-    every token that does not route the expert, have the bits of the layer whose block has a row scale of 0).
-    Counted and printed: how many routes had ``amax`` in that range (from the stored block scale), what INT8 values
-    they got, and how many output values differ from the layer whose block is exactly 0."""
+    (With the test's normal input the maximum is far above the range: 2^-126 times the gate sum times the up value
+    times the H128 sum is of the order 1e-33. The range needs a 2^-126 gate block and a small input together.)
+
+    Asserted at every input scale: the output stays finite; nothing outside the block changes (the other blocks of
+    the same routes, and every token that does not route the expert, have the bits of the layer whose block has a
+    row scale of 0); every INT8 value of a block in the range is 0 or the NaN byte; and the whole output has the
+    bits of the layer whose block is exactly 0. Counted and printed: how many routes had ``amax`` in the range (from
+    the stored block scale) and what INT8 values they got.
+
+    Measured on a Spark (S10 gate, job #40361): 305 route blocks in the range over three input scales, all of their
+    39040 INT8 values 0, no output bit different. No element was exactly 0, so 0 * inf did not occur; by the
+    arithmetic above it stores -1 beside a block scale of ``amax / (127 * sqrt(128))``, one step of a block whose
+    own values are dropped. With the FP16 gate (SM120) the tiny gate values underflow to 0 before the quantiser."""
     codes, fc1, fc2 = t.make_layer("T5", "split")
     cls = ws8s_class_for([t.MARKERS[c] for c in codes])
     rows = 256
-    x, ids, w = t.inputs(t.QWEN[0], 1_537_350, rows=rows)
+    x1, ids, w = t.inputs(t.QWEN[0], 1_537_350, rows=rows)
     zero, _ = tiny_layer(codes, fc1, fc2, "gate_block", value=0.0)
-    launch, buffers, b0, got0 = _run(zero, cls, x, ids, w)
-    q0, sc0, others0 = _victim_block(buffers, launch, ids, rows)
-    assert not q0.any() and not sc0.view(torch.int32).any(), "a block with a row scale of 0 is not 0"
-    layer, _ = tiny_layer(codes, fc1, fc2, "gate_block", value=2.0 ** -exponent)
-    launch, buffers, b, got = _run(layer, cls, x, ids, w)
-    q8, sc, others = _victim_block(buffers, launch, ids, rows)
-    assert b.fitq_ws_a8_accum_shift == b0.fitq_ws_a8_accum_shift
-    assert torch.isfinite(got.float()).all(), f"2^-{exponent}: the output is not finite"
-    assert torch.isfinite(sc).all(), f"2^-{exponent}: a block scale is not finite"
-    assert torch.equal(others, others0), f"2^-{exponent}: other blocks of the expert's routes changed"
+    layer, _ = tiny_layer(codes, fc1, fc2, "gate_block", value=TINY)
     away = ~(ids == VICTIM).any(dim=1)
-    t.assert_same_bits(got[away], got0[away], f"2^-{exponent}: tokens that do not route expert {VICTIM}")
-    amax = sc.double().abs() / A_SC_FACTOR
-    crit = (amax > TINY * (1 + 1e-3)) & (amax <= RCP_INF_BELOW * (1 - 1e-3))
-    below = (amax > 0) & (amax <= TINY * (1 - 1e-3))
-    above = amax > RCP_INF_BELOW * (1 + 1e-3)
-    qc = q8[crit]
-    diff = got.view(torch.int16) != got0.view(torch.int16)
-    worst = float((got.float() - got0.float()).abs().max())
-    line = (f"2^-{exponent}: {sc.numel()} routes of expert {VICTIM}; block maximum 0: {int((amax == 0).sum())}, "
-            f"up to 2^-126: {int(below.sum())}, in (2^-126, 3.7e-37]: {int(crit.sum())}, above: {int(above.sum())}; "
-            f"INT8 values of the routes in the range: {int((qc == 0).sum())} zero, {int((qc == 0xFF).sum())} minus "
-            f"one, {int(((qc != 0) & (qc != 0xFF)).sum())} other; INT8 values that are not 0 where the maximum is "
-            f"up to 2^-126: {int((q8[below] != 0).sum())}; output values that differ from the block-is-0 layer: "
-            f"{int(diff.sum())} of {diff.numel()} (largest difference {worst:.3e}, largest output "
+    lines = []
+    for step in range(0, 17):
+        x = (x1.float() * 2.0 ** -step).to(x1.dtype)
+        launch, buffers, b0, got0 = _run(zero, cls, x, ids, w)
+        q0, sc0, others0 = _victim_block(buffers, launch, ids, rows)
+        assert not q0.any() and not sc0.view(torch.int32).any(), "a block with a row scale of 0 is not 0"
+        launch, buffers, b, got = _run(layer, cls, x, ids, w)
+        q8, sc, others = _victim_block(buffers, launch, ids, rows)
+        label = f"input x 2^-{step}"
+        assert b.fitq_ws_a8_accum_shift == b0.fitq_ws_a8_accum_shift
+        assert torch.isfinite(got.float()).all(), f"{label}: the output is not finite"
+        assert torch.isfinite(sc).all(), f"{label}: a block scale is not finite"
+        assert torch.equal(others, others0), f"{label}: other blocks of the expert's routes changed"
+        t.assert_same_bits(got[away], got0[away], f"{label}: tokens that do not route expert {VICTIM}")
+        amax = sc.double().abs() / A_SC_FACTOR
+        crit = (amax > TINY * (1 + 1e-3)) & (amax <= RCP_INF_BELOW * (1 - 1e-3))
+        below = (amax > 0) & (amax <= TINY * (1 - 1e-3))
+        above = amax > RCP_INF_BELOW * (1 + 1e-3)
+        qc = q8[crit]
+        assert not ((qc != 0) & (qc != 0xFF)).any(), f"{label}: an INT8 value in the range is neither 0 nor the NaN byte"
+        t.assert_same_bits(got, got0, f"{label}: the layer whose block is exactly 0")
+        diff = got.view(torch.int16) != got0.view(torch.int16)
+        worst = float((got.float() - got0.float()).abs().max())
+        lines.append(
+            f"{label}: amax {float(amax.min()):.2e}..{float(amax.max()):.2e}; routes with amax 0: "
+            f"{int((amax == 0).sum())}, up to 2^-126: {int(below.sum())}, in the range: {int(crit.sum())}, above: "
+            f"{int(above.sum())}; INT8 of the routes in the range: {int((qc == 0).sum())} zero, "
+            f"{int((qc == 0xFF).sum())} minus one, {int(((qc != 0) & (qc != 0xFF)).sum())} other; nonzero INT8 at or "
+            f"below 2^-126: {int((q8[below | (amax == 0)] != 0).sum())}; outputs that differ from the block-is-0 "
+            f"layer: {int(diff.sum())} of {diff.numel()} (largest difference {worst:.3e}, largest output "
             f"{float(got0.float().abs().max()):.3e})")
+        CHECKS["fc1 quantiser: routes with a block maximum in (2^-126, 3.7e-37]"] += int(crit.sum())
+        CHECKS["fc1 quantiser: INT8 values of minus one from 0 * inf"] += int((qc == 0xFF).sum())
+        CHECKS["fc1 quantiser: INT8 values that are neither 0 nor minus one in the range"] += int(
+            ((qc != 0) & (qc != 0xFF)).sum())
+        CHECKS["fc1 quantiser: output values that differ from the block-is-0 layer"] += int(diff.sum())
+        if getattr(launch.kernel, "ws_fp16_gate", False):
+            CHECKS["fc1 quantiser: FP16 gate (the tiny gate block underflows before the quantiser)"] += 1
     with capsys.disabled():
-        print("\n#1537 FC1 quantiser: " + line)
-    CHECKS["fc1 quantiser: routes with a block maximum in (2^-126, 3.7e-37]"] += int(crit.sum())
-    CHECKS["fc1 quantiser: INT8 values of minus one from 0 * inf"] += int((qc == 0xFF).sum())
-    CHECKS["fc1 quantiser: output values that differ from the block-is-0 layer"] += int(diff.sum())
+        print("\n#1537 FC1 quantiser, " + str(int((ids == VICTIM).sum())) + f" routes of expert {VICTIM}:")
+        for line in lines:
+            print("  " + line)
 
 
 def test_zz_every_check_ran(capsys):
@@ -220,6 +241,7 @@ def test_zz_every_check_ran(capsys):
         pytest.skip("no other test of this file ran in this session")
     need = [f"{where}: tokens away from the tiny expert with the plain layer's bits"
             for where in ("down_block", "down_expert")]
-    need.append("fc1 quantiser: routes with a block maximum in (2^-126, 3.7e-37]")
+    if not CHECKS["fc1 quantiser: FP16 gate (the tiny gate block underflows before the quantiser)"]:
+        need.append("fc1 quantiser: routes with a block maximum in (2^-126, 3.7e-37]")
     missing = [name for name in need if not CHECKS[name]]
     assert not missing, f"checks that never ran: {missing}"
