@@ -22,10 +22,10 @@ program's wherever that program runs the same kernel family (the FP32 order depe
 consumers and the SM120 cooperative FC2 kernel are the stock methods copied with small edits marked ``[slots]``; the
 paired classes stay untouched (they remain the comparators and the default route until the switch-over, ticket (g)).
 
-Width classes (ticket (p) RESULTS.md section 4, signed off by agy and codex): ``L`` = fq0p5 .. fq2p5, ``M`` = L +
-fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6, ``X`` = H + fq5p5. A layer runs the smallest class holding all
+Width classes (ticket (p) RESULTS.md section 4, signed off by agy and codex): ``M`` = fq0p5 .. fq4,
+``X`` = the whole ladder (#1477: the classes L and H are gone). A layer runs the smallest class holding all
 its codes. Shared rings are sized by the class's widest tile. ``ws_wide`` (the ``2 * dot - row_sum`` recovery of
-fq5 and fq5p5, with A-side row sums) exists only in classes H and X and only in those codes' bodies.
+fq5 and fq5p5, with A-side row sums) exists only in class X and only in those codes' bodies.
 
 Kernel families (as the paired planner picks them):
 
@@ -102,16 +102,13 @@ WS8S_MARKERS: dict[str, int] = {
     "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
     "fq5p5": 10355, "fq6": 1046,
 }
-# Width classes (ticket (p) RESULTS.md section 4): nested menus in width order.
+# Width classes (ticket (p) RESULTS.md section 4): M up to fq4, X the whole ladder (#1477: L and H are gone).
 WS8S_CLASSES: dict[str, tuple[str, ...]] = {
-    "L": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5"),
     "M": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4"),
-    "H": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
-          "fq5", "fq6"),
     "X": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
           "fq5", "fq5p5", "fq6"),
 }
-WS8S_CLASS_ORDER = ("L", "M", "H", "X")
+WS8S_CLASS_ORDER = ("M", "X")
 # Codes with a body in the SM120 cooperative FC2.
 WS8S_COOP_CODES = ("fq2", "fq3")
 # Stored-width aliases of the k8 markers (read as their code; refused where the canonical marker is required).

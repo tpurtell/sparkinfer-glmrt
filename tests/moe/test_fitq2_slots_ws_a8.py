@@ -631,7 +631,7 @@ def test_ws8s_same_bits_on_every_class_holding_the_codes(set_name):
     x, ids, w = inputs(QWEN[0], 1_053_400)
     layer, _ = build_layer(QWEN, codes, fc1, fc2)
     want = None
-    for cls in ("L", "M", "H")[("L", "M", "H").index(own):]:
+    for cls in ("M", "X")[("M", "X").index(own):]:
         launch, buffers = launch_for(cls, CAP, QWEN)
         got = run(x, w, ids, bind(layer, launch), buffers)
         if want is None:
@@ -645,8 +645,8 @@ def test_ws8s_planner_entries():
     from b12x.moe._shared.kernels.w4a16.fitq2_slots import compile_fitq2_slots
 
     common = ws_options(QWEN, 64)
-    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
-                       (("fq1p75", "fq3", "fq6"), "H"), (("fq4", "fq5"), "H"), (("fq2p5",), "L")):
+    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "M"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
+                       (("fq1p75", "fq3", "fq6"), "X"), (("fq4", "fq5"), "X"), (("fq2p5",), "M")):
         launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)
         assert launch.slot_class == cls and launch.path == "a8_prefill"
         assert launch.code_menu == tuple(MARKERS[c] for c in WS8S_CLASSES[cls])
@@ -662,7 +662,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.moe import test_fitq2_slots_ws_a8 as t
 codes, fc1, fc2 = t.make_layer("T1", "run2")
 layer, _ = t.build_layer(t.QWEN, codes, fc1, fc2)
-launch, buffers = t.launch_for("L", 64, t.QWEN)
+launch, buffers = t.launch_for("M", 64, t.QWEN)
 b = t.bind(layer, launch)
 x, ids, w = t.inputs(t.QWEN[0], 7, rows=64)
 torch.cuda.synchronize()
@@ -702,7 +702,7 @@ def test_ws8s_repeat_under_load(set_name, rows):
     x, ids, w = inputs(QWEN[0], 1_053_900 + rows, rows=rows)
     lcodes, l1, l2 = make_layer("T6", "run2")
     load_layer, _ = build_layer(QWEN, lcodes, l1, l2)
-    load_launch, _ = launch_for("H", 1024, QWEN)
+    load_launch, _ = launch_for("X", 1024, QWEN)
     sms = int(torch.cuda.get_device_properties(x.device).multi_processor_count)
     load_buffers = make_fitq2_slots_ws_a8_buffers(load_launch, device=x.device, sms=sms)
     lb = bind(load_layer, load_launch)

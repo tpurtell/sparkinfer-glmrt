@@ -1,6 +1,6 @@
 """#1053 ticket (d): the A16 decode slot planner, class menus and C6 shared layouts on the CPU (no GPU, no compile).
 
-- C6 classes (L = six low codes + fq2, M = + fq3, fq6, H = + fq4) and the generic classes; which kernel a layer takes;
+- the C6 class (M = six low codes + fq2, fq3, fq6) and the generic classes; which kernel a layer takes;
 - every C6 code keeps the ring its own flat program has, every class fits C6's 4 CTAs/SM, and no code's region
   reaches the zero row or the control words;
 - the slot ABI host checks on the A16 path (fq5 decodes there, stored-width aliases are refused), the A16 default
@@ -29,15 +29,11 @@ def _markers(*kinds):
     return tuple(M[k] for k in kinds)
 
 
-def test_c6_classes_nested_and_fq4_is_the_top():
-    assert c6s.C6S_CLASSES["L"] == LOWS + ("fq2",)
-    assert set(c6s.C6S_CLASSES["L"]) < set(c6s.C6S_CLASSES["M"]) < set(c6s.C6S_CLASSES["H"])
-    assert set(c6s.C6S_CLASSES["M"]) - set(c6s.C6S_CLASSES["L"]) == {"fq3", "fq6"}
-    assert set(c6s.C6S_CLASSES["H"]) - set(c6s.C6S_CLASSES["M"]) == {"fq4"}
-    assert c6s.c6s_class_for_kinds(("fq1p25", "fq1p75", "fq2")) == "L"
+def test_c6_has_class_m_only_and_no_fq4():
+    assert c6s.C6S_CLASSES == {"M": LOWS + ("fq2", "fq3", "fq6")} and c6s.C6S_CLASS_ORDER == ("M",)
+    assert c6s.c6s_class_for_kinds(("fq1p25", "fq1p75", "fq2")) == "M"
     assert c6s.c6s_class_for_kinds(("fq1p75", "fq3", "fq6")) == "M"
-    assert c6s.c6s_class_for_kinds(("fq0p75", "fq2", "fq4")) == "H"
-    for kinds in (("fq2p5",), ("fq1", "fq3p5"), ("fq4p5",), ("fq5",)):
+    for kinds in (("fq2p5",), ("fq1", "fq3p5"), ("fq4p5",), ("fq5",), ("fq4",), ("fq0p75", "fq2", "fq4")):
         assert c6s.c6s_class_for_kinds(kinds) is None
     assert c6s.c6s_class_menu("M") == _markers(*LOWS, "fq2", "fq3", "fq6")
     with pytest.raises(ValueError, match="unknown class"):
@@ -51,7 +47,7 @@ def test_generic_classes_cover_every_a16_code():
     for a, b in zip(a16g.A16G_CLASS_ORDER, a16g.A16G_CLASS_ORDER[1:], strict=False):
         assert set(a16g.A16G_CLASSES[a]) < set(a16g.A16G_CLASSES[b])
     assert a16g.a16g_class_for(_markers("fq1", "fq1p5", "fq2p5")) == a16g.A16G_CLASS_ORDER[0]
-    assert a16g.a16g_class_for(_markers("fq4", "fq5")) == "H"
+    assert a16g.a16g_class_for(_markers("fq4", "fq5")) == "X"
     assert a16g.a16g_class_for(_markers("fq4", "fq5p5")) == a16g.A16G_CLASS_ORDER[-1] == "X"
 
 
@@ -65,7 +61,7 @@ def _flat_ring(bits, tile_n, a_slab):
     if bits in FITQ_LOW_LAYOUTS or bits == 6:
         depth = dict(zip((*FITQ_LOW_LAYOUTS, 6), _FLAT_DEPTHS[tile_n, a_slab], strict=True))[bits]
         return depth, 32 * (tile_n // 16) * trellis_tile_u32(bits)
-    return (3 if bits == 4 and tile_n == 64 else 4), 32 * (tile_n // 16) * 8 * bits
+    return 4, 32 * (tile_n // 16) * 8 * bits
 
 
 @pytest.mark.parametrize(("tile_n", "a_slab"), [(64, A_SLAB_M1), (64, A_SLAB_FULL), (32, A_SLAB_FULL)])
@@ -107,11 +103,11 @@ def test_slot_kernels_never_reassign_a_device_parameter():
 
 
 def test_a16_plan_picks_c6_where_every_code_has_a_body():
-    assert fs.a16s_plan(_markers("fq1p25", "fq1p75", "fq2")) == ("c6", "L")
-    assert fs.a16s_plan(_markers("fq0p75", "fq1p25")) == ("c6", "L")          # low + low on C6 (was generic)
+    assert fs.a16s_plan(_markers("fq1p25", "fq1p75", "fq2")) == ("c6", "M")
+    assert fs.a16s_plan(_markers("fq0p75", "fq1p25")) == ("c6", "M")          # low + low on C6 (was generic)
     assert fs.a16s_plan(_markers("fq0p5", "fq1p25", "fq2", "fq3")) == ("c6", "M")
     assert fs.a16s_plan(_markers("fq1p75", "fq3", "fq6")) == ("c6", "M")
-    assert fs.a16s_plan(_markers("fq0p75", "fq2", "fq4")) == ("c6", "H")
+    assert fs.a16s_plan(_markers("fq0p75", "fq2", "fq4")) == ("generic", "X")  # fq4 has no C6 class (#1477)
     g = a16g.a16g_class_for
     assert fs.a16s_plan(_markers("fq1", "fq1p5", "fq2p5")) == ("generic", g(_markers("fq1", "fq1p5", "fq2p5")))
     assert fs.a16s_plan(_markers("fq4", "fq5")) == ("generic", g(_markers("fq4", "fq5")))
@@ -119,8 +115,8 @@ def test_a16_plan_picks_c6_where_every_code_has_a_body():
     assert fs.a16s_plan(None, slot_class="M", slot_kernel="c6") == ("c6", "M")
     with pytest.raises(ValueError, match="no c6 A16 decode class"):
         fs.a16s_plan(_markers("fq1", "fq2p5"), slot_kernel="c6")
-    with pytest.raises(ValueError, match="not all in c6 class L"):
-        fs.a16s_plan(_markers("fq1", "fq3"), slot_class="L", slot_kernel="c6")
+    with pytest.raises(ValueError, match="no c6 A16 decode class"):
+        fs.a16s_plan(_markers("fq1", "fq4"), slot_class="M", slot_kernel="c6")
     with pytest.raises(ValueError, match="needs SM120"):
         fs.a16s_plan(_markers("fq1",), slot_kernel="c6", c6_ok=False)
     with pytest.raises(ValueError, match="1..4 distinct"):
@@ -146,14 +142,14 @@ def test_a16_path_validation_takes_fq5_and_refuses_aliases():
     fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=menu, gated=True,
                            descriptor_bits=9, experts=4, path="a16_decode")
     with pytest.raises(ValueError):
-        fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=fs.a8s_class_menu("H"),
+        fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=fs.a8s_class_menu("M"),
                                gated=True, descriptor_bits=9, experts=4)
     with pytest.raises(ValueError, match="stored-width alias"):
         fs.validate_slot_layer((4, 6), _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=menu, gated=True,
                                descriptor_bits=9, experts=4, path="a16_decode")
     with pytest.raises(ValueError, match="not in the binary's menu"):
         fs.validate_slot_layer(_markers("fq1", "fq2p5"), _counts(2, fc1, fc2), _rows(2, fc1, fc2),
-                               menu=c6s.c6s_class_menu("L"), gated=True, descriptor_bits=9, experts=4,
+                               menu=c6s.c6s_class_menu("M"), gated=True, descriptor_bits=9, experts=4,
                                path="a16_decode")
     with pytest.raises(ValueError, match="unknown path"):
         fs.validate_slot_layer(codes, _counts(2, fc1, fc2), _rows(2, fc1, fc2), menu=menu, gated=True,

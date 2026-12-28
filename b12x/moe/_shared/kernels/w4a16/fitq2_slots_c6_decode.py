@@ -2,7 +2,7 @@
 
 The slot ABI of ticket (b) (:mod:`.fitq2_slots`) on C6's persistent decode kernel
 (:class:`W4A16MixedTrellisSM120FitqDecode`, through the #1052 native-width subclass
-:class:`W4A16MixedTrellisSM120FitqLowDecode`, so low codes and fq6 decode natively and fq2 / fq3 / fq4 keep C6's
+:class:`W4A16MixedTrellisSM120FitqLowDecode`, so low codes and fq6 decode natively and fq2 / fq3 keep C6's
 k8 paths). One class binary per (geometry, capacity, width class, tile order) serves every gated layer whose codes
 lie in the class menu. Per FC1 / FC2 work item the persistent kernel:
 
@@ -18,15 +18,13 @@ code, so an expert's bits equal the paired and flat programs' (the FP32 order de
 instructions are the paired ones. What differs from the paired kernels is shared memory only:
 
 - every code keeps the ring its own flat program has (``c6s_code_ring``: low codes about 8 KiB in flight, k8 codes
-  4 stages, fq4 / fq6 3 on N64, trimmed under the 4-CTA budget exactly as #1052 trims), in its own layout
+  4 stages, fq6 3 on N64, trimmed under the 4-CTA budget exactly as #1052 trims), in its own layout
   (``a_off`` / ``fold_off`` per code, compile-time per body); the CTA's shared block is the class maximum, and
   the zero row and the control words sit past every code's region. A paired program shares one A region of the
   deepest ring and one B region of the largest, so its low ring is often shallower than here, never deeper.
 
-Width classes (#1053 ticket (p), RESULTS.md section 3): ``L`` = the six low codes + fq2, ``M`` = L + fq3, fq6,
-``H`` = M + fq4. fq4 switches the whole binary to C6's T4 sizing (tile N, narrow N32 at one row, the full A slab),
-as the paired low + fq4 programs do; fq6 does not. A layer runs the smallest class holding all its codes. fq2p5,
-fq3p5, fq4p5 and fq5 have no C6 body: such layers run the generic A16 decode on slots.
+One width class (#1477): ``M`` = the six low codes + fq2, fq3, fq6. Every other code, fq4 included, has no C6
+class: such layers run the generic A16 decode on slots.
 
 The paired classes are untouched: they stay the comparators and the fallback until the switch-over (DESIGN-1053 D7).
 Only the single-kernel persistent schedule is built; C6's multi-kernel fallback (taken when
@@ -54,7 +52,7 @@ from b12x._lib.intrinsics import (
     st_shared_i32,
     st_shared_v4_u32,
 )
-from b12x.gemm.trellis_linear._fitq import FITQ_Q4K6, FITQ_T4
+from b12x.gemm.trellis_linear._fitq import FITQ_Q4K6
 from b12x.moe._shared.trellis_codebooks import FITQ_LOW_LAYOUTS, trellis_tile_u32
 
 from .fitq2_lowbit_sm120 import _FQ6_BITS, _LOW_RING_DEPTH, _LOW_RING_TARGET_BYTES, W4A16MixedTrellisSM120FitqLowDecode
@@ -92,19 +90,16 @@ from .mixed_trellis_k4 import (
 
 C6S_VERSION = 2
 C6S_SLOTS = 4
-# FITQ 2.0 kinds of the C6 class menus (ticket (p) RESULTS.md section 3), nested; fq4 = the T4 sizing switch.
+# FITQ 2.0 kinds of the C6 class menu (ticket (p) RESULTS.md section 3).
 _LOW_KINDS = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75")
 C6S_CLASSES: dict[str, tuple[str, ...]] = {
-    "L": _LOW_KINDS + ("fq2",),
     "M": _LOW_KINDS + ("fq2", "fq3", "fq6"),
-    "H": _LOW_KINDS + ("fq2", "fq3", "fq6", "fq4"),
 }
-C6S_CLASS_ORDER = ("L", "M", "H")
+C6S_CLASS_ORDER = ("M",)
 # Planner markers (the runtime code ids) of the C6 codes, and their kernel stream widths (trellis_bits).
 C6S_MARKERS = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
-               "fq2": 2020, "fq3": 2030, "fq4": 4, "fq6": 1046}
-C6S_STREAM_BITS = {**{k: v for k, v in C6S_MARKERS.items() if k in _LOW_KINDS}, "fq2": 2, "fq3": 3, "fq4": 4,
-                   "fq6": _FQ6_BITS}
+               "fq2": 2020, "fq3": 2030, "fq6": 1046}
+C6S_STREAM_BITS = {**{k: v for k, v in C6S_MARKERS.items() if k in _LOW_KINDS}, "fq2": 2, "fq3": 3, "fq6": _FQ6_BITS}
 _SM_SMEM = 102400
 _CTA_RESERVE = 1024
 
@@ -129,8 +124,8 @@ def c6s_class_for_kinds(kinds) -> str | None:
 
 def c6s_code_ring(stream_bits: int, tile_n: int, a_slab_bytes: int, ctas: int, ovr: dict) -> tuple[int, int]:
     """``(depth, slab bytes)`` of one code's B ring: the ring its flat program has (#1052 ``_native_rings`` with
-    both tiers equal; C6's ``_b_ring`` for fq2 / fq3 / fq4): low codes ``clamp(ceil(8 KiB / slab), 4, 8)``,
-    fq4 / fq6 3 on N64, others 4, then low rings cut down to 4 and fq6 down to 2 until its layout fits ``ctas``."""
+    both tiers equal; C6's ``_b_ring`` for fq2 / fq3): low codes ``clamp(ceil(8 KiB / slab), 4, 8)``,
+    fq6 3 on N64, others 4, then low rings cut down to 4 and fq6 down to 2 until its layout fits ``ctas``."""
     b = int(stream_bits)
     slab = 32 * (tile_n // 16) * trellis_tile_u32(b)
     if "stages" in ovr:
@@ -140,7 +135,7 @@ def c6s_code_ring(stream_bits: int, tile_n: int, a_slab_bytes: int, ctas: int, o
         depth = min(hi, max(lo, -(-_LOW_RING_TARGET_BYTES // slab)))
         floor = lo
     else:
-        depth = 3 if b in (4, _FQ6_BITS) and tile_n == 64 else 4
+        depth = 3 if b == _FQ6_BITS and tile_n == 64 else 4
         floor = 2 if b == _FQ6_BITS else depth
     budget = _SM_SMEM // int(ctas)
     while depth > floor and c6s_layout(tile_n, {b: (depth, slab)}, a_slab_bytes)[-1] * 4 + _CTA_RESERVE > budget:
@@ -191,7 +186,7 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
         if bits != want:
             raise ValueError(f"C6 A16 decode slots: class {slot_class} menu needs stream widths {want}, got {bits}")
         for t in menu_tiers:
-            if not (t.fc1.fitq_q or t.fc1.fitq_code in (FITQ_T4, FITQ_Q4K6)):
+            if not (t.fc1.fitq_q or t.fc1.fitq_code == FITQ_Q4K6):
                 raise ValueError(f"C6 A16 decode slots: tier code {t.fc1.fitq_code} has no C6 body")
         # Read by the width hooks the base constructor calls.
         self.slot_class = slot_class
@@ -238,11 +233,10 @@ class W4A16MixedTrellisSM120FitqDecodeSlots(W4A16MixedTrellisSM120FitqLowDecode)
 
     # -------------------------------------------------------------- class-wide width hooks
     def _sm120_tier_widths_supported(self) -> bool:
-        return all(b in FITQ_LOW_LAYOUTS or b in (2, 3, 4, _FQ6_BITS) for b in self.menu_bits)
+        return all(b in FITQ_LOW_LAYOUTS or b in (2, 3, _FQ6_BITS) for b in self.menu_bits)
 
     def _sm120_sizing_bits(self) -> int:
-        # fq4 in the menu switches the binary to C6's T4 sizing (the paired low + fq4 rule).
-        return 4 if 4 in self.menu_bits else 3
+        return 3
 
     def _b_ring(self, bits: int, tile_n: int, ovr: dict) -> tuple[int, int]:
         key = (int(bits), int(tile_n))

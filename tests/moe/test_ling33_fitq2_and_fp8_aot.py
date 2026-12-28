@@ -43,7 +43,7 @@ def test_ling33_slot_exports(arch):
         shards.append((256, 640))
     for experts, width in shards:
         for act, limit in (("silu", None), ("silu_post_clamp", 10.0)):
-            for cls in "LMHX":
+            for cls in "MX":
                 cells = {(p["path"], p["cap"]) for p in programs if
                          (p["experts"], p["width"], p["activation"], p["swiglu_limit"], p["cls"]) ==
                          (experts, width, act, limit, cls)}

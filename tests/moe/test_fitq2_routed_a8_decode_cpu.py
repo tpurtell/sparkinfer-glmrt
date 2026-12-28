@@ -561,9 +561,9 @@ def test_cache_key_includes_code_constants(monkeypatch):
     _mk = _make_cpu_kernel_fixture(2048, 512)
 
     def _slot_key():
-        tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES["L"])
+        tiers = tuple(_mk(4, MARKERS[k]) for k in a8s.A8S_CLASSES["M"])
         return a8s.W4A16MixedTrellisFitqA8DecodeSlots(
-            driver=_mk(8, MARKERS["fq2p5"]), menu_tiers=tiers, slot_class="L", sm121=False
+            driver=_mk(8, MARKERS["fq2p5"]), menu_tiers=tiers, slot_class="M", sm121=False
         ).__cache_key__
 
     base_slot = _slot_key()

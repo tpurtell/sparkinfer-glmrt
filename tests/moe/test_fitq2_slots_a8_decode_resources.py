@@ -25,24 +25,24 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # (arch, geometry, class, GEMM, nt, b_sub) -> CTAs/SM; measured 2026-12-26 (#1361: the 8-tile routes of SM120's L and M have 128 threads now).
 GOLDEN = {
-    **{("sm_120a", g, c, fc, 8, 0): n for g in ("q4", "glmf", "nemo") for c, n in (("L", 4), ("M", 4), ("H", 3))
-       for fc in ("FC1", "FC2")},
-    **{("sm_120a", g, "L", fc, 4, 0): 6 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
-    **{("sm_120a", g, c, fc, 4, 0): 5 for g in ("q4", "glmf", "nemo") for c in "MH" for fc in ("FC1", "FC2")},
-    ("sm_120a", "q4", "L", "FC1", 2, 2): 3, ("sm_120a", "q4", "M", "FC1", 2, 2): 3,
-    ("sm_120a", "q4", "H", "FC1", 2, 2): 2,
-    **{("sm_120a", "nemo", c, "FC2", 2, 1): 3 for c in "LMH"},
-    # SM121: every class takes the routes of tiles below 32 words (#1477), so H and X have the residency of L and M.
-    # H has one route per GEMM and geometry there: Qwen4's FC1 (32 N16 tiles) stays on 4 tiles at every row count.
-    **{("sm_121a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LMH" for fc in ("FC1", "FC2")
-       if (g, c, fc) != ("q4", "H", "FC1")},
-    ("sm_121a", "q4", "L", "FC1", 4, 0): 6, ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
-    ("sm_121a", "q4", "H", "FC1", 4, 0): 5,
-    # Class X (#1193): class H's residency on every route.
+    **{("sm_120a", g, "M", fc, nt, 0): n for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")
+       for nt, n in ((8, 4), (4, 5))},
+    ("sm_120a", "q4", "M", "FC1", 2, 2): 3, ("sm_120a", "nemo", "M", "FC2", 2, 1): 3,
+    # SM121: every class takes the routes of tiles below 32 words (#1477).
+    **{("sm_121a", g, "M", fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for fc in ("FC1", "FC2")},
+    ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
+    # Class X (#1193): measured on GLM Flash and Hy4-flash.
     **{("sm_120a", g, "X", fc, nt, 0): n for g in ("glmf", "glmf2", "hy4f", "hy4f2") for fc in ("FC1", "FC2")
        for nt, n in ((4, 5), (8, 3))},
     ("sm_120a", "glmf2", "X", "FC1", 2, 1): 3, ("sm_120a", "hy4f2", "X", "FC1", 2, 2): 2,
     **{("sm_121a", g, "X", fc, 8, 0): 3 for g in ("glmf", "glmf2", "hy4f", "hy4f2") for fc in ("FC1", "FC2")},
+    # Class X on Qwen4 MoE and NemoChonk (#1477): the figures measured for the removed class H, whose residency X has
+    # on every route. Not measured on X itself before this commit.
+    **{("sm_120a", g, "X", fc, nt, 0): n for g in ("q4", "nemo") for fc in ("FC1", "FC2") for nt, n in ((4, 5), (8, 3))},
+    ("sm_120a", "q4", "X", "FC1", 2, 2): 2, ("sm_120a", "nemo", "X", "FC2", 2, 1): 3,
+    # X has one route per GEMM and geometry on SM121: Qwen4's FC1 (32 N16 tiles) stays on 4 tiles at every row count.
+    ("sm_121a", "q4", "X", "FC1", 4, 0): 5, ("sm_121a", "q4", "X", "FC2", 8, 0): 3,
+    **{("sm_121a", "nemo", "X", fc, 8, 0): 3 for fc in ("FC1", "FC2")},
 }
 
 _WORKER = r'''
@@ -58,9 +58,8 @@ RES = re.compile(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOC
 GEOMS = {"q4": (2048, 512, 256, 8, "silu"), "glmf": (4096, 2048, 288, 8, "silu"),
          "nemo": (768, 4096, 512, 10, "clamped_relu2"), "glmf2": (4096, 1024, 288, 8, "silu"),
          "hy4f": (1536, 1536, 512, 16, "silu"), "hy4f2": (1536, 768, 512, 16, "silu")}
-CASES = [("q4", c, o) for c in "LMH" for o in ("input_major", "n64_major")] + [
-    ("glmf", "L", "input_major"), ("glmf", "M", "n64_major"), ("glmf", "H", "input_major"),
-    ("nemo", "L", "n64_major"), ("nemo", "M", "input_major"), ("nemo", "H", "n64_major"),
+CASES = [("q4", c, o) for c in "MX" for o in ("input_major", "n64_major")] + [
+    ("glmf", "M", "n64_major"), ("nemo", "M", "input_major"), ("nemo", "X", "n64_major"),
     ("glmf", "X", "input_major"), ("glmf2", "X", "n64_major"),
     ("hy4f", "X", "n64_major"), ("hy4f2", "X", "input_major")]
 dump = os.environ["CUTE_DSL_DUMP_DIR"]

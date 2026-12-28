@@ -283,7 +283,7 @@ def test_ws16s_same_bits_on_every_class_holding_the_codes(set_name):
     x, ids, w = inputs(QWEN[0], 1_053_400)
     layer, oracle_args = build_layer(QWEN, codes, fc1, fc2)
     want = oracle(x, ids, w, *oracle_args)
-    for slot_class in ("L", "M", "H")[("L", "M", "H").index(own):]:
+    for slot_class in ("M", "X")[("M", "X").index(own):]:
         for cap, dynamic in ((ROWS, True), (ROWS, False), (2048, True)):
             launch, buffers = launch_for(slot_class, cap, QWEN, dynamic=dynamic)
             got = run(launch, buffers, bind(layer, launch), x, ids, w, ROWS).clone()
@@ -326,8 +326,8 @@ def test_ws16s_compile_mixed_trellis_tier_bits_entry():
                   max_m_blocks=(slots + BLOCK - 1) // BLOCK, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
                   trellis_codebook="fitq", moe_block_size=BLOCK, warp_specialized=True, ws_dynamic_tiles=True)
-    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
-                       (("fq1p75", "fq3", "fq6"), "H"), (("fq4", "fq5"), "H"), (("fq2p5",), "L")):
+    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "M"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
+                       (("fq1p75", "fq3", "fq6"), "X"), (("fq4", "fq5"), "X"), (("fq2p5",), "M")):
         launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)
         assert launch.slot_class == cls and launch.slot_count == 4 and launch.path == "a16_prefill"
         assert launch.code_menu == tuple(MARKERS[c] for c in WS16S_CLASSES[cls])
@@ -356,7 +356,7 @@ if case == "missing_leaf":
         assert len(kept) == len(self.dispatch_order) - 1
         self.dispatch_order = kept
     _WsA16SlotsMixin._slots_setup = without_fq2
-launch, buffers = t.launch_for("L", 1024, t.QWEN)
+launch, buffers = t.launch_for("M", 1024, t.QWEN)
 x, ids, w = t.inputs(t.QWEN[0], 7, rows=256)
 def bound(pattern):
     codes, fc1, fc2 = t.make_layer("T1", pattern)
@@ -418,7 +418,7 @@ def test_ws16s_repeat_under_load_bitwise(set_name, rows, order):
     x, ids, w = inputs(QWEN[0], 1_053_800 + rows, rows=rows)
     lcodes, l1, l2 = make_layer("T6", "run2")
     load_layer, _ = build_layer(QWEN, lcodes, l1, l2, order=order)
-    load_launch, _ = launch_for("H", ROWS, QWEN, order=order)
+    load_launch, _ = launch_for("X", ROWS, QWEN, order=order)
     props = torch.cuda.get_device_properties(x.device)
     load_buffers = make_ws_a16_slot_buffers(load_launch, device=x.device, sms=int(props.multi_processor_count))
     lb = bind(load_layer, load_launch)

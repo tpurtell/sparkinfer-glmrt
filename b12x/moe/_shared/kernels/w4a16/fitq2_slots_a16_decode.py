@@ -28,9 +28,7 @@ class minimum ``blocks_per_sm``). The e4m3 scale tensors are never read by ``tre
 EXL3 uses one full menu per codebook. The native GEMM decodes each tile in registers and reads a scalar per
 local expert. The driver applies the combined expert's SUH/SVH rotations without the FITQ permutation.
 
-FITQ classes (smallest class holding every code of a layer wins): ``L`` = fq0p5..fq2p5, ``M`` = L + fq3, fq3p5,
-``H`` = M + fq4, fq4p5, fq5, fq6, ``X`` = H + fq5p5. fq5p5 has a class of its own so that the programs of every layer
-without it stay as they were.
+FITQ classes (smallest class holding every code of a layer wins): ``M`` = fq0p5..fq3p5, ``X`` = the whole ladder.
 
 The paired class :class:`W4A16MixedTrellisKernel` is untouched: it stays the comparator and the fallback until the
 switch-over (DESIGN-1053 D7).
@@ -69,12 +67,10 @@ A16G_CODES: tuple[str, ...] = tuple(A16G_MARKERS)
 # Width classes of the generic A16 decode: nested menus in width order (ticket (d) compile census). Written as slices
 # and sums: the CuteAFD exporter reads the class tables without importing the module.
 A16G_CLASSES: dict[str, tuple[str, ...]] = {
-    "L": A16G_CODES[:8],    # fq0p5 .. fq2p5 (<= 20 words)
-    "M": A16G_CODES[:10],   # + fq3, fq3p5 (<= 28 words)
-    "H": A16G_CODES[:13] + A16G_CODES[14:],  # + fq4, fq4p5, fq5, fq6 (<= 48 words)
-    "X": A16G_CODES,        # + fq5p5 (44 words)
+    "M": A16G_CODES[:10],   # fq0p5 .. fq3p5 (<= 28 words)
+    "X": A16G_CODES,        # the whole ladder (<= 48 words)
 }
-A16G_CLASS_ORDER = ("L", "M", "H", "X")
+A16G_CLASS_ORDER = ("M", "X")
 # Stored-width aliases of fq2 / fq3 / fq6 (accepted by the class lookup, never as a slot code).
 _STORED_WIDTH_KINDS = {2: "fq2", 3: "fq3", 6: "fq6"}
 _MARKER_KINDS = {marker: kind for kind, marker in A16G_MARKERS.items()}

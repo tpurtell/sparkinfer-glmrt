@@ -19,9 +19,8 @@ The bits of an expert equal the paired kernel's. Only the rings differ (:meth:`_
 each code's depth drops, never below 2, until its layout fits the budget ``(100 KiB // CTAs) - 1 KiB`` of the route's
 pinned CTAs/SM, and split-K rings stride by the code's own tile (the pair's stride by its widest).
 
-Width classes (#1053 ticket (p), RESULTS.md section 5, signed off by agy and codex): ``L`` = fq0p5..fq2p5,
-``M`` = L + fq3, fq3p5, ``H`` = M + fq4, fq4p5, fq6, ``X`` = H + fq5, fq5p5 (#1193; the other paths have fq5 in class
-H already). A layer runs the smallest class holding all its codes.
+Width classes (#1053 ticket (p), RESULTS.md section 5, signed off by agy and codex): ``M`` = fq0p5..fq3p5,
+``X`` = the whole ladder (#1477: the classes L and H are gone). A layer runs the smallest class holding all its codes.
 Routes come from the class's widest tile (:func:`a8r_routes`), and every route is checked for every code of the
 menu, so a graph captured for one layer's slots stays valid for any layer the binary serves (DESIGN section 5.2).
 Launch bounds are pinned per route: the best :func:`a8r_paired_launch_shape` among the class's own codes.
@@ -78,12 +77,10 @@ A8S_SLOTS = 4
 A8S_ABSENT_CODE = 0
 # Width classes of the routed INT8 decode (ticket (p) RESULTS.md section 5): nested menus in width order.
 A8S_CLASSES: dict[str, tuple[str, ...]] = {
-    "L": A8R_CODES[:8],    # fq0p5 .. fq2p5 (<= 20 words)
-    "M": A8R_CODES[:10],   # + fq3, fq3p5
-    "H": A8R_CODES,        # + fq4, fq4p5, fq6
-    "X": A8R_CODES[:12] + ("fq5", "fq5p5") + A8R_CODES[12:],   # + fq5, fq5p5
+    "M": A8R_CODES[:10],   # fq0p5 .. fq3p5 (<= 28 words)
+    "X": A8R_CODES[:12] + ("fq5", "fq5p5") + A8R_CODES[12:],   # the whole ladder
 }
-A8S_CLASS_ORDER = ("L", "M", "H", "X")
+A8S_CLASS_ORDER = ("M", "X")
 # Codes whose centre is half a unit off an integer and whose raw ``q`` passes 127: ``u8 x s8``, class X only.
 A8S_ROW_SUM_CODES = A8R_REFUSED
 # SM120 / SM121 occupancy model (64K registers in 4 sub-partitions, 256-register warp unit, 100 KiB per SM with a
@@ -141,11 +138,11 @@ def _tile_words(kind: str) -> int:
 
 
 def _class_own_codes(slot_class: str) -> tuple[str, ...]:
-    """Codes that put a layer into this class and no smaller one (the widest code of the layers it serves). Class X also
-    counts class H's: a package with fq5 or fq5p5 anywhere runs all its layers on X, and they keep H's residency."""
-    i = A8S_CLASS_ORDER.index("H" if slot_class == "X" else slot_class)
-    smaller = set(A8S_CLASSES[A8S_CLASS_ORDER[i - 1]]) if i else set()
-    return tuple(k for k in A8S_CLASSES[slot_class] if k not in smaller)
+    """The widest codes of the layers a class is sized for: fq3 and fq3p5 on M (a layer of narrower codes takes the
+    same residency), every code beyond M on X."""
+    if slot_class == "M":
+        return A8S_CLASSES["M"][8:]
+    return tuple(k for k in A8S_CLASSES[slot_class] if k not in A8S_CLASSES["M"])
 
 
 # ------------------------------------------------------------------------------------- shared memory per route

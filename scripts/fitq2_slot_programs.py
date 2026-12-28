@@ -9,8 +9,8 @@ packager makes for one or two RTX cards (SM120) and for its Spark ranks (SM121),
     python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes X --workers 8 --out x_sm121.json
 
     # the same classes on two trees, then the comparison (exit 1 if a program differs)
-    PYTHONPATH=<base tree> python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out base.json
-    PYTHONPATH=<new tree>  python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes H --out new.json
+    PYTHONPATH=<base tree> python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes M --out base.json
+    PYTHONPATH=<new tree>  python scripts/fitq2_slot_programs.py audit --arch sm_121a --classes M --out new.json
     python scripts/fitq2_slot_programs.py diff base.json new.json
 
 The C6 and INT8 decode programs are listed with ``--other``. ``tests/moe/test_fitq2_slots_x_resources.py`` runs the

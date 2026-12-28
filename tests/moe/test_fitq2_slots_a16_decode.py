@@ -187,7 +187,7 @@ def test_a16_slots_fixed_set_bitwise(set_name, order):
         f"{set_name}: permuted slot order changed the bits"
 
 
-@pytest.mark.parametrize("set_name", ["T1", "T5", "T6", "P:fq0p75+fq1p25", "T4"])
+@pytest.mark.parametrize("set_name", ["T1", "T5", "T6", "P:fq0p75+fq1p25"])
 def test_a16_slots_c6_and_generic_same_bits(set_name):
     """SM120: a C6-eligible layer gives the same bits on the C6 and the generic class binaries (both on slots)."""
     if not _sm120():
@@ -249,11 +249,13 @@ def test_a16_slots_same_bits_on_every_class_holding_the_codes(set_name, kernel):
     if kernel == "c6" and not _sm120():
         pytest.skip("C6 runs on SM120 only")
     codes, fc1, fc2 = make_layer(set_name, "run2" if len(SETS[set_name]) > 2 else "hi75")
+    if kernel == "c6" and "fq4" in codes:
+        pytest.skip("fq4 has no C6 class (#1477)")
     _, own = plan(codes, 16, kernel=kernel)
     x, ids, w = inputs(QWEN[0], 1_053_400, rows=ROWS)
     layer, orc = build_layer(QWEN, codes, fc1, fc2)
     want = oracle(x, ids, w, *orc)
-    for slot_class in ("L", "M", "H")[("L", "M", "H").index(own):]:
+    for slot_class in (("M", "X")[("M", "X").index(own):] if kernel == "generic" else ("M",)):
         for cap in (1, 16, 80):
             launch, buffers = launch_for(kernel, slot_class, cap, QWEN)
             got = run(launch, buffers, bind(layer, launch), x, ids, w, cap).clone()
@@ -305,10 +307,10 @@ def test_a16_slots_compile_mixed_trellis_tier_bits_entry():
                   trellis_codebook="fitq", moe_block_size=8,
                   full_rotation_output_dtype=_out_dtype())
     c6 = _sm120()
-    for codes, want in ((("fq1p25", "fq1p75", "fq2"), ("c6", "L") if c6 else ("generic", "L")),
+    for codes, want in ((("fq1p25", "fq1p75", "fq2"), ("c6", "M") if c6 else ("generic", "M")),
                         (("fq0p5", "fq1p25", "fq2", "fq3"), ("c6", "M") if c6 else ("generic", "M")),
-                        (("fq0p75", "fq2", "fq4"), ("c6", "H") if c6 else ("generic", "H")),
-                        (("fq1", "fq1p5", "fq2p5"), ("generic", "L")), (("fq4", "fq5"), ("generic", "H"))):
+                        (("fq0p75", "fq2", "fq4"), ("generic", "X")),
+                        (("fq1", "fq1p5", "fq2p5"), ("generic", "M")), (("fq4", "fq5"), ("generic", "X"))):
         launch = compile_mixed_trellis(tier_bits=[MARKERS[c] for c in codes], **common)
         assert (launch.slot_kernel, launch.slot_class) == want and launch.slot_count == 4, (codes, launch.slot_kernel)
     with pytest.raises(ValueError, match="1..4"):
@@ -322,7 +324,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.moe import test_fitq2_slots_a16_decode as t
 codes, fc1, fc2 = t.make_layer("T1", "run2")
 layer, _ = t.build_layer(t.QWEN, codes, fc1, fc2)
-launch, buffers = t.launch_for(sys.argv[2], "L", 8, t.QWEN)
+launch, buffers = t.launch_for(sys.argv[2], "M", 8, t.QWEN)
 b = t.bind(layer, launch)
 x, ids, w = t.inputs(t.QWEN[0], 7, rows=8)
 torch.cuda.synchronize()
@@ -401,4 +403,4 @@ def test_a16_slots_c6_refuses_the_multi_kernel_fallback():
                             top_k=TOP_K, max_m_blocks=(slots + 7) // 8, sms=4, workspace_sms=4,
                             max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
                             trellis_codebook="fitq", moe_block_size=8, activations="a16", a8_decode=False,
-                            slot_class="L", slot_kernel="c6")
+                            slot_class="M", slot_kernel="c6")

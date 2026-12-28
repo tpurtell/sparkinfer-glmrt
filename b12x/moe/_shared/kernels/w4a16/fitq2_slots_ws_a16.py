@@ -25,9 +25,8 @@ marked ``[slots]``; the paired classes stay untouched (they remain the comparato
 switch-over, ticket (g)).
 
 EXL3 uses one full menu per codebook, with a scalar per slot-local expert and H128 rotations by combined expert.
-FITQ width classes (as ticket (c)): ``L`` = fq0p5 .. fq2p5, ``M`` = L + fq3, fq3p5, fq4, ``H`` = M + fq4p5, fq5, fq6,
-``X`` = H + fq5p5. A layer runs the smallest class holding all its codes. The weight ring slots are sized by
-the class's widest tile.
+FITQ width classes: ``M`` = fq0p5 .. fq4, ``X`` = the whole ladder. A layer runs the smallest class holding all its
+codes. The weight ring slots are sized by the class's widest tile.
 
 Kernel family: the stock FITQ Q WS A16 kernel (``W4A16MixedTrellisWSKernel`` with the ``fitq_q`` policy) on both
 SM120 and SM121, with a separate activation launch, as every paired WS A16 program except ``(fq2, fq3)`` (fused
@@ -90,16 +89,13 @@ WS16S_MARKERS: dict[str, int] = {
     "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035,
     "fq5p5": 10355, "fq6": 1046,
 }
-# Width classes: nested menus in width order (as the WS INT8 prefill, ticket (c)).
+# Width classes (as the WS INT8 prefill): M up to fq4, X the whole ladder (#1477: L and H are gone).
 WS16S_CLASSES: dict[str, tuple[str, ...]] = {
-    "L": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5"),
     "M": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4"),
-    "H": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
-          "fq5", "fq6"),
     "X": ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5",
           "fq5", "fq5p5", "fq6"),
 }
-WS16S_CLASS_ORDER = ("L", "M", "H", "X")
+WS16S_CLASS_ORDER = ("M", "X")
 # Stored-width aliases of the k8 markers (read as their code; refused where the canonical marker is required).
 _STORED_ALIASES = {2: "fq2", 3: "fq3", 6: "fq6"}
 

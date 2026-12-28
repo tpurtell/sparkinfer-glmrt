@@ -2,7 +2,7 @@
 INT8 prefill, bitwise on the GPU, in the forms the exporter builds: FP32 output on RTX, BF16 on Sparks, input-major
 tiles (``test_fitq2_slots_glm_exported.py`` holds the options against the exporter's list).
 
-Slot class H, with layers of about four bits per weight, class M with fq3 alone, and class X with fq5 and fq5p5. The oracles are those of the
+Slot class X, with layers of about four bits per weight and with fq5 and fq5p5, and class M with fq3 alone. The oracles are those of the
 shared slot tests: the CPU INT8 routed oracle for decode, the CPU emulation of the prefill. Decode runs every row count
 from 1 to 128 the way the engine does: up to 64 rows in one launch, more as 64 rows and the rest. The guard-page runs
 end every weight, table, input, scratch and output buffer at an unmapped page."""
@@ -46,7 +46,7 @@ MARGIN = 4  # rows of UNTOUCHED before and after an output buffer
 
 def _class(name):
     """The smallest class that holds the layer's codes, as a build picks it."""
-    return {"fq3": "M", "with-fq5-and-fq5p5": "X"}.get(name, "H")
+    return "M" if name == "fq3" else "X"
 
 
 _SLOTS_LAUNCH = slots._launch
@@ -208,7 +208,7 @@ def test_prefill_matches_the_emulator_at_every_batch_position(shape, name, monke
 @pytest.mark.parametrize("cap", slots.PREFILL_CAPS)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_every_prefill_capacity(shape, cap, name, monkeypatch):
-    """Full and one row short of full, for both classes a package ships. Class M gives class H's bits."""
+    """Full and one row short of full, for both classes a package ships. Class M gives class X's bits."""
     slots._keep_one_shape(shape)
     x, ids, w = slots._inputs(shape, cap)
     launch, buffers = slots._launch(shape, "a8_prefill", cap)
@@ -221,10 +221,10 @@ def test_every_prefill_capacity(shape, cap, name, monkeypatch):
     assert_bitwise_equal(want[:64], head, f"{shape} {name} {cap}")
     got = slots._run("a8_prefill", x[:-1], ids[:-1], w[:-1], bound, buffers)
     assert_bitwise_equal(got, want[:-1], f"{shape} {name} {cap} less one row")
-    if launch.slot_class != "H":
-        launch, buffers = slots._launch(shape, "a8_prefill", cap, slot_class="H")
+    if launch.slot_class != "X":
+        launch, buffers = slots._launch(shape, "a8_prefill", cap, slot_class="X")
         got = slots._run("a8_prefill", x, ids, w, slots._bind("a8_prefill", layer, launch), buffers)
-        assert_bitwise_equal(got, want, f"{shape} {name} {cap} class H against {_class(name)}")
+        assert_bitwise_equal(got, want, f"{shape} {name} {cap} class X against {_class(name)}")
     slots._LAUNCH.clear()
 
 

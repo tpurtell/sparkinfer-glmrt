@@ -286,7 +286,7 @@ class FakeSlots:
         return Launch()
 
     def route(self, launch, capacity):
-        return {"slot_class": "L"}
+        return {"slot_class": "M"}
 
 
 def fake_backend():
@@ -304,7 +304,7 @@ def test_harness_takes_triple_general_arms_without_edits(capsys):
     assert "q4:a8d:64:general:fq1p25+fq1p75+fq2" in general
     assert "q4:a8d:64:general:fq0p5+fq1p25+fq2+fq3" in general                 # four codes: the free fourth slot
     assert "q4:a8d:64:general:fq2" in general                                  # S = 1
-    assert general["q4:a8d:64:general:fq1p25+fq1p75+fq2"]["slot_class"] == "L"
+    assert general["q4:a8d:64:general:fq1p25+fq1p75+fq2"]["slot_class"] == "M"
     opts, markers = next(c for c in FakeSlots.calls if c[1] == [20125, 20175, 2020])
     assert opts["a8_decode"] and opts["live_rows"] and opts["size_m"] == 64
     assert "tier0_num_experts" not in opts and "tier0_bits" not in opts      # the backend owns the slot ABI

@@ -278,11 +278,12 @@ def test_int8_decode_gives_the_oracles_bits_for_every_row_count(shape, name):
 
 
 @pytest.mark.parametrize("codes", [("fq3p5", "fq4", "fq4p5"), ("fq0p5", "fq3", "fq6")], ids="+".join)
-def test_int8_decode_of_class_h_gives_the_oracles_bits_at_the_width_of_two_cards(codes, monkeypatch):
-    """Class H on one of two cards of GLM-5.3-Flash; ``test_fitq2_slots_a8_decode.py`` has the width of one card."""
-    monkeypatch.setitem(LAYERS, "class-h", (codes,) * 2)
+def test_int8_decode_without_fq5_gives_the_oracles_bits_at_the_width_of_two_cards(codes, monkeypatch):
+    """Wide codes without fq5 on one of two cards of GLM-5.3-Flash; ``test_fitq2_slots_a8_decode.py`` has the width of
+    one card."""
+    monkeypatch.setitem(LAYERS, "wide", (codes,) * 2)
     _layer.cache_clear()
-    _check_int8_decode_rows("glm-1024", "class-h", "H")
+    _check_int8_decode_rows("glm-1024", "wide", "X")
 
 
 def _check_int8_decode_rows(shape, name, slot_class):
@@ -418,20 +419,19 @@ def test_n64_major_tiles_give_the_input_major_bits(name):
         assert_bitwise_equal(outs[1], outs[0], f"{path} n64_major")
 
 
-def test_a_layer_without_fq5p5_gives_the_same_bits_on_classes_h_and_x(monkeypatch):
+def test_a_layer_of_class_m_gives_the_same_bits_on_class_x(monkeypatch):
     shape = SMALLEST
     _keep_one_shape(shape)
     for path in PATHS:
-        middle = "fq4" if path == "a8_decode" else "fq5"     # the INT8 decode has fq5 in class X only
-        monkeypatch.setitem(LAYERS, "class-h", (("fq0p5", middle, "fq6"),) * 2)
+        monkeypatch.setitem(LAYERS, "class-m", (("fq0p5", "fq2", "fq3p5"),) * 2)
         _layer.cache_clear()
         a8, cap = path == "a8_prefill", FULL_CAP[path]
         x, ids, w = _inputs(shape, cap)
         outs = []
-        for slot_class in "HX":
+        for slot_class in "MX":
             launch, buffers = _launch(shape, path, cap, slot_class=slot_class)
-            outs.append(_run(path, x, ids, w, _bind(path, _layer(shape, "class-h", a8)[0], launch), buffers))
-        assert_bitwise_equal(outs[1], outs[0], f"{path} class X against H")
+            outs.append(_run(path, x, ids, w, _bind(path, _layer(shape, "class-m", a8)[0], launch), buffers))
+        assert_bitwise_equal(outs[1], outs[0], f"{path} class X against M")
 
 
 @pytest.mark.parametrize("int8", [False, True], ids=["16-bit", "int8"])

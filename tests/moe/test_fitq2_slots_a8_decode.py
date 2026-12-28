@@ -453,7 +453,7 @@ def test_slots_same_bits_on_every_class_holding_the_codes(set_name):
     x, ids, w = inputs(QWEN[0], 1_053_400)
     layer, oracle = build_layer(QWEN, codes, fc1, fc2)
     want = reference_a8_routed_moe(x, ids, w, *oracle)
-    for slot_class in ("L", "M", "H")[("L", "M", "H").index(own):]:
+    for slot_class in ("M", "X")[("M", "X").index(own):]:
         for cap in (1, 16, 64):
             launch, buffers = launch_for(slot_class, cap, QWEN, live_rows=False)
             b = bind(layer, launch)
@@ -502,8 +502,8 @@ def test_slots_compile_mixed_trellis_tier_bits_entry():
                   max_m_blocks=(slots + 7) // 8, sms=int(props.multi_processor_count),
                   max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=QWEN[2],
                   trellis_codebook="fitq", moe_block_size=8, activations="a8", a8_decode=True)
-    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "L"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
-                       (("fq1p75", "fq3", "fq6"), "H"), (("fq2p5",), "L"), (("fq2", "fq5"), "X")):
+    for codes, cls in ((("fq1p25", "fq1p75", "fq2"), "M"), (("fq0p5", "fq1p25", "fq2", "fq3"), "M"),
+                       (("fq1p75", "fq3", "fq6"), "X"), (("fq2p5",), "M"), (("fq2", "fq5"), "X")):
         launch = compile_mixed_trellis(tier_bits=[{**MARKERS, "fq5": 1035}[c] for c in codes], **common)
         assert launch.slot_class == cls and launch.slot_count == 4
         assert launch.code_menu == a8s_class_menu(cls)
@@ -518,7 +518,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.moe import test_fitq2_slots_a8_decode as t
 codes, fc1, fc2 = t.make_layer("T1", "run2")
 layer, _ = t.build_layer(t.QWEN, codes, fc1, fc2)
-launch, buffers = t.launch_for("L", 8, t.QWEN, live_rows=False)
+launch, buffers = t.launch_for("M", 8, t.QWEN, live_rows=False)
 b = t.bind(layer, launch)
 x, ids, w = t.inputs(t.QWEN[0], 7, rows=8)
 torch.cuda.synchronize()
@@ -559,7 +559,7 @@ def test_slots_repeat_under_load_bitwise(set_name, cap, order):
     x, ids, w = x[:cap].contiguous(), ids[:cap].contiguous(), w[:cap].contiguous()
     lcodes, l1, l2 = make_layer("T6", "run2")
     load_layer, _ = build_layer(QWEN, lcodes, l1, l2, order=order)
-    load_launch, _ = launch_for("H", 64, QWEN, order=order, live_rows=False)
+    load_launch, _ = launch_for("X", 64, QWEN, order=order, live_rows=False)
     props = torch.cuda.get_device_properties(x.device)
     load_buffers = make_slot_buffers(load_launch, device=x.device, sms=int(props.multi_processor_count))
     lb = bind(load_layer, load_launch)

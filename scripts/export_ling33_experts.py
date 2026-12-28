@@ -16,7 +16,7 @@ import fitq2_slot_programs as fsp
 
 def programs(arch):
     for other in (False, True):
-        for p in fsp.work(arch, "LMHX", "ling33", other):
+        for p in fsp.work(arch, "MX", "ling33", other):
             if p["width"] != 256 and p["path"] != "c6_decode":
                 yield p
 

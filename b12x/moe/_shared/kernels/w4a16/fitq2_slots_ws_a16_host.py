@@ -150,8 +150,8 @@ def compile_fitq2_slots_ws_a16(
     """Compile the WS A16 prefill class binary serving layers with up to four codes of one class menu.
 
     EXL3 uses the full MUL1 or MCG menu for every subset of 1..4 native width keys (25 for MUL1 K2.5).
-    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
-    ``"H"``, ``"X"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
+    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
+    ``"X"``) names it directly; given both, the codes must lie in that class. ``route_num_experts`` is the layer's
     ``E`` (the descriptor and rotation stride, D10). The other planner options are the paired WS A16 program's."""
     if activations != "a16" or not warp_specialized:
         raise ValueError("the WS A16 prefill slot class needs activations='a16' and warp_specialized=True")

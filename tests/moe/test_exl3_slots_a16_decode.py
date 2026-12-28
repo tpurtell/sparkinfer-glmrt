@@ -34,7 +34,7 @@ def test_every_subset_uses_one_full_menu(codebook, sentinel, menu, words):
     with pytest.raises(ValueError, match="generic"):
         slots.a16s_plan((4,), trellis_codebook=codebook, slot_kernel="c6")
     with pytest.raises(ValueError, match="generic"):
-        slots.a16s_plan((4,), trellis_codebook=codebook, slot_class="H")
+        slots.a16s_plan((4,), trellis_codebook=codebook, slot_class="X")
 
 
 @pytest.mark.parametrize(("codebook", "codes"), [

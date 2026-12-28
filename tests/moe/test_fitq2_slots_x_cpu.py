@@ -1,7 +1,6 @@
 """FITQ 2.0 slot class X on the CPU: registration, menus, planning, refusals and program identity.
 
-X is H + fq5p5, and on the INT8 decode H + fq5 + fq5p5: that path's class H has no fq5, so that its programs stay what
-they were (#1193). The two-tier helpers refuse fq5p5 by name (the INT8 decode's fq5 too), and the default dispatch sends
+X is the whole ladder; M ends at fq3p5 (at fq4 on the two prefill paths). The two-tier helpers refuse fq5p5 by name (the INT8 decode's fq5 too), and the default dispatch sends
 a layer holding one (alone too) to the slot kernels."""
 from __future__ import annotations
 
@@ -42,8 +41,6 @@ PATHS = {
     "a8_prefill": (ws8.WS8S_CLASSES, ws8.WS8S_CLASS_ORDER, ws8.ws8s_class_menu, ws8.ws8s_class_for),
     "a8_decode": (a8s.A8S_CLASSES, a8s.A8S_CLASS_ORDER, a8s.a8s_class_menu, a8s.a8s_class_for),
 }
-# What class X has and class H has not, by path.
-ONLY_X = {path: ("fq5", "fq5p5") if path == "a8_decode" else ("fq5p5",) for path in PATHS}
 
 
 def test_fq5p5_has_one_marker_and_the_reference_decoders_constants():
@@ -62,17 +59,15 @@ def test_fq5p5_has_one_marker_and_the_reference_decoders_constants():
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_class_x_is_h_plus_its_own_codes_and_only_their_layers_need_it(path):
+def test_m_and_x_are_the_only_classes_and_x_holds_the_whole_ladder(path):
     classes, order, menu, class_for = PATHS[path]
-    own = ONLY_X[path]
-    assert order == ("L", "M", "H", "X")
-    assert set(classes["X"]) == set(classes["H"]) | set(own) and len(menu("X")) == 15 == len(menu("H")) + len(own)
-    assert not any(FQ5P5 in menu(c) for c in "LMH")
-    assert [k for k in classes["X"] if k not in own] == list(classes["H"])
+    assert order == ("M", "X") == tuple(classes)
+    assert len(menu("X")) == 15 and set(classes["M"]) < set(classes["X"]) == set(M)
+    assert FQ5P5 not in menu("M")
     for kind, marker in M.items():
-        assert (class_for([marker]) == "X") == (kind in own)
+        assert (class_for([marker]) == "M") == (kind in classes["M"])
         assert class_for([marker, FQ5P5]) == "X"
-    assert class_for([m for k, m in M.items() if k not in own]) == "H"
+    assert class_for([M[k] for k in classes["M"]]) == "M"
 
 
 def test_class_tables_are_slices_and_sums_of_the_names_the_exporter_knows():
@@ -95,35 +90,38 @@ def test_a16_planner_sends_every_layer_with_fq5p5_to_the_generic_class_x():
     assert c6s.c6s_class_for_kinds(("fq5p5",)) is None
     with pytest.raises(ValueError, match="no c6 A16 decode class"):
         fs.a16s_plan([FQ5P5], slot_kernel="c6")
-    with pytest.raises(ValueError, match="not all in generic class H"):
-        fs.a16s_plan([FQ5P5], slot_class="H", slot_kernel="generic")
+    with pytest.raises(ValueError, match="not all in generic class M"):
+        fs.a16s_plan([FQ5P5], slot_class="M", slot_kernel="generic")
 
 
 def test_a16_planner_respects_the_requested_class_when_it_picks_the_kernel():
     """Codes and class together: C6 takes the layer only when it has the class, and no class still means C6."""
-    for kinds in (("fq2",), ("fq0p5", "fq4"), ("fq1p25", "fq2", "fq3", "fq6")):
-        markers, smallest = [M[k] for k in kinds], c6s.c6s_class_for_kinds(kinds)
+    assert c6s.C6S_CLASS_ORDER == ("M",)
+    for kinds in (("fq2",), ("fq0p5", "fq3"), ("fq1p25", "fq2", "fq3", "fq6")):
+        markers = [M[k] for k in kinds]
+        assert c6s.c6s_class_for_kinds(kinds) == "M"
         assert fs.a16s_plan(markers, slot_class="X") == ("generic", "X")
-        assert fs.a16s_plan(markers) == ("c6", smallest)
-        for name in c6s.C6S_CLASS_ORDER[c6s.C6S_CLASS_ORDER.index(smallest):]:
-            assert fs.a16s_plan(markers, slot_class=name) == ("c6", name)
-        assert fs.a16s_plan(markers, slot_class="H", c6_ok=False) == ("generic", "H")
+        assert fs.a16s_plan(markers) == ("c6", "M") == fs.a16s_plan(markers, slot_class="M")
+        if "fq6" not in kinds:    # the generic class M ends at fq3p5
+            assert fs.a16s_plan(markers, slot_class="M", c6_ok=False) == ("generic", "M")
         with pytest.raises(ValueError, match="c6 A16 decode slots: unknown class 'X'"):
             fs.a16s_plan(markers, slot_class="X", slot_kernel="c6")
-    assert fs.a16s_plan([M["fq2"], M["fq5"]], slot_class="H") == ("generic", "H")
+    # fq4 has no C6 class (#1477): such a layer takes the generic decode on class X.
+    assert c6s.c6s_class_for_kinds(("fq0p5", "fq4")) is None
+    assert fs.a16s_plan([M["fq0p5"], M["fq4"]]) == ("generic", "X")
+    assert fs.a16s_plan([M["fq2"], M["fq5"]], slot_class="X") == ("generic", "X")
     assert fs.a16s_plan(None, slot_class="X") == ("generic", "X")
-    assert fs.a16s_plan(None, slot_class="H") == ("c6", "H")
-    with pytest.raises(ValueError, match="not all in c6 class L"):
-        fs.a16s_plan([M["fq3"]], slot_class="L")
+    assert fs.a16s_plan(None, slot_class="M") == ("c6", "M")
+    with pytest.raises(ValueError, match="not all in generic class M"):
+        fs.a16s_plan([M["fq4"]], slot_class="M")
 
 
 def test_the_int8_planners_take_a_smaller_layer_on_a_requested_class():
     assert ws8_host.ws8s_plan([M["fq2"]], slot_class="X") == "X"
-    assert ws8_host.ws8s_plan([M["fq2"]], slot_class="H") == "H"
-    assert ws8_host.ws8s_plan([M["fq2"]]) == "L"
+    assert ws8_host.ws8s_plan([M["fq2"]]) == "M"
 
 
-def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
+def test_a_layer_with_fq5p5_does_not_bind_to_a_class_m_program():
     counts, rows = ((2, 2, 2),), [[0, 1]] * 3
     kw = dict(gated=True, descriptor_bits=9, experts=2)
     checks = {
@@ -135,7 +133,7 @@ def test_a_layer_with_fq5p5_does_not_bind_to_a_class_h_program():
     for path, check in checks.items():
         check(PATHS[path][2]("X"))
         with pytest.raises(ValueError, match="menu"):
-            check(PATHS[path][2]("H"))
+            check(PATHS[path][2]("M"))
 
 
 # --------------------------------------------------------------------------------- refusals of the old programs
@@ -174,8 +172,8 @@ kw = dict(size_m=16, hidden_size=1536, intermediate_size=768, top_k=8, route_num
           max_shared_mem=target.shared_memory_per_block_optin, force_tile_config=(64, 256, 64, 256),
           trellis_codebook="fitq", activations="a8", a8_decode=True)
 for codes, want in ((dict(tier_bits=[1035]), "X"), (dict(tier_bits=[2020, 10355]), "X"),
-                    (dict(tier_bits=[2020], slot_class="X"), "X"), (dict(tier_bits=[2020, 1046]), "H"),
-                    (dict(slot_class="L"), "L")):
+                    (dict(tier_bits=[2020], slot_class="X"), "X"), (dict(tier_bits=[2020, 1046]), "X"),
+                    (dict(tier_bits=[2020, 2030]), "M"), (dict(slot_class="M"), "M")):
     fs._CACHE.clear()
     launch = fs.compile_fitq2_slots(**kw, **codes)
     kernel = seen.pop()
@@ -183,11 +181,11 @@ for codes, want in ((dict(tier_bits=[1035]), "X"), (dict(tier_bits=[2020, 10355]
     # 8 B per route and K128 block, FC1's gate and up tables back to back
     assert kernel.layout["asc_up"] - kernel.layout["asc_gate"] == 16 * 8 * (1536 // 128) * 8, codes
 try:
-    fs.compile_fitq2_slots(**kw, tier_bits=[1035], slot_class="H")
+    fs.compile_fitq2_slots(**kw, tier_bits=[1035], slot_class="M")
 except ValueError as e:
-    assert "not all in class H" in str(e), e
+    assert "not all in class M" in str(e), e
 else:
-    raise AssertionError("class H took fq5")
+    raise AssertionError("class M took fq5")
 print("plans ok")
 """
 
@@ -235,13 +233,13 @@ def test_the_quantiser_never_gives_minus_128():
     assert float((amax.astype(np.float64) * inv).max()) < 127 * (1 + 2.0 ** -23)
 
 
-# ---------------------------------------------------------------------------------- X and H never share a name
-def test_menu_masks_of_x_and_h_differ_by_the_bits_of_their_codes_alone():
+# ---------------------------------------------------------------------------------- X and M never share a name
+def test_menu_masks_of_x_and_m_differ_by_the_bits_of_their_codes_alone():
     masks = {"a16_decode": fs.fitq2_code_menu_mask_a16, "a16_prefill": ws16_host.fitq2_code_menu_mask_ws_a16}
-    for path, (_, _, menu, _) in PATHS.items():
-        bit = sum(1 << fs.FITQ2_CODE_LADDER.index(kind) for kind in ONLY_X[path])
+    for path, (classes, _, menu, _) in PATHS.items():
+        bit = sum(1 << fs.FITQ2_CODE_LADDER.index(kind) for kind in classes["X"] if kind not in classes["M"])
         mask = masks.get(path, fs.fitq2_code_menu_mask_a16)
-        assert mask(menu("X")) == mask(menu("H")) | bit and not mask(menu("H")) & bit
+        assert bit and mask(menu("X")) == mask(menu("M")) | bit and not mask(menu("M")) & bit
 
 
 @pytest.mark.parametrize("hidden,width", [(1536, 1536), (1536, 768), (1536, 384), (4096, 2048), (4096, 1024),
@@ -274,7 +272,7 @@ mt.b12x_compile = lambda kernel, *a, compile_spec, **k: specs.append(compile_spe
 mt.compile_w4a16_topk_sum = lambda **k: None
 out = []
 for p in fsp.programs(arch) + [p for p in fsp.other_programs(arch) if p["path"] == "a8_decode"]:
-    for cls in "LMHX":
+    for cls in "MX":
         specs.clear()
         fitq2_slots._CACHE.clear()   # shapes that differ in the expert count alone share a launch there
         launch = fsp.compile_program(p, cls, target)
@@ -287,14 +285,14 @@ print("RESULT" + json.dumps(out))
 
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
 def test_no_two_classes_share_a_program_fingerprint(arch):
-    """The compile fingerprint, the spec it hashes, the code menu and the menu mask of every shape, for all four
+    """The compile fingerprint, the spec it hashes, the code menu and the menu mask of every shape, for both
     classes: no class can take another's cached program or menu. Only shapes that differ in nothing but the expert count,
     a runtime argument of the routed decodes, may share a fingerprint."""
     proc = subprocess.run([sys.executable, "-c", _IDENTITY, arch], capture_output=True, text=True, timeout=900,
                           cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(ROOT)))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     records = json.loads(proc.stdout.split("RESULT", 1)[1])
-    assert len(records) >= 4 * {"sm_120a": 56 + 12, "sm_121a": 84 + 18}[arch]
+    assert len(records) >= 2 * {"sm_120a": 56 + 12, "sm_121a": 84 + 18}[arch]
     for field in ("hash", "spec"):
         codes = {}
         for r in records:
@@ -303,6 +301,6 @@ def test_no_two_classes_share_a_program_fingerprint(arch):
     for r in records:
         by_program.setdefault(r["program"], []).append(r)
     for program, rows in by_program.items():
-        assert "".join(r["cls"] for r in rows) == "LMHX", program
-        assert len({tuple(r["menu"]) for r in rows}) == len({r["mask"] for r in rows}) == 4, program
+        assert "".join(r["cls"] for r in rows) == "MX", program
+        assert len({tuple(r["menu"]) for r in rows}) == len({r["mask"] for r in rows}) == 2, program
         assert "".join(r["cls"] for r in rows if FQ5P5 in r["menu"]) == "X", program

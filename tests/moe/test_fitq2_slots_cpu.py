@@ -22,7 +22,7 @@ from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import (
 
 M = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
      "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235, "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq6": 1046}
-MENU_H = a8s.a8s_class_menu("H")
+MENU_X = a8s.a8s_class_menu("X")
 
 
 def _rows(k, fc1, fc2, gated=True, bits=9):
@@ -52,7 +52,7 @@ LAYERS = {
 }
 
 
-def _check(codes, fc1, fc2, gated=True, rows=None, counts=None, menu=MENU_H):
+def _check(codes, fc1, fc2, gated=True, rows=None, counts=None, menu=MENU_X):
     k = len(codes)
     fs.validate_slot_layer([M[c] for c in codes], counts or _counts(k, list(fc1), list(fc2), gated),
                            rows or _rows(k, fc1, fc2, gated), menu=menu, gated=gated, descriptor_bits=9,
@@ -120,10 +120,10 @@ def test_duplicate_and_foreign_markers():
     with pytest.raises(ValueError, match="not in the binary's menu"):
         _check(("fq1p5", "fq4"), fc1, fc2, menu=a8s.a8s_class_menu("M"))
     with pytest.raises(ValueError, match="not in the binary's menu"):
-        _check(("fq2", "fq5"), fc1, fc2)
-    _check(("fq2", "fq5"), fc1, fc2, menu=a8s.a8s_class_menu("X"))
+        _check(("fq2", "fq5"), fc1, fc2, menu=a8s.a8s_class_menu("M"))
+    _check(("fq2", "fq5"), fc1, fc2)
     with pytest.raises(ValueError, match="absent code 0"):
-        fs.validate_slot_layer([0, 2020], _counts(2, list(fc1), list(fc2)), _rows(2, fc1, fc2), menu=MENU_H,
+        fs.validate_slot_layer([0, 2020], _counts(2, list(fc1), list(fc2)), _rows(2, fc1, fc2), menu=MENU_X,
                                gated=True, descriptor_bits=9, experts=8)
 
 
@@ -134,7 +134,7 @@ def test_slot_count_and_empty_resident_slot():
     codes, fc1, fc2 = LAYERS[2]
     counts = _counts(2, list(fc1), list(fc2)) + [(0, 0, 0)]
     with pytest.raises(ValueError, match="resident slot 2 has no expert"):
-        fs.validate_slot_layer([M["fq1p5"], M["fq4"], M["fq6"]], counts, _rows(2, fc1, fc2), menu=MENU_H,
+        fs.validate_slot_layer([M["fq1p5"], M["fq4"], M["fq6"]], counts, _rows(2, fc1, fc2), menu=MENU_X,
                                gated=True, descriptor_bits=9, experts=8)
 
 
@@ -147,25 +147,25 @@ def test_absent_slots_must_be_code_zero_and_empty():
 
 
 def test_class_choice_and_menu_mask():
-    assert a8s.a8s_class_for([M["fq1p25"], M["fq1p75"], M["fq2"]]) == "L"
-    assert a8s.a8s_class_for([M["fq1"], M["fq1p5"], M["fq2p5"]]) == "L"
+    assert a8s.a8s_class_for([M["fq1p25"], M["fq1p75"], M["fq2"]]) == "M"
     assert a8s.a8s_class_for([M["fq0p5"], M["fq1p25"], M["fq2"], M["fq3"]]) == "M"
     assert a8s.a8s_class_for([M["fq3p5"]]) == "M"
-    assert a8s.a8s_class_for([M["fq0p75"], M["fq2"], M["fq4"]]) == "H"
-    assert a8s.a8s_class_for([M["fq1p75"], M["fq3"], M["fq6"]]) == "H"
-    assert a8s.a8s_class_for([2, 3, 6]) == "H"        # stored widths of fq2/fq3/fq6
-    assert len(a8s.a8s_class_menu("L")) == 8 and len(a8s.a8s_class_menu("M")) == 10 and len(MENU_H) == 13
-    assert fs.fitq2_code_menu_mask(a8s.a8s_class_menu("L")) == 0xFF
-    assert fs.fitq2_code_menu_mask(MENU_H) == (0xFFF | (1 << 14))
+    assert a8s.a8s_class_for([2, 3]) == "M"           # stored widths of fq2/fq3
+    assert a8s.a8s_class_for([M["fq0p75"], M["fq2"], M["fq4"]]) == "X"
+    assert a8s.a8s_class_for([M["fq1p75"], M["fq3"], M["fq6"]]) == "X"
+    assert a8s.a8s_class_for([2, 3, 6]) == "X"        # stored widths of fq2/fq3/fq6
+    assert len(a8s.a8s_class_menu("M")) == 10 and len(MENU_X) == 15
+    assert fs.fitq2_code_menu_mask(a8s.a8s_class_menu("M")) == 0x3FF
+    assert fs.fitq2_code_menu_mask(MENU_X) == 0x7FFF
     assert a8s.a8s_class_for([M["fq5"]]) == a8s.a8s_class_for([M["fq4"], M["fq5"]]) == "X"
-    assert a8s.a8s_class_for([M[c] for c in M if c != "fq5"]) == "H"
+    assert a8s._class_own_codes("M") == ("fq3", "fq3p5")     # M's programs are sized as before #1477
 
 
 @pytest.mark.parametrize("sm121", [False, True])
 @pytest.mark.parametrize("geom", [(2048, 512, True), (4096, 2048, True), (4096, 1024, True), (4096, 512, True),
                                   (1536, 1536, True), (1536, 768, True), (1536, 384, True), (768, 4096, False)],
                          ids=["q4", "glmf", "glmf-1024", "glmf-512", "hy4f", "hy4f-768", "hy4f-384", "nemo"])
-@pytest.mark.parametrize("cls", ["L", "M", "H", "X"])
+@pytest.mark.parametrize("cls", ["M", "X"])
 def test_route_plans_fit_every_menu_code(cls, geom, sm121):
     """Every route of a class binary fits its pinned CTAs for every menu code, rings trimmed only below their own
     depth and never below 2; the class region is the largest trimmed layout."""
@@ -191,7 +191,7 @@ def test_route_plans_fit_every_menu_code(cls, geom, sm121):
 def test_route_ctas_follow_the_paired_programs_of_the_class():
     """The pinned CTAs of a route are the best paired residency among the layers the class serves, or as many as its
     shared memory leaves room for."""
-    for cls in ("L", "M", "H", "X"):
+    for cls in ("M", "X"):
         for nt, b_sub in ((4, 0), (8, 0), (2, 2)):
             plan = a8s.a8s_plan_route(cls, a8s.A8S_CLASSES[cls], k=2048, n16=32, nt=nt, b_sub=b_sub, sm121=False,
                                       gated=True, is_fc1=True)
@@ -202,25 +202,7 @@ def test_route_ctas_follow_the_paired_programs_of_the_class():
                     assert plan.ctas >= min(bound, most)
 
 
-@pytest.mark.parametrize("sm121", [False, True])
-def test_class_x_routes_are_class_hs_with_the_same_blocks_per_sm(sm121):
-    """A layer without fq5 and fq5p5 loses no residency on class X: same routes, same CTAs/SM, and its codes keep their
-    rings."""
-    for hidden, inter in ((4096, 2048), (4096, 1024), (4096, 512), (4096, 256), (1536, 1536), (1536, 768), (1536, 384)):
-        routes = {c: a8s.a8s_routes(hidden, inter, c, max_rows=64, sm121=sm121) for c in "HX"}
-        assert routes["H"] == routes["X"]
-        for _, fc1, fc2 in routes["H"]:
-            for is_fc1, (nt, b_sub) in ((True, fc1), (False, fc2)):
-                k, n16 = (hidden, inter // 16) if is_fc1 else (inter, hidden // 16)
-                h, x = (a8s.a8s_plan_route(c, a8s.A8S_CLASSES[c], k=k, n16=n16, nt=nt, b_sub=b_sub, sm121=sm121,
-                                           gated=True, is_fc1=is_fc1) for c in "HX")
-                assert (x.ctas, x.threads, x.budget) == (h.ctas, h.threads, h.budget), (hidden, inter, h, x)
-                stages = dict(zip(a8s.A8S_CLASSES["X"], x.stages))
-                assert tuple(stages[kind] for kind in a8s.A8S_CLASSES["H"]) == h.stages, (hidden, inter, h, x)
-
-
-@pytest.mark.parametrize("cls", ["H", "X"])
-def test_sm121_classes_with_wide_tiles_have_one_route_per_geometry(cls):
+def test_sm121_class_x_has_one_route_per_geometry(cls="X"):
     """The kernel of a decode layer must not depend on the row count: 1, 8, 9 and 64 rows take the same route. A
     projection of 32 N16 tiles or fewer runs N64, every other one N128."""
     for hidden, inter in ((2048, 512), (4096, 2048), (4096, 1024), (4096, 256), (1536, 1536), (1536, 768),
@@ -251,8 +233,8 @@ def _fake_launch(order="input_major", gated=True, E=8):
         moe_block_size=8, max_m_blocks=4, sms=1, shared_memory_bytes=0, rotation_input_dtype="bf16",
         route_ids_dtype=torch.int32, tile_order=order,
         fitq2_routed_layout="option_c_input_major" if order == "input_major" else "option_c_n64_major",
-        activation="silu" if gated else "relu2", live_rows=False, slot_class="H", code_menu=MENU_H,
-        fitq_code_menu=fs.fitq2_code_menu_mask(MENU_H))
+        activation="silu" if gated else "relu2", live_rows=False, slot_class="X", code_menu=MENU_X,
+        fitq_code_menu=fs.fitq2_code_menu_mask(MENU_X))
 
 
 def _cpu_tier(marker, g, d, order="input_major", hidden=128, inter=128, gated=True):
@@ -320,8 +302,8 @@ def test_planner_entry_refusals_before_any_device_work():
     for alias, canonical in ((2, 2020), (3, 2030), (6, 1046)):     # review #3997: stored-width aliases refused
         with pytest.raises(ValueError, match=f"code {alias} is the stored-width alias .*marker {canonical}"):
             fs.compile_fitq2_slots(tier_bits=[alias], route_num_experts=8, **common)
-    with pytest.raises(ValueError, match="not all in class L"):
-        fs.compile_fitq2_slots(tier_bits=[2020, 4], slot_class="L", route_num_experts=8, **common)
+    with pytest.raises(ValueError, match="not all in class M"):
+        fs.compile_fitq2_slots(tier_bits=[2020, 4], slot_class="M", route_num_experts=8, **common)
 
 
 @pytest.mark.parametrize("code,alias,canonical", [("fq2", 2, 2020), ("fq3", 3, 2030), ("fq6", 6, 1046)])
@@ -329,7 +311,7 @@ def test_binder_refuses_stored_width_aliases(code, alias, canonical):
     """Review #3997: the device dispatch tree holds canonical markers only, so the host refuses the stored-width
     aliases 2 / 3 / 6 before the storage check, the Q-header lookup and the ABI packing."""
     with pytest.raises(ValueError, match=f"slot 0: code {alias} is the stored-width alias of {code}.*{canonical}"):
-        fs.validate_slot_layer([alias], [(8, 8, 8)], _rows(1, (0,) * 8, (0,) * 8), menu=MENU_H, gated=True,
+        fs.validate_slot_layer([alias], [(8, 8, 8)], _rows(1, (0,) * 8, (0,) * 8), menu=MENU_X, gated=True,
                                descriptor_bits=9, experts=8)
     with pytest.raises(ValueError, match=f"code {alias} is the stored-width alias"):
         _cpu_bind((code, "fq1p5"), LAYERS[2][1], LAYERS[2][2], markers=[alias, M["fq1p5"]])

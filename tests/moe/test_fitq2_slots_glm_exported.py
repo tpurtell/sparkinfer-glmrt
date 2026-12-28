@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CLASSES = {"H": "about-4-bits", "M": "fq3"}
+CLASSES = {"X": "about-4-bits", "M": "fq3"}
 
 
 class _Requested(Exception):

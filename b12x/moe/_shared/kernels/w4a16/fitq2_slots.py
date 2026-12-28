@@ -231,8 +231,8 @@ def compile_fitq2_slots(
 
     For EXL3, use ``activations="a16", a8_decode=False`` with the native integer width keys (25 for MUL1 K2.5).
 
-    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
-    ``"H"``, ``"X"``) names it directly; given both, the codes must lie in
+    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
+    ``"X"``) names it directly; given both, the codes must lie in
     that class. ``route_num_experts`` is the layer's ``E`` (the descriptor and rotation stride, D10). Other planner
     options must keep the routed INT8 decode's defaults (:func:`a8r_validate_plan`). ``a8_decode`` defaults to
     ``not warp_specialized``: ``warp_specialized=True`` is the WS prefill, INT8

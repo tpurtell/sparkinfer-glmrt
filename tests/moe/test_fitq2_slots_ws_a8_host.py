@@ -16,21 +16,21 @@ from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import (
     ws8s_class_menu,
 )
 
-L, M, H, X = (WS8S_CLASSES[c] for c in "LMHX")
+M, X = (WS8S_CLASSES[c] for c in "MX")
 
 
 def test_class_menus_nest_and_cover_every_code():
-    assert set(L) < set(M) < set(H) < set(X)
-    assert (len(L), len(M), len(H), len(X)) == (8, 11, 14, 15)
+    assert tuple(WS8S_CLASSES) == ("M", "X") and set(M) < set(X)
+    assert (len(M), len(X)) == (11, 15)
     assert {ws8s_canonical_kind(m, "t") for m in WS8S_MARKERS.values()} == set(X)
-    for cls in "LMHX":
+    for cls in "MX":
         menu = ws8s_class_menu(cls)
         assert len(set(menu)) == len(menu) == len(WS8S_CLASSES[cls])
 
 
-@pytest.mark.parametrize(("markers", "cls"), [((20125, 20175, 2020), "L"), ((20050, 20125, 2020, 2030), "M"),
-                                              ((20175, 2030, 1046), "H"), ((4, 1035), "H"), ((10325,), "L"),
-                                              ((10235, 10345), "H"), ((2030, 4), "M")])
+@pytest.mark.parametrize(("markers", "cls"), [((20125, 20175, 2020), "M"), ((20050, 20125, 2020, 2030), "M"),
+                                              ((20175, 2030, 1046), "X"), ((4, 1035), "X"), ((10325,), "M"),
+                                              ((10235, 10345), "X"), ((2030, 4), "M")])
 def test_smallest_class(markers, cls):
     assert ws8s_class_for(markers) == cls
     assert host.ws8s_plan(markers) == cls
@@ -42,7 +42,7 @@ def test_plan_refusals():
     with pytest.raises(ValueError, match="distinct"):
         host.ws8s_plan((2020, 2020))
     with pytest.raises(ValueError, match="not all in class"):
-        host.ws8s_plan((2020, 1046), slot_class="L")
+        host.ws8s_plan((2020, 1046), slot_class="M")
     with pytest.raises(ValueError):
         host.ws8s_plan((2020, 9999))
     assert host.ws8s_plan(None, slot_class="M") == "M"
@@ -70,13 +70,13 @@ def test_validate_layer_accepts_fq5_and_refuses_off_menu_codes():
         fitq2_slots.validate_slot_layer(codes, counts, _rows(2, fc1, fc2), menu=host.ws8s_class_menu(slot_class),
                                         gated=True, descriptor_bits=9, experts=4, path="a8_prefill")
 
-    check((4, 1035), "H")
+    check((4, 1035), "X")
     with pytest.raises(ValueError, match="menu"):
         check((4, 1035), "M")
     with pytest.raises(ValueError, match="duplicate"):
-        check((2020, 2020), "L")
+        check((2020, 2020), "M")
     with pytest.raises(ValueError):
-        check((4, 1035), "H", ((2, 2, 1), (2, 2, 2)))
+        check((4, 1035), "X", ((2, 2, 1), (2, 2, 2)))
 
 
 def _bound_case(seed, E=8, Hd=256, k=2):
@@ -153,7 +153,7 @@ ws.compile_fitq_topk_sum_a8 = lambda **k: types.SimpleNamespace(**k)
 spark = target.compute_capability == (12, 1)
 smem = int(target.shared_memory_per_block_optin)
 for hidden, inter in ((2048, 512), (4096, 1024 if spark else 2048)):
-    for cls in "LMH":
+    for cls in "MX":
         launch = host.compile_fitq2_slots_ws_a8(
             size_m=1024, hidden_size=hidden, intermediate_size=inter, top_k=8, route_num_experts=256,
             max_m_blocks=160, sms=int(target.multi_processor_count), workspace_sms=int(target.multi_processor_count),
@@ -183,7 +183,7 @@ def test_every_class_keeps_its_ctas_resident_with_static_shared_memory(arch):
                           env=dict(os.environ, PYTHONPATH=root, CUDA_VISIBLE_DEVICES=""))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
-    assert len(rows) == 6
+    assert len(rows) == 4
     assert any(r["coop"] for r in rows) == (arch == "sm_120a")
     for r in rows:
         if r["coop"]:
@@ -268,7 +268,7 @@ def _bind_one_layer(broadcast, *, up_rows, gate_rows, E=8, H=128):
 
     values = dict(hidden_size=H, intermediate_size=H, top_k=2, total_experts=E, route_num_experts=E,
                   trellis_codebook="fitq", tile_order="input_major", activation="silu",
-                  slot_class="L", code_menu=host.ws8s_class_menu("L"), broadcast_suh=broadcast, broadcast_svh=False,
+                  slot_class="M", code_menu=host.ws8s_class_menu("M"), broadcast_suh=broadcast, broadcast_svh=False,
                   fitq_ws_a8_accum_bits=32, fitq_ws_a8_shared_rotation=False)
     launch = host.FitqSlotsWsA8CompileResult(**{
         f.name: values.get(f.name) for f in fields(host.FitqSlotsWsA8CompileResult)

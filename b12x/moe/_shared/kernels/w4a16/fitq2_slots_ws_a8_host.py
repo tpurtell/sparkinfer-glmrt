@@ -233,8 +233,8 @@ def compile_fitq2_slots_ws_a8(
 ) -> FitqSlotsWsA8CompileResult:
     """Compile the WS INT8 prefill class binary serving layers with up to four codes of one class menu.
 
-    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"L"``, ``"M"``,
-    ``"H"``) names it directly. ``route_num_experts`` is the layer's ``E``. The remaining options are the paired WS A8
+    ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
+    ``"X"``) names it directly. ``route_num_experts`` is the layer's ``E``. The remaining options are the paired WS A8
     planner's (``compile_mixed_trellis(warp_specialized=True, activations="a8")``) with the same meaning; options the
     slot kernels do not take must keep their defaults."""
     from .fitq_ws_a8 import _resolve_target_cc
