@@ -320,8 +320,8 @@ def fixture(tmp_path, **updates):
     return path
 
 
-def test_reuses_exlr8_loader_and_histogram_reconstruction(tmp_path):
-    from benchmarks.benchmark_exlr8_a16 import real_route_ids
+def test_reuses_route_loader_and_histogram_reconstruction(tmp_path):
+    from benchmarks._moe_route_helpers import real_route_ids
 
     geometry = SimpleNamespace(name="glm_nvfp4", experts=4, top_k=2)
     waves = bench.recorded_waves(fixture(tmp_path), geometry)

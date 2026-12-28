@@ -3,7 +3,7 @@
 Pinned against upstream SGLang ``607ec2575359ded10e44387b74d92d24b9368f5f``
 (``models/ling_v3_dspark.py``, ``speculative/dspark_components/dspark_config.py``,
 ``models/bailing_moe_v3.py``, ``models/dspark.py``) and the mounted checkpoint
-``inclusionAI/Ling-3.3-flash-dspark`` @ ``209b980dcb8f20f130dabf04f279fdb4ecfe6f0c``
+``inclusionAI/Ling-3.3-flash-dspark`` @ ``75169994ab632375fed7c84011b090390ab04abc``
 (1,204 tensors, 12,857,202,690 bytes / 11.974203 GiB native BF16 + F32 router bias):
 
 * Target feature taps: zero-based post-residual pre-final-norm outputs of target CSA
@@ -110,6 +110,7 @@ __all__ = [
     "compile_ling33_dspark_context_kv_aot",
     "compile_ling33_dspark_markov_greedy_aot",
     "compile_ling33_dspark_moe_aot",
+    "compile_ling33_dspark_moe_grouped_aot",
     "compile_ling33_dspark_router_aot",
     "compile_ling33_dspark_shared_ffn_aot",
     "compile_ling33_dspark_target_fuse_aot",
@@ -3062,6 +3063,25 @@ def compile_ling33_dspark_moe_aot(
     )
 
 
+def compile_ling33_dspark_moe_grouped_aot(g: Ling33DsparkGeometry = LING33_DSPARK, *, max_rows: int = 64) -> AotProgram:
+    """The routed experts as ``fp8_moe``'s grouped BF16 decode program (``LING33_DSPARK_EXPERTS``).
+
+    It reads each expert a launch uses once per chunk of 64 of that expert's rows (the weights stream again for the
+    next chunk), where :func:`compile_ling33_dspark_moe_aot` reads four experts a row. Gate and up are two
+    ``[E, I, H]`` stacks (no packed pair), and the scratch is ``fp8_moe_scratch_bytes``. It rounds where that program
+    does (gate, up, silu, product and each route's down to BF16, one FP32 sum in slot order), but its sums run on the
+    tensor cores and its silu is one division, so a value may differ in its last BF16 bit, and where the four routes
+    cancel, an output can be off by more than one BF16 step of its own size.
+    """
+    from .fp8_moe import LING33_DSPARK_EXPERTS as grouped
+    from .fp8_moe import compile_fp8_moe_aot
+
+    _check_geom(g)
+    if (grouped.hidden, grouped.experts, grouped.top_k, grouped.intermediate) != (g.hidden, g.num_experts, g.top_k, g.moe_inter):
+        raise ValueError("the ling33_dspark expert geometry is not this drafter's")
+    return compile_fp8_moe_aot(grouped, route="decode", max_rows=max_rows, wire=False)
+
+
 def compile_ling33_dspark_shared_ffn_aot(
     g: Ling33DsparkGeometry = LING33_DSPARK,
     *,
@@ -3263,6 +3283,11 @@ def ling33_dspark_program_inventory(
         items[f"{g.name}_moe_m{cap}_live"] = (
             cap,
             partial(compile_ling33_dspark_moe_aot, g, max_rows=cap, live_rows=True),
+        )
+        # No ``_live`` twin: the grouped program takes its live row count as a scalar only.
+        items[f"{g.name}_moe_grouped_m{cap}"] = (
+            cap,
+            partial(compile_ling33_dspark_moe_grouped_aot, g, max_rows=cap),
         )
         items[f"{g.name}_shared_ffn_m{cap}"] = (
             cap,

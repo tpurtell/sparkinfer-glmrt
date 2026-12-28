@@ -44,7 +44,7 @@ class Case:
 ])
 def test_benchmark_reference_weight(encoding, side, k, n):
     require_b12x()
-    from benchmarks.benchmark_exlr8_dense import reference_weight
+    from benchmarks._dense_bench_helpers import reference_weight
     c = Case(encoding, side, k=k, n=n, rows=1)
     actual = reference_weight(encoding, k, n, side, c.payload, c.scales)
     assert torch.equal(actual, c.weight)

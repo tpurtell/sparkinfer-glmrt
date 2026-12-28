@@ -47,14 +47,18 @@ def test_describe_target_configures_torch_cute_triton_and_helpers_without_cuda(
     code = f"""
 import pytest
 import torch
-from b12x._lib.aot_target import active_target, describe_target, is_offline
+from b12x._lib.aot_target import (
+    active_target,
+    describe_target,
+    is_offline,
+    query_optin_shared_memory,
+)
 from b12x._lib.utils import get_l2_cache_bytes
 from b12x.attention._shared.mla.native_v41_aot import (
     _can_query_cutlass_max_smem_per_mp,
     query_sm_occupancy_limits,
 )
 from b12x.integration.cuteafd._fp8_gemv_nc import _query_device_caps
-from b12x.moe._shared.kernels.w4a16.exlr8_grouped import query_optin_shared_memory
 from b12x.moe._shared.kernels.w4a16.kernel import _trellis256_execution_lut
 from cutlass.base_dsl.runtime import cuda as dsl_cuda
 from cutlass.cutlass_dsl import CuTeDSL

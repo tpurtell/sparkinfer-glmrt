@@ -19,7 +19,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     run_bound_mixed_trellis, warmup_mixed_trellis_route_pack,
 )
 from b12x.sequence._shared.disk_table import MappedHostAllocation
-from benchmarks.benchmark_exlr8_a16 import make_wire
+from benchmarks._moe_route_helpers import make_wire
 from tests.moe.test_w4a16_mixed_trellis import _prepared
 from tests.conftest import require_b12x
 

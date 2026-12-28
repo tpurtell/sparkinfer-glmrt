@@ -1,14 +1,10 @@
 """Exact E4M3 unpack and F32 W8A16 prefill against independent CPU decode."""
-import os
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
 
 from tests._reference.native_trellis import Reference
-from tests.gemm.test_native_dense_checkpoint import reference
-from ..conftest import require_env, require_b12x
+from ..conftest import require_b12x
 
 
 def qualify(raw, core, side, *, rows=65):
@@ -74,23 +70,4 @@ def test_synthetic_unpack(side):
     ref = Reference("e4m3")
     core = np.concatenate([ref.decode_unit(unit.tobytes(), 4, "gate" if side == 1 else "down",
         k if side == 1 else n) for unit in units], axis=1 if side == 1 else 0)
-    qualify(raw, core, side)
-
-
-@pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"), reason="requires real checkpoint")
-@pytest.mark.parametrize("stem", ["self_attn.q_b_proj", "self_attn.o_proj",
-    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"])
-def test_real_unpack(stem):
-    ref = reference()
-    snapshot = require_env("CUTEAFD_EXLR8_SNAPSHOT")
-    tensors = ref.Tensors(Path(snapshot) / "dense/exlr8-dense-001.safetensors")
-    if stem + ".record" not in tensors.meta:
-        stem = "model.layers.1." + stem
-    _, n, k, bits, side, _, _, _ = map(int, tensors.array(stem + ".record"))
-    assert bits == 4
-    unit = (k if side == 2 else n)//128 - 1
-    _, core, _ = ref.dense_trellis_unit(snapshot, 1, stem, unit)
-    length = tensors.meta[stem + ".trellis"]["shape"][1]
-    raw = tensors.raw(stem + ".trellis", unit*length, length)
-    # dense_trellis_unit uses python/reference/exlr8.py decode_tiles.
     qualify(raw, core, side)

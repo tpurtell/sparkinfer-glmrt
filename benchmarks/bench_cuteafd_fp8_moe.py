@@ -337,7 +337,7 @@ def enforce_oracle(result, continue_on_fail):
 
 
 def recorded_waves(path, g):
-    from benchmarks.benchmark_exlr8_a16 import load_route_waves
+    from benchmarks._moe_route_helpers import load_route_waves
 
     if path.suffix == ".jsonl":
         waves = []
@@ -433,7 +433,7 @@ def screen_route_wave(waves, rows, seed):
 def screen_route_ids(wave, experts, topk, seed):
     if "topk" in wave:
         return torch.tensor(wave["topk"], dtype=torch.int32)
-    from benchmarks.benchmark_exlr8_a16 import real_route_ids
+    from benchmarks._moe_route_helpers import real_route_ids
 
     return real_route_ids(wave["rows"], wave, torch.Generator().manual_seed(seed), experts, topk).int()
 
@@ -1305,7 +1305,7 @@ def main() -> None:
         unique = []
         route_ids = []
         if waves:
-            from benchmarks.benchmark_exlr8_a16 import real_route_ids
+            from benchmarks._moe_route_helpers import real_route_ids
 
             cpu_gen = torch.Generator().manual_seed(args.seed)
             route_ids = [real_route_ids(rows, wave, cpu_gen, e, k).to(device=dev, dtype=torch.int32)

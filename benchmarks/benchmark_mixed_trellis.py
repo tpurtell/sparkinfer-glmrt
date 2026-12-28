@@ -1280,7 +1280,7 @@ def prefill_compile_options(family, width, block, mode, props, *, compact=False,
 def _run_prefill_benchmark(args, device, props):
     if getattr(args, "codebook", "mcg") != "mcg":
         raise ValueError("legacy Spark prefill does not support --codebook mul1")
-    from benchmarks.benchmark_exlr8_a16 import (
+    from benchmarks._moe_route_helpers import (
         materialize_k4_arm, load_k4_arm, k4_noise_summary, real_route_ids, make_wire,
     )
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -1855,7 +1855,7 @@ def _make_coordinator_layer(width, k5_experts, seed, device, family="glm", bits=
 def coordinator_arm_modules(specs, current, source_dir=None):
     """Mixed Trellis module per arm: the checkout's, or a frozen fork revision's
     K4 sibling modules (`revision=SHA`) loaded in their own namespace."""
-    from benchmarks.benchmark_exlr8_a16 import materialize_k4_arm, load_k4_arm
+    from benchmarks._moe_route_helpers import materialize_k4_arm, load_k4_arm
     modules, revisions, loaded = {}, {}, {}
     for name, arm in specs:
         revision = arm.get("revision")
@@ -2039,7 +2039,7 @@ def coordinator_f32_oracle(layer, source, ids, weights, family, codebook="mcg"):
 def coordinator_oracle_case(args, specs, states, modules, run, decoded, ids, weights, layer,
                             layer_index, capacity, bit_dtype):
     """Qualify each arm independently; control equality is informational, not a gate."""
-    from benchmarks.benchmark_exlr8_a16 import k4_noise_summary
+    from benchmarks._moe_route_helpers import k4_noise_summary
     from b12x._lib.runtime_control import kernel_resolution_guard
     control = specs[0][0]
     default_cb = getattr(args, "codebook", "mcg")
@@ -2172,7 +2172,7 @@ def coordinator_oracle_case(args, specs, states, modules, run, decoded, ids, wei
 
 
 def _run_coordinator_benchmark(args, device, props):
-    from benchmarks.benchmark_exlr8_a16 import make_wire, real_route_ids, k4_noise_summary
+    from benchmarks._moe_route_helpers import make_wire, real_route_ids, k4_noise_summary
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mix
     capacities, specs, distributions, waves, compact = coordinator_preflight(args)
@@ -2481,7 +2481,7 @@ def _run_row_address_curve(args, device, props):
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mix
     from b12x.moe._shared.kernels.w4a16.host import exl3_ws_segment_scratch_bytes
-    from benchmarks.benchmark_exlr8_a16 import make_wire, load_route_waves, real_route_ids
+    from benchmarks._moe_route_helpers import make_wire, load_route_waves, real_route_ids
     from benchmarks.bench_cuteafd_minimax import NvmlWindow
 
     if (props.major, props.minor) != (12, 1):
