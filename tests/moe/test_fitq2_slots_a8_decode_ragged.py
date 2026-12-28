@@ -44,7 +44,8 @@ from tests.moe.test_mul1_routed_experts import _sm12x_available, assert_bitwise_
 
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
-MARKERS = {**t.MARKERS, "fq5": 1035, "fq5p5": 10355}
+t.MARKERS.update(fq5=1035, fq5p5=10355)      # the INT8 decode test table lacks the two row-sum codes of class X
+MARKERS = t.MARKERS
 SMALL = (2048, 512, (64, 256, 64, 256))      # Qwen4 MoE: FC2 K = 4 blocks, one K1024 split
 WIDE = (768, 4096, (64, 256, 64, 256))       # NemoChonk Nano: FC2 K = 32 blocks, four K1024 splits
 EXPERTS, TOP_K = t.EXPERTS, t.TOP_K
