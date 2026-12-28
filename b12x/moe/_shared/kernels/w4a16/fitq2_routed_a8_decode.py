@@ -49,6 +49,10 @@ from b12x._lib.intrinsics import (
     ld_shared_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
+    packed_dequant_trellis_mul1_k2p5_to_half2x4,
+    packed_dequant_trellis_mul1_to_half2x4,
+    trellis_align_stream_u32x2,
+    trellis_k2p5_windows_u32x2,
     pack_f32x2_to_f16x2,
     st_global_u32,
     st_shared_v4_u32,
@@ -83,6 +87,8 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 
+from b12x.moe._shared.trellis_codebooks import EXL3_WIDTHS, MUL1
+
 from .fitq2_lowbit import FITQ2_LOW_CODES, fitq2_low_decode, fitq2_low_kind, fitq2_low_lane_consts
 from .fitq2_routed import (
     FITQ2_K8_KINDS,
@@ -98,7 +104,7 @@ from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
 from .mixed_trellis_fitq_decode_sm120 import _cp_async_wait_rem
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
-from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, dp4a_s8_ones, imma_m16n8k32_s8
+from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, dp4a_s8_ones, f16x2_pair_to_s8x4, imma_m16n8k32_s8
 
 A8R_VERSION = 10
 A8R_MAX_ROWS = 64
@@ -154,8 +160,15 @@ def a8r_kind(code, *, half_unit: bool = False) -> str:
     return kind
 
 
+# Width keys 2, 3, 4, 6 overlap FITQ markers. Keep the codebook in the
+# trace-time kind and the native width alone in the slot descriptor.
+MUL1_KINDS = {f"mul1_k{bits}": bits for bits in EXL3_WIDTHS[MUL1]}
+
+
 def a8r_fragment(kind: str) -> tuple[int, int]:
     """``(mul, offset)`` of the INT8 weight fragment ``mul * q - offset`` (centre removed)."""
+    if kind in MUL1_KINDS:
+        return 1, 0  # signed round(32*w), no centre correction
     if kind in FITQ2_LOW_CODES:
         return 2, FITQ2_LOW_CODES[kind].centre2
     return fitq2_s8_fragment(kind)
@@ -578,6 +591,7 @@ def a8r_validate_plan(
     tier_bits,
     options,
     half_unit: bool = False,
+    mul1_slots: bool = False,
 ) -> tuple[str, ...]:
     """The planner's opt-in refusals (``compile_mixed_trellis(a8_decode=True)``), before any device work.
     Returns the tier kinds."""
@@ -588,7 +602,7 @@ def a8r_validate_plan(
         raise ValueError("a8_decode requires activations='a8'")
     if warp_specialized:
         raise ValueError("a8_decode is the routed decode (warp_specialized=False); prefill INT8 runs on FITQ WS A8")
-    if normalize_mixed_codebook(trellis_codebook) != FITQ:
+    if normalize_mixed_codebook(trellis_codebook) != (MUL1 if mul1_slots else FITQ):
         raise ValueError("a8_decode requires the FITQ codebook")
     act = normalize_moe_activation(activation)
     if act not in A8R_ACTIVATIONS:
@@ -633,6 +647,10 @@ def a8r_validate_plan(
     for name, value in options.items():
         if name in defaults and value != defaults[name]:
             raise ValueError(f"a8_decode does not support {name}={value!r}")
+    if mul1_slots:
+        if tuple(tier_bits) != EXL3_WIDTHS[MUL1]:
+            raise ValueError("MUL1 INT8 slots require the full width menu")
+        return tuple(MUL1_KINDS)
     return a8r_tier_kinds(tier_bits, half_unit=half_unit)
 
 
@@ -957,12 +975,14 @@ def _lane_block_word(lane: Int32) -> Int32:
 # --------------------------------------------------------------------------------------------- fast raw-q decoders
 def _a8r_centre2(kind: str) -> int:
     """Twice the code's centre, which is also its largest ``q`` (the codes are symmetric)."""
+    if kind in MUL1_KINDS:
+        return 0
     return (FITQ2_LOW_CODES[kind] if kind in FITQ2_LOW_CODES else FITQ2_CODES[kind]).centre2
 
 
 def _use_factored_q(kind: str) -> bool:
-    """True when the bodies multiply the raw ``q`` and take ``centre2 * sum_a`` out per K128 block: every code but
-    fq6. ``q <= 127`` runs the ``s8`` multiply, fq5 and fq5p5 (slot class X) the ``u8`` one (:func:`_imma_of`)."""
+    """True when the bodies multiply the raw ``q`` and take ``centre2 * sum_a`` out per K128 block: all FITQ codes except
+    fq6. MUL1 already supplies signed bytes. ``q <= 127`` runs the ``s8`` multiply, fq5 and fq5p5 (slot class X) the ``u8`` one (:func:`_imma_of`)."""
     return kind in A8R_REFUSED or (a8r_fragment(kind)[0] == 2 and _a8r_centre2(kind) <= 127)
 
 
@@ -1116,6 +1136,16 @@ def _a8r_low_ring_rt(spec, t: Int32):
 
 def _lane_consts_a8r(lane: Int32, kind: str):
     """Lane-only decoder constants for raw-q factored decoders, hoisted out of the K loop."""
+    if kind in MUL1_KINDS:
+        bits = MUL1_KINDS[kind]
+        # Each lane owns eight states. Its last bit is at (lane+1)*stride-1.
+        # A tile has exactly stride words. Wrap predecessors inside that tile.
+        stride = 20 if bits == 25 else 8 * bits
+        end = (lane + Int32(1)) * Int32(stride)
+        last = (end - Int32(1)) >> Int32(5)
+        prev = last - Int32(1) + (last == Int32(0)).to(Int32) * Int32(stride)
+        first = prev - Int32(1) + (prev == Int32(0)).to(Int32) * Int32(stride)
+        return ("mul1", first * Int32(4), prev * Int32(4), last * Int32(4), (-end) & Int32(31))
     g, c = lane >> Int32(2), lane & Int32(3)
     if fitq2_low_kind(kind) is not None:
         spec = FITQ2_LOW_CODES[kind]
@@ -1217,6 +1247,23 @@ def _lane_consts_a8r(lane: Int32, kind: str):
 def _decode_weights(tile_base: Int32, lane: Int32, consts, kind: str):
     """Exact option-C B registers ``(h0, h1)``: raw u8x4 ``q`` when ``_use_factored_q(kind)`` else s8x4."""
     tag = consts[0]
+    if tag == "mul1":
+        _, first, prev, last, shift = consts
+        bits = MUL1_KINDS[kind]
+        mid = ld_shared_u32(tile_base + prev)
+        lo = ld_shared_u32(tile_base + last)
+        if bits == 25:
+            wa, wb = trellis_k2p5_windows_u32x2(mid, lo, shift)
+            words = packed_dequant_trellis_mul1_k2p5_to_half2x4(wa, wb)
+        else:
+            # K5/K6 need up to three ring words. K6 takes the aligned
+            # stream, K2..5 take two windows ending four states apart.
+            hi = ld_shared_u32(tile_base + first) if bits >= 5 else Uint32(0)
+            wa, wb = trellis_align_stream_u32x2(hi, mid, lo, shift, Int32(2))
+            if bits != 6:
+                wb = (wa >> Uint32(4 * bits)) | (wb << Uint32(32 - 4 * bits))
+            words = packed_dequant_trellis_mul1_to_half2x4(wa, wb, bits)
+        return f16x2_pair_to_s8x4(words[0], words[1]), f16x2_pair_to_s8x4(words[2], words[3])
     if tag == "low_xchg":
         _, w0_off, n0_off, o0, k0, s0, odd = consts
         spec = FITQ2_LOW_CODES[kind]
@@ -1409,6 +1456,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
 
     # Ragged expert width (#1537): set by the slot kernel only. False keeps every program of this class as it was.
     ragged = False
+    mul1_slots = False
+
+    def _static_unit(self, tier):
+        if self.mul1_slots:
+            return 1 / 32
+        return None if tier.fc1.fitq_q else float(tier.fc1.fitq_output_unit)
 
     def __init__(
         self,
@@ -1436,7 +1489,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         self.live_rows = bool(live_rows)
         self.is_gated = bool(self.driver.activation_is_gated)
         if (
-            self.driver.trellis_codebook != "fitq"
+            self.driver.trellis_codebook != (MUL1 if self.mul1_slots else "fitq")
             or str(self.driver.activation) not in A8R_ACTIVATIONS
             or self.driver.moe_block_size != 8
             or self.driver.direct_topk_routes
@@ -1449,19 +1502,19 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             or self.intermediate_size % 128
         ):
             raise ValueError(
-                "routed INT8 decode requires a FITQ m8 decode (rows 1..64, K % 128 == 0, "
+                "routed INT8 decode requires a supported m8 decode (rows 1..64, K % 128 == 0, "
                 "per-expert SUH, BF16 input)"
             )
-        self.kinds = tuple(a8r_kind(t.fc1.fitq_code) for t in (self.tier0, self.tier1))
+        self.kinds = tuple(
+            f"mul1_k{t.trellis_bits}" if self.mul1_slots else a8r_kind(t.fc1.fitq_code)
+            for t in (self.tier0, self.tier1)
+        )
         self.tile_words = tuple(int(t.trellis_tile_u32) for t in (self.tier0, self.tier1))
         for kind, words in zip(self.kinds, self.tile_words):
             if words % 2:
                 raise ValueError(f"routed INT8 decode stages even-word tiles; {kind} tile has {words} words")
         # None: Q code's runtime unit / 2 in the bound row-scale table's header; else the static factor.
-        self.static_units = tuple(
-            None if t.fc1.fitq_q else float(t.fc1.fitq_output_unit)
-            for t in (self.tier0, self.tier1)
-        )
+        self.static_units = tuple(self._static_unit(t) for t in (self.tier0, self.tier1))
         self.same_tier_code = (
             self.kinds[0] == self.kinds[1] and self.static_units[0] == self.static_units[1]
         )
@@ -2559,7 +2612,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         fb = Float32(0.0)
         fab = Float32(0.0)
         fbb = Float32(0.0)
-        if cutlass.const_expr(npw == 2):
+        if cutlass.const_expr(self.mul1_slots):
+            # EXL3 shares one FC1 scalar between gate and up at the same local index.
+            fa = ld_global_nc_f32(g_base + Int64(local) * Int64(4))
+            fb, fab, fbb = fa, fa, fa
+        elif cutlass.const_expr(npw == 2):
             if c == Int32(0):
                 fa, fb = load_srow_pair(g_base, rs_idx)
                 fab, fbb = load_srow_pair(g_base, rs_idx + Int32(16))
@@ -3020,7 +3077,11 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                 )
             else:
                 rs_idx = local * Int32(self.hidden_size) + col
-            fa, fb = load_srow_pair(g_base, rs_idx)
+            if cutlass.const_expr(self.mul1_slots):
+                fa = ld_global_nc_f32(g_base + Int64(local) * Int64(4))
+                fb = fa
+            else:
+                fa, fb = load_srow_pair(g_base, rs_idx)
             if cutlass.const_expr(self.static_units[tier] is None):
                 unit = ld_global_nc_f32(g_base - Int64(4))
         cute.arch.griddepcontrol_wait()

@@ -53,6 +53,7 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x.moe._shared.trellis_codebooks import (
     EXL3_WIDTHS,
+    MUL1,
     FITQ,
     FITQ_Q_WIDTHS,
     fitq2_routed_layout_tag,
@@ -236,7 +237,7 @@ def compile_fitq2_slots(
     ``ragged`` (#1537, routed INT8 decode, WS INT8 prefill, WS A16 prefill and generic A16 decode): a program for layers
     whose experts have their own intermediate widths in 128-neuron blocks (:func:`ragged_map_words`). ``ragged=False``
     programs are unchanged; a layer whose experts all have the full width binds those.
-    For EXL3, use ``activations="a16", a8_decode=False`` with the native integer width keys (25 for MUL1 K2.5).
+    EXL3 takes native integer width keys (25 for MUL1 K2.5). MUL1 supports A16 and INT8 decode.
 
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
     ``"X"``) names it directly; given both, the codes must lie in
@@ -291,7 +292,16 @@ def compile_fitq2_slots(
     if not is_gated:
         swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
     tile_order = normalize_fitq2_tile_order(tile_order, fitq_n64_major=fitq_n64_major)
-    if tier_bits is not None:
+    codebook = normalize_mixed_codebook(trellis_codebook)
+    if codebook == MUL1:
+        if ragged:
+            raise ValueError("ragged INT8 slots require FITQ row scales, incompatible with MUL1 expert scalars")
+        if tile_order != "input_major":
+            raise ValueError("MUL1 INT8 decode slots require input_major tiles")
+        slot_class = _exl3_class(tier_bits, slot_class, codebook, "INT8 decode slots")
+    elif slot_class == MUL1 or codebook != FITQ:
+        raise ValueError("a8_decode requires the FITQ codebook or MUL1 slots")
+    elif tier_bits is not None:
         tier_bits = tuple(int(b) for b in tier_bits)
         if not 1 <= len(tier_bits) <= SLOT_COUNT:
             raise ValueError(f"the slot ABI holds 1..{SLOT_COUNT} codes per layer, got {len(tier_bits)}")
@@ -310,7 +320,7 @@ def compile_fitq2_slots(
     _validate_slot_plan(
         size_m=size_m, hidden_size=hidden_size, intermediate_size=intermediate_size, moe_block_size=moe_block_size,
         activation=activation, activations=activations, warp_specialized=warp_specialized,
-        trellis_codebook=trellis_codebook, tier_bits=menu,
+        trellis_codebook=codebook, tier_bits=menu, mul1_slots=codebook == MUL1,
         options=dict(options, rotation_input_dtype=rotation_input_dtype),
     )
     if tile_order != "input_major" and (int(hidden_size) % 64 or int(intermediate_size) % 64):
@@ -332,7 +342,7 @@ def compile_fitq2_slots(
             fc2_tile_k=fc2_tile_k, moe_block_size=moe_block_size, max_m_blocks=max_m_blocks,
             fc2_moe_block_size=moe_block_size, fc2_schedule_route_block_factor=1, element_dtype="fp16",
             fc2_dtype="fp16", weight_layout="trellis_t256", scale_format="e4m3_k32", w13_layout="trellis_t256_proj",
-            trellis_bits=int(marker), trellis_codebook=FITQ, mixed_fitq_row_scales=True,
+            trellis_bits=int(marker), trellis_codebook=codebook, mixed_fitq_row_scales=codebook == FITQ,
             tile_order=tile_order, intermediate_rotation=True, full_rotation=True,
             workspace_sms=workspace_sms, rotation_input_dtype=rotation_input_dtype, broadcast_suh=False,
             direct_topk_routes=False, schedule_whole_tiles=True, fused_input_rotation=False,
@@ -429,7 +439,7 @@ def compile_fitq2_slots(
     result = FitqSlotsCompileResult(
         compiled=compiled,
         topk_sum=topk_sum,
-        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), FITQ),
+        trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), codebook),
         kernel=kernel,
         size_m=int(size_m),
         hidden_size=int(hidden_size),
@@ -437,7 +447,7 @@ def compile_fitq2_slots(
         top_k=int(top_k),
         total_experts=route_num_experts,
         route_num_experts=route_num_experts,
-        trellis_codebook=FITQ,
+        trellis_codebook=codebook,
         moe_block_size=int(moe_block_size),
         max_m_blocks=int(max_m_blocks),
         sms=int(sms),
@@ -445,12 +455,12 @@ def compile_fitq2_slots(
         rotation_input_dtype=str(rotation_input_dtype),
         route_ids_dtype=route_ids_dtype,
         tile_order=tile_order,
-        fitq2_routed_layout=fitq2_routed_layout_tag(FITQ, tile_order),
+        fitq2_routed_layout=fitq2_routed_layout_tag(codebook, tile_order),
         activation=activation,
         live_rows=bool(live_rows),
         slot_class=slot_class,
         code_menu=tuple(menu),
-        fitq_code_menu=fitq2_code_menu_mask(menu),
+        fitq_code_menu=fitq2_code_menu_mask(menu) if codebook == FITQ else 0,
         workspace_sms=workspace_sms,
         blocks_per_sm=int(kernel.blocks_per_sm),
         fc1_tile_k=int(force_tile_config[0]), fc1_tile_n=int(force_tile_config[1]),
@@ -611,8 +621,8 @@ def _exl3_slot_code(code: int, where: str, codebook: str) -> int:
     return marker
 
 
-def _exl3_a16_class(markers: Sequence[int] | None, slot_class: str | None, codebook: str, where: str) -> str:
-    """One full menu per EXL3 codebook for both A16 paths. The resident codes are runtime parameters."""
+def _exl3_class(markers: Sequence[int] | None, slot_class: str | None, codebook: str, where: str) -> str:
+    """One full menu per EXL3 codebook for supported paths. The resident codes are runtime parameters."""
     if codebook not in EXL3_WIDTHS:
         raise ValueError(f"{where} have no menu for {codebook!r}")
     if slot_class not in (None, codebook):
@@ -639,7 +649,7 @@ def a16s_plan(markers: Sequence[int] | None, *, slot_class: str | None = None, s
     if codebook != FITQ:
         if slot_kernel == "c6":
             raise ValueError(f"{codebook} A16 decode requires the generic kernel and class {codebook!r}")
-        return "generic", _exl3_a16_class(markers, slot_class, codebook, "A16 decode slots")
+        return "generic", _exl3_class(markers, slot_class, codebook, "A16 decode slots")
     kinds = None
     if markers is not None:
         kinds = [a16s_canonical_kind(m, "A16 decode slots") for m in markers]
@@ -948,7 +958,8 @@ def validate_slot_layer(
     if codebook == FITQ:
         canonical = _DISPATCH_KINDS[path]
     else:
-        if path not in ("a16_decode", "a16_prefill") or codebook not in EXL3_WIDTHS:
+        supported = path in ("a16_decode", "a16_prefill") or (path == "a8_decode" and codebook == MUL1)
+        if not supported or codebook not in EXL3_WIDTHS:
             raise ValueError(f"slot ABI: {path} has no menu for {codebook!r}")
 
         def canonical(code, where):

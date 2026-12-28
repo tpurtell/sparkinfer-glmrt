@@ -1,14 +1,15 @@
-"""EXL3 on the generic four-slot A16 driver (#1479)."""
+"""EXL3 on the four-slot A16 and INT8 decode drivers."""
 from __future__ import annotations
 
 from dataclasses import replace
 from itertools import combinations
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
-from b12x.moe._shared.kernels.w4a16 import fitq2_slots as slots
+from b12x.moe._shared.kernels.w4a16 import fitq2_slots as slots, fitq2_slots_a8_decode as a8s
 from b12x.moe._shared.kernels.w4a16.fitq2_slots_a16_decode import a16g_class_menu
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -51,8 +52,9 @@ def test_exl3_slot_validation_normalizes_codebook_and_requires_integer_codes():
                 gated=True, descriptor_bits=9, experts=1)
     for codebook in (MUL1_MULTIPLIER, " MUL1 "):
         slots.validate_slot_layer([25], **args, path="a16_decode", trellis_codebook=codebook)
-    with pytest.raises(ValueError, match="a8_decode has no menu for 'mul1'"):
-        slots.validate_slot_layer([4], **args, path="a8_decode", trellis_codebook="mul1")
+        slots.validate_slot_layer([25], **args, path="a8_decode", trellis_codebook=codebook)
+    with pytest.raises(ValueError, match="a8_decode has no menu for 'mcg'"):
+        slots.validate_slot_layer([4], **args, path="a8_decode", trellis_codebook="mcg")
     with pytest.raises(ValueError, match="integer slot code"):
         slots.validate_slot_layer([0.5], **args, path="a16_decode", trellis_codebook="mul1")
     with pytest.raises(ValueError, match="absent code 0"):
@@ -138,9 +140,37 @@ def _poison(buffers):
     buffers.output.fill_(float("nan"))
 
 
+@pytest.mark.parametrize("sm121", [False, True])
+@pytest.mark.parametrize("inter", [2304, 1152, 768, 512])
+def test_mul1_int8_routes(sm121, inter):
+    assert a8s.a8s_class_menu("mul1") == (2, 25, 3, 4, 5, 6)
+    routes = {a8s.a8s_routes(5120, inter, "mul1", max_rows=m, sm121=sm121) for m in range(1, 65)}
+    assert len(routes) == 1
+    ((_, fc1, fc2),) = routes.pop()
+    for first, k, n, (nt, b_sub) in ((True, 5120, inter, fc1), (False, inter, 5120, fc2)):
+        plan = a8s.a8s_plan_route("mul1", a8s._menu_kinds("mul1"), k=k, n16=n // 16, nt=nt, b_sub=b_sub,
+                                  sm121=sm121, gated=True, is_fc1=first)
+        assert len(plan.stages) == 6 and min(plan.stages) >= 2 and plan.smem <= plan.budget
+
+
+def _mul1_a8_reference(x, ids, weights, oracle, scales, rot):
+    from tests.moe.fitq2_slots_helpers import reference_a8_routed_moe
+
+    # The fixture independently decodes each native EXL3 projection on CPU.
+    projections = []
+    for role, matrices in enumerate(oracle[:3]):
+        group = []
+        for expert, matrix in enumerate(matrices):
+            scale = 1.0 if scales is None else float(scales[role][expert])
+            group.append(SimpleNamespace(fragments=(32 * matrix.float()).round().to(torch.int8),
+                                         scale=torch.full((matrix.shape[1],), scale / 32)))
+        projections.append(group)
+    return reference_a8_routed_moe(x, ids, weights, *projections, rot)
+
+
 @pytest.mark.skipif(not ref._sm12x_available(), reason="requires SM120 or SM121")
-@pytest.mark.parametrize("codebook", ["mul1", "mcg"])
-def test_exl3_slots_bitwise_and_graph_replay(codebook):
+@pytest.mark.parametrize(("codebook", "int8"), [("mul1", False), ("mcg", False), ("mul1", True)])
+def test_exl3_slots_bitwise_and_graph_replay(codebook, int8):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
@@ -150,6 +180,8 @@ def test_exl3_slots_bitwise_and_graph_replay(codebook):
                 route_num_experts=experts, max_m_blocks=(max_packed_route_slots(cap * top_k, 8, experts) + 7) // 8,
                 sms=sms, max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tiles,
                 trellis_codebook=codebook, full_rotation_output_dtype="bf16")
+    if int8:
+        args.update(activations="a8", a8_decode=True, live_rows=True)
     launch = compile_mixed_trellis(**args, tier_bits=(4,))
     assert launch.fitq2_routed_layout is None and launch.fitq_code_menu == 0
     assert launch.kernel.menu == a16g_class_menu(codebook)
@@ -174,21 +206,32 @@ def test_exl3_slots_bitwise_and_graph_replay(codebook):
             counts, scales = [(n, n, n)] * len(codes), None
         binding = slots.bind_mixed_trellis_slots(tiers, codes, mapping, desc, rot, launch, counts=counts)
         warmup_mixed_trellis_route_pack(launch, buffers, expert_map=mapping)
-        want = ref.reference_exl3_routed_moe_bitwise(x, ids, weights, *oracle, output_dtype=torch.bfloat16,
-                                                   projection_scales=scales)
+        if int8:
+            want = _mul1_a8_reference(x, ids, weights, oracle, scales, rot)
+        else:
+            want = ref.reference_exl3_routed_moe_bitwise(x, ids, weights, *oracle, output_dtype=torch.bfloat16,
+                                                       projection_scales=scales)
+        live = torch.full((1,), cap, device=device, dtype=torch.int32) if int8 else None
         _poison(buffers)
         got = slots.run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers)
         ref.assert_bitwise_equal(got, want, f"{codebook} {codes}")
         with kernel_resolution_guard("EXL3 slot decode"):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                slots.run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers)
+                slots.run_bound_mixed_trellis_slots(x, weights, ids, binding, buffers, live_rows_ptr=live)
             _poison(buffers)
             before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
             graph.replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
             ref.assert_bitwise_equal(buffers.output, want, f"{codebook} {codes} replay")
+            if int8:
+                for rows in (1, 5, cap):
+                    _poison(buffers)
+                    live.fill_(rows)
+                    graph.replay()
+                    ref.assert_bitwise_equal(buffers.output[:rows], want[:rows], f"MUL1 {codes} live={rows}")
+                    assert torch.isnan(buffers.output[rows:]).all()
             _poison(buffers)
             short = slots.run_bound_mixed_trellis_slots(x[:1], weights[:1], ids[:1], binding, buffers)
             ref.assert_bitwise_equal(short, want[:1], f"{codebook} {codes} row 0")

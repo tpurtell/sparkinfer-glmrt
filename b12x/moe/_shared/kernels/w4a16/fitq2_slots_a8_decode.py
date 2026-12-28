@@ -1,4 +1,4 @@
-"""Routed INT8 decode for any set of up to four FITQ 2.0 codes per MoE layer (#1053 ticket (b): the slot ABI).
+"""Routed INT8 decode for up to four FITQ 2.0 codes or MUL1 widths per MoE layer (#1053 ticket (b): the slot ABI).
 
 One class binary per (arch, geometry, width class, tile order) serves every layer whose codes lie in the class menu.
 Each layer binds up to :data:`A8S_SLOTS` = 4 slots; a slot carries a runtime code id (the planner marker, e.g.
@@ -64,12 +64,16 @@ from b12x._lib.intrinsics import (
 from b12x._lib.live_rows import load_live_rows
 from b12x.gemm.trellis_linear._fitq_a8_decode import A8D_SMEM_LIMIT
 
+from b12x.moe._shared.trellis_codebooks import MUL1
+
 from .fitq2_routed_a8_decode import (
     A8R_CODES,
+    A8R_MAX_ROWS,
     A8R_COOP_BSUB,
     A8R_RAGGED_MASK,
     A8R_REFUSED,
     A8R_STAGES,
+    MUL1_KINDS,
     W4A16MixedTrellisFitqA8Decode,
     _create_l2_normal_policy,
     _gemm_route,
@@ -104,6 +108,8 @@ _CTA_RESERVE = 1024
 
 def a8s_marker(kind: str) -> int:
     """Planner marker (the slot ABI's runtime code id) of a FITQ 2.0 kind."""
+    if kind in MUL1_KINDS:
+        return MUL1_KINDS[kind]
     from b12x.moe._shared.trellis_codebooks import FITQ_CODES
 
     from .fitq2_routed import fitq2_kind
@@ -125,11 +131,18 @@ def a8s_marker_kind(marker: int) -> str:
     return a8r_tier_kinds((int(marker),), half_unit=True)[0]
 
 
-def a8s_class_menu(slot_class: str) -> tuple[int, ...]:
-    """Markers of a class menu, in width order."""
+def _menu_kinds(slot_class: str) -> tuple[str, ...]:
+    if slot_class == MUL1:
+        return tuple(MUL1_KINDS)
     if slot_class not in A8S_CLASSES:
         raise ValueError(f"routed INT8 decode slots: unknown class {slot_class!r} (expected one of {A8S_CLASS_ORDER})")
-    return tuple(a8s_marker(k) for k in A8S_CLASSES[slot_class])
+    return A8S_CLASSES[slot_class]
+
+
+def a8s_class_menu(slot_class: str) -> tuple[int, ...]:
+    """Markers of a class menu, in width order."""
+    return tuple(a8s_marker(k) for k in _menu_kinds(slot_class))
+
 
 
 def a8s_class_for(markers) -> str:
@@ -154,7 +167,7 @@ def _class_own_codes(slot_class: str) -> tuple[str, ...]:
     same residency), every code beyond M on X."""
     if slot_class == "M":
         return A8S_CLASSES["M"][8:]
-    return tuple(k for k in A8S_CLASSES[slot_class] if k not in A8S_CLASSES["M"])
+    return tuple(k for k in _menu_kinds(slot_class) if k not in A8S_CLASSES["M"])
 
 
 # ------------------------------------------------------------------------------------- shared memory per route
@@ -272,9 +285,12 @@ def a8s_routes(hidden: int, intermediate: int, slot_class: str, *, max_rows: int
     mixes them with narrow ones. A class with tiles of 32 words or more had one route for every row count there and
     keeps that: the route of each GEMM is the 8-row one (N64 for a projection of 32 N16 tiles or fewer, else N128),
     so the kernel a layer runs depends on its geometry only."""
-    widths = [_tile_words(kind) for kind in A8S_CLASSES[slot_class]]
+    widths = [_tile_words(kind) for kind in _menu_kinds(slot_class)]
     max_words = max(w for w in widths if w < 32) if sm121 else max(widths)
     routes = a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=sm121, tile_words=max_words)
+    if slot_class == MUL1:
+        # Use the same launch geometry at every capacity and live row count.
+        return ((A8R_MAX_ROWS, *routes[0][1:]),)
     if sm121 and max(widths) >= 32:
         fc1, fc2 = (_gemm_route(k, n16, 8, True, max_words)
                     for k, n16 in ((hidden, intermediate // 16), (intermediate, hidden // 16)))
@@ -313,12 +329,16 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
     ):
         # Ragged expert width (#1537): see the module docstring. Set before the base constructor traces nothing.
         self.ragged = bool(ragged)
-        if slot_class not in A8S_CLASSES:
-            raise ValueError(f"routed INT8 decode slots: unknown class {slot_class!r}")
-        kinds = tuple(a8r_kind(t.fc1.fitq_code, half_unit=True) for t in menu_tiers)
-        if kinds != A8S_CLASSES[slot_class]:
-            raise ValueError(f"routed INT8 decode slots: class {slot_class} menu is {A8S_CLASSES[slot_class]}, "
-                             f"got tiers {kinds}")
+        expected = _menu_kinds(slot_class)
+        self.mul1_slots = slot_class == MUL1
+        if self.mul1_slots:
+            if any(t.trellis_codebook != MUL1 for t in menu_tiers):
+                raise ValueError("MUL1 slots require MUL1 weights")
+            kinds = tuple(f"mul1_k{t.trellis_bits}" for t in menu_tiers)
+        else:
+            kinds = tuple(a8r_kind(t.fc1.fitq_code, half_unit=True) for t in menu_tiers)
+        if kinds != expected:
+            raise ValueError(f"routed INT8 decode slots: class {slot_class} menu is {expected}, got tiers {kinds}")
         if sm121 is None:
             from .fitq_ws_a8 import _resolve_target_cc
 
@@ -340,7 +360,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         for kind, words in zip(self.kinds, self.tile_words):
             if words % 2:
                 raise ValueError(f"routed INT8 decode stages even-word tiles; {kind} tile has {words} words")
-        self.static_units = tuple(None if t.fc1.fitq_q else float(t.fc1.fitq_output_unit) for t in menu_tiers)
+        self.static_units = tuple(self._static_unit(t) for t in menu_tiers)
         self.same_tier_code = False
         # Balanced dispatch: menu indices ordered by marker (the runtime code id).
         self.dispatch_order = tuple(sorted((m, ci) for ci, m in enumerate(self.menu)))
@@ -1037,8 +1057,15 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
             # Views sized by the widest menu tile: extents only, every access is bounded by the slot's counts.
             w13s.append(flat(slot_ptrs[s][0], p13 * h16 * i16 * wmax))
             w2s.append(flat(slot_ptrs[s][1], p2 * i16 * h16 * wmax))
-            g13s.append(flat(slot_ptrs[s][2], p13 * cutlass.Int64(self.intermediate_size)))
-            g2s.append(flat(slot_ptrs[s][3], p2 * cutlass.Int64(self.hidden_size)))
+            if cutlass.const_expr(self.mul1_slots):
+                gate = cutlass.Int64(gate_counts[s])
+                up = cutlass.Int64(up_counts[s])
+                shared = cutlass.select_(gate > up, gate, up)
+                g13s.append(flat(slot_ptrs[s][2], cutlass.select_(shared < cutlass.Int64(1), cutlass.Int64(1), shared)))
+                g2s.append(flat(slot_ptrs[s][3], p2))
+            else:
+                g13s.append(flat(slot_ptrs[s][2], p13 * cutlass.Int64(self.intermediate_size)))
+                g2s.append(flat(slot_ptrs[s][3], p2 * cutlass.Int64(self.hidden_size)))
         descriptor_map = flat(descriptor_map_ptr, cutlass.Int64(3) * experts64)
         rag_tail = ()
         if cutlass.const_expr(self.ragged):

@@ -45,7 +45,7 @@ from .fitq2_slots import (
     SLOT_COUNT,
     FitqSlotsBinding,
     FitqSlotsCompileResult,
-    _exl3_a16_class,
+    _exl3_class,
     bind_mixed_trellis_slots,
     make_slot_buffers,
     run_bound_mixed_trellis_slots,
@@ -189,7 +189,7 @@ def compile_fitq2_slots_ws_a16(
     if codebook != FITQ:
         if tile_order != "input_major":
             raise ValueError("EXL3 WS A16 prefill slots require input_major tiles")
-        slot_class = _exl3_a16_class(tier_bits, slot_class, codebook, "WS A16 prefill slots")
+        slot_class = _exl3_class(tier_bits, slot_class, codebook, "WS A16 prefill slots")
     elif tier_bits is not None:
         tier_bits = tuple(int(b) for b in tier_bits)
         if not 1 <= len(tier_bits) <= SLOT_COUNT:
