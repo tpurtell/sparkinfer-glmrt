@@ -27,8 +27,9 @@ SETS = ["P:fq2+fq3", "P:fq1p5+fq2", "P:fq4+fq5", "T5", "T6"]
 NANO = (768, 2048)          # NemoChonk Nano: hidden, expert width (RTX TP2, Spark TP1)
 FLASH = (1536, 3584)        # NemoChonk Flash (RTX TP2, Spark TP1)
 NANO_CODES = ("fq2p5", "fq3p5")
-# Provisional (#1477): no per-row figure has been measured yet. Set it from the first hardware run's printed worst row.
-ROW_REL_L2_LIMIT = 5.0e-2
+# Twice the worst row measured on 8dc676d7 over all cases: 0.01500 on RTX (jobs #40056, #40065), 0.01505 on a Spark
+# (#40057).
+ROW_REL_L2_LIMIT = 3.0e-2
 
 
 def dense_f64_ungated(x, ids, w, up, down, *, activation="relu2", limit=None, broadcast=False):
