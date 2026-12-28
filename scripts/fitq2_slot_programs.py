@@ -223,17 +223,24 @@ def spills(records) -> list[str]:
                   if f["stack"] or f["local"] or f["ldl"] or f["stl"]]
 
 
-# The only slot programs that do not exist: the C6 decode has no class X.
+# The only slot programs that do not exist: the C6 decode has no class X, and no program for a layer outside its
+# geometry (the ungated families: NemoChonk).
 _NO_PROGRAM = "ValueError: c6 A16 decode slots: unknown class 'X'"
+_NO_C6_GEOMETRY = "ValueError: the C6 slot kernel needs SM120 and C6's decode geometry (gated, <= 80 rows, block 8)"
+
+
+def _no_program(r) -> bool:
+    if r["path"] != "c6_decode":
+        return False
+    return (r["cls"] == "X" and r.get("error") == _NO_PROGRAM) or r.get("error") == _NO_C6_GEOMETRY
 
 
 def refused(base, new) -> list[str]:
-    """Programs that do not exist on either side (``_NO_PROGRAM``). Any other error counts as a difference, even the
-    same one on both sides, so a mistyped class or a broken audit never passes."""
-    a, b = ({name(r) for r in records
-             if r["cls"] == "X" and r["path"] == "c6_decode" and r.get("error") == _NO_PROGRAM}
-            for records in (base, new))
-    return sorted(a & b)
+    """Programs that do not exist on either side, with the same message on both (``_NO_PROGRAM``,
+    ``_NO_C6_GEOMETRY``). Any other error counts as a difference, even the same one on both sides, so a mistyped
+    class or a broken audit never passes."""
+    a, b = ({name(r): r.get("error") for r in records if _no_program(r)} for records in (base, new))
+    return sorted(n for n in a.keys() & b.keys() if a[n] == b[n])
 
 
 def differences(base, new) -> list[str]:

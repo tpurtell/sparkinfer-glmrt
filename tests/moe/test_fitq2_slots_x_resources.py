@@ -65,3 +65,11 @@ def test_the_audit_reports_failed_compiles_and_different_programs():
     for wrong in (dict(none, path="a8_prefill"), dict(none, cls="M")):
         assert not fsp.refused([wrong], [wrong]) and fsp.differences([wrong], [wrong])
     assert fsp.differences([none], [_program()]) and fsp.differences([none], [broken]) and not fsp.refused([broken], [broken])
+    # The C6 decode also has no program outside its geometry (ungated layers), in either class; again only there,
+    # and only with the same message on both sides.
+    geometry = "ValueError: the C6 slot kernel needs SM120 and C6's decode geometry (gated, <= 80 rows, block 8)"
+    for cls in ("M", "X"):
+        outside = dict(none, cls=cls, error=geometry)
+        assert fsp.refused([outside], [outside]) and fsp.differences([outside], [outside]) == []
+        assert not fsp.refused([dict(outside, path="a8_prefill")] * 2, [dict(outside, path="a8_prefill")] * 2)
+    assert not fsp.refused([none], [dict(none, error=geometry)]) and fsp.differences([none], [dict(none, error=geometry)])
