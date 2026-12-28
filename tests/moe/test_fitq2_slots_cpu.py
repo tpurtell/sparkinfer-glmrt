@@ -219,6 +219,24 @@ def test_class_x_routes_are_class_hs_with_the_same_blocks_per_sm(sm121):
                 assert tuple(stages[kind] for kind in a8s.A8S_CLASSES["H"]) == h.stages, (hidden, inter, h, x)
 
 
+@pytest.mark.parametrize("cls", ["H", "X"])
+def test_sm121_classes_with_wide_tiles_have_one_route_per_geometry(cls):
+    """The kernel of a decode layer must not depend on the row count: 1, 8, 9 and 64 rows take the same route. A
+    projection of 32 N16 tiles or fewer runs N64, every other one N128."""
+    for hidden, inter in ((2048, 512), (4096, 2048), (4096, 1024), (4096, 256), (1536, 1536), (1536, 768),
+                          (768, 4096), (768, 2048), (1536, 3584)):
+        by_rows = {rows: a8s.a8s_routes(hidden, inter, cls, max_rows=rows, sm121=True) for rows in (1, 8, 9, 64)}
+        assert all(len(routes) == 1 for routes in by_rows.values()), (hidden, inter, by_rows)
+        assert len({routes[0][1:] for routes in by_rows.values()}) == 1, (hidden, inter, by_rows)
+        assert [routes[0][0] for routes in by_rows.values()] == [1, 8, 16, 64]
+        (_, fc1, fc2), = by_rows[64]
+        assert fc1 == ((4 if inter // 16 <= 32 else 8), 0) and fc2 == ((4 if hidden // 16 <= 32 else 8), 0)
+        for is_fc1, (nt, b_sub) in ((True, fc1), (False, fc2)):
+            k, n16 = (hidden, inter // 16) if is_fc1 else (inter, hidden // 16)
+            a8s.a8s_plan_route(cls, a8s.A8S_CLASSES[cls], k=k, n16=n16, nt=nt, b_sub=b_sub, sm121=True, gated=True,
+                               is_fc1=is_fc1)
+
+
 def test_sentinel_guard_cpu():
     g = fs.slot_sentinel(torch.device("cpu"))
     assert g.numel() * 4 == fs.SENTINEL_BYTES and g.data_ptr() % 128 == 0

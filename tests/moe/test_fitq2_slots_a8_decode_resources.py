@@ -33,7 +33,9 @@ GOLDEN = {
     ("sm_120a", "q4", "H", "FC1", 2, 2): 2,
     **{("sm_120a", "nemo", c, "FC2", 2, 1): 3 for c in "LMH"},
     # SM121: every class takes the routes of tiles below 32 words (#1477), so H and X have the residency of L and M.
-    **{("sm_121a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LMH" for fc in ("FC1", "FC2")},
+    # H has one route per GEMM and geometry there: Qwen4's FC1 (32 N16 tiles) stays on 4 tiles at every row count.
+    **{("sm_121a", g, c, fc, 8, 0): 3 for g in ("q4", "glmf", "nemo") for c in "LMH" for fc in ("FC1", "FC2")
+       if (g, c, fc) != ("q4", "H", "FC1")},
     ("sm_121a", "q4", "L", "FC1", 4, 0): 6, ("sm_121a", "q4", "M", "FC1", 4, 0): 5,
     ("sm_121a", "q4", "H", "FC1", 4, 0): 5,
     # Class X (#1193): class H's residency on every route.

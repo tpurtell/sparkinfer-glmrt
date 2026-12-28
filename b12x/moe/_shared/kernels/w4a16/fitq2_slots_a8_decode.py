@@ -62,6 +62,7 @@ from .fitq2_routed_a8_decode import (
     A8R_STAGES,
     W4A16MixedTrellisFitqA8Decode,
     _create_l2_normal_policy,
+    _gemm_route,
     _ld_dep_i32,
     _smem_allocator,
     a8r_coop_config,
@@ -255,10 +256,17 @@ def a8s_plan_route(
 def a8s_routes(hidden: int, intermediate: int, slot_class: str, *, max_rows: int, sm121: bool):
     """Route buckets of a class binary: :func:`a8r_routes` at the class's widest tile (DESIGN section 5.2). On SM121
     every class takes the routes of tiles below 32 words: N128 is no slower for wide codes, and faster where a layer
-    mixes them with narrow ones."""
+    mixes them with narrow ones. A class with tiles of 32 words or more had one route for every row count there and
+    keeps that: the route of each GEMM is the 8-row one (N64 for a projection of 32 N16 tiles or fewer, else N128),
+    so the kernel a layer runs depends on its geometry only."""
     widths = [_tile_words(kind) for kind in A8S_CLASSES[slot_class]]
     max_words = max(w for w in widths if w < 32) if sm121 else max(widths)
-    return a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=sm121, tile_words=max_words)
+    routes = a8r_routes(hidden, intermediate, max_rows=max_rows, sm121=sm121, tile_words=max_words)
+    if sm121 and max(widths) >= 32:
+        fc1, fc2 = (_gemm_route(k, n16, 8, True, max_words)
+                    for k, n16 in ((hidden, intermediate // 16), (intermediate, hidden // 16)))
+        return ((routes[-1][0], fc1, fc2),)
+    return routes
 
 
 @dsl_user_op

@@ -427,6 +427,23 @@ def test_slots_layers_with_different_subsets_share_one_binary_in_one_graph(order
         assert_bitwise_equal(buffers.output, want, f"layer {b.codes} in a shared graph")
 
 
+@pytest.mark.parametrize("set_name", ["T4", "T6"])
+def test_slots_class_x_one_route_for_1_8_9_and_64_rows_bitwise(set_name):
+    """Class X at Qwen4's geometry: the programs of 1, 8, 9 and 64 rows take the same route (on SM121 the choice is
+    by geometry only), and every live count of each replays bitwise against the CPU INT8 oracle."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots_a8_decode import a8s_routes
+
+    caps = (1, 8, 9, 64)
+    if torch.cuda.get_device_capability() == (12, 1):
+        routes = {cap: a8s_routes(QWEN[0], QWEN[1], "X", max_rows=cap, sm121=True) for cap in caps}
+        assert all(len(r) == 1 for r in routes.values()) and len({r[0][1:] for r in routes.values()}) == 1, routes
+    codes, fc1, fc2 = make_layer(set_name, "run2")
+    x, ids, w = inputs(QWEN[0], 1_477_200 + sum(MARKERS[c] for c in codes))
+    layer, oracle = build_layer(QWEN, codes, fc1, fc2)
+    want = reference_a8_routed_moe(x, ids, w, *oracle)
+    live_rows_ladder(layer, "X", QWEN, x, ids, w, want, f"{set_name} class X", order="input_major", caps=caps)
+
+
 @pytest.mark.parametrize("set_name", ["T1", "P:fq1p5+fq2", "T4"])
 def test_slots_same_bits_on_every_class_holding_the_codes(set_name):
     """A layer's output does not depend on the class binary that runs it (routes and ring depths never change the
