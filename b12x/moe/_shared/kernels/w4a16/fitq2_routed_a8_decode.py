@@ -11,7 +11,7 @@ and dynamic ``live_rows=True`` inside CUDA graphs.
 Numeric contract (FORMAT_2_DEV sections 2.2 and 4; bit-exact to ``tests/_reference/fitq2_routed_a8_decode.py``):
 
 - Activations are the A16 decode's FP16 values: rotated inputs ``fp16(H128(fp16(x * suh)))`` and activated
-  intermediate ``fp16(H128(act(H128(fc1) * sv) * sd))``, kept in natural ``k`` order. Each ``(route, K128)`` block
+  intermediate ``fp16(H128(act(H128(fc1) * sv) * sd))``, in natural ``k`` order until packing. Each ``(route, K128)`` block
   is quantised in FP32 with dense part A's exact math: ``amax = max(max |x|, 1e-8)``,
   ``inv = fl(127 / amax)`` (:func:`.ws_a8.a8_inv127`, bit-exact to ``div.rn`` for all 2^31 non-negative floats),
   ``a = rne(fl(x * inv))`` stored in lane order, block factor ``s = fl(amax / 127)`` (exact FMA sequence, 0
@@ -104,7 +104,7 @@ from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
 from .mixed_trellis_fitq_decode_sm120 import _cp_async_wait_rem
 from .mixed_trellis_k4 import _cp_async4_l2hint, _ld_global_cg_v2_u32
-from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, dp4a_s8_ones, f16x2_pair_to_s8x4, imma_m16n8k32_s8
+from .ws_a8 import A8_MAGIC_BITS, a8_inv127, a8_rescale, dp4a_s8_ones, f16x2_pair_to_s8x4, imma_m16n8k32_s8, prmt_b32
 
 A8R_VERSION = 10
 A8R_MAX_ROWS = 64
@@ -949,7 +949,9 @@ def _fp16_round4(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
 
 
 @cute.jit
-def _quant_block_quad(f0: Float32, f1: Float32, f2: Float32, f3: Float32):
+def _quant_block_quad(
+    f0: Float32, f1: Float32, f2: Float32, f3: Float32, lane: Int32, mul1: cutlass.Constexpr,
+):
     """One warp's K128 block (lane ``l`` holds naturals ``4l .. 4l+3``): bit-exact to dense part A's quantiser
     math without ``div.rn`` software-call overhead. Returns ``(word_s8x4, s_f32, sum_a_i32)``."""
     amax = _fmax_abs_f32(Float32(0.0), f0)
@@ -962,6 +964,16 @@ def _quant_block_quad(f0: Float32, f1: Float32, f2: Float32, f3: Float32):
     inv = a8_inv127(amax)
     word = _quant4_s8(f0, f1, f2, f3, inv)
     sum_a = cute.arch.warp_redux_sync(dp4a_s8_ones(word, Int32(0)), "add")
+    if cutlass.const_expr(mul1):
+        # Match f16x2_pair_to_s8x4's EXL3 K order in both GEMMs. Within each
+        # K16, lane t needs pairs at 2t and 2t+8. Permute once on activation
+        # store so every output tile can consume the native weight fragments.
+        source = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
+        lo = cute.arch.shuffle_sync(word, source)
+        hi = cute.arch.shuffle_sync(word, source + Int32(2))
+        word = prmt_b32(lo, hi, 0x5410)
+        if (lane & Int32(1)) != Int32(0):
+            word = prmt_b32(lo, hi, 0x7632)
     return word, _a8r_div_by_127(amax), sum_a
 
 
@@ -1726,8 +1738,8 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     )
                     g0, g1, g2, g3 = _fp16_round4(gh0, gh1, gh2, gh3)
                     u0, u1, u2, u3 = _fp16_round4(uh0, uh1, uh2, uh3)
-                    wg, sgate, sum_g = _quant_block_quad(g0, g1, g2, g3)
-                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3)
+                    wg, sgate, sum_g = _quant_block_quad(g0, g1, g2, g3, lane, self.mul1_slots)
+                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3, lane, self.mul1_slots)
                     st_global_u32(q_base + Int64(self.layout["aq_gate"]) + row, wg)
                     st_global_u32(q_base + Int64(self.layout["aq_up"]) + row, wu)
                     if lane == Int32(0):
@@ -1742,7 +1754,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                         uv0, uv1, uv2, uv3, sg0, sg1, sg2, sg3, sg4
                     )
                     u0, u1, u2, u3 = _fp16_round4(uh0, uh1, uh2, uh3)
-                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3)
+                    wu, sup, sum_u = _quant_block_quad(u0, u1, u2, u3, lane, self.mul1_slots)
                     st_global_u32(q_base + Int64(self.layout["aq_up"]) + row, wu)
                     if lane == Int32(0):
                         _st_global_v2_u32(q_base + Int64(self.layout["asc_up"]) + s_idx, _f32_bits(sup), sum_u)
@@ -1921,7 +1933,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     up01, up23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, u_off))
                     o0, o1, o2, o3 = self._act_quad_ungated(up01, up23, svu01, svu23, sd01, sd23, lane)
                 f0, f1, f2, f3 = _fp16_round4(o0, o1, o2, o3)
-                word, s_blk, sum_a = _quant_block_quad(f0, f1, f2, f3)
+                word, s_blk, sum_a = _quant_block_quad(f0, f1, f2, f3, lane, self.mul1_slots)
                 q_base = get_ptr_as_int64(activated, Int64(0)) + Int64(self.layout["aq_act"])
                 st_global_u32(q_base + Int64(route) * isz + Int64(blk * Int32(128) + _lane_block_word(lane)), word)
                 if lane == Int32(0):
