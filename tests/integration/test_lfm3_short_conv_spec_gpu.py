@@ -63,7 +63,8 @@ def test_spec_step_and_commit_match_the_rows_kept(channels):
     _call(spec_live, proj, weight, hist_l, first, slots, out_l, replay_l, live, rows, stride)
     _same(out_l[:17], ref_out[:17], "live outputs")
     _same(replay_l[:17], gated[:17], "live replay")
-    assert not bool(out_l[17:].view(torch.uint16).any()) and not bool(replay_l[17:].view(torch.uint16).any())
+    # CUDA has no `any` for uint16.
+    assert not torch.count_nonzero(out_l[17:].view(torch.int16)) and not torch.count_nonzero(replay_l[17:].view(torch.int16))
     _same(hist_l, hist0, "live history")
 
     for keep in range(0, 17):
