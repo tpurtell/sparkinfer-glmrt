@@ -145,9 +145,14 @@ def compile_fitq2_slots_ws_a16(
     ws_dynamic_tiles: bool = False,
     ws_input_stages: int | None = None,
     ws_prerotate: bool | None = None,
+    ragged: bool = False,
     **options,
 ) -> FitqWsA16SlotsCompileResult:
     """Compile the WS A16 prefill class binary serving layers with up to four codes of one class menu.
+
+    ``ragged`` (#1537, FITQ only): a program for layers whose experts have their own intermediate widths in
+    128-neuron blocks; it takes ``ragged_map_ptr`` and binds with ``n_blocks`` (:func:`bind_ws_a16_slots`).
+    ``ragged=False`` programs are unchanged.
 
     EXL3 uses the full MUL1 or MCG menu for every subset of 1..4 native width keys (25 for MUL1 K2.5).
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
@@ -163,6 +168,11 @@ def compile_fitq2_slots_ws_a16(
         if value != _FIXED_OPTIONS[name]:
             raise ValueError(f"WS A16 prefill slots do not support {name}={value!r}")
     codebook = normalize_mixed_codebook(trellis_codebook)
+    ragged = bool(ragged)
+    if ragged and codebook != FITQ:
+        raise ValueError("WS A16 prefill slots: ragged expert width (#1537) exists for FITQ 2.0 only")
+    if ragged and int(intermediate_size) % 128:
+        raise ValueError("WS A16 prefill slots: ragged expert width needs an intermediate size in 128-blocks")
     activation = normalize_moe_activation(activation)
     is_gated = is_gated_moe_activation(activation)
     if not is_gated:
@@ -234,7 +244,7 @@ def compile_fitq2_slots_ws_a16(
     kernel = FitqWsA16Slots(
         driver=driver, menu_tiers=menu_tiers, slot_class=slot_class, max_shared_mem=int(max_shared_mem),
         descriptor_bits=descriptor_bits, ws_tile_n=ws_tile_n, input_stages=ws_input_stages,
-        dynamic_tiles=bool(ws_dynamic_tiles), prerotate=ws_prerotate,
+        dynamic_tiles=bool(ws_dynamic_tiles), prerotate=ws_prerotate, **({"ragged": True} if ragged else {}),
     )
     if kernel.shared_words * 4 > int(max_shared_mem):
         raise ValueError(f"WS A16 slot class {slot_class} needs {kernel.shared_words * 4} B of shared memory "
@@ -303,9 +313,11 @@ def compile_fitq2_slots_ws_a16(
         Int32(route_num_experts),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
+    compile_kwargs = {"ragged_map_ptr": gptr(cutlass.Int32, 4)} if ragged else {}
     compiled = mt.b12x_compile(
         kernel,
         *compile_args,
+        **compile_kwargs,
         compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq2_slots_ws_a16", WS16S_VERSION, cache_key),
         dsl_compile_options=OptLevel(2),
     )
@@ -325,6 +337,7 @@ def compile_fitq2_slots_ws_a16(
         fc2_tile_k=fc2_tile_k, fc2_tile_n=int(kernel.ws_tiles[1]), warp_specialized=True,
         ws_prerotate=bool(kernel.ws_prerotate), ws_dynamic=bool(kernel.ws_dynamic),
         ws_stages=(int(lay["a_stages"]), int(lay["bc_stages"])), ws_gather_scales=bool(kernel.ws_gather_scales),
+        ragged=ragged,
     )
     _CACHE[cache_key] = result
     return result
@@ -341,12 +354,17 @@ def bind_ws_a16_slots(
     *,
     counts: Sequence[Sequence[int]],
     fitq_units: Sequence[float | None] | None = None,
+    n_blocks: Sequence[int] | None = None,
 ) -> FitqSlotsBinding:
-    """Bind FITQ row tables or EXL3 local expert scales with the same storage checks as A16 decode."""
+    """Bind FITQ row tables or EXL3 local expert scales with the same storage checks as A16 decode.
+
+    A ragged launch (#1537) needs ``n_blocks`` (the local 128-neuron block count of every combined expert; storage
+    as :func:`.fitq2_slots.bind_mixed_trellis_slots` describes). The rotations keep ``E`` rows of the full width:
+    an expert's intermediate signs sit at the start of each of its full-width vectors, the rest is not used."""
     if not isinstance(launch, FitqWsA16SlotsCompileResult):
         raise TypeError("bind_ws_a16_slots needs a WS A16 slot launch (compile_fitq2_slots_ws_a16)")
     return bind_mixed_trellis_slots(tiers, codes, global_to_combined, descriptor_map, rotations, launch,
-                                    counts=counts, fitq_units=fitq_units)
+                                    counts=counts, fitq_units=fitq_units, n_blocks=n_blocks)
 
 
 # ----------------------------------------------------------------------------------------------- run

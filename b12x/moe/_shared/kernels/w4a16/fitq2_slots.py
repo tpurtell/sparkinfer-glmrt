@@ -233,7 +233,7 @@ def compile_fitq2_slots(
 ) -> FitqSlotsCompileResult:
     """Compile a class binary serving layers with up to four codes of one class menu.
 
-    ``ragged`` (#1537, routed INT8 decode and WS INT8 prefill): a program for layers whose experts have their own
+    ``ragged`` (#1537, routed INT8 decode, WS INT8 prefill and WS A16 prefill): a program for layers whose experts have their own
     intermediate widths in 128-neuron blocks (:func:`ragged_map_words`). ``ragged=False`` programs are unchanged;
     a layer whose experts all have the full width binds those.
 
@@ -250,10 +250,10 @@ def compile_fitq2_slots(
     if a8_decode is None:
         a8_decode = not warp_specialized
     ws_a8 = activations == "a8" and warp_specialized and not a8_decode
-    if ragged and not (activations == "a8" and (a8_decode or ws_a8)):
-        raise ValueError("ragged expert width (#1537) exists for the routed INT8 decode and the WS INT8 prefill only "
-                         "(activations='a8')")
     ws_a16 = activations == "a16" and warp_specialized and not a8_decode
+    if ragged and not ((activations == "a8" and (a8_decode or ws_a8)) or ws_a16):
+        raise ValueError("ragged expert width (#1537) exists for the routed INT8 decode and the WS prefills only "
+                         "(activations='a8', or activations='a16' with warp_specialized=True)")
     if ws_a8 or ws_a16 or (activations == "a16" and not a8_decode):
         if ragged:
             options = dict(options, ragged=True)

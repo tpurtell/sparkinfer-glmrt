@@ -31,6 +31,25 @@ codes. The weight ring slots are sized by the class's widest tile.
 Kernel family: the stock FITQ Q WS A16 kernel (``W4A16MixedTrellisWSKernel`` with the ``fitq_q`` policy) on both
 SM120 and SM121, with a separate activation launch, as every paired WS A16 program except ``(fq2, fq3)`` (fused
 FC1 + activation) and ``(fq4, fq6)`` (the GLM Flash K46 profile; on SM121 the arrive-finalize FC2) runs it.
+
+Ragged expert width (``ragged=True``, #1537, FITQ only): every expert has its own intermediate width
+``128 * n_blocks`` (0 = no neuron on this rank), read from the bound ``ragged_map``
+(:func:`.fitq2_slots.ragged_map_words`). An expert computes what this kernel computes for a layer of uniform width
+``128 * n_blocks``:
+
+- FC1: an N tile beyond the expert's width is dead (slot -1: every claim skips it, nothing is read or stored). The
+  expert's tiles are the uniform layout of a layer of its own width, ``offset`` blocks into the slot's region; its
+  row scales start at ``128 * offset``. With 256-neuron tiles an expert of odd count ends inside a tile: that tile
+  fetches the live half of every weight row, and the warps of the other half read the live half's row scales and
+  store nothing.
+- activation: the stock launch over the full width. Columns beyond a width hold whatever the buffer held; no FC2
+  tile reads them (the H128 rotation stays inside a 128-block). The intermediate rotations keep their ``E`` rows of
+  full width; entries beyond a width are not used.
+- FC2: the K loop runs the expert's own ``n_blocks`` (tile header word 7). An expert without a block has no tile;
+  the rows of its routes are set to +0.0 by :meth:`_WsA16SlotsMixin.ws_ragged_zero_kernel`, so the top-k sum adds
+  nothing for them.
+
+Launches do not depend on the widths. ``ragged=False`` programs are those from before #1537.
 """
 from __future__ import annotations
 
@@ -47,6 +66,7 @@ from b12x._lib.intrinsics import (
     create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_f32,
+    ld_global_nc_u32,
     ld_global_nc_v4_u32,
     ld_shared_f32,
     ld_shared_i32_relaxed,
@@ -55,6 +75,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.trellis_codebooks import EXL3_WIDTHS, FITQ, FITQ_LOW_LAYOUTS, fitq_stored_width, trellis_tile_bytes
 
+from .fitq2_routed_a8_decode import A8R_RAGGED_MASK, A8R_RAGGED_SHIFT
 from .fitq2_routed import (
     fitq2_codes_to_half2x4,
     fitq2_is_k8,
@@ -81,6 +102,7 @@ from .mixed_trellis_ws import (
 )
 
 WS16S_VERSION = 1
+WS16S_RAGGED_VERSION = 1   # in the cache key of ragged programs only: ragged=False programs keep their keys
 WS16S_SLOTS = 4
 WS16S_ABSENT_CODE = 0
 # Planner markers (the slot ABI's runtime code ids) of every code the WS A16 K loops decode.
@@ -170,7 +192,23 @@ def _surrogate_pair(menu_tiers):
 class _WsA16SlotsMixin:
     """Slot table, code dispatch, slot-ABI GEMM kernels and the host entry."""
 
-    def _slots_setup(self, menu_tiers, slot_class: str) -> None:
+    ragged = False
+    ragged_zero_threads = 128
+
+    def _slots_setup(self, menu_tiers, slot_class: str, ragged: bool = False) -> None:
+        # Ragged expert width (#1537): the ragged forms replace methods on this instance only, so a program with
+        # ragged=False traces exactly the code it traced before.
+        self.ragged = bool(ragged)
+        if self.ragged:
+            if not self.ws_fitq:
+                raise ValueError("WS A16 prefill slots: ragged expert width exists for FITQ 2.0 only")
+            if self.ws_tiles[0] not in (128, 256) or self.intermediate_size % 128:
+                raise ValueError("WS A16 prefill slots: ragged expert width needs FC1 tiles of 128 or 256 neurons "
+                                 f"and a width in 128-blocks (tiles {self.ws_tiles}, I {self.intermediate_size})")
+            self._ws_tile_meta = self._ws_tile_meta_ragged
+            self._ws_weight_row = self._ws_weight_row_ragged
+            self._ws_live_k = self._ws_live_k_ragged
+            self._ws_issue_bc = self._ws_issue_bc_ragged
         menu = ws16s_class_menu(slot_class)
         codebook = slot_class if slot_class in EXL3_WIDTHS else FITQ
         if any(t.trellis_codebook != codebook for t in (self.driver, *menu_tiers)):
@@ -211,10 +249,17 @@ class _WsA16SlotsMixin:
         return super().__cache_key__ + (
             ("fitq2_slots_ws_a16", WS16S_VERSION, WS16S_SLOTS, self.slot_class, self.menu,
              bool(self.ws_gather_scales)),
-        )
+        ) + ((("ragged", WS16S_RAGGED_VERSION),) if self.ragged else ())
+
+    def _ws_set_phase(self, is_fc1: bool):
+        """The stock phase geometry. A ragged program also publishes tile header word 7 (the stock
+        ``ws_pair_header_k`` word): FC2 the expert's own K, FC1 with 256-neuron tiles the half-tile flag."""
+        super()._ws_set_phase(is_fc1)
+        if getattr(self, "ragged", False):
+            self.ws_pair_header_k = bool(not is_fc1 or self.ws_n == 256)
 
     # ------------------------------------------------------------------ slot table (kernel-parameter selects)
-    def _slot_bind(self, ws, gs, codes, b0s, b1s):
+    def _slot_bind(self, ws, gs, codes, b0s, b1s, ragged_map=None, total_experts=None):
         """Bind the four slots' weight / row-scale bases, codes and counts (``b0``: gate or down, ``b1``: up) for the
         kernel being traced; tile words come from the code by uniform selects over the menu (0 for an absent slot,
         whose counts are 0, so no tile of it is ever claimed)."""
@@ -228,6 +273,214 @@ class _WsA16SlotsMixin:
             w=[get_ptr_as_int64(t, Int32(0)) for t in ws], g=[get_ptr_as_int64(t, Int32(0)) for t in gs],
             code=list(codes), b0=list(b0s), b1=list(b1s), tw=tw,
         )
+        if self.ragged:
+            self._slot["rag"] = (get_ptr_as_int64(ragged_map, Int64(0)), total_experts)
+
+    # ------------------------------------------------------------------ ragged expert width (#1537)
+    def _rag_word(self, row, combined):
+        """The expert's ``offset << 12 | n_blocks`` word of one projection row (the descriptor's index)."""
+        base, total = self._slot["rag"]
+        return Int32(ld_global_nc_u32(base + (Int64(row) * Int64(total) + Int64(combined)) * Int64(4)))
+
+    def _rag_fc1_tile(self, n_total, nt):
+        """(descriptor row, N tile inside its projection) of FC1 tile ``nt``: gated layers hold the gate tiles, then
+        the up tiles."""
+        if self.driver.activation_is_gated:
+            half_tiles = Int32((n_total // 2) // self.ws_n)
+            proj = (nt >= half_tiles).to(Int32)
+            return proj, nt - proj * half_tiles
+        return Int32(1), nt
+
+    def _rag_half(self, n_total, nt, combined):
+        """1 for the FC1 tile of 256 neurons in which the expert ends (odd count, its last tile), else 0."""
+        row, ntp = self._rag_fc1_tile(n_total, nt)
+        return ((ntp * Int32(2) + Int32(1)) == (self._rag_word(row, combined) & Int32(A8R_RAGGED_MASK))).to(Int32)
+
+    def _rag_header_k(self, is_fc1, n_total, live_k, nt, combined):
+        """Tile header word 7 of a ragged program: FC2 the expert's own K (``live_k``), FC1 the half-tile flag."""
+        if self._rag_has_half(is_fc1):
+            return self._rag_half(n_total, nt, combined)
+        return live_k
+
+    def _rag_has_half(self, is_fc1) -> bool:
+        """Whether the phase being traced has half tiles: a ragged FC1 with 256-neuron tiles."""
+        return bool(self.ragged and is_fc1 and self.ws_n == 256)
+
+    def _rag_dead(self, is_fc1, tid, hdr):
+        """1 for a consumer warp of the half that does not exist in a ragged FC1 half tile, else 0 (None: the
+        phase has no half tiles)."""
+        if not self._rag_has_half(is_fc1):
+            return None
+        upper = ((tid >> Int32(5)) >= Int32(self.ws_consumer_warps // 2)).to(Int32)
+        return upper & (ld_shared_i32_relaxed(hdr + Int32(28)) != Int32(0)).to(Int32)
+
+    def _rag_rs(self, row_scales, dead):
+        """A row-scale address for a warp: a warp of the missing half gets the live half's (128 values back)."""
+        if dead is None or row_scales is None:
+            return row_scales
+        return row_scales - Int64(dead) * Int64(128 * 4)
+
+    @cute.jit
+    def _ws_tile_meta_ragged(
+        self, is_fc1: cutlass.Constexpr, t: Int32, n_tiles: Int32, block_expert_ids: cute.Tensor,
+        descriptor_map: cute.Tensor, tier0_num_experts: Int32, tier1_num_experts: Int32, tier0_lo_experts: Int32,
+        tier1_lo_experts: Int32, tier0_hi_experts: Int32, tier1_hi_experts: Int32,
+    ):
+        """:meth:`_ws_tile_meta` for ragged widths: a tile is also dead (slot -1, so every claim skips it) when its
+        expert has no block or (FC1) ends before the tile."""
+        rb = t // n_tiles
+        nt = t - rb * n_tiles
+        rb_exp = rb >> Int32(self.ws_sub_shift) if cutlass.const_expr(self.ws_sub_shift > 0) else rb
+        combined = block_expert_ids[rb_exp].to(Int32)
+        total = tier0_num_experts + tier1_num_experts
+        tier = Int32(-1)
+        local = Int32(0)
+        row = Int32(2)
+        ntp = Int32(0)
+        if cutlass.const_expr(is_fc1):
+            row, ntp = self._rag_fc1_tile(
+                (2 if self.driver.activation_is_gated else 1) * self.intermediate_size, nt)
+        if combined >= Int32(0) and combined < total:
+            descriptor = descriptor_map[row * total + combined].to(Int32)
+            if descriptor >= Int32(0):
+                d_tier = descriptor >> Int32(self.descriptor_bits)
+                d_local = descriptor & Int32((1 << self.descriptor_bits) - 1)
+                lim = Int32(cutlass.select_(
+                    row == Int32(1), self._slot_pick(d_tier, *self._slot["b1"]),
+                    self._slot_pick(d_tier, *self._slot["b0"]),
+                ))
+                if d_tier < Int32(WS16S_SLOTS) and d_local < lim:
+                    blocks = self._rag_word(row, combined) & Int32(A8R_RAGGED_MASK)
+                    # FC1: the tile starts inside the width; FC2: the expert has a block at all (ntp = 0).
+                    if ntp * Int32(self.ws_n // 128 if is_fc1 else 1) < blocks:
+                        tier = d_tier
+                        local = d_local
+        return rb, nt, combined, tier, local
+
+    @cute.jit
+    def _ws_live_k_ragged(self, is_fc1: cutlass.Constexpr, combined: Int32, descriptor_map: cute.Tensor,
+                          total: Int32):
+        """:meth:`_ws_live_k` for ragged widths: FC2 runs the expert's own ``128 * n_blocks``."""
+        size = Int32(self.hidden_size if is_fc1 else self.intermediate_size)
+        if cutlass.const_expr(not is_fc1):
+            if combined >= Int32(0) and combined < total:
+                size = (self._rag_word(Int32(2), combined) & Int32(A8R_RAGGED_MASK)) * Int32(128)
+        return size
+
+    @cute.jit
+    def _ws_weight_row_ragged(
+        self, is_fc1: cutlass.Constexpr, n_total: cutlass.Constexpr, k_size: cutlass.Constexpr, nt: Int32,
+        n_tiles: Int32, local: Int32, tier: Int32, t0_w: cute.Tensor, t1_w: cute.Tensor, tier0_lo_experts: Int32,
+        tier1_lo_experts: Int32, combined: Int32, descriptor_map: cute.Tensor, total_experts: Int32,
+    ):
+        """:meth:`_ws_weight_row` for ragged widths. The expert's tiles are the uniform layout of a layer of width
+        ``128 * n_blocks``, ``offset`` blocks into the slot's region (one block of a projection = ``8 * H/16``
+        tiles; an up plane's offset includes the gate planes). Bit 0 of the returned row bytes is the half-tile
+        flag for :meth:`_ws_issue_bc_ragged` (row bytes are a multiple of 64)."""
+        words = self._slot_pick(tier, *self._slot["tw"])
+        wbase = self._slot_w(tier)
+        tile_u32 = words.to(Int64)
+        row_bytes = Int32(self.ws_n16 * 4) * words
+        h16 = self.hidden_size // 16
+        row = Int32(2)
+        ntp = nt
+        if cutlass.const_expr(is_fc1):
+            row, ntp = self._rag_fc1_tile(n_total, nt)
+        word = self._rag_word(row, combined)
+        e16 = Int64((word & Int32(A8R_RAGGED_MASK)) * Int32(8))             # the expert's own I_e / 16
+        base_tiles = Int64(word >> Int32(A8R_RAGGED_SHIFT)) * Int64(8 * h16)
+        local_n16 = Int64(ntp) * Int64(self.ws_n16)
+        if cutlass.const_expr(self.fitq_n64_major):
+            # [N/64, K/16, 4]: FC1 groups are whole (K = hidden); FC2 groups hold the expert's own K16 rows.
+            k_rows = Int64(h16) if cutlass.const_expr(is_fc1) else e16
+            first = (local_n16 >> Int64(2)) * k_rows * Int64(4)
+            stride_u32 = k_rows * Int64(4) * tile_u32
+        elif cutlass.const_expr(is_fc1):
+            first = local_n16                                               # [K/16, I_e/16]
+            stride_u32 = e16 * tile_u32
+        else:
+            first = local_n16                                               # [I_e/16, H/16]
+            stride_u32 = Int64(h16) * tile_u32
+        if cutlass.const_expr(is_fc1 and self.ws_n == 256):
+            row_bytes = row_bytes | self._rag_half(n_total, nt, combined)
+        return wbase + (base_tiles + first) * tile_u32 * Int64(4), stride_u32 * Int64(4), row_bytes
+
+    @cute.jit
+    def _ws_issue_bc_ragged(
+        self, base: Int32, slot: Int32, unit: Int32, wrow0: Int64, wstride: Int64, row_bytes: Int32,
+        last_reader: Int32, ctier: Int32 = Int32(0),
+    ):
+        """:meth:`_ws_issue_bc` for ragged widths: a half tile (bit 0 of ``row_bytes``) fetches the first half of
+        every K16 row (N64-major: the first half of the N64 groups), at the row's usual place in the ring slot."""
+        bar = base + Int32(self.ws_bar_bc_full) + slot * Int32(_BARRIER_BYTES)
+        dst = base + Int32(self.ws_bc_off) + slot * Int32(self.ws_bc_slot)
+        half = row_bytes & Int32(1)
+        full_bytes = row_bytes - half
+        if cutlass.const_expr(self.fitq_n64_major):
+            n_groups = self.ws_n16 // 4
+            group_slab_bytes = Int32(64) * self._slot_pick(ctier, *self._slot["tw"])
+            _mbar_arrive_expect_tx(bar, (Int32(n_groups) * group_slab_bytes) >> half)
+            for g in cutlass.range_constexpr(n_groups):
+                if cutlass.const_expr(2 * g < n_groups) or half == Int32(0):
+                    if last_reader != Int32(0):
+                        cp_async_bulk_g2s_mbar_l2hint(
+                            dst + Int32(g) * group_slab_bytes,
+                            wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                            group_slab_bytes, bar, create_l2_evict_first_policy(),
+                        )
+                    else:
+                        cp_async_bulk_g2s_mbar(
+                            dst + Int32(g) * group_slab_bytes,
+                            wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes),
+                            group_slab_bytes, bar,
+                        )
+        else:
+            copy_bytes = full_bytes >> half
+            _mbar_arrive_expect_tx(bar, copy_bytes * Int32(4))
+            for q in cutlass.range_constexpr(4):
+                k16 = unit * Int32(4) + Int32(q)
+                if last_reader != Int32(0):
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(q) * full_bytes, wrow0 + Int64(k16) * wstride, copy_bytes, bar,
+                        create_l2_evict_first_policy(),
+                    )
+                else:
+                    cp_async_bulk_g2s_mbar(dst + Int32(q) * full_bytes, wrow0 + Int64(k16) * wstride, copy_bytes, bar)
+
+    @cute.kernel
+    def ws_ragged_zero_kernel(
+        self,
+        c_out: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        ragged_map: cute.Tensor,
+        total_experts: Int32,
+        active_m: Int32,
+    ):
+        """+0.0 into the FC2 rows of every route whose expert has no block on this rank (no FC2 tile stores them;
+        the top-k sum reads every live route). CTA ``b`` takes route blocks ``b, b + grid, ..``."""
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        block = self.ws_block_m
+        hidden = self.hidden_size
+        live = active_m * Int32(self.top_k)
+        route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(block)
+        rb = Int32(bidx)
+        while rb < route_blocks:
+            combined = block_expert_ids[rb].to(Int32)
+            if combined >= Int32(0) and combined < total_experts:
+                word = ragged_map[Int64(2) * Int64(total_experts) + Int64(combined)].to(Int32)
+                if (word & Int32(A8R_RAGGED_MASK)) == Int32(0):
+                    j = Int32(tidx)
+                    while j < Int32(block * hidden):
+                        r = j // Int32(hidden)
+                        route = packed_route_indices[rb * Int32(block) + r].to(Int32)
+                        if route >= Int32(0) and route < live:
+                            c_out[Int64(route) * Int64(hidden) + Int64(j - r * Int32(hidden))] = cutlass.Float16(0.0)
+                        j += Int32(self.ragged_zero_threads)
+            rb += Int32(gdim)
 
     def _slot_pick(self, s, v0, v1, v2, v3):
         """Uniform 4-way select of one slot's value."""
@@ -260,9 +513,14 @@ class _WsA16SlotsMixin:
             u = ld_global_nc_f32(self._slot_g(s) - Int64(4))
         return u
 
-    def _slot_row_scales(self, is_fc1, n_total, s, local, nt):
+    def _slot_row_scales(self, is_fc1, n_total, s, local, nt, combined=None):
         """Address of the tile's first ``fitq_srow`` in the slot's table (``_ws_fitq_row_scales`` for one tier: the
         gated W13 table holds the slot's gate planes, then its up planes; ``b0`` = the slot's gate count)."""
+        if self.ragged and is_fc1:
+            # One value per neuron, ``128 * offset`` into the slot's table (an up row's offset includes the gates).
+            row, ntp = self._rag_fc1_tile(n_total, nt)
+            offset = Int64(self._rag_word(row, combined) >> Int32(A8R_RAGGED_SHIFT))
+            return self._slot_g(s) + (offset * Int64(128) + Int64(ntp) * Int64(self.ws_n)) * Int64(4)
         n0 = Int64(nt) * Int64(self.ws_n)
         index = Int64(local) * Int64(n_total) + n0
         if is_fc1 and self.driver.activation_is_gated:
@@ -638,7 +896,7 @@ class _WsA16SlotsMixin:
                 row_scales = Int64(0)
                 if ptid == Int32(0):
                     scale = self._slot_unit_dyn(dtier)
-                    row_scales = self._slot_row_scales(is_fc1, n_total, dtier, dlocal, dnt)
+                    row_scales = self._slot_row_scales(is_fc1, n_total, dtier, dlocal, dnt, dcomb)
             elif ptid == Int32(0):
                 scale = ld_global_nc_f32(self._slot_g(dtier) + Int64(dlocal) * Int64(4))
             live_n = Int32(n_total)
@@ -648,8 +906,8 @@ class _WsA16SlotsMixin:
             # [slots] The header's tier word carries the slot's runtime code (the consumer's dispatch key).
             self._ws_publish_tile(
                 base, ti, dvalid, drb, dnt, self._slot_code(dtier), scale,
-                packed_route_indices, live, ptid, live_k, live_n, False,
-                dcomb, bool(is_fc1 and self.ws_fused_fc1_act), row_scales,
+                packed_route_indices, live, ptid, self._rag_header_k(is_fc1, n_total, live_k, dnt, dcomb), live_n,
+                False, dcomb, bool(is_fc1 and self.ws_fused_fc1_act), row_scales,
             )
             ti += Int32(1)
             suh_addr = Int64(0)
@@ -1098,12 +1356,14 @@ class _WsA16SlotsMixin:
                     pairs = 8 * self.ws_jj
                     pair = (tid >> Int32(5)) * Int32(pairs) + (tid & Int32(pairs - 1))
                     scale_lane = self._fitq_load_pair(
-                        self._ws_header_row_scales(hdr), Int64(pair) * Int64(2)
+                        self._rag_rs(self._ws_header_row_scales(hdr), self._rag_dead(is_fc1, tid, hdr)),
+                        Int64(pair) * Int64(2)
                     )
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))
-                elif cutlass.const_expr(self.ws_pair_header_k):
+                elif cutlass.const_expr(self.ws_pair_header_k and not (self.ragged and is_fc1)):
+                    # (a ragged FC1 keeps its constant K: its header word 7 is the half-tile flag)
                     live_k = ld_shared_i32_relaxed(hdr + Int32(28))
                 for i in cutlass.range_constexpr(n_acc):
                     acc[i][0] = cutlass.Float32(0.0)
@@ -1132,6 +1392,14 @@ class _WsA16SlotsMixin:
                                     active, acc, tid, base, hdr, nt - half_tiles, valid,
                                     scale, c_out, intermediate_rotations,
                                     self._ws_epilogue_row_scales(hdr),
+                                )
+                        elif cutlass.const_expr(self._rag_has_half(is_fc1)):
+                            # [ragged] the warps of a half tile's missing half store nothing.
+                            dead = self._rag_dead(is_fc1, tid, hdr)
+                            if dead == Int32(0):
+                                self._ws_store(
+                                    active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
+                                    self._ws_epilogue_row_scales(hdr), scale_lane=scale_lane,
                                 )
                         else:
                             self._ws_store(
@@ -1177,9 +1445,10 @@ class _WsA16SlotsMixin:
         s3_up: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        ragged_map: cute.Tensor | None = None,
     ):
         self._slot_bind((s0_w, s1_w, s2_w, s3_w), (s0_g, s1_g, s2_g, s3_g), (code0, code1, code2, code3),
-                        (s0_gate, s1_gate, s2_gate, s3_gate), (s0_up, s1_up, s2_up, s3_up))
+                        (s0_gate, s1_gate, s2_gate, s3_gate), (s0_up, s1_up, s2_up, s3_up), ragged_map, total_experts)
         # The stock GEMM body; its tier arguments feed only overridden methods (total = total_experts + 0).
         self._ws_gemm(
             True, a_src, s0_w, s1_w, s0_g, s1_g, c_out, a_src, packed_route_indices, block_expert_ids,
@@ -1216,9 +1485,11 @@ class _WsA16SlotsMixin:
         s3_down: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        ragged_map: cute.Tensor | None = None,
     ):
         self._slot_bind((s0_w, s1_w, s2_w, s3_w), (s0_g, s1_g, s2_g, s3_g), (code0, code1, code2, code3),
-                        (s0_down, s1_down, s2_down, s3_down), (s0_down, s1_down, s2_down, s3_down))
+                        (s0_down, s1_down, s2_down, s3_down), (s0_down, s1_down, s2_down, s3_down), ragged_map,
+                        total_experts)
         self._ws_gemm(
             False, a_src, s0_w, s1_w, s0_g, s1_g, c_out, a_src, packed_route_indices, block_expert_ids,
             packed_route_count, descriptor_map, a_src, a_src, trellis_lut, total_experts, Int32(0),
@@ -1317,10 +1588,12 @@ class _WsA16SlotsMixin:
         tier2_fc2_experts: cutlass.Int32,
         tier3_fc2_experts: cutlass.Int32,
         route_num_experts: cutlass.Int32,
+        ragged_map_ptr: cute.Pointer | None = None,
     ):
         """Slot ABI (the per-tier scale pointers, ``topk_weights``, the split-K scratch and the FC2 top-k sum are the
         caller's, as in the paired WS A16 entry). The launches follow the paired ``__call__``: optional hoisted
-        input rotation, FC1, activation, FC2."""
+        input rotation, FC1, activation, FC2. Ragged programs (#1537) take ``ragged_map_ptr`` (``int32[3 * E]``,
+        :func:`.fitq2_slots.ragged_map_words`) and launch :meth:`ws_ragged_zero_kernel` before FC2."""
         experts64 = Int64(total_experts)
         h16 = Int64(self.hidden_size // 16)
         i16 = Int64(self.intermediate_size // 16)
@@ -1370,6 +1643,9 @@ class _WsA16SlotsMixin:
         up_suh = flat(up_suh_ptr, experts64 * Int64(self.hidden_size))
         trellis_lut = flat(trellis_lut_ptr, Int64(_SQG_XOR_CHEB_T12_LUT_ENTRIES))
         rotation_input = flat(rotation_input_ptr, active_m.to(Int64) * Int64(self.hidden_size))
+        rag_tail = ()
+        if cutlass.const_expr(self.ragged):
+            rag_tail = (flat(ragged_map_ptr, Int64(3) * experts64),)
 
         if cutlass.const_expr(self.ws_prerotate):
             global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(Int64))
@@ -1385,7 +1661,7 @@ class _WsA16SlotsMixin:
         self.ws_fc1_kernel(
             rotation_input, w13s[0], g13s[0], w13s[1], g13s[1], w13s[2], g13s[2], w13s[3], g13s[3], fc1,
             packed_route_indices, block_expert_ids, packed_route_count, descriptor_map, gate_suh, up_suh,
-            trellis_lut, total_experts, *codes, *gate_counts, *up_counts, active_m, workspace,
+            trellis_lut, total_experts, *codes, *gate_counts, *up_counts, active_m, workspace, *rag_tail,
         ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
         self.ws_act_slots_kernel(
             fc1, activated, intermediate_rotations, packed_route_indices, block_expert_ids, packed_route_count,
@@ -1393,10 +1669,15 @@ class _WsA16SlotsMixin:
         ).launch(grid=(grid_x * Int32(self.ws_act_ctas_per_sm), 1, 1), block=[self.driver.cta_threads, 1, 1],
                  stream=stream)
         self._ws_set_phase(False)
+        if cutlass.const_expr(self.ragged):
+            self.ws_ragged_zero_kernel(
+                fc2, packed_route_indices, block_expert_ids, packed_route_count, rag_tail[0], total_experts,
+                active_m,
+            ).launch(grid=(grid_x, 1, 1), block=[self.ragged_zero_threads, 1, 1], stream=stream)
         self.ws_fc2_kernel(
             activated, w2s[0], g2s[0], w2s[1], g2s[1], w2s[2], g2s[2], w2s[3], g2s[3], fc2,
             packed_route_indices, block_expert_ids, packed_route_count, descriptor_map, trellis_lut,
-            total_experts, *codes, *fc2_counts, active_m, workspace,
+            total_experts, *codes, *fc2_counts, active_m, workspace, *rag_tail,
         ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
@@ -1417,6 +1698,7 @@ class FitqWsA16Slots(_WsA16SlotsMixin, W4A16MixedTrellisWSKernel):
         input_stages: int | None = None,
         dynamic_tiles: bool = False,
         prerotate: bool | None = None,
+        ragged: bool = False,
     ):
         tier0, tier1 = _surrogate_pair(menu_tiers)
         super().__init__(
@@ -1424,7 +1706,7 @@ class FitqWsA16Slots(_WsA16SlotsMixin, W4A16MixedTrellisWSKernel):
             input_format="bf16", ws_tile_n=ws_tile_n, input_stages=input_stages, dynamic_tiles=dynamic_tiles,
             activations="a16", compact_weights=False, prerotate=prerotate, row_addresses=False, fc2_dtype="fp16",
         )
-        self._slots_setup(menu_tiers, slot_class)
+        self._slots_setup(menu_tiers, slot_class, ragged)
         self._ws_set_phase(True)
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
@@ -1435,6 +1717,7 @@ __all__ = [
     "WS16S_CLASSES",
     "WS16S_CLASS_ORDER",
     "WS16S_MARKERS",
+    "WS16S_RAGGED_VERSION",
     "WS16S_SLOTS",
     "WS16S_VERSION",
     "FitqWsA16Slots",
