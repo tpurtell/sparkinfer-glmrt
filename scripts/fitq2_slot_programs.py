@@ -80,8 +80,7 @@ def programs(arch: str) -> list[dict]:
         for cap in PREFILL_CAPS:
             if a16:
                 out.append(dict(shape, path="a16_prefill", cap=cap, dynamic=arch == "sm_120a" or cap in dynamic))
-            if shape.get("activation") != "clamped_relu2":      # no INT8 prefill slots for ungated layers
-                out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
+            out.append(dict(shape, path="a8_prefill", cap=cap, dynamic=True))
     return out
 
 
@@ -129,7 +128,9 @@ def compile_program(p: dict, slot_class: str, target):
     if prefill:
         form.update(warp_specialized=True, ws_dynamic_tiles=p["dynamic"])
         if a8:
-            form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=spark)
+            # The shared FC1 rotation takes the gate's input signs for both projections: gated layers only.
+            form.update(a8_schedule="fused", broadcast_suh=True,
+                        ws_shared_fc1_rotation=spark and p.get("activation") != "clamped_relu2")
     form.update(slot_class=slot_class)
     if not prefill and not a8:
         form.update(slot_kernel="c6" if p["path"] == "c6_decode" else "generic")
