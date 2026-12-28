@@ -45,6 +45,7 @@ from b12x.moe._shared.trellis_codebooks import (
     normalize_mixed_codebook,
 )
 
+from .fitq2_routed_a8_decode import A8R_RAGGED_MASK
 from .fitq2_slots_ws_a8 import (
     WS8S_ABSENT_CODE,
     WS8S_CLASSES,
@@ -162,6 +163,8 @@ class FitqSlotsWsA8CompileResult:
     fc2_dtype: str = "fp16"
     ws_prerotate: bool = False
     fused_input_rotation: bool = False
+    # Ragged expert width (#1537): the program takes ``ragged_map_ptr`` and a binding made with ``n_blocks``.
+    ragged: bool = False
     # Workspace specs by (route_num_experts, sms, workspace_sms) (:func:`ws8s_buffer_spec`), shared by the compile-cache
     # copies of one result.
     buffer_specs: dict = field(default_factory=dict, compare=False, repr=False)
@@ -229,9 +232,14 @@ def compile_fitq2_slots_ws_a8(
     a8_schedule: str | None = None,
     activations: str = "a8",
     warp_specialized: bool = True,
+    ragged: bool = False,
     **options,
 ) -> FitqSlotsWsA8CompileResult:
     """Compile the WS INT8 prefill class binary serving layers with up to four codes of one class menu.
+
+    ``ragged`` (#1537): a program for layers whose experts have their own intermediate widths in 128-neuron blocks
+    (:func:`.fitq2_slots.ragged_map_words`); ``intermediate_size`` is then the largest width. ``ragged=False``
+    programs are unchanged; a layer whose experts all have the full width binds those.
 
     ``tier_bits`` (1..4 FITQ 2.0 markers) picks the smallest class holding them; ``slot_class`` (``"M"`` or
     ``"X"``) names it directly. ``route_num_experts`` is the layer's ``E``. The remaining options are the paired WS A8
@@ -311,6 +319,11 @@ def compile_fitq2_slots_ws_a8(
         full_rotation_output_dtype=full_rotation_output_dtype, broadcast_svh=broadcast_svh, accum_bits=ws_accum_bits,
         route_num_experts=route_num_experts,
     )
+    if ragged:
+        if int(intermediate_size) % 128 or not 1 <= int(intermediate_size) // 128 <= A8R_RAGGED_MASK:
+            raise ValueError(f"ragged WS INT8 prefill slots: intermediate_size {intermediate_size} must be 1.."
+                             f"{A8R_RAGGED_MASK} blocks of 128")
+        common["ragged"] = True
     if slot_kernel == "sm120":
         kernel = FitqWsA8SlotsSM120(**common)
     else:
@@ -396,12 +409,14 @@ def compile_fitq2_slots_ws_a8(
         gptr(out_dtype),                                   # output_ptr
         Int32(0),                                          # accum_shift
     )
+    compile_kwargs = {"ragged_map_ptr": gptr(cutlass.Int32, 4)} if ragged else {}
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=cache_key)
     compiled = mt.b12x_compile(
         kernel,
         *compile_args,
         compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq2_slots_ws_a8", WS8S_VERSION, cache_key),
         dsl_compile_options=OptLevel(2),
+        **compile_kwargs,
     )
     result = FitqSlotsWsA8CompileResult(
         compiled=compiled, trellis_lut=mt._trellis256_execution_lut(torch.device("cuda", device), FITQ),
@@ -418,6 +433,7 @@ def compile_fitq2_slots_ws_a8(
         fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off), fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8),
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize),
         fitq_ws_a8_shared_rotation=bool(kernel.ws_shared_rot), ws_coop_fc2=bool(kernel.ws_coop_fc2),
+        ragged=bool(ragged),
         **meta,
     )
     _CACHE[cache_key] = result
@@ -452,6 +468,9 @@ class FitqSlotsWsA8Binding:
     w2_fitq_scale_bound: float
     fitq_ws_a8_accum_shift: int
     fitq_ws_a8_certified: bool = True
+    # Ragged (#1537): the layer's int32[3 * E] map (kept alive here) and its pointer; None for uniform layers.
+    ragged_map: torch.Tensor | None = None
+    ragged_map_ptr: object = None
 
 
 def compute_fitq_w2_scale_bound_slots(
@@ -535,8 +554,15 @@ def bind_fitq2_slots_ws_a8(
     *,
     counts: Sequence[Sequence[int]],
     fitq_units: Sequence[float | None] | None = None,
+    n_blocks: Sequence[int] | None = None,
 ) -> FitqSlotsWsA8Binding:
     """Validate one layer's resident slots, bind all :data:`WS8S_SLOTS` ABI slots and certify the fused-reduce shift.
+
+    Ragged launches (#1537) need ``n_blocks``: the local 128-neuron block count of every combined expert on this rank.
+    Each slot's storage is then its experts back to back in slot-local order, every expert the uniform layout of a
+    layer of its own width (:func:`.fitq2_slots.bind_mixed_trellis_slots`). The shift is certified for the launch's
+    ``intermediate_size`` (the largest width, which bounds every expert's K sum) from the row scales of the experts
+    that have a block; the row scales of an expert without one are never read and may hold anything.
 
     The storage contract is :func:`.fitq2_slots.bind_mixed_trellis_slots`'s (projection-tight slot storage, ``3 x E``
     descriptors, a permutation ``global_to_combined``, ``E``-row rotation tables). With ``broadcast_suh`` the kernels
@@ -551,7 +577,13 @@ def bind_fitq2_slots_ws_a8(
         _mixed_trellis_tier_pointers,
         _validate_mixed_trellis_tier_storage,
     )
-    from .fitq2_slots import slot_sentinel, validate_abi_slots, validate_slot_layer
+    from .fitq2_slots import (
+        _validate_ragged_tier_storage,
+        ragged_map_words,
+        slot_sentinel,
+        validate_abi_slots,
+        validate_slot_layer,
+    )
 
     if tiers and tiers[0].w13.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("slot ABI binding validates on the host; bind before graph capture")
@@ -579,6 +611,17 @@ def bind_fitq2_slots_ws_a8(
     rows = descriptor_map.detach().cpu().view(3, E).tolist()
     validate_slot_layer(codes, counts, rows, menu=launch.code_menu, gated=gated, descriptor_bits=descriptor_bits,
                         experts=E, path=launch.path)
+    ragged = bool(getattr(launch, "ragged", False))
+    if ragged != (n_blocks is not None):
+        raise ValueError("slot ABI: a ragged launch binds with n_blocks, any other launch without"
+                         f" (launch ragged={ragged})")
+    region_blocks = ragged_map = None
+    if ragged:
+        if len(n_blocks) != E:
+            raise ValueError(f"slot ABI (ragged): n_blocks must hold E={E} entries, got {len(n_blocks)}")
+        words, region_blocks = ragged_map_words(rows, counts, n_blocks, gated=gated, descriptor_bits=descriptor_bits,
+                                                max_blocks=launch.intermediate_size // 128)
+        ragged_map = torch.tensor(words, dtype=torch.int32, device=device)
 
     bound = []
     for s, (tier, code, (gate, up, down)) in enumerate(zip(tiers, codes, counts)):
@@ -590,6 +633,12 @@ def bind_fitq2_slots_ws_a8(
         q_code = FITQ_Q_WIDTHS.get(int(code))
         unit = None if fitq_units is None else fitq_units[s]
         tier, bound_unit = _fitq_q_bind_tier(tier, q_code, unit)
+        if ragged:
+            _validate_ragged_tier_storage(s, tier, int(code), *region_blocks[s], down,
+                                          hidden_size=launch.hidden_size, device=device)
+            mag = _fitq_q_code_max_mag(q_code, bound_unit) if q_code else float(FITQ_WS_A8_CODE_MAX_MAG[int(code)])
+            bound.append((tier, q_code, mag))
+            continue
         fc2 = _validate_mixed_trellis_tier_storage(
             name=f"slot{s}", tier=tier, expected_experts=max(gate, up, 1), bits=int(code),
             hidden_size=launch.hidden_size, intermediate_size=launch.intermediate_size, device=device,
@@ -623,10 +672,24 @@ def bind_fitq2_slots_ws_a8(
                 rotations.up_suh.reshape(-1)[:H], rotations.gate_suh.reshape(-1)[:H]):
             raise ValueError("FITQ WS A8 shared FC1 rotation requires identical gate and up SUH")
 
+    bound_srows = [t.w2_global_scale for t, _, _ in bound]
+    bound_descriptor = descriptor_map
+    if ragged:
+        # An expert without a block reads no row scale and adds nothing: it is left out of the bound (its down
+        # descriptor is marked unrouted in a copy, and its rows of the copy of the table are zeroed, since they may
+        # hold anything).
+        bound_descriptor = descriptor_map.detach().clone()
+        bound_srows = [t.detach().clone() for t in bound_srows]
+        mask = (1 << descriptor_bits) - 1
+        for e, n in enumerate(n_blocks):
+            if int(n) == 0:
+                d = int(rows[2][e])
+                bound_srows[d >> descriptor_bits].view(-1, H)[d & mask] = 0.0
+                bound_descriptor[2 * E + e] = -1
     w2_bound, eff_bound = compute_fitq_w2_scale_bound_slots(
-        w2_srows=[t.w2_global_scale for t, _, _ in bound], code_max_mag=[m for _, _, m in bound],
+        w2_srows=bound_srows, code_max_mag=[m for _, _, m in bound],
         down_svh=rotations.down_svh, hidden_size=H, broadcast_svh=launch.broadcast_svh,
-        descriptor_map=descriptor_map, descriptor_bits=descriptor_bits, total_experts=E,
+        descriptor_map=bound_descriptor, descriptor_bits=descriptor_bits, total_experts=E,
     )
     accum_shift = compute_fitq_ws_a8_accum_shift(
         intermediate_size=int(launch.intermediate_size), top_k=int(launch.top_k),
@@ -663,6 +726,9 @@ def bind_fitq2_slots_ws_a8(
                                         assumed_align=4),
         down_svh_ptr=f16_ptr(rotations.down_svh),
         w2_fitq_scale_bound=float(w2_bound), fitq_ws_a8_accum_shift=int(accum_shift),
+        ragged_map=ragged_map,
+        ragged_map_ptr=None if ragged_map is None else make_ptr(
+            cutlass.Int32, ragged_map.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
     )
 
 
@@ -720,6 +786,11 @@ def run_fitq2_slots_ws_a8(
         expert_counts=buffers.expert_counts,
     )
     stream = current_cuda_stream()
+    extra = {}
+    if getattr(launch, "ragged", False):
+        if binding.ragged_map_ptr is None:
+            raise ValueError("slot ABI: a ragged launch needs a binding made with n_blocks")
+        extra["ragged_map_ptr"] = binding.ragged_map_ptr
     codes = binding.codes
     gate = tuple(c[0] for c in binding.counts)
     up = tuple(c[1] for c in binding.counts)
@@ -765,6 +836,7 @@ def run_fitq2_slots_ws_a8(
         down_svh_ptr=binding.down_svh_ptr,
         output_ptr=out_ptr,
         accum_shift=Int32(accum_shift),
+        **extra,
     )
     fc2_src = (buffers.fc2.data_ptr() if launch.fitq_ws_a8_in_kernel_finalize
                else buffers.workspace.data_ptr() + launch.kernel.WS_ACCUM_BASE_OFF)
