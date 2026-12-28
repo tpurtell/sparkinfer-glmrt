@@ -908,12 +908,13 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
         grid_x = proj_mult * (n16_proj // nt)
         plan = self.route_plans[(bool(is_fc1), int(nt), int(b_sub))]
         # Ragged: ``args`` ends with the ragged map, which follows ``live_rows_ptr`` in the kernel signature.
+        kargs = args
         tail = (live_rows_ptr,)
         if cutlass.const_expr(self.ragged):
+            kargs = args[:-1]
             tail = (live_rows_ptr, args[-1])
-            args = args[:-1]
         if cutlass.const_expr(b_sub == A8R_COOP_BSUB):
-            self.gemm_coop_kernel(is_fc1, *args, active_m, nt, *tail).launch(
+            self.gemm_coop_kernel(is_fc1, *kargs, active_m, nt, *tail).launch(
                 grid=(grid_x, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
@@ -921,7 +922,7 @@ class W4A16MixedTrellisFitqA8DecodeSlots(W4A16MixedTrellisFitqA8Decode):
                 use_pdl=True,
             )
         else:
-            self.gemm_split_kernel(is_fc1, *args, active_m, nt, b_sub, *tail).launch(
+            self.gemm_split_kernel(is_fc1, *kargs, active_m, nt, b_sub, *tail).launch(
                 grid=(grid_x, max_live_blocks, 1),
                 block=(plan.threads, 1, 1),
                 stream=stream,
