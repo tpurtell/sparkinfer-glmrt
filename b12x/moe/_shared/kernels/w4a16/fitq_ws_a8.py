@@ -2921,6 +2921,55 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 )
 
     @cute.jit
+    def _ws_issue_bc_half(
+        self, base: Int32, slot: Int32, unit: Int32, wrow0: Int64, wstride: Int64, row_bytes: Int32,
+        last_reader: Int32, half: Int32,
+    ):
+        """:meth:`_ws_issue_bc` for programs with ragged expert width (#1537; no other program calls it): ``half`` is
+        a runtime flag, 1 = only the first half of the tile's N exists (an expert that ends inside the tile). The
+        destinations in the ring slot are those of a whole tile; a half tile fetches half the bytes per K16 row
+        (input-major) or the first half of the N64 groups (N64-major), the other half of the slot keeps what it
+        held, and the barrier expects exactly the bytes issued."""
+        bar = base + Int32(self.ws_bar_bc_full) + slot * Int32(_BARRIER_BYTES)
+        dst = base + Int32(self.ws_bc_off) + slot * Int32(self.ws_bc_slot)
+        if cutlass.const_expr(self.ws_n16 % 8):
+            raise ValueError("a half tile needs a tile of whole N64 group pairs")
+        copy_bytes = Int32(cutlass.select_(half != Int32(0), row_bytes >> Int32(1), row_bytes))
+        _mbar_arrive_expect_tx(bar, copy_bytes * Int32(4))
+        if last_reader != Int32(0):
+            self._ws_issue_bc_half_copies(True, bar, dst, unit, wrow0, wstride, row_bytes, copy_bytes, half)
+        else:
+            self._ws_issue_bc_half_copies(False, bar, dst, unit, wrow0, wstride, row_bytes, copy_bytes, half)
+
+    @cute.jit
+    def _ws_issue_bc_half_copies(
+        self, evict: cutlass.Constexpr, bar: Int32, dst: Int32, unit: Int32, wrow0: Int64, wstride: Int64,
+        row_bytes: Int32, copy_bytes: Int32, half: Int32,
+    ):
+        if cutlass.const_expr(self.fitq_n64_major):
+            n_groups = self.ws_n16 // 4
+            group_slab_bytes = (row_bytes * Int32(4)) // Int32(n_groups)
+            for g in cutlass.range_constexpr(n_groups):
+                if cutlass.const_expr(g < n_groups // 2) or half == Int32(0):
+                    src = wrow0 + Int64(g) * wstride + Int64(unit) * Int64(group_slab_bytes)
+                    if cutlass.const_expr(evict):
+                        cp_async_bulk_g2s_mbar_l2hint(
+                            dst + Int32(g) * group_slab_bytes, src, group_slab_bytes, bar,
+                            create_l2_evict_first_policy(),
+                        )
+                    else:
+                        cp_async_bulk_g2s_mbar(dst + Int32(g) * group_slab_bytes, src, group_slab_bytes, bar)
+        else:
+            for q in cutlass.range_constexpr(4):
+                src = wrow0 + Int64(unit * Int32(4) + Int32(q)) * wstride
+                if cutlass.const_expr(evict):
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst + Int32(q) * row_bytes, src, copy_bytes, bar, create_l2_evict_first_policy()
+                    )
+                else:
+                    cp_async_bulk_g2s_mbar(dst + Int32(q) * row_bytes, src, copy_bytes, bar)
+
+    @cute.jit
     def _ws_publish_tile(
         self,
         base: Int32,
@@ -2939,7 +2988,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         ptid: Int32,
         combined: Int32,
         is_end: cutlass.Constexpr = False,
+        extra=None,
     ):
+        """``extra`` (ragged expert width, #1537; ``None`` = the program as it was): one more header word (offset 48,
+        unused otherwise) written with the others, before the tile is released to the consumer."""
         slot = ti % Int32(_TILE_STAGES)
         _mbar_wait(
             base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES),
@@ -2959,6 +3011,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             st_shared_f32(hdr + Int32(36), uscale)
             st_shared_i32(hdr + Int32(40), (urs & Int64(0xFFFFFFFF)).to(Int32))
             st_shared_i32(hdr + Int32(44), (urs >> Int64(32)).to(Int32))
+            if cutlass.const_expr(extra is not None):
+                st_shared_i32(hdr + Int32(48), extra)
         if cutlass.const_expr(not is_end):
             if ptid < Int32(self.ws_m):
                 idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(ptid)].to(Int32)
@@ -3206,11 +3260,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tid: Int32,
         step: Int32,
         blk: Int32,
+        k_blocks=None,
     ):
         """FITQ 2.0 Option-C Q/extended A8 K loop.
         Narrow native tiers use exact INT8 fragments ``2q - 2*centre`` without a row sum.
         Wide tiers such as fitq_q3k5 (1035) recover the odd centre per K128
-        block via ``2 * dot - row_sum`` before applying the activation scale."""
+        block via ``2 * dot - row_sum`` before applying the activation scale.
+        ``k_blocks`` (ragged expert width, #1537; ``None`` = the program as it was): the runtime count of K128 blocks
+        of this tile, in place of ``k_size // 128``."""
+        n_k128 = k_size // 128
+        if cutlass.const_expr(k_blocks is not None):
+            n_k128 = k_blocks
         bits = self.ws_bits[tier_idx]
         kind = self.ws_codes[tier_idx]
         native = bits in FITQ_A16_LAYOUTS
@@ -3240,7 +3300,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
 
         s_rows = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
-        for _b in cutlass.range(k_size // 128, unroll=1):
+        for _b in cutlass.range(n_k128, unroll=1):
             a_slot = blk % Int32(na)
             unit0 = step >> Int32(2)
             slot0 = unit0 % Int32(nc)
@@ -3389,12 +3449,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tid: Int32,
         step: Int32,
         blk: Int32,
+        k_blocks=None,
     ):
         bits = self.ws_bits[tier_idx]
         if cutlass.const_expr(bits in FITQ_WS_A8_Q_BITS or bits in FITQ_A16_LAYOUTS):
             return self._ws_kloop_q_a8(
-                tier_idx, active, k_size, facc, iacc, base, tid, step, blk
+                tier_idx, active, k_size, facc, iacc, base, tid, step, blk, k_blocks
             )
+        n_k128 = k_size // 128
+        if cutlass.const_expr(k_blocks is not None):
+            n_k128 = k_blocks
         kind = self.ws_codes[tier_idx]
         tile_bytes = 32 * bits
         row_bytes = (4 if self.fitq_n64_major else self.ws_n16) * tile_bytes
@@ -3418,7 +3482,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
 
         s_rows = [cute.make_rmem_tensor((1,), Float32) for _ in range(2 * active)]
-        for _b in cutlass.range(k_size // 128, unroll=1):
+        for _b in cutlass.range(n_k128, unroll=1):
             a_slot = blk % Int32(na)
             unit0 = step >> Int32(2)
             slot0 = unit0 % Int32(nc)

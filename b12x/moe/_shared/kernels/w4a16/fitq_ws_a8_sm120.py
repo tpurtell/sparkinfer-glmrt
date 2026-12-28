@@ -496,6 +496,7 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
         tid: Int32,
         step: Int32,
         blk: Int32,
+        k_blocks=None,
     ):
         kind = self.ws_codes[tier_idx]
         wide = self.ws_wide
@@ -522,6 +523,9 @@ class FitqMixedTrellisSM120WSA8Kernel(CoopSM120A8Mixin, FitqMixedTrellisWSA8Kern
             qc = fitq2_k8_lane_consts(lane, kind, lean=mixed and active >= 4)
         nat = self._ws_native_lane_consts(lane, kind)
         n_kblocks = k_size // 128
+        if cutlass.const_expr(k_blocks is not None):
+            # Ragged expert width (#1537): the runtime count of K128 blocks of this tile. None: the program as it was.
+            n_kblocks = k_blocks
 
         for _kb_idx in cutlass.range(n_kblocks, unroll=1):
             a_slot = blk % Int32(na)
