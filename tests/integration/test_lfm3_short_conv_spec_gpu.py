@@ -67,8 +67,10 @@ def test_spec_step_and_commit_match_the_rows_kept(channels):
     assert not torch.count_nonzero(out_l[17:].view(torch.int16)) and not torch.count_nonzero(replay_l[17:].view(torch.int16))
     _same(hist_l, hist0, "live history")
 
-    for keep in range(0, 17):
-        kept = [min(keep, count) for _, count, _ in segments]
+    # Unequal counts in the two 16-row segments, on both sides of the seven taps: swapped indices would show.
+    cases = [[min(keep, count) for _, count, _ in segments] for keep in range(0, 17)] + [[2, 13, 0]]
+    for kept in cases:
+        keep = tuple(kept)
         tables = torch.tensor([[slot for _, _, slot in segments], [start for start, _, _ in segments], kept],
                               dtype=torch.int32, device=device)
         got = hist0.clone()
