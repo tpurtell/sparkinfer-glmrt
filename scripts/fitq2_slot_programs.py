@@ -144,8 +144,9 @@ def compile_program(p: dict, slot_class: str, target):
 
 
 def _audit_cubins(dump: str) -> list[dict]:
-    """Resources and code hashes of every function compiled since the last call. The top-k sum helper is left out: it
-    does not depend on the slot class and a process compiles it once."""
+    """Resources and code hashes of every function compiled since the last call. A process compiles each top-k sum
+    helper once, so a helper is listed with the program that needed it first: which one depends on the number of
+    workers and on the programs chosen (:func:`differences` compares the helpers apart from their programs)."""
     out = []
     for cubin in sorted(glob.glob(os.path.join(dump, "**", "*.cubin"), recursive=True)):
         res, sass = (subprocess.run(["cuobjdump", flag, cubin], capture_output=True, text=True, check=True).stdout
@@ -153,8 +154,6 @@ def _audit_cubins(dump: str) -> list[dict]:
         text = {b.split("\n", 1)[0].strip(): b for b in re.split(r"\n\s+Function : ", sass)[1:]}
         digest = hashlib.sha256(Path(cubin).read_bytes()).hexdigest()
         for fn, reg, stack, _, local in _RES.findall(res):
-            if "topk_sum" in fn:
-                continue
             code = _INS.findall(text[fn])
             assert code, f"no SASS for {fn}"
             out.append(dict(fn=fn, reg=int(reg), stack=int(stack), local=int(local), instructions=len(code),
@@ -243,18 +242,33 @@ def refused(base, new) -> list[str]:
     return sorted(n for n in a.keys() & b.keys() if a[n] == b[n])
 
 
+def _helper(f) -> bool:
+    return "TopKSum" in f["fn"]
+
+
 def differences(base, new) -> list[str]:
     """Programs of ``base`` whose functions, instructions or binaries are not exactly those of ``new``. Those both
-    sides refuse (:func:`refused`) do not count."""
+    sides refuse (:func:`refused`) do not count. The top-k sum helpers are compared once per chip, as a set: which
+    program lists a helper says nothing about the program (:func:`_audit_cubins`)."""
+    def code(f):
+        return re.sub(r"[0-9a-f]{16,}|\d{6,}", "#", f["fn"]), f["sass"], f["cubin"]
+
     def key(r):
         functions = r.get("functions")
-        return functions and (r["shared_bytes"], sorted(
-            (re.sub(r"[0-9a-f]{16,}|\d{6,}", "#", f["fn"]), f["sass"], f["cubin"]) for f in functions))
+        return functions and (r["shared_bytes"], sorted(code(f) for f in functions if not _helper(f)))
+
+    def helpers(records, arch):
+        return {code(f) for r in records if r["arch"] == arch for f in r.get("functions") or () if _helper(f)}
 
     a, b = ({name(r): r for r in records} for records in (base, new))
     bad = [f"{n}: only on one side" for n in sorted(set(a) ^ set(b))]
     both = sorted((set(a) & set(b)) - set(refused(base, new)))
-    return bad + [f"{n}: differs" for n in both if not key(a[n]) or key(a[n]) != key(b[n])]
+    bad += [f"{n}: differs" for n in both if not key(a[n]) or key(a[n]) != key(b[n])]
+    for arch in sorted({r["arch"] for r in base + new}):
+        ha, hb = helpers(base, arch), helpers(new, arch)
+        for side, only in (("only in the base", ha - hb), ("only in the new table", hb - ha)):
+            bad += [f"{arch} top-k sum helper {fn}: {side}" for fn, _, _ in sorted(only)]
+    return bad
 
 
 def main() -> int:

@@ -73,3 +73,29 @@ def test_the_audit_reports_failed_compiles_and_different_programs():
         assert fsp.refused([outside], [outside]) and fsp.differences([outside], [outside]) == []
         assert not fsp.refused([dict(outside, path="a8_prefill")] * 2, [dict(outside, path="a8_prefill")] * 2)
     assert not fsp.refused([none], [dict(none, error=geometry)]) and fsp.differences([none], [dict(none, error=geometry)])
+
+
+def test_the_helpers_are_compared_apart_from_the_program_that_lists_them():
+    """A worker lists each top-k sum helper with the first program that needed it, so tables made with different
+    worker counts list the same helpers with different programs. That is no difference; a changed helper is one."""
+    def helper(**changes):
+        return dict(dict(fn="kernel_W4A16TopKSumKernel_object_at_0123456789abcdef", reg=40, stack=0, local=0, ldl=0,
+                         stl=0, sass="hs", cubin="hc"), **changes)
+
+    def table(carriers, **changes):  # four programs; those in ``carriers`` also list the helper
+        rows = [dict(_program(), cap=cap) for cap in (256, 1024, 2048, 4096)]
+        for i in carriers:
+            rows[i]["functions"] = rows[i]["functions"] + [helper(**changes)]
+        return rows
+
+    assert fsp.differences(table([0]), table([0])) == []
+    assert fsp.differences(table([0, 2]), table([0, 1, 3])) == []  # 2 workers against 3
+    for changed in (dict(sass="t"), dict(cubin="d")):
+        bad = fsp.differences(table([0, 2]), table([0, 1, 3], **changed))
+        assert len(bad) == 2 and all("helper" in line for line in bad)
+    assert fsp.differences(table([0]), table([]))  # a helper that is gone
+    # A program still differs by its own kernel, with or without a helper beside it.
+    new = table([1])
+    new[0]["functions"][0] = dict(new[0]["functions"][0], sass="t")
+    assert len(fsp.differences(table([0]), new)) == 1
+
