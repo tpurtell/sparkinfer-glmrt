@@ -86,9 +86,10 @@ def _layer(codes, n_blocks, max_blocks, seed, *, nan_empty=False):
                            mags=[float(reference_magnitude(c)) for c in codes])
 
 
-def _bind(layer, launch, n_blocks=None):
+def _bind(layer, launch, n_blocks=None, matrix=False):
+    descriptor = layer.descriptor.view(3, EXPERTS) if matrix else layer.descriptor
     return host.bind_fitq2_slots_ws_a8(layer.tiers, layer.codes, torch.arange(EXPERTS, dtype=torch.int32),
-                                       layer.descriptor, layer.rotations, launch, counts=layer.counts,
+                                       descriptor, layer.rotations, launch, counts=layer.counts,
                                        **({} if n_blocks is None else {"n_blocks": n_blocks}))
 
 
@@ -259,3 +260,19 @@ def test_padding_an_expert_with_zero_blocks_changes_no_bit_of_the_emulator(codes
         assert not pq[sel, 128 * blocks:].any() and not psc[sel, blocks:].any(), f"{blocks} blocks: padded blocks"
         assert torch.equal(pout[rows].view(torch.int16), uout.view(torch.int16)), f"{blocks} blocks: output bits"
         assert uout.view(torch.int16).any()
+
+
+@pytest.mark.parametrize("matrix", [False, True], ids=["flat_descriptor", "matrix_descriptor"])
+def test_an_expert_without_a_block_binds_with_a_flat_and_a_matrix_descriptor(matrix):
+    """The binding accepts the descriptor as ``[3 * E]`` or ``[3, E]``; an expert without a block (NaN row scales)
+    is left out of the bound either way, with the same bound, shift and map (review #50344)."""
+    n = _random_blocks(4, 11)
+    assert n.count(0) >= 1
+    layer = _layer(("fq2", "fq4", "fq5"), n, 4, 3, nan_empty=True)
+    got = _bind(layer, _launch(4, 32, True), n, matrix=matrix)
+    flat = _bind(layer, _launch(4, 32, True), n)
+    assert got.fitq_ws_a8_accum_shift == flat.fitq_ws_a8_accum_shift
+    assert got.w2_fitq_scale_bound == flat.w2_fitq_scale_bound and math.isfinite(got.w2_fitq_scale_bound)
+    assert got.ragged_map.tolist() == flat.ragged_map.tolist()
+    assert layer.descriptor.tolist() == torch.tensor(layer.rows, dtype=torch.int32).reshape(-1).tolist(), \
+        "the caller's descriptor was changed"

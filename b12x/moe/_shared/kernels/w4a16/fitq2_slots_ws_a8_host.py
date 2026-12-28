@@ -678,7 +678,7 @@ def bind_fitq2_slots_ws_a8(
         # An expert without a block reads no row scale and adds nothing: it is left out of the bound (its down
         # descriptor is marked unrouted in a copy, and its rows of the copy of the table are zeroed, since they may
         # hold anything).
-        bound_descriptor = descriptor_map.detach().clone()
+        bound_descriptor = descriptor_map.detach().clone().view(-1)   # a [3, E] map is accepted: index it flat
         bound_srows = [t.detach().clone() for t in bound_srows]
         mask = (1 << descriptor_bits) - 1
         for e, n in enumerate(n_blocks):
