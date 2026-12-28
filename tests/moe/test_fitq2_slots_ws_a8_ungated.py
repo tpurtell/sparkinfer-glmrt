@@ -27,6 +27,8 @@ SETS = ["P:fq2+fq3", "P:fq1p5+fq2", "P:fq4+fq5", "T5", "T6"]
 NANO = (768, 2048)          # NemoChonk Nano: hidden, expert width (RTX TP2, Spark TP1)
 FLASH = (1536, 3584)        # NemoChonk Flash (RTX TP2, Spark TP1)
 NANO_CODES = ("fq2p5", "fq3p5")
+# Provisional (#1477): no per-row figure has been measured yet. Set it from the first hardware run's printed worst row.
+ROW_REL_L2_LIMIT = 5.0e-2
 
 
 def dense_f64_ungated(x, ids, w, up, down, *, activation="relu2", limit=None, broadcast=False):
@@ -58,8 +60,14 @@ def assert_close_to_dense(got, want, label):
     assert norm > 0.0 and float(got.norm()) > 0.0, f"{label}: zero output or reference"
     rel_l2 = float((got - want).norm()) / norm
     cos = float(torch.nn.functional.cosine_similarity(got.reshape(1, -1), want.reshape(1, -1)))
-    print(f"{label}: cos={cos:.6f} rel_l2={rel_l2:.5f}")
+    # Per row too: one bad token must not hide in the batch. Rows are compared where the reference is not tiny.
+    rows_want = want.reshape(want.shape[0], -1).norm(dim=1)
+    rows_err = (got - want).reshape(want.shape[0], -1).norm(dim=1)
+    live = rows_want > 1e-3 * rows_want.max()
+    row_rel = float((rows_err[live] / rows_want[live]).max()) if bool(live.any()) else 0.0
+    print(f"{label}: cos={cos:.6f} rel_l2={rel_l2:.5f} worst_row_rel_l2={row_rel:.5f} rows={int(live.sum())}")
     assert cos > 0.999 and rel_l2 < 2.5e-2, f"{label}: cos={cos:.6f}, rel_l2={rel_l2:.5f}"
+    assert row_rel < ROW_REL_L2_LIMIT, f"{label}: worst row rel_l2={row_rel:.5f}"
 
 
 def check_layer(layer, up, down, x, ids, w, classes, launch_for, label, **dense):
@@ -83,11 +91,12 @@ def check_layer(layer, up, down, x, ids, w, classes, launch_for, label, **dense)
         t.assert_same_bits(got, first, f"{label} class {cls} vs class {classes[0]}")
 
 
-@pytest.mark.parametrize(("shape", "broadcast"), [(NANO, True), (FLASH, True), (NANO, False)],
-                         ids=["nano_one_suh_row", "flash_one_suh_row", "nano_suh_per_expert"])
-def test_ws8s_nemochonk_clamped_relu2_dense_reference(shape, broadcast):
+@pytest.mark.parametrize(("shape", "broadcast", "clamp"),
+                         [(NANO, True, 16.0), (FLASH, True, 16.0), (NANO, False, 16.0), (NANO, True, 2.0)],
+                         ids=["nano_one_suh_row", "flash_one_suh_row", "nano_suh_per_expert", "nano_clamp_2"])
+def test_ws8s_nemochonk_clamped_relu2_dense_reference(shape, broadcast, clamp):
     """NemoChonk's geometries and codes with ``clamped_relu2`` at 16, on class X; Nano with one SUH row also on the
-    codes' own class."""
+    codes' own class, and once with a clamp of 2 that must change the reference."""
     fc1 = tuple(e % 2 for e in range(t.EXPERTS))
     fc2 = tuple((e // 2) % 2 for e in range(t.EXPERTS))
     layer, (gate, up, down) = t.build_layer(shape, NANO_CODES, fc1, fc2, gated=False, bcast=broadcast, shared=False)
@@ -95,7 +104,7 @@ def test_ws8s_nemochonk_clamped_relu2_dense_reference(shape, broadcast):
     x, ids, w = t.inputs(shape[0], 1_477_700)
     device = x.device
     opt = dict(t.ws_options(shape, t.CAP, gated=False, bcast=broadcast, shared=False), activation=CLAMPED_RELU2,
-               swiglu_limit=16.0)
+               swiglu_limit=clamp)
 
     def launch_for(cls):
         launch = compile_fitq2_slots_ws_a8(slot_class=cls, **opt)
@@ -103,8 +112,13 @@ def test_ws8s_nemochonk_clamped_relu2_dense_reference(shape, broadcast):
         return launch, make_fitq2_slots_ws_a8_buffers(launch, device=device, sms=opt["sms"])
 
     own = ws8s_class_for(layer.codes)
-    check_layer(layer, up, down, x, ids, w, ("X", own) if broadcast and shape == NANO else ("X",), launch_for,
-                f"nemochonk {shape[0]}x{shape[1]} clamped_relu2 broadcast={broadcast}", activation=CLAMPED_RELU2, limit=16.0, broadcast=broadcast)
+    dense = dict(activation=CLAMPED_RELU2, broadcast=broadcast)
+    if clamp != 16.0:
+        assert not torch.equal(dense_f64_ungated(x, ids, w, up, down, limit=clamp, **dense),
+                               dense_f64_ungated(x, ids, w, up, down, limit=16.0, **dense)), "the clamp does not bite"
+    check_layer(layer, up, down, x, ids, w, ("X", own) if broadcast and shape == NANO and clamp == 16.0 else ("X",),
+                launch_for, f"nemochonk {shape[0]}x{shape[1]} clamped_relu2 at {clamp:g} broadcast={broadcast}",
+                limit=clamp, **dense)
 
 
 @pytest.mark.parametrize("set_name", SETS)
