@@ -153,6 +153,15 @@ def test_mul1_int8_routes(sm121, inter):
         assert len(plan.stages) == 6 and min(plan.stages) >= 2 and plan.smem <= plan.budget
 
 
+def test_mul1_int8_refuses_ragged():
+    with pytest.raises(ValueError, match="ragged INT8 slots require FITQ row scales"):
+        slots.compile_fitq2_slots(
+            size_m=16, hidden_size=2048, intermediate_size=1152, top_k=4, route_num_experts=4,
+            max_m_blocks=8, sms=48, max_shared_mem=101376, force_tile_config=(64, 128, 64, 128),
+            tier_bits=(4,), trellis_codebook="mul1", activations="a8", a8_decode=True, ragged=True,
+        )
+
+
 def _mul1_a8_reference(x, ids, weights, oracle, scales, rot):
     from tests.moe.fitq2_slots_helpers import reference_a8_routed_moe
 
@@ -171,10 +180,25 @@ def _mul1_a8_reference(x, ids, weights, oracle, scales, rot):
 @pytest.mark.skipif(not ref._sm12x_available(), reason="requires SM120 or SM121")
 @pytest.mark.parametrize(("codebook", "int8"), [("mul1", False), ("mcg", False), ("mul1", True)])
 def test_exl3_slots_bitwise_and_graph_replay(codebook, int8):
+    cases = [(6, 2, 4, 5), (25, 3) if codebook == "mul1" else (3,)]
+    if codebook == "mul1":
+        cases.append((25, 4))
+    _check_slots_replay(codebook, int8, cases, cap=8, experts=8, hidden=256, inter=256)
+
+
+@pytest.mark.skipif(not ref._sm12x_available(), reason="requires SM120 or SM121")
+def test_mul1_int8_cooperative_graph_replay():
+    # Both K dimensions exceed 1024. Routing every token to all four experts
+    # gives two full blocks per expert and a partial second block at live=9.
+    _check_slots_replay("mul1", True, [(6, 25, 4, 5)], cap=16, experts=4, hidden=2048, inter=1152,
+                        cooperative=True)
+
+
+def _check_slots_replay(codebook, int8, cases, *, cap, experts, hidden, inter, cooperative=False):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
-    cap, experts, top_k, hidden, inter = 8, 8, 4, 256, 256
+    top_k = 4
     tiles = (64, 128, 64, 128)
     args = dict(size_m=cap, hidden_size=hidden, intermediate_size=inter, top_k=top_k,
                 route_num_experts=experts, max_m_blocks=(max_packed_route_slots(cap * top_k, 8, experts) + 7) // 8,
@@ -189,9 +213,11 @@ def test_exl3_slots_bitwise_and_graph_replay(codebook, int8):
     x = (torch.randn((cap, hidden), generator=torch.Generator().manual_seed(1479)) * 0.05).to(device, torch.bfloat16)
     ids, weights = ref._make_balanced_routes(cap, top_k, experts, seed=1479, device=device)
     assert ids.unique().numel() == experts
-    cases = [(6, 2, 4, 5), (25, 3) if codebook == "mul1" else (3,)]
-    if codebook == "mul1":
-        cases.append((25, 4))
+    if cooperative:
+        route = (8 if props.minor == 1 else 4, 0)
+        ((_, fc1, fc2),) = launch.kernel.routes
+        assert fc1 == fc2 == route
+        assert (ids[:9] == 0).sum().item() == 9
     for codes in cases:
         assert compile_mixed_trellis(**args, tier_bits=codes).compiled is launch.compiled
         fixture = dict(hidden=hidden, intermediate=inter, tier_bits=codes, codebook=codebook, seed_base=14790,
@@ -226,7 +252,7 @@ def test_exl3_slots_bitwise_and_graph_replay(codebook, int8):
             assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
             ref.assert_bitwise_equal(buffers.output, want, f"{codebook} {codes} replay")
             if int8:
-                for rows in (1, 5, cap):
+                for rows in ((1, 5, 8, 9, cap) if cooperative else (1, 5, cap)):
                     _poison(buffers)
                     live.fill_(rows)
                     graph.replay()
