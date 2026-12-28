@@ -54,6 +54,7 @@ from b12x._lib.intrinsics import (
     trellis_align_stream_u32x2,
     trellis_k2p5_windows_u32x2,
     pack_f32x2_to_f16x2,
+    st_global_u16,
     st_global_u32,
     st_shared_v4_u32,
     u32_as_f32,
@@ -2220,6 +2221,16 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                             )
         cute.arch.cp_async_commit_group()
 
+    @cute.jit
+    def _store_output_pair(self, addr: Int64, pair: Uint32):
+        # EXL3's two native fragments map lane group g to columns g and g+8
+        # of each N16 tile. FITQ option C instead packs adjacent 2g and 2g+1.
+        if cutlass.const_expr(self.mul1_slots):
+            st_global_u16(addr, pair)
+            st_global_u16(addr + Int64(16), pair >> Uint32(16))
+        else:
+            st_global_u32(addr, pair)
+
     # ------------------------------------------------------------------ Mode A: Cooperative contiguous-N serial-K
 
     @cute.jit
@@ -2517,7 +2528,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
         g = lane >> Int32(2)
         c = lane & Int32(3)
         n16 = group * Int32(nt) + warp * Int32(npw)
-        col = n16 * Int32(16) + g * Int32(2)
+        col = n16 * Int32(16) + g * Int32(1 if cutlass.const_expr(self.mul1_slots) else 2)
         out_col = col
         if cutlass.const_expr(is_fc1 and self.is_gated):
             out_col = proj * Int32(self.intermediate_size) + col
@@ -2871,16 +2882,16 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             if v0 != Int32(0):
                 r0 = ld_shared_i32(smem_base + (c * Int32(2)) * Int32(4))
                 o0 = out_base + (Int64(r0) * Int64(cols) + Int64(out_col)) * Int64(2)
-                st_global_u32(o0, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a0, fa_ua), _mul_rn_f32(grand_a2, fb_ua)))
-                st_global_u32(
+                self._store_output_pair(o0, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a0, fa_ua), _mul_rn_f32(grand_a2, fb_ua)))
+                self._store_output_pair(
                     o0 + Int64(32),
                     pack_f32x2_to_f16x2(_mul_rn_f32(grand_b0, fa_ub), _mul_rn_f32(grand_b2, fb_ub)),
                 )
             if v1 != Int32(0):
                 r1 = ld_shared_i32(smem_base + (c * Int32(2) + Int32(1)) * Int32(4))
                 o1 = out_base + (Int64(r1) * Int64(cols) + Int64(out_col)) * Int64(2)
-                st_global_u32(o1, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_ua), _mul_rn_f32(grand_a3, fb_ua)))
-                st_global_u32(
+                self._store_output_pair(o1, pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_ua), _mul_rn_f32(grand_a3, fb_ua)))
+                self._store_output_pair(
                     o1 + Int64(32),
                     pack_f32x2_to_f16x2(_mul_rn_f32(grand_b1, fa_ub), _mul_rn_f32(grand_b3, fb_ub)),
                 )
@@ -2889,13 +2900,13 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             fb_u = _mul_rn_f32(fb, unit)
             if v0 != Int32(0):
                 r0 = ld_shared_i32(smem_base + (c * Int32(2)) * Int32(4))
-                st_global_u32(
+                self._store_output_pair(
                     out_base + (Int64(r0) * Int64(cols) + Int64(out_col)) * Int64(2),
                     pack_f32x2_to_f16x2(_mul_rn_f32(grand_a0, fa_u), _mul_rn_f32(grand_a2, fb_u)),
                 )
             if v1 != Int32(0):
                 r1 = ld_shared_i32(smem_base + (c * Int32(2) + Int32(1)) * Int32(4))
-                st_global_u32(
+                self._store_output_pair(
                     out_base + (Int64(r1) * Int64(cols) + Int64(out_col)) * Int64(2),
                     pack_f32x2_to_f16x2(_mul_rn_f32(grand_a1, fa_u), _mul_rn_f32(grand_a3, fb_u)),
                 )
@@ -3074,7 +3085,7 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
                     ring + Int32(b * blk_bytes), w_base, is_fc1, proj, local, gate_cnt,
                     kb0 + Int32(b), n16, lane, k_lim, tile_words, b_l2_policy,
                 )
-        col = n16 * Int32(16) + g * Int32(2)
+        col = n16 * Int32(16) + g * Int32(1 if cutlass.const_expr(self.mul1_slots) else 2)
         fa = Float32(0.0)
         fb = Float32(0.0)
         unit = Float32(0.0) if cutlass.const_expr(self.static_units[tier] is None) else Float32(self.static_units[tier])
@@ -3219,12 +3230,12 @@ class W4A16MixedTrellisFitqA8Decode(W4A16MixedTrellisKernel):
             v0 = cute.arch.shuffle_sync(is_valid, c * Int32(2))
             v1 = cute.arch.shuffle_sync(is_valid, c * Int32(2) + Int32(1))
             if v0 != Int32(0):
-                st_global_u32(
+                self._store_output_pair(
                     out_base + (Int64(row_0) * Int64(cols) + Int64(out_col)) * Int64(2),
                     pack_f32x2_to_f16x2(_mul_rn_f32(s0, fa_u), _mul_rn_f32(s2, fb_u)),
                 )
             if v1 != Int32(0):
-                st_global_u32(
+                self._store_output_pair(
                     out_base + (Int64(row_1) * Int64(cols) + Int64(out_col)) * Int64(2),
                     pack_f32x2_to_f16x2(_mul_rn_f32(s1, fa_u), _mul_rn_f32(s3, fb_u)),
                 )
