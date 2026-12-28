@@ -24,7 +24,8 @@ from tests.moe.test_nemochonk_ungated_fitq import _ungated_activation_torch
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 SETS = ["P:fq2+fq3", "P:fq1p5+fq2", "P:fq4+fq5", "T5", "T6"]
-NANO = (768, 2048)          # NemoChonk Nano on RTX: hidden, expert width
+NANO = (768, 2048)          # NemoChonk Nano: hidden, expert width (RTX TP2, Spark TP1)
+FLASH = (1536, 3584)        # NemoChonk Flash (RTX TP2, Spark TP1)
 NANO_CODES = ("fq2p5", "fq3p5")
 
 
@@ -82,16 +83,18 @@ def check_layer(layer, up, down, x, ids, w, classes, launch_for, label, **dense)
         t.assert_same_bits(got, first, f"{label} class {cls} vs class {classes[0]}")
 
 
-@pytest.mark.parametrize("broadcast", [True, False], ids=["one_suh_row", "suh_per_expert"])
-def test_ws8s_nemochonk_nano_clamped_relu2_dense_reference(broadcast):
-    """NemoChonk Nano's RTX geometry and codes with ``clamped_relu2`` at 16, on class X and on the codes' own class."""
+@pytest.mark.parametrize(("shape", "broadcast"), [(NANO, True), (FLASH, True), (NANO, False)],
+                         ids=["nano_one_suh_row", "flash_one_suh_row", "nano_suh_per_expert"])
+def test_ws8s_nemochonk_clamped_relu2_dense_reference(shape, broadcast):
+    """NemoChonk's geometries and codes with ``clamped_relu2`` at 16, on class X; Nano with one SUH row also on the
+    codes' own class."""
     fc1 = tuple(e % 2 for e in range(t.EXPERTS))
     fc2 = tuple((e // 2) % 2 for e in range(t.EXPERTS))
-    layer, (gate, up, down) = t.build_layer(NANO, NANO_CODES, fc1, fc2, gated=False, bcast=broadcast, shared=False)
+    layer, (gate, up, down) = t.build_layer(shape, NANO_CODES, fc1, fc2, gated=False, bcast=broadcast, shared=False)
     assert gate is None and all(c[0] == 0 for c in layer.counts)
-    x, ids, w = t.inputs(NANO[0], 1_477_700)
+    x, ids, w = t.inputs(shape[0], 1_477_700)
     device = x.device
-    opt = dict(t.ws_options(NANO, t.CAP, gated=False, bcast=broadcast, shared=False), activation=CLAMPED_RELU2,
+    opt = dict(t.ws_options(shape, t.CAP, gated=False, bcast=broadcast, shared=False), activation=CLAMPED_RELU2,
                swiglu_limit=16.0)
 
     def launch_for(cls):
@@ -100,8 +103,8 @@ def test_ws8s_nemochonk_nano_clamped_relu2_dense_reference(broadcast):
         return launch, make_fitq2_slots_ws_a8_buffers(launch, device=device, sms=opt["sms"])
 
     own = ws8s_class_for(layer.codes)
-    check_layer(layer, up, down, x, ids, w, ("X", own) if broadcast else ("X",), launch_for,
-                f"nano clamped_relu2 broadcast={broadcast}", activation=CLAMPED_RELU2, limit=16.0, broadcast=broadcast)
+    check_layer(layer, up, down, x, ids, w, ("X", own) if broadcast and shape == NANO else ("X",), launch_for,
+                f"nemochonk {shape[0]}x{shape[1]} clamped_relu2 broadcast={broadcast}", activation=CLAMPED_RELU2, limit=16.0, broadcast=broadcast)
 
 
 @pytest.mark.parametrize("set_name", SETS)
