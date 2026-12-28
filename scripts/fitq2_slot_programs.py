@@ -254,8 +254,8 @@ def differences(base, new) -> list[str]:
         return re.sub(r"[0-9a-f]{16,}|\d{6,}", "#", f["fn"]), f["sass"], f["cubin"]
 
     def key(r):
-        functions = r.get("functions")
-        return functions and (r["shared_bytes"], sorted(code(f) for f in functions if not _helper(f)))
+        own = sorted(code(f) for f in r.get("functions") or () if not _helper(f))
+        return own and (r["shared_bytes"], own)  # a program with no kernel of its own is never equal to another
 
     def helpers(records, arch):
         return {code(f) for r in records if r["arch"] == arch for f in r.get("functions") or () if _helper(f)}

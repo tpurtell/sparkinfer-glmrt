@@ -11,6 +11,8 @@ every H128 block, as a whole block, as a whole expert and in every expert (and, 
 - a 128-neuron FC1 block of tiny rows gives INT8 activations and a block scale of exactly 0;
 - the FC1 quantiser with a block maximum between 2^-126 and 126.9995 / FLT_MAX (about 3.7e-37), where its
   reciprocal is past FP32 (``test_fc1_block_maximum_below_the_reciprocal_range``).
+The ``gate_block`` case is not compared with the emulator: its activations are where the INT8 quantiser's
+reciprocal is past FP32, so it only checks that the output is finite and that 2^-120 gives the same bits.
 ``CHECKS`` counts what ran; the last test prints it and fails if a comparison was skipped.
 The CPU side (bound, shift, the arithmetic) is ``test_fitq2_slots_ws_a8_tiny_scale_cpu``.
 """

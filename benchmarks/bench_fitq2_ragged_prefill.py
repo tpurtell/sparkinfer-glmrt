@@ -28,7 +28,8 @@ routes are ``bench_fitq2_general.make_routes`` (uniform, zipf), as in the decode
 routes at one row count; arms A, B and C:<l> of that layer run on it.
 
     compile   every program of the run into B12X_COMPILE_CACHE_DIR, offline
-    dry       build every layer and binding on the CPU (no program, no card): sizes and the widths the routes draw
+    dry       sizes and the widths the routes draw, calculated on the CPU (no program, no card, nothing bound); only
+              one small sample layer is built
     check     B's bits equal A's, every output finite, graph equals eager
     time      one line per cell and arm; the arms of a cell are interleaved replay by replay, L2 flushed before each
 

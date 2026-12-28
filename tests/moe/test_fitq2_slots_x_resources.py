@@ -98,4 +98,6 @@ def test_the_helpers_are_compared_apart_from_the_program_that_lists_them():
     new = table([1])
     new[0]["functions"][0] = dict(new[0]["functions"][0], sass="t")
     assert len(fsp.differences(table([0]), new)) == 1
-
+    # A program that lists only helpers has no kernel of its own: that is an error, even on both sides.
+    only_helpers = [dict(_program(), functions=[helper()])]
+    assert len(fsp.differences(only_helpers, only_helpers)) == 1
