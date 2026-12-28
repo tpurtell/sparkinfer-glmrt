@@ -96,12 +96,12 @@ class Weights:
     """Random storage of ungated one-code layers with a width per expert, 64 KiB aligned, in the prefill's form (one
     up SUH row)."""
 
-    def __init__(self, model: g.Model, device: torch.device, seed: int = 1537):
+    def __init__(self, model: g.Model, device: torch.device, seed: int = 1537, path: str = "a8p"):
         from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
 
         if model.gated or model.hidden % 128 or model.inter % 128:
             raise ValueError("ragged bench: an ungated layer with widths in 128-blocks")
-        self.m, self.device, self.seed = model, device, seed
+        self.m, self.device, self.seed, self.path = model, device, seed, path
         gen = torch.Generator(device=device).manual_seed(seed)
 
         def sign(*s):
@@ -110,7 +110,8 @@ class Weights:
 
         E = model.experts
         self.rot = MixedTrellisRotations(intermediate=sign(E, 2 * model.inter), gate_suh=None,
-                                         up_suh=sign(1, model.hidden), down_svh=sign(E, model.hidden))
+                                         up_suh=sign(1 if path == "a8p" else E, model.hidden),
+                                         down_svh=sign(E, model.hidden))     # INT8: the one broadcast SUH row
         spec = g.LayerSpec(("any",), (0,) * E, (0,) * E, gated=False)
         self.descriptor = torch.tensor(spec.slot_descriptor(), dtype=torch.int32, device=device)
         self.mapping = torch.arange(E, dtype=torch.int32, device=device)
@@ -140,18 +141,22 @@ class Weights:
 
     def bind(self, layer, launch, ragged: bool):
         from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8_host import bind_fitq2_slots_ws_a8
+        from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import bind_ws_a16_slots
 
         E = self.m.experts
         kw = {"n_blocks": layer.n_blocks} if ragged else {}
-        return bind_fitq2_slots_ws_a8((layer.tier,), (layer.marker,), self.mapping, self.descriptor, self.rot, launch,
-                                      counts=((0, E, E),), **kw)
+        bind = bind_fitq2_slots_ws_a8 if self.path == "a8p" else bind_ws_a16_slots
+        return bind((layer.tier,), (layer.marker,), self.mapping, self.descriptor, self.rot, launch,
+                    counts=((0, E, E),), **kw)
 
 
-def compile_launch(name: str, code: str, capacity: int, arch: str, ragged: bool):
+def compile_launch(name: str, code: str, capacity: int, arch: str, ragged: bool, path: str = "a8p"):
     from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 
-    opts = {k: v for k, v in g.planner_options(name, "a8p", capacity, arch).items() if not k.startswith("tier")}
+    opts = {k: v for k, v in g.planner_options(name, path, capacity, arch).items() if not k.startswith("tier")}
     opts.update(activation=CLAMPED_RELU2, **({"ragged": True} if ragged else {}))
+    if opts.get("ws_shared_fc1_rotation"):
+        opts["ws_shared_fc1_rotation"] = False       # the shared FC1 rotation takes the gate's signs: gated layers only
     return g.load_general("auto").compile(opts, [g.MARKERS[code]])
 
 
@@ -189,17 +194,17 @@ class Bench:
         key = (code, cap, ragged)
         if key not in self.launches:
             t0 = time.monotonic()
-            launch = compile_launch(self.name, code, cap, self.a.arch, ragged)
+            launch = compile_launch(self.name, code, cap, self.a.arch, ragged, self.a.path)
             self.launches[key] = launch
             self.write(kind="program", code=code, capacity=cap, ragged=ragged, slot_class=launch.slot_class,
-                       slot_kernel=launch.slot_kernel, coop_fc2=bool(launch.ws_coop_fc2),
+                       slot_kernel=launch.slot_kernel, coop_fc2=bool(getattr(launch, "ws_coop_fc2", False)), path=self.a.path,
                        tiles=[launch.fc1_tile_n, launch.fc2_tile_n], code_hash=g.code_hash(launch),
                        seconds=round(time.monotonic() - t0, 1))
         return self.launches[key]
 
     def compile_all(self):
         for code in self.codes:
-            for cap in sorted({g.capacity_of(self.name, "a8p", r) for r in self.rows}):
+            for cap in sorted({g.capacity_of(self.name, self.a.path, r) for r in self.rows}):
                 for ragged in sorted({arm != "A" for arm in self.arms}):
                     self.launch(code, cap, ragged)
 
@@ -223,7 +228,7 @@ class Bench:
 
     def dry(self):
         dev = torch.device("cpu")
-        weights = Weights(self.m, dev)
+        weights = Weights(self.m, dev, path=self.a.path)
         launch = SimpleNamespace  # no program on the CPU: sizes and routes only
         del launch
         for code in self.codes:
@@ -241,15 +246,21 @@ class Bench:
         self.write(kind="dry", built="one block per expert", bytes=small.bytes)
 
     def run(self, check: bool):
-        from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8_host import (
-            make_fitq2_slots_ws_a8_buffers,
-            run_fitq2_slots_ws_a8,
-        )
+        if self.a.path == "a8p":
+            from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8_host import (
+                make_fitq2_slots_ws_a8_buffers,
+                run_fitq2_slots_ws_a8,
+            )
+        else:
+            from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a16_host import (
+                make_ws_a16_slot_buffers as make_fitq2_slots_ws_a8_buffers,
+                run_bound_ws_a16_slots as run_fitq2_slots_ws_a8,
+            )
 
         a, dev = self.a, torch.device("cuda", 0)
         sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
         flush = torch.empty(256 << 20, dtype=torch.uint8, device=dev)
-        weights = Weights(self.m, dev)
+        weights = Weights(self.m, dev, path=a.path)
         put = lambda t, dt: g.aligned(tuple(t.shape), dt, dev, lambda o: o.copy_(t))  # noqa: E731
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         bufs: dict = {}
@@ -258,7 +269,7 @@ class Bench:
             for layer in self.layers:
                 ragged_layer = weights.layer(code, self.blocks("C", layer)) if "C" in self.arms else None
                 for rows in self.rows:
-                    cap = g.capacity_of(self.name, "a8p", rows)
+                    cap = g.capacity_of(self.name, a.path, rows)
                     if cap != rows:
                         raise SystemExit(f"rows {rows}: a prefill graph is captured at a capacity ({cap})")
                     bound = {}
@@ -268,7 +279,7 @@ class Bench:
                         bufs.setdefault((code, cap, arm != "A"),
                                         make_fitq2_slots_ws_a8_buffers(launch, device=dev, sms=sms))
                     for dist in self.dists:
-                        inputs = self.inputs(layer, rows, dist, g.n_inputs("a8p", rows))
+                        inputs = self.inputs(layer, rows, dist, g.n_inputs(a.path, rows))
                         dev_in = [(put(x, torch.bfloat16), put(w.float(), torch.float32), put(ids.int(), torch.int32))
                                   for x, w, ids in inputs]        # a captured graph does not keep its inputs alive
                         graphs, bits = {}, {}
@@ -292,7 +303,7 @@ class Bench:
                                                          "or graph != eager")
                                     bs.append(eager.cpu())
                             graphs[arm], bits[arm] = gs, bs
-                        head = dict(code=code, layer=layer, rows=rows, dist=dist, capacity=cap, tp=a.tp, rank=a.rank)
+                        head = dict(path=a.path, code=code, layer=layer, rows=rows, dist=dist, capacity=cap, tp=a.tp, rank=a.rank)
                         if check:
                             same = None
                             if "A" in bits and "B" in bits:
@@ -300,7 +311,7 @@ class Bench:
                                 if not same:
                                     raise SystemExit(f"{code} layer {layer} rows={rows} {dist}: B's bits differ from A's")
                             self.write(kind="check", **head, b_equals_a=same, arms=self.arms, inputs=len(dev_in),
-                                       shifts={arm: int(bound[arm].fitq_ws_a8_accum_shift) for arm in self.arms})
+                                       shifts={arm: int(getattr(bound[arm], "fitq_ws_a8_accum_shift", 0) or 0) for arm in self.arms})
                             continue
                         for _ in range(2):
                             for gs in graphs.values():
@@ -333,6 +344,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("mode", choices=("compile", "dry", "check", "time"))
     p.add_argument("--arch", required=True, choices=("sm120", "sm121"))
+    p.add_argument("--path", default="a8p", choices=("a8p", "a16p"), help="WS INT8 prefill or WS A16 prefill")
     p.add_argument("--census", required=True)
     p.add_argument("--routes", default="", help="expert_routes .jsonl of a traced run (prefill records)")
     p.add_argument("--layers", required=True, help="comma list of census layers")
