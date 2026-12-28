@@ -4,11 +4,17 @@
 The prefill twin of ``bench_fitq2_ragged.py`` (routed INT8 decode); widths come from the census file by the same
 calculation, so the two compare. Arms, all on the same routed inputs:
 
-    A        today's program (``ragged=False``), every expert at the rank's full width. On SM120 its FC2 is the
-             cooperative one
-    B        the ragged program, every expert at full width (A and B share one storage; output bits must be equal).
-             On SM120 its FC2 is the WS one, so B against A is what leaving the cooperative FC2 costs
+    A        today's program (``ragged=False``), every expert at the rank's full width
+    B        the ragged program, every expert at full width (A and B share one storage; output bytes must be equal).
+             B against A is the whole extra cost of a ragged program at full width: the map lookups per tile, the
+             runtime K and tile header word, the dead-tile checks and the +0.0 pass
     C:<l>    the ragged program with the widths of census layer ``l``, storage packed as the ragged map wants it
+
+The SM120 cooperative FC2: today's program has it compiled in when its class menu holds fq2 or fq3, but takes it at
+launch only if every code of the layer is fq2 or fq3; a ragged program never has it. So with the default ``fq2p5``
+both A and B run the WS FC2, and B against A says nothing about the cooperative FC2. With ``--codes fq2`` or ``fq3``
+A runs the cooperative FC2 and B the WS one; only then does B against A include leaving it. Every program and cell
+row says which FC2 ran (``coop_fc2_used``; ``coop_fc2`` is only "compiled in").
 
 Widths: ``blocks = max(1, ceil(live / 128))`` per expert, split over ``--tp`` ranks by the FORMAT-3b rule (rank ``r``
 holds one block more if ``(r - e) mod TP < n_e mod TP``); the rank's layer is as wide as its share of the full width.
@@ -150,6 +156,19 @@ class Weights:
                     counts=((0, E, E),), **kw)
 
 
+def coop_fc2_used(launch, code: str) -> bool:
+    """Whether a one-code layer of ``code`` runs the SM120 cooperative FC2 on ``launch``: compiled in, and the code
+    is one the launch takes it for (``fitq2_slots_ws_a8.py``, ``coop_ok`` in ``__call__``)."""
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots_ws_a8 import WS8S_COOP_CODES
+
+    return bool(getattr(launch, "ws_coop_fc2", False)) and code in WS8S_COOP_CODES
+
+
+def same_bytes(a, b) -> bool:
+    """Bit for bit: a float comparison would take -0.0 for +0.0."""
+    return a.shape == b.shape and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
 def compile_launch(name: str, code: str, capacity: int, arch: str, ragged: bool, path: str = "a8p"):
     from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 
@@ -176,6 +195,8 @@ class Bench:
         self.codes = a.codes.split(",")
         self.rows = [int(r) for r in a.rows.split(",")]
         self.pop = traced_popularity(a.routes, self.m.experts) if a.routes else None
+        if a.routes and not self.pop:
+            raise SystemExit(f"{a.routes} holds no prefill routes (kind 'prefill' with expert_rows)")
         self.dists = ["traced"] if self.pop else a.dists.split(",")
         self.out = open(a.out, "a") if a.out else None
         self.launches: dict = {}
@@ -197,7 +218,8 @@ class Bench:
             launch = compile_launch(self.name, code, cap, self.a.arch, ragged, self.a.path)
             self.launches[key] = launch
             self.write(kind="program", code=code, capacity=cap, ragged=ragged, slot_class=launch.slot_class,
-                       slot_kernel=launch.slot_kernel, coop_fc2=bool(getattr(launch, "ws_coop_fc2", False)), path=self.a.path,
+                       slot_kernel=launch.slot_kernel, coop_fc2=bool(getattr(launch, "ws_coop_fc2", False)),
+                       coop_fc2_used=coop_fc2_used(launch, code), path=self.a.path,
                        tiles=[launch.fc1_tile_n, launch.fc2_tile_n], code_hash=g.code_hash(launch),
                        seconds=round(time.monotonic() - t0, 1))
         return self.launches[key]
@@ -243,7 +265,8 @@ class Bench:
                                    full_mib=round(mib * self.maxb * self.m.experts / total),
                                    odd=sum(n % 2 for n in nb), zero=nb.count(0), **self.widths(nb, inputs))
         small = weights.layer(self.codes[0], [1] * self.m.experts)
-        self.write(kind="dry", built="one block per expert", bytes=small.bytes)
+        self.write(kind="dry", built="one block per expert", bytes=small.bytes,
+                   note="sizes and routes only: one small sample layer is built, nothing is compiled or bound")
 
     def run(self, check: bool):
         if self.a.path == "a8p":
@@ -298,7 +321,8 @@ class Bench:
                                     buf.output.fill_(float("nan"))
                                     cg.replay()
                                     torch.cuda.synchronize()
-                                    if not bool(torch.isfinite(eager).all()) or not torch.equal(buf.output[:rows], eager):
+                                    finite = bool(torch.isfinite(eager).all())
+                                    if not finite or not same_bytes(buf.output[:rows], eager):
                                         raise SystemExit(f"{arm} {code} layer {layer} rows={rows} {dist}: not finite, "
                                                          "or graph != eager")
                                     bs.append(eager.cpu())
@@ -307,7 +331,7 @@ class Bench:
                         if check:
                             same = None
                             if "A" in bits and "B" in bits:
-                                same = all(torch.equal(x, y) for x, y in zip(bits["A"], bits["B"]))
+                                same = all(same_bytes(x, y) for x, y in zip(bits["A"], bits["B"]))
                                 if not same:
                                     raise SystemExit(f"{code} layer {layer} rows={rows} {dist}: B's bits differ from A's")
                             self.write(kind="check", **head, b_equals_a=same, arms=self.arms, inputs=len(dev_in),
@@ -334,6 +358,7 @@ class Bench:
                             self.write(kind="cell", arm=arm, **head, us=round(trimmed(s), 1),
                                        median_us=round(statistics.median(s), 1), p10=round(sorted(s)[len(s) // 10], 1),
                                        p90=round(sorted(s)[-1 - len(s) // 10], 1), n=len(s),
+                                       coop_fc2_used=coop_fc2_used(self.launch(code, cap, arm != "A"), code),
                                        **self.widths(self.blocks(arm, layer), inputs))
                         del graphs, dev_in
                 del ragged_layer
