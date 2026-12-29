@@ -1,4 +1,4 @@
-"""FP32 partial outputs of one GPU's Flash Next half programs (``qwen4_tp2_half``).
+"""FP32 partial outputs of one GPU's Qwen4 / Qwen4 MoE half programs (``qwen4_tp2_half``).
 
 Each GPU's out projections (GDN, attention) and gated shared down keep their FP32 accumulators;
 the engine adds the two GPUs' partials in rank order and rounds to BF16 once.
@@ -12,18 +12,18 @@ from cutlass import Float32, Int32, Int64
 
 from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection
 
-from ._common import Qwen4MoeGeometry, QwenHybridGeometry
+from ._common import Qwen4Geometry, QwenHybridGeometry
 from ._fp8_weights import _Bf16Projection
 from ._live_rows import exit_thread, load_live_rows
 from ._qwen4_kernels import VEC, Qwen4SharedGate, _bf16, _sigmoid
 
 
 def fp32_output(g: QwenHybridGeometry, output_dtype: str, fp8: bool = False) -> bool:
-    """Whether ``output_dtype`` asks for the FP32 partial, which only Flash Next's BF16 projections give."""
+    """Whether ``output_dtype`` asks for the FP32 partial, which BF16 Qwen4 / Qwen4 MoE projections give."""
     if output_dtype not in ("bfloat16", "float32"):
         raise ValueError("output_dtype must be bfloat16 or float32")
-    if output_dtype == "float32" and (fp8 or isinstance(g, Qwen4MoeGeometry)):
-        raise ValueError("FP32 partials require Flash Next's BF16 projections")
+    if output_dtype == "float32" and (fp8 or not isinstance(g, Qwen4Geometry)):
+        raise ValueError("FP32 partials require Qwen4/Qwen4 MoE BF16 projections")
     return output_dtype == "float32"
 
 

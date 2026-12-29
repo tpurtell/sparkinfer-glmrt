@@ -42,20 +42,28 @@ def test_half_geometry():
     from b12x.integration.cuteafd.qwen4 import _align, shared_scratch_bytes
     for rows in (1, 64, 4096):
         assert shared_scratch_bytes(h, rows, True) == shared_scratch_bytes(h, rows) - _align(rows * h.hidden * 2)
-    with pytest.raises(ValueError, match="Qwen4 MoE"):
-        qwen4_tp2_half(QWEN4_MOE)
+    hm = qwen4_tp2_half(QWEN4_MOE)
+    assert (hm.heads, hm.kv_heads, hm.gdn_key_heads, hm.gdn_value_heads, hm.shared_inter) == (8, 1, 8, 16, 256)
+    assert (hm.gdn_in_width, hm.attn_in_width, hm.gdn_value_width) == (6176, 5248, 2048)
+    assert (_shared_rows(QWEN4_MOE), _shared_rows(hm)) == (1025, 513)
+    assert (QWEN4_MOE.kv_record_bytes("fp8"), hm.kv_record_bytes("fp8")) == (1040, 528)
+    assert 2 * hm.kv_record_bytes("bf16") == QWEN4_MOE.kv_record_bytes("bf16")
+    for rows in (1, 64, 4096):
+        assert shared_scratch_bytes(hm, rows, True) == shared_scratch_bytes(hm, rows) - _align(rows * hm.hidden * 2)
     with pytest.raises(ValueError, match="two KV heads"):
         qwen4_tp2_half(h)
+    with pytest.raises(ValueError, match="two KV heads"):
+        qwen4_tp2_half(hm)
 
 
 def test_fp32_partial_abi():
-    """Each half's output is the FP32 partial and every other operand keeps its type. FP8 projections and the
-    Qwen4 MoE geometry refuse it."""
+    """Each half's output is the FP32 partial and every other operand keeps its type. FP8 projections and
+    non-Qwen4 geometries refuse it."""
     code = """
 import json, torch
 from b12x._lib.aot_target import describe_target
 describe_target(120)
-from b12x.integration.cuteafd._common import QWEN4_MOE, qwen4_tp2_half
+from b12x.integration.cuteafd._common import QWEN35_9B, QWEN4_MOE, qwen4_tp2_half
 from b12x.integration.cuteafd.qwen4 import compile_qwen4_shared_aot
 from b12x.integration.cuteafd.qwen4_attention import compile_qwen4_attn_o_aot
 from b12x.integration.cuteafd.qwen4_gdn import compile_qwen4_gdn_aot
@@ -65,23 +73,28 @@ def refuses(compile_fn, g, **options):
     except ValueError as error:
         return "FP32 partials" in str(error) or "output_dtype" in str(error)
     return False
-out, half = [], qwen4_tp2_half()
-for compile_fn, rows in ((compile_qwen4_gdn_aot, {"max_rows": 64}), (compile_qwen4_attn_o_aot, {"max_rows": 64}),
-                         (compile_qwen4_shared_aot, {})):
-    bf16, fp32 = ([(o.name, str(o.dtype), o.shape) for o in compile_fn(half, live_rows=True, output_dtype=d, **rows).operands]
-                  for d in ("bfloat16", "float32"))
-    refused = [refuses(compile_fn, half, output_dtype="float16", **rows),
-               refuses(compile_fn, QWEN4_MOE, output_dtype="float32", **rows)]
-    if rows:
-        refused += [refuses(compile_fn, half, output_dtype="float32", **rows, **o) for o in ({"fp8": True}, {"fp8_only": "decode"})]
-    out.append([[(a, b) for a, b in zip(bf16, fp32, strict=True) if a != b], all(refused)])
+out = []
+for half in (qwen4_tp2_half(), qwen4_tp2_half(QWEN4_MOE)):
+    fam = []
+    for compile_fn, rows in ((compile_qwen4_gdn_aot, {"max_rows": 64}), (compile_qwen4_attn_o_aot, {"max_rows": 64}),
+                             (compile_qwen4_shared_aot, {})):
+        bf16, fp32 = ([(o.name, str(o.dtype), o.shape) for o in compile_fn(half, live_rows=True, output_dtype=d, **rows).operands]
+                      for d in ("bfloat16", "float32"))
+        refused = [refuses(compile_fn, half, output_dtype="float16", **rows)]
+        if compile_fn is compile_qwen4_gdn_aot:
+            refused.append(refuses(compile_fn, QWEN35_9B, output_dtype="float32", **rows))
+        if rows:
+            refused += [refuses(compile_fn, half, output_dtype="float32", **rows, **o) for o in ({"fp8": True}, {"fp8_only": "decode"})]
+        fam.append([[(a, b) for a, b in zip(bf16, fp32, strict=True) if a != b], all(refused)])
+    out.append(fam)
 print(json.dumps(out))
 """
     run = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""})
     assert run.returncode == 0, run.stderr[-4000:]
-    out = [["out", "torch.bfloat16", "[rows,2560]"], ["out", "torch.float32", "[rows,2560]"]]
-    assert json.loads(run.stdout.splitlines()[-1]) == [[[out], True]] * 3
+    want_fn = [["out", "torch.bfloat16", "[rows,2560]"], ["out", "torch.float32", "[rows,2560]"]]
+    want_moe = [["out", "torch.bfloat16", "[rows,2048]"], ["out", "torch.float32", "[rows,2048]"]]
+    assert json.loads(run.stdout.splitlines()[-1]) == [[[[want_fn], True]] * 3, [[[want_moe], True]] * 3]
 
 
 @pytest.mark.parametrize("label", ["cells", "drafted"])

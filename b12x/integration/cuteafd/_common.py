@@ -755,7 +755,9 @@ class Qwen4MoeGeometry(Qwen4Geometry):
 
 
 def qwen_core_name(geometry: QwenHybridGeometry, op: str) -> str:
-    return ("qwen4moe_" if isinstance(geometry, Qwen4MoeGeometry) else "qwen4_") + op
+    if isinstance(geometry, Qwen4MoeGeometry):
+        return ("qwen4moe2_" if geometry.kv_heads == 1 else "qwen4moe_") + op
+    return "qwen4_" + op
 
 
 @dataclass(frozen=True)
@@ -892,18 +894,19 @@ NEMOCHONK_FLASH = NemoChonkGeometry(
 
 
 def qwen4_tp2_half(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> Qwen4Geometry:
-    """One GPU of a two-GPU split of Flash Next's attention heads, GDN heads and shared-expert inner axis.
+    """One GPU of a two-GPU split of Qwen4 / Qwen4 MoE's attention heads, GDN heads and shared-expert inner axis.
 
     Each GPU holds one KV head with its query heads, half of the GDN key heads with their value
     heads, and half of the shared inner axis. The residual, the hyper-connections and the indexer
     (one key head) stay whole on both; the output projections and the shared down give partial
     sums. Two KV heads allow two GPUs, no more."""
-    if isinstance(g, Qwen4MoeGeometry):
-        raise ValueError("the two-GPU split serves Qwen 3.8 Flash Next; Qwen4 MoE has no half programs")
     if g.kv_heads != 2 or g.gdn_key_heads % 2 or g.shared_inter % 2:
         raise ValueError("the two-GPU split needs two KV heads, even GDN key heads and an even shared inner axis")
     return replace(g, name=f"{g.name}_tp2", heads=g.heads // 2, kv_heads=1, gdn_key_heads=g.gdn_key_heads // 2,
                    gdn_value_heads=g.gdn_value_heads // 2, shared_inter=g.shared_inter // 2)
+
+
+QWEN4_MOE_TP2 = qwen4_tp2_half(QWEN4_MOE)
 
 
 # Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]

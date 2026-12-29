@@ -734,11 +734,13 @@ class _Shared:
                                                        qwen4moe_decode_tiles(self.rows, g.hidden))
             self.swiglu = splitk.FoldSwiGLU(i, self.splits[0])
             if self.splits[1] > 1:
+                if self.fp32_out:
+                    raise ValueError("FP32 partials are unsupported with split-K shared down")
                 self.down = splitk.SplitKBf16Projection(g.hidden, i, self.splits[1], qwen4moe_decode_tiles(g.hidden, i))
                 self.scale = splitk.FoldSharedGate(g.hidden, self.splits[1])
             else:
-                self.down = _projection(g.hidden, i, geometry=g)
-                self.scale = Qwen4SharedGate(g.hidden, 1, 0)  # the [rows] logit array
+                self.down = _projection(g.hidden, i, cutlass.Float32 if fp32_out else cutlass.BFloat16, geometry=g)
+                self.scale = (Fp32SharedGate if fp32_out else Qwen4SharedGate)(g.hidden, 1, 0)  # the [rows] logit array
         else:
             self.gate_up = _projection(self.rows, g.hidden, geometry=g, decode_rows=HC_DECODE_MAX_ROWS)
             self.swiglu = Qwen4SwiGLU(i, self.rows)
@@ -759,7 +761,7 @@ class _Shared:
         down = hid + _align_i64(m * Int64(g.shared_inter * 2))
         bf16 = cutlass.BFloat16
         if cutlass.const_expr(self.splits[0] > 1):
-            logit = down + _align_i64(m * Int64(g.hidden * 2))
+            logit = down if cutlass.const_expr(self.fp32_out) else down + _align_i64(m * Int64(g.hidden * 2))
             part = _ptr(cutlass.Float32, logit + _align_i64(m * Int64(2)))
             self.gate_up(x, w_gate_up, part, rows, stream, live_rows_ptr=live_rows_ptr)
             self.swiglu._launch(part, _ptr(bf16, hid), _ptr(bf16, logit, 2), rows, stream,
@@ -767,6 +769,9 @@ class _Shared:
             if cutlass.const_expr(self.splits[1] > 1):
                 self.down(_ptr(bf16, hid), w_down, part, rows, stream, live_rows_ptr=live_rows_ptr)
                 self.scale._launch(part, _ptr(bf16, logit, 2), out, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif cutlass.const_expr(self.fp32_out):
+                self.down(_ptr(bf16, hid), w_down, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(_ptr(bf16, logit, 2), out, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
                 self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
                 self.scale._launch(_ptr(bf16, logit, 2), _ptr(bf16, down), out, rows, stream,

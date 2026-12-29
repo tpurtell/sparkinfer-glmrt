@@ -11,12 +11,15 @@ import torch
 
 from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_index_tail as tail, \
     qwen4_rht128 as rht128, qwen4moe_split as split
-from ._common import QWEN4_MOE, Operand, Scalar, compile_program, qwen4moe_decode_tiles, qwen4moe_split_k
+from ._common import QWEN4_MOE, QWEN4_MOE_TP2, Operand, Scalar, compile_program, qwen4moe_decode_tiles, \
+    qwen4moe_split_k
 from . import _qwen4moe_splitk as splitk
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 CAPACITIES = (64, 128, 4096)
+HEAD_SPLIT_CAPACITIES = (64, 4096)
 KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8", "i8": "_kv_i8", "i8:i4": "_kv_i8_i4", "i4": "_kv_i4"}
+HEAD_SPLIT_KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8"}
 BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
 RHT_BMS_KV_SUFFIXES = {"i8:i4mr": "_kv_i8_i4mr", "i4mr": "_kv_i4mr"}
 ALL_KV_SUFFIXES = {**KV_SUFFIXES, **BMS_KV_SUFFIXES, **RHT_BMS_KV_SUFFIXES}
@@ -188,8 +191,43 @@ def compile_router_scores(g, *, live_rows: bool = False):
         geometry=geometry)
 
 
+def head_split_program_inventory(*, include_live: bool = False):
+    """Map the public ``qwen4moe2_*`` link names (one GPU of Qwen4 MoE's two-GPU head split,
+    ``qwen4_tp2_half(QWEN4_MOE)``) to ``(capacity, compiler)``.
+
+    Mirrors Flash Next's ``qwen42`` head-split family: BF16 original-core projections, BF16 and
+    FP8 compact-index KV cache (``attn_post_c`` + direct ``sparse_gqa``), and FP32 partial outputs
+    on ``gdn``, ``attn_o``, and ``shared``. When ``include_live=True``, also includes the eight
+    ``*_live`` CUDA-graph twins (decode capacities + ``attn_post_c`` + ``shared``)."""
+    h = QWEN4_MOE_TP2
+    items = {}
+
+    def add(stem, rows, compiler, **options):
+        items[f"qwen4moe2_{stem}"] = (rows, partial(compiler, h, **options))
+
+    def add_with_live(stem, rows, compiler, **options):
+        add(stem, rows, compiler, **options)
+        if include_live:
+            add(f"{stem}_live", rows, compiler, live_rows=True, **options)
+
+    add("gdn_commit", 64, gdn.compile_qwen4_gdn_commit_aot, replay_rows=64)
+    add_with_live("shared", 4096, qwen4.compile_qwen4_shared_aot, output_dtype="float32")
+    for fmt, tag in HEAD_SPLIT_KV_SUFFIXES.items():
+        add_with_live(f"attn_post_c{tag}", 4096, tail.compile_qwen4_attn_post_c_aot, max_rows=4096, kv_format=fmt)
+    for cap in HEAD_SPLIT_CAPACITIES:
+        decode = cap <= 64
+        add_fn = add_with_live if decode else add
+        add_fn(f"gdn_m{cap}", cap, gdn.compile_qwen4_gdn_aot, max_rows=cap, decode=decode, output_dtype="float32")
+        add_fn(f"attn_projection_m{cap}", cap, attention.compile_qwen4_attn_projection_aot, max_rows=cap)
+        add_fn(f"attn_o_m{cap}", cap, attention.compile_qwen4_attn_o_aot, max_rows=cap, output_dtype="float32")
+        for fmt, tag in HEAD_SPLIT_KV_SUFFIXES.items():
+            add_fn(f"sparse_gqa{tag}_m{cap}", cap, attention.compile_qwen4_sparse_gqa_aot,
+                   max_rows=cap, kv_format=fmt, route="decode" if decode else "prefill")
+    return items
+
+
 def program_inventory(*, include_bms: bool = False, include_rht128: bool = False, include_compact: bool = False,
-                      index_tail: bool = False):
+                      index_tail: bool = False, include_head_split: bool = False):
     """Map the public link names to (capacity, compiler). All inputs here are static.
 
     ``include_compact`` adds the MC compact-core (K8/K6 trellis) projection seams
@@ -197,7 +235,10 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
     row-generic attention pack / gate and shared-expert stages.
 
     ``index_tail`` replaces every ``attn_post`` by ``attn_post_c`` (``qwen4_index_tail``: raw index
-    keys only for each sequence's open block) and adds ``index_commit`` per decode capacity."""
+    keys only for each sequence's open block) and adds ``index_commit`` per decode capacity.
+
+    ``include_head_split`` appends the ``qwen4moe2_*`` half-head BF16 original-core family
+    (``head_split_program_inventory(include_live=False)``)."""
     g = QWEN4_MOE
     items = {}
     def add(stem, rows, compiler, **options):
@@ -275,6 +316,8 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
         for cap in (cap for cap in CAPACITIES if cap <= 128):
             add("index_commit" if cap == 64 else f"index_commit_m{cap}", cap, tail.compile_qwen4_index_commit_aot,
                 replay_rows=cap)
+    if include_head_split:
+        items.update(head_split_program_inventory(include_live=False))
     return items
 
 
@@ -282,11 +325,18 @@ def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
         options = dict(include_bms=True, include_rht128=True, include_compact=True)
-        _, build = (program_inventory(**options) | program_inventory(**options, index_tail=True))[name]
+        all_programs = (
+            program_inventory(**options)
+            | program_inventory(**options, index_tail=True)
+            | head_split_program_inventory(include_live=True)
+        )
+        _, build = all_programs[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
     if live_rows:
-        suffix = name.removeprefix("qwen4moe_")
+        if name.endswith("_live"):
+            return replace(build(), name=name)
+        suffix = name.removeprefix("qwen4moe2_").removeprefix("qwen4moe_")
         if suffix.startswith(("ple_commit", "gdn_commit", "index_commit", "bms_seal")):
             raise ValueError(f"{name!r} is an eager program and does not support live_rows")
         return replace(build(live_rows=True), name=name)

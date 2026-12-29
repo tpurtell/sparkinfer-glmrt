@@ -19,12 +19,14 @@ def main():
     parser.add_argument("--include-rht128", action="store_true", help="include opt-in RHT_128 BMS (i4mr / i8:i4mr) core programs")
     parser.add_argument("--include-compact", action="store_true",
                         help="include the opt-in MC compact-core (K8/K6 trellis) projection seams")
+    parser.add_argument("--include-head-split", action="store_true",
+                        help="include the qwen4moe2_* two-GPU head-split BF16 core programs (including *_live)")
     args = parser.parse_args()
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     import torch
     from b12x._lib.aot_target import describe_target
     from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header
-    from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core, program_inventory
+    from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core, head_split_program_inventory, program_inventory
 
     describe_target(args.arch)
     host = args.host_machine or ("x86_64" if args.arch == 120 else "aarch64")
@@ -33,6 +35,8 @@ def main():
         include_rht128=bool(args.include_rht128 or args.program),
         include_compact=bool(args.include_compact or args.program),
     )
+    if args.include_head_split or args.program:
+        inventory |= head_split_program_inventory(include_live=True)
     chosen = args.program or list(inventory)
     if len(set(chosen)) != len(chosen) or not set(chosen) <= inventory.keys():
         parser.error("expected distinct supported Qwen4 MoE nonexpert program names")
