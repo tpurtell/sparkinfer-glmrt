@@ -9,6 +9,7 @@ and the mounted checkpoint ``75169994ab632375fed7c84011b090390ab04abc`` strictly
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import math
 from pathlib import Path
@@ -18,7 +19,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from b12x.integration.cuteafd import ling33_dspark as ds
+from b12x.integration.cuteafd import _glm_kernels, ling33_dspark as ds, ling3_mla
 
 CHECKPOINT_DIR = Path(
     "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark"
@@ -348,6 +349,15 @@ def test_program_inventory_and_scratch_sizing():
     ):
         assert sym in inv
 
+    # Head-independent programs are never duplicated under 32-head geometry names (#1408 / #4968 N10)
+    inv_tp2 = ds.ling33_dspark_program_inventory(ds.LING33_DSPARK_TP2)
+    inv_tp2_heads_only = ds.ling33_dspark_program_inventory(ds.LING33_DSPARK_TP2, include_shared=False)
+    assert len(inv) == 81 and len(inv_tp2) == 81 and len(inv_tp2_heads_only) == 36
+    assert set(inv_tp2) - set(inv) == set(inv_tp2_heads_only)
+    assert all("_h32_" in k for k in inv_tp2_heads_only)
+    assert not any(k.startswith("ling33_dspark_tp2_") and "_h32_" not in k for k in inv_tp2)
+    assert len(ds.ling33_dspark_program_inventory(ds.Ling33DsparkGeometry(heads=32))) == 81
+
     # Verify choose_layout gives query_tile==1 for both m64 and m128 (required by _LiveDenseMlaForwardKernel)
     for cap in (64, 128):
         smem = ds.ling33_dspark_dense_mla_layout(ds.LING33_DSPARK, cap)
@@ -394,20 +404,22 @@ def test_scalar_validators_fail_closed():
 
 
 def test_static_hygiene_no_triton_no_baked_sm_and_int64_addressing():
-    src_path = Path(ds.__file__)
-    text = src_path.read_text()
-    tree = ast.parse(text)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("triton"), f"Triton prohibited in {src_path}"
-        elif isinstance(node, ast.ImportFrom):
-            assert not (node.module or "").startswith("triton"), f"Triton prohibited in {src_path}"
-    assert "multi_processor_count" not in text
-    assert "sm_count" not in text
-    assert "l2_cache_size" not in text
-    # Verify 64-bit addressing on pool, expert, and vocab offsets
-    assert "slot * Int64(self.record_bytes)" in text
+    for mod in (ds, ling3_mla, _glm_kernels):
+        src_path = Path(mod.__file__)
+        mod_text = src_path.read_text()
+        tree = ast.parse(mod_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("triton"), f"Triton prohibited in {src_path}"
+            elif isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("triton"), f"Triton prohibited in {src_path}"
+        assert "multi_processor_count" not in mod_text
+        assert "sm_count" not in mod_text
+        assert "l2_cache_size" not in mod_text
+    text = Path(ds.__file__).read_text()
+    # Verify 64-bit addressing on pool (inherited from ling3_mla), expert, and vocab offsets
+    assert "slot * Int64(self.record_bytes)" in inspect.getsource(ds._Ling33DraftKvPack._kernel_body)
     assert "expert * expert_bytes" in text
     assert "Int64(2 * self.moe_inter * self.hidden * 2)" in text
     assert "v64 * Int64(self.rank * 2)" in text

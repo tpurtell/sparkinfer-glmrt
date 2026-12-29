@@ -328,28 +328,29 @@ def _ling_kv_cache_operand(g: LingMlaGeometry, direction: str = "in") -> Operand
     return Operand("kv_cache", torch.uint8, f"[pages,64,{g.record_bytes}]", direction)
 
 
-def ling3_dense_mla_layout(g: LingMlaGeometry, rows: int, *, mode: str):
+def ling3_dense_mla_layout(g, rows: int, *, mode: str, windowed: bool = False):
     return choose_layout(
         mode=mode,
         fp8=False,
         qk_dim=576,
         value_dim=512,
         single_request=True,
-        windowed=False,
+        windowed=windowed,
         query_rows=rows,
     )
 
 
-def ling3_attention_layout(g: LingMlaGeometry, rows: int, *, max_context: int, mode: str) -> dict:
-    if mode not in ("decode", "extend"):
+def ling3_attention_layout(g, rows: int, *, max_context: int, mode: str, windowed: bool = False) -> dict:
+    allowed = ("decode", "extend", "verify") if windowed else ("decode", "extend")
+    if mode not in allowed:
         raise ValueError(f"Ling MLA mode must be 'decode' or 'extend', got {mode!r}")
     if isinstance(max_context, bool) or not isinstance(max_context, int) or not 1 <= max_context <= 2097152:
         raise ValueError(f"Ling MLA max_context must be in 1..2097152, got {max_context!r}")
     if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
         raise ValueError(f"Ling MLA rows must be a positive int, got {rows!r}")
-    chunk = ling3_dense_mla_layout(g, rows, mode=mode).candidates_per_chunk
+    chunk = ling3_dense_mla_layout(g, rows, mode=mode, windowed=windowed).candidates_per_chunk
     chunks_total = (max_context + chunk - 1) // chunk
-    splits = min(16, chunks_total) if mode == "decode" else 1
+    splits = min(16, chunks_total) if mode in ("decode", "verify") else 1
     chunks = (chunks_total + splits - 1) // splits
     part = _align(rows * g.heads * splits * 512 * 2) if splits > 1 else 0
     lse = _align(rows * g.heads * splits * 4) if splits > 1 else 0
@@ -516,13 +517,29 @@ class _LingRankNormPack:
     Reads fused ``qkv_a [rows, qkv_a_stride]`` directly with strict ``Int64`` pool offsets.
     """
 
-    def __init__(self, g: LingMlaGeometry):
+    def __init__(
+        self,
+        g,
+        *,
+        split_qkv: bool = False,
+        has_q_norm: bool = True,
+        eager_q_write: bool = False,
+    ):
         self.g = g
         self.kv_layout = g.kv_layout
-        self.is_bms = g.is_bms
-        self.q_rank = int(g.q_lora_rank)
-        self.q_iters = self.q_rank // 256  # 1536 // 256 == 6 exact
-        self.qkv_stride = int(g.qkv_a_stride)
+        self.is_bms = bool(getattr(g, "is_bms", False))
+        self.split_qkv = bool(split_qkv)
+        self.has_q_norm = bool(has_q_norm)
+        self.eager_q_write = bool(eager_q_write)
+        self.q_rank = int(g.q_lora_rank) if self.has_q_norm else 0
+        self.q_iters = self.q_rank // 256  # 1536 // 256 == 6 exact (or 0 when has_q_norm=False)
+        self.kv_width = int(g.latent_dim)
+        if self.split_qkv:
+            self.qkv_stride = self.q_rank
+        elif self.has_q_norm:
+            self.qkv_stride = int(g.qkv_a_stride if hasattr(g, "qkv_a_stride") else g.qkv_a_width)
+        else:
+            self.qkv_stride = self.kv_width
         self.page_rows = int(g.page_rows)
         self.record_bytes = int(g.record_bytes)
         self.page_stride_bytes = int(g.page_stride_bytes)
@@ -596,8 +613,8 @@ class _LingRankNormPack:
             rows, rope_mscale, stream,
         )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _kernel_body(
         self,
         qkv_a: cute.Pointer,
         q_norm: cute.Pointer,
@@ -615,6 +632,7 @@ class _LingRankNormPack:
         launch_rows: cute.Pointer | None = None,
         staging_slot_stride: Int64 | None = None,
         launch_rows_stride: Int64 | None = None,
+        kv_a: cute.Pointer | None = None,
     ):
         if cutlass.const_expr(live_rows_ptr is not None):
             if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
@@ -622,27 +640,50 @@ class _LingRankNormPack:
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         qkv_base = row * Int64(self.qkv_stride)
+        kv_src = kv_a if cutlass.const_expr(self.split_qkv) else qkv_a
+        kv_base = row * Int64(self.kv_width) if cutlass.const_expr(self.split_qkv) else qkv_base + Int64(self.q_rank)
+        rope_base = kv_base + Int64(512) if cutlass.const_expr(self.split_qkv) else qkv_base + Int64(self.q_rank + 512)
         storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
         sums = storage.sums.get_tensor(cute.make_layout((2, 8), stride=(8, 1)))
 
-        q = cute.make_rmem_tensor((self.q_iters,), Float32)
-        kv = cute.make_rmem_tensor((2,), Float32)
-        qs, ks = Float32(0.0), Float32(0.0)
-        for j in cutlass.range_constexpr(self.q_iters):
-            d = Int64(j * 256) + Int64(tid)
-            q[j] = Float32(qkv_a[qkv_base + d])
-            qs += q[j] * q[j]
-        for j in cutlass.range_constexpr(2):
-            d = Int64(j * 256) + Int64(tid)
-            kv[j] = Float32(qkv_a[qkv_base + Int64(self.q_rank) + d])
-            ks += kv[j] * kv[j]
+        if cutlass.const_expr(self.eager_q_write):
+            if cutlass.const_expr(self.has_q_norm):
+                q = cute.make_rmem_tensor((self.q_iters,), Float32)
+                qs = Float32(0.0)
+                for j in cutlass.range_constexpr(self.q_iters):
+                    d = Int64(j * 256) + Int64(tid)
+                    q[j] = Float32(qkv_a[qkv_base + d])
+                    qs = qs + q[j] * q[j]
+                qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
+                for j in cutlass.range_constexpr(self.q_iters):
+                    d = Int64(j * 256) + Int64(tid)
+                    q_resid[row * Int64(self.q_rank) + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
+            kv = cute.make_rmem_tensor((2,), Float32)
+            ks = Float32(0.0)
+            for j in cutlass.range_constexpr(2):
+                d = Int64(j * 256) + Int64(tid)
+                kv[j] = Float32(kv_src[kv_base + d])
+                ks = ks + kv[j] * kv[j]
+            ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
+        else:
+            q = cute.make_rmem_tensor((self.q_iters,), Float32)
+            kv = cute.make_rmem_tensor((2,), Float32)
+            qs, ks = Float32(0.0), Float32(0.0)
+            for j in cutlass.range_constexpr(self.q_iters):
+                d = Int64(j * 256) + Int64(tid)
+                q[j] = Float32(qkv_a[qkv_base + d])
+                qs += q[j] * q[j]
+            for j in cutlass.range_constexpr(2):
+                d = Int64(j * 256) + Int64(tid)
+                kv[j] = Float32(kv_src[kv_base + d])
+                ks += kv[j] * kv[j]
 
-        qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
-        ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
+            qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
+            ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
 
-        for j in cutlass.range_constexpr(self.q_iters):
-            d = Int64(j * 256) + Int64(tid)
-            q_resid[row * Int64(self.q_rank) + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
+            for j in cutlass.range_constexpr(self.q_iters):
+                d = Int64(j * 256) + Int64(tid)
+                q_resid[row * Int64(self.q_rank) + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
 
         slot = Int64(slots[row])
         if slot >= Int64(0):
@@ -658,8 +699,8 @@ class _LingRankNormPack:
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
                     c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
+                    x0 = Float32(kv_src[rope_base + pair * Int64(2)])
+                    x1 = Float32(kv_src[rope_base + pair * Int64(2) + Int64(1)])
                     rec[Int64(512) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
                     rec[Int64(512) + pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
             elif cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
@@ -669,7 +710,7 @@ class _LingRankNormPack:
                     local = Float32(0.0)
                     for j in cutlass.range_constexpr(4):
                         d = Int64(4) * Int64(tid) + Int64(j)
-                        value = Float32(qkv_a[qkv_base + Int64(self.q_rank) + d])
+                        value = Float32(kv_src[kv_base + d])
                         normalized[j] = _bf16(value * ki * Float32(kv_norm[d]))
                         local = fmax_f32(local, fabs_f32(normalized[j]))
                     scale = _fp8_scale(_warp_max(local))
@@ -687,8 +728,8 @@ class _LingRankNormPack:
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
                     c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
+                    x0 = Float32(kv_src[rope_base + pair * Int64(2)])
+                    x1 = Float32(kv_src[rope_base + pair * Int64(2) + Int64(1)])
                     tail = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
                     tail[pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
                     tail[pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
@@ -704,8 +745,8 @@ class _LingRankNormPack:
                 lane = tid & Int32(31)
                 d0 = warp_id.to(Int64) * Int64(64) + lane.to(Int64) * Int64(2)
                 d1 = d0 + Int64(1)
-                v0 = _bf16(Float32(qkv_a[qkv_base + Int64(self.q_rank) + d0]) * ki * Float32(kv_norm[d0]))
-                v1 = _bf16(Float32(qkv_a[qkv_base + Int64(self.q_rank) + d1]) * ki * Float32(kv_norm[d1]))
+                v0 = _bf16(Float32(kv_src[kv_base + d0]) * ki * Float32(kv_norm[d0]))
+                v1 = _bf16(Float32(kv_src[kv_base + d1]) * ki * Float32(kv_norm[d1]))
                 if cutlass.const_expr(self.is_bms):
                     stage_slot = Int64(staging_slots[row])
                     packed_latent = pack_f32x2_to_bfloat2(v0, v1)
@@ -739,8 +780,8 @@ class _LingRankNormPack:
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
                     c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
+                    x0 = Float32(kv_src[rope_base + pair * Int64(2)])
+                    x1 = Float32(kv_src[rope_base + pair * Int64(2) + Int64(1)])
                     r0 = _bf16(x0 * c - x1 * s)
                     r1 = _bf16(x1 * c + x0 * s)
                     store_mla_rope_and_pad(
@@ -749,6 +790,33 @@ class _LingRankNormPack:
                     if cutlass.const_expr(self.is_bms):
                         if in_page == Int64(0):
                             zero_mla_bms_headers(page_base, self.record_bytes, lane)
+
+    @cute.kernel
+    def kernel(
+        self,
+        qkv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        slots: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        cache: cute.Pointer,
+        rope_mscale: Float32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+        staging: cute.Pointer | None = None,
+        staging_slots: cute.Pointer | None = None,
+        launch_rows: cute.Pointer | None = None,
+        staging_slot_stride: Int64 | None = None,
+        launch_rows_stride: Int64 | None = None,
+    ):
+        self._kernel_body(
+            qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale,
+            rows=rows, live_rows_ptr=live_rows_ptr,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _LingRankNormPackLive:
@@ -1147,21 +1215,26 @@ class _LingDenseMlaAttention:
 
     def __init__(
         self,
-        g: LingMlaGeometry,
+        g,
         max_rows: int,
         max_context: int,
         mode: str,
         *,
         live_rows: bool = False,
+        windowed: bool = False,
+        window_size: int | None = None,
+        noncausal_block: bool = False,
+        block_window: bool = False,
     ):
         self.g = g
         self.page_size = int(g.page_rows)
         self.page_stride = int(g.page_stride_bytes)
-        self.layout = ling3_attention_layout(g, max_rows, max_context=max_context, mode=mode)
+        self.layout = ling3_attention_layout(g, max_rows, max_context=max_context, mode=mode, windowed=windowed)
         self.splits = self.layout["num_splits"]
-        self.smem = ling3_dense_mla_layout(g, max_rows, mode=mode)
+        self.smem = ling3_dense_mla_layout(g, max_rows, mode=mode, windowed=windowed)
         raw_lay = g.kv_layout
         kv_lay = mla_record_layout("i4", raw_lay.rope_fmt) if raw_lay.content_fmt == "i4m" else raw_lay
+        is_bms = bool(getattr(g, "is_bms", False))
         forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
         merge_cls = _LiveDenseMlaMergeKernel if live_rows else DenseMlaMergeKernel
         self.forward = forward_cls(
@@ -1174,12 +1247,13 @@ class _LingDenseMlaAttention:
             fp8=False,
             qk_dim=576,
             value_dim=512,
-            window_size=None,
-            noncausal_block=False,
+            window_size=window_size,
+            noncausal_block=noncausal_block,
             ds_mla_record=(kv_lay.content_fmt == "fp8"),
             kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
             singleton_requests=False,
-            bms=g.is_bms,
+            bms=is_bms,
+            block_window=block_window,
         )
         self.merge = merge_cls(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
 
@@ -1200,10 +1274,14 @@ class _LingDenseMlaAttention:
         active_splits: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
+        attention_scale: Float32 | None = None,
     ):
         if rows > Int32(0) and active_splits >= Int32(1) and active_splits <= Int32(self.splits):
             g = self.g
-            score_scale_log2 = Float32(g.softmax_scale * math.log2(math.e))
+            if cutlass.const_expr(attention_scale is None):
+                score_scale_log2 = Float32(g.softmax_scale * math.log2(math.e))
+            else:
+                score_scale_log2 = attention_scale * Float32(math.log2(math.e))
             q = cute.make_tensor(cute.recast_ptr(query, dtype=cutlass.Uint8), cute.make_layout((1,)))
             kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=cutlass.Uint8), cute.make_layout((1,)))
             table = cute.make_tensor(page_table, cute.make_layout((Int64(batch) * page_table_width,)))

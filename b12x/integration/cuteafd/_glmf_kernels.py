@@ -1081,22 +1081,26 @@ class GlmfIndexExpand:
 
     threads = 256
 
-    def __init__(self, *, pools: int, width: int, dense_limit: int, kpool: int = 4):
+    def __init__(self, *, pools: int, width: int, dense_limit: int, kpool: int = 4,
+                 guard_rows: bool = False, guard_negative: bool = False):
         self.pools, self.width, self.dense_limit, self.kpool = int(pools), int(width), int(dense_limit), int(kpool)
+        self.guard_rows = bool(guard_rows)
+        self.guard_negative = bool(guard_negative)
 
     @cute.jit
     def __call__(self, positions: cute.Pointer, pools: cute.Pointer, pool_logical: cute.Pointer,
                  page_table: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer, rows: Int32, stride: Int32,
                  stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(pools, cute.make_layout((m, self.pools), stride=(self.pools, 1))),
-            pool_logical, page_table,
-            cute.make_tensor(indices, cute.make_layout((m, self.width), stride=(self.width, 1))),
-            cute.make_tensor(lengths, cute.make_layout((m,))),
-            stride, rows, live_rows_ptr,
-        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        if cutlass.const_expr(not self.guard_rows) or rows > Int32(0):
+            m = Int64(rows)
+            self.kernel(
+                cute.make_tensor(positions, cute.make_layout((m,))),
+                cute.make_tensor(pools, cute.make_layout((m, self.pools), stride=(self.pools, 1))),
+                pool_logical, page_table,
+                cute.make_tensor(indices, cute.make_layout((m, self.width), stride=(self.width, 1))),
+                cute.make_tensor(lengths, cute.make_layout((m,))),
+                stride, rows, live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _slot(self, table: cute.Pointer, base: Int64, position: Int64) -> Int32:
@@ -1116,6 +1120,9 @@ class GlmfIndexExpand:
         p = Int64(positions[row])
         base = row * Int64(stride)
         count = p + Int64(1)
+        if cutlass.const_expr(self.guard_negative):
+            if count < Int64(0):
+                count = Int64(0)
         if count <= Int64(self.dense_limit):
             for it in cutlass.range_constexpr((self.width + self.threads - 1) // self.threads):
                 i = Int64(it * self.threads) + tidx
@@ -1131,12 +1138,24 @@ class GlmfIndexExpand:
                 j = Int64(it * self.threads) + tidx
                 if j < Int64(self.pools):
                     s = Int64(pools[row, j])
-                    entry = cute.make_ptr(Int32, Int64(pool_logical.toint()) + s // Int64(64) * Int64(4),
-                                          cute.AddressSpace.gmem, assumed_align=4)
-                    pool = Int64(entry[0]) * Int64(64) + s % Int64(64)
-                    for e in cutlass.range_constexpr(4):
-                        indices[row, j * Int64(4) + Int64(e)] = self._slot(page_table, base,
-                                                                            pool * Int64(4) + Int64(e))
+                    if cutlass.const_expr(self.guard_negative):
+                        if s >= Int64(0):
+                            entry = cute.make_ptr(Int32, Int64(pool_logical.toint()) + (s // Int64(64)) * Int64(4),
+                                                  cute.AddressSpace.gmem, assumed_align=4)
+                            pool = Int64(entry[0]) * Int64(64) + s % Int64(64)
+                            for e in cutlass.range_constexpr(4):
+                                indices[row, j * Int64(4) + Int64(e)] = self._slot(page_table, base,
+                                                                                    pool * Int64(4) + Int64(e))
+                        else:
+                            for e in cutlass.range_constexpr(4):
+                                indices[row, j * Int64(4) + Int64(e)] = Int32(-1)
+                    else:
+                        entry = cute.make_ptr(Int32, Int64(pool_logical.toint()) + s // Int64(64) * Int64(4),
+                                              cute.AddressSpace.gmem, assumed_align=4)
+                        pool = Int64(entry[0]) * Int64(64) + s % Int64(64)
+                        for e in cutlass.range_constexpr(4):
+                            indices[row, j * Int64(4) + Int64(e)] = self._slot(page_table, base,
+                                                                                pool * Int64(4) + Int64(e))
             tail_start = count // Int64(self.kpool) * Int64(self.kpool)
             tail = count - tail_start
             filled = Int64(self.pools * self.kpool)
@@ -1383,12 +1402,15 @@ class IndexTailRows:
     """
 
     def __init__(self, *, kpool: int, row_bytes: int, step_bytes: int, threads: int, lane_step: int,
-                 part_step: int, max_rows: int):
+                 part_step: int, max_rows: int, cos_sin_bytes: int = 0):
         if kpool != 4:
             raise ValueError("pool keys are built for 4-token pools")
         self.kpool, self.row_bytes, self.step_bytes = int(kpool), int(row_bytes), int(step_bytes)
         self.row_elems = self.row_bytes // 2
-        self.tail_bytes = TAIL_HEADER + (self.kpool - 1) * self.row_bytes
+        self.cos_sin_bytes = int(cos_sin_bytes)
+        self.cos_sin_elems = self.cos_sin_bytes // 2
+        self.rows_offset = TAIL_HEADER + self.cos_sin_bytes
+        self.tail_bytes = self.rows_offset + (self.kpool - 1) * self.row_bytes
         self.threads, self.parts = int(threads), self.row_elems // int(threads)
         self.lane_step, self.part_step = int(lane_step), int(part_step)
         self.search_steps = last_row_steps(max_rows)
@@ -1443,9 +1465,28 @@ class IndexTailRows:
             stop = Int64(positions[end]) + Int64(1)
             count = stop % Int64(self.kpool)
             opened = stop - count
+            if cutlass.const_expr(self.cos_sin_bytes > 0):
+                if c < Int32(self.cos_sin_elems):
+                    dst_cs = cute.make_tensor(
+                        cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER), cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((self.cos_sin_elems,)),
+                    )
+                    if count == Int64(0):
+                        dst_cs[c] = Float32(0.0).to(BFloat16)
+                    elif opened >= start:
+                        src_cs = cute.make_tensor(
+                            cute.make_ptr(
+                                BFloat16,
+                                step + (first + opened - start) * Int64(self.step_bytes) + Int64(self.row_bytes),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            cute.make_layout((self.cos_sin_elems,)),
+                        )
+                        dst_cs[c] = src_cs[c]
             for e in cutlass.range_constexpr(self.kpool - 1):
                 dst = cute.make_tensor(
-                    cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * self.row_bytes),
+                    cute.make_ptr(BFloat16, tail + Int64(self.rows_offset + e * self.row_bytes),
                                   cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.row_elems,)))
                 if Int64(e) < count:
                     position = opened + Int64(e)
@@ -1609,21 +1650,30 @@ class GlmfIndexTailCommit:
 
     threads = 128
 
-    def __init__(self, *, kpool: int = 4, replay_rows: int = REPLAY_ROWS, row_bytes: int = KEY_ROW_BYTES):
+    def __init__(self, *, kpool: int = 4, replay_rows: int = REPLAY_ROWS, row_bytes: int = KEY_ROW_BYTES,
+                 step_bytes: int | None = None, cos_sin_bytes: int = 0,
+                 guard_rows: bool = False, guard_keep: bool = False):
         if kpool != 4:
             raise ValueError("index tails are built for 4-token pools")
         self.kpool = int(kpool)
         self.replay_rows = int(replay_rows)
         self.row_bytes, self.row_elems = int(row_bytes), int(row_bytes) // 2
-        self.tail_bytes = TAIL_HEADER + (self.kpool - 1) * self.row_bytes
+        self.step_bytes = self.row_bytes if step_bytes is None else int(step_bytes)
+        self.cos_sin_bytes = int(cos_sin_bytes)
+        self.cos_sin_elems = self.cos_sin_bytes // 2
+        self.rows_offset = TAIL_HEADER + self.cos_sin_bytes
+        self.tail_bytes = self.rows_offset + (self.kpool - 1) * self.row_bytes
         self.parts = self.row_elems // self.threads
+        self.guard_rows = bool(guard_rows)
+        self.guard_keep = bool(guard_keep)
 
     @cute.jit
     def __call__(self, tails: cute.Pointer, replay: cute.Pointer, tables: cute.Pointer, sequences: Int32,
                  layers: Int32, slots: Int32, stream: cuda.CUstream):
-        self.kernel(tails, replay, cute.make_tensor(tables, cute.make_layout((3, sequences), stride=(sequences, 1))),
-                    sequences, slots).launch(
-            grid=(sequences * layers, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        if cutlass.const_expr(not self.guard_rows) or (sequences > Int32(0) and layers > Int32(0)):
+            self.kernel(tails, replay, cute.make_tensor(tables, cute.make_layout((3, sequences), stride=(sequences, 1))),
+                        sequences, slots).launch(
+                grid=(sequences * layers, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, tails: cute.Pointer, replay: cute.Pointer, tables: cute.Tensor, sequences: Int32,
@@ -1635,7 +1685,8 @@ class GlmfIndexTailCommit:
         slot = Int64(tables[0, seq])
         first = Int64(tables[1, seq])
         keep = Int64(tables[2, seq])
-        if slot >= Int64(0):
+        active = (slot >= Int64(0) and keep >= Int64(0)) if cutlass.const_expr(self.guard_keep) else (slot >= Int64(0))
+        if active:
             tail = Int64(tails.toint()) + (layer * Int64(slots) + slot) * Int64(self.tail_bytes)
             header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
             held = Int64(header[0])
@@ -1645,17 +1696,36 @@ class GlmfIndexTailCommit:
             count = total % Int64(self.kpool)
             # Offset of the new tail's first row from the old tail's first row.
             opened = total - count
-            record = Int64(replay.toint()) + layer * Int64(self.replay_rows * self.row_bytes)
+            record = Int64(replay.toint()) + layer * Int64(self.replay_rows * self.step_bytes)
+            if cutlass.const_expr(self.cos_sin_bytes > 0):
+                if c < Int32(self.cos_sin_elems):
+                    dst_cs = cute.make_tensor(
+                        cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER), cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((self.cos_sin_elems,)),
+                    )
+                    if count == Int64(0):
+                        dst_cs[c] = Float32(0.0).to(BFloat16)
+                    elif opened >= held:
+                        src_cs = cute.make_tensor(
+                            cute.make_ptr(
+                                BFloat16,
+                                record + (first + opened - held) * Int64(self.step_bytes) + Int64(self.row_bytes),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            cute.make_layout((self.cos_sin_elems,)),
+                        )
+                        dst_cs[c] = src_cs[c]
             for e in cutlass.range_constexpr(self.kpool - 1):
                 dst = cute.make_tensor(
-                    cute.make_ptr(BFloat16, tail + Int64(TAIL_HEADER + e * self.row_bytes), cute.AddressSpace.gmem,
+                    cute.make_ptr(BFloat16, tail + Int64(self.rows_offset + e * self.row_bytes), cute.AddressSpace.gmem,
                                   assumed_align=16), cute.make_layout((self.row_elems,)))
                 if Int64(e) < count:
                     offset = opened + Int64(e)
                     # Old rows keep their place (the open pool did not complete).
                     if offset >= held:
                         src = cute.make_tensor(
-                            cute.make_ptr(BFloat16, record + (first + offset - held) * Int64(self.row_bytes),
+                            cute.make_ptr(BFloat16, record + (first + offset - held) * Int64(self.step_bytes),
                                           cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.row_elems,)))
                         for part in cutlass.range_constexpr(self.parts):
                             d = Int32(part * self.threads) + c

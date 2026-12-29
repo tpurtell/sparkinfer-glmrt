@@ -51,48 +51,37 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64
 import torch
 
-from b12x._lib.intrinsics import (
-    cvt_f32x4_to_e4m3x4,
-    div_rn_f32,
-    fabs_f32,
-    fmax_f32,
-    ld_global_v4_u32,
-    pack_f32x2_to_bfloat2,
-    shared_ptr_to_u32,
-    st_global_v4_u32,
-)
+from b12x._lib.intrinsics import div_rn_f32
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
     canonical_mla_kv_cache,
     mla_kv_cache_tag,
     parse_mla_kv_cache,
-    store_mla_int_latent_group64,
-    store_mla_rope_and_pad,
 )
-from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
-from b12x.attention.dense_mla._layout import choose_layout
-from b12x.attention.dense_mla._merge import DenseMlaMergeKernel
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached, _ld_stream
 
 from ._common import AotProgram, Operand, Scalar, compile_program
 from ._glm_kernels import (
     BatchedBf16Gemm,
+    GlmAddRmsNorm,
     _bf16,
     _block_sum,
-    _fp8_scale,
     _reduction_storage,
-    _rsqrt,
-    _warp_max,
     _warp_sum,
     glm_projection,
 )
 from ._glmf_kernels import _sigmoid
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
-from .kimi_mla import _LiveDenseMlaForwardKernel, _LiveDenseMlaMergeKernel
-from .ling3_mla import _bf16_cos_sin, _video_mrope_position
+from .ling3_mla import (
+    _LingDenseMlaAttention,
+    _LingQueryTailRope,
+    _LingRankNormPack,
+    ling3_attention_layout,
+    ling3_dense_mla_layout,
+)
 from .pointwise import HeadGate
 
 __all__ = [
@@ -522,15 +511,7 @@ def ling33_dspark_markov_scratch_bytes(g: Ling33DsparkGeometry, sequences: int) 
 
 
 def ling33_dspark_dense_mla_layout(g: Ling33DsparkGeometry, rows: int):
-    return choose_layout(
-        mode="verify",
-        fp8=False,
-        qk_dim=576,
-        value_dim=512,
-        single_request=True,
-        windowed=True,
-        query_rows=rows,
-    )
+    return ling3_dense_mla_layout(g, rows, mode="verify", windowed=True)
 
 
 def ling33_dspark_attention_layout(
@@ -540,24 +521,9 @@ def ling33_dspark_attention_layout(
     max_context: int = 4096,
 ) -> dict:
     _check_geom(g)
-    if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
-        raise ValueError(f"Ling-3.3 dSpark rows must be positive int, got {rows!r}")
     if isinstance(max_context, bool) or not isinstance(max_context, int) or not 1 <= max_context <= 1048576:
         raise ValueError(f"Ling-3.3 dSpark max_context must be in 1..1048576, got {max_context!r}")
-    smem = ling33_dspark_dense_mla_layout(g, rows)
-    chunk = smem.candidates_per_chunk
-    chunks_total = (max_context + chunk - 1) // chunk
-    splits = min(16, chunks_total)
-    chunks = (chunks_total + splits - 1) // splits
-    part = _align(rows * g.heads * splits * 512 * 2) if splits > 1 else 0
-    lse = _align(rows * g.heads * splits * 4) if splits > 1 else 0
-    return dict(
-        num_splits=splits,
-        chunks_per_split=chunks,
-        partial_output_bytes=part,
-        partial_lse_bytes=lse,
-        scratch_bytes=part + lse,
-    )
+    return ling3_attention_layout(g, rows, max_context=max_context, mode="verify", windowed=True)
 
 
 # ---------------------------------------------------------------------------
@@ -565,124 +531,13 @@ def ling33_dspark_attention_layout(
 # ---------------------------------------------------------------------------
 
 
-class _Ling33DraftAddRmsNorm:
-    """``residual += delta0 (+ delta1)`` (``deltas in {0, 1, 2}``), then
-    ``out = (residual * inv_rms * weight).to(bf16)`` (matching SGLang ``RMSNorm``
-    and ``ling3_mla.py`` ``norm_round='f32'``).
+class _Ling33DraftAddRmsNorm(GlmAddRmsNorm):
+    """Parameterized :class:`GlmAddRmsNorm` with single-rounding ``norm_round="f32"`` and
+    ``rows > 0`` launch guard (matching SGLang ``RMSNorm`` and ``ling3_mla.py``).
     """
 
-    threads = 256
-
     def __init__(self, width: int = 4096, eps: float = 1.0e-6):
-        self.width = int(width)
-        self.eps = float(eps)
-        if self.width % (8 * self.threads):
-            raise ValueError("RMSNorm width must be a multiple of 8 * CTA width (2048)")
-        self.vectors = self.width // (8 * self.threads)
-        self.warps = self.threads // 32
-
-    @cute.jit
-    def _load(self, address: Int64, values: cute.Tensor, cached: cutlass.Constexpr):
-        tidx = Int64(cute.arch.thread_idx()[0])
-        for j in cutlass.range_constexpr(self.vectors):
-            at = address + (Int64(j * self.threads) + tidx) * Int64(16)
-            words = _ld_cached(at) if cutlass.const_expr(cached) else ld_global_v4_u32(at)
-            for i in cutlass.range_constexpr(4):
-                values[8 * j + 2 * i] = _bf16_lo(words[i])
-                values[8 * j + 2 * i + 1] = _bf16_hi(words[i])
-
-    @cute.jit
-    def _store(self, address: Int64, values: cute.Tensor):
-        tidx = Int64(cute.arch.thread_idx()[0])
-        for j in cutlass.range_constexpr(self.vectors):
-            at = address + (Int64(j * self.threads) + tidx) * Int64(16)
-            st_global_v4_u32(
-                at,
-                pack_f32x2_to_bfloat2(values[8 * j], values[8 * j + 1]),
-                pack_f32x2_to_bfloat2(values[8 * j + 2], values[8 * j + 3]),
-                pack_f32x2_to_bfloat2(values[8 * j + 4], values[8 * j + 5]),
-                pack_f32x2_to_bfloat2(values[8 * j + 6], values[8 * j + 7]),
-            )
-
-    @cute.jit
-    def _launch(
-        self,
-        residual: cute.Pointer,
-        delta0: cute.Pointer,
-        delta1: cute.Pointer,
-        weight: cute.Pointer,
-        out: cute.Pointer,
-        rows: Int32,
-        deltas: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(residual, delta0, delta1, weight, out, deltas).launch(
-                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream
-                )
-            else:
-                self.kernel(residual, delta0, delta1, weight, out, deltas, rows, live_rows_ptr).launch(
-                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream
-                )
-
-    @cute.jit
-    def __call__(
-        self,
-        residual: cute.Pointer,
-        delta0: cute.Pointer,
-        delta1: cute.Pointer,
-        weight: cute.Pointer,
-        out: cute.Pointer,
-        rows: Int32,
-        deltas: Int32,
-        stream: cuda.CUstream,
-    ):
-        self._launch(residual, delta0, delta1, weight, out, rows, deltas, stream)
-
-    @cute.kernel
-    def kernel(
-        self,
-        residual: cute.Pointer,
-        delta0: cute.Pointer,
-        delta1: cute.Pointer,
-        weight: cute.Pointer,
-        out: cute.Pointer,
-        deltas: Int32,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
-        row = Int64(cute.arch.block_idx()[0]) * Int64(self.width * 2)
-        storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.warps))
-        sums = storage.sums.get_tensor(cute.make_layout((1, self.warps), stride=(self.warps, 1)))
-        count = 8 * self.vectors
-        values = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
-        self._load(Int64(residual.toint()) + row, values, False)
-        if deltas > Int32(0):
-            add = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
-            self._load(Int64(delta0.toint()) + row, add, True)
-            if deltas > Int32(1):
-                other = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
-                self._load(Int64(delta1.toint()) + row, other, True)
-                for k in cutlass.range_constexpr(count):
-                    add[k] = _bf16(add[k] + other[k])
-            for k in cutlass.range_constexpr(count):
-                values[k] = _bf16(values[k] + add[k])
-            self._store(Int64(residual.toint()) + row, values)
-        square = Float32(0.0)
-        for k in cutlass.range_constexpr(count):
-            square = square + values[k] * values[k]
-        total = _block_sum(square, sums, Int32(0), self.warps)
-        inv = _rsqrt(total / Float32(float(self.width)) + Float32(self.eps))
-        w = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
-        self._load(Int64(weight.toint()), w, True)
-        for k in cutlass.range_constexpr(count):
-            values[k] = values[k] * inv * w[k]
-        self._store(Int64(out.toint()) + row, values)
+        super().__init__(width, eps, head_split=False, round_norm=False, guard_rows=True)
 
 
 class _Ling33DraftAddRmsNormLive:
@@ -773,161 +628,14 @@ class _Ling33DraftTargetFuseLive:
         )
 
 
-class _Ling33DraftKvPack:
-    """Pack ``kv_a [rows, stride]`` starting at ``kv_offset`` into the layer's MLA KV ring
-    with RMSNorm on ``c_kv [512]`` and 3D ``video_rope`` interleaved M-RoPE on ``k_rope [64]``.
-
-    When ``has_q_norm=True`` (block producer), also RMSNorms ``q_a [1536]`` at offset 0 into
-    ``q_resid [rows, 1536]``. Uses strict 64-bit ``Int64`` pool-scaled slot offsets.
+class _Ling33DraftKvPack(_LingRankNormPack):
+    """Parameterized :class:`_LingRankNormPack` packing ``kv_a`` (and optionally ``q_a``
+    when ``has_q_norm=True``) into the draft layer's SWA-2048 MLA KV ring with 3D
+    ``video_rope`` interleaved M-RoPE and strict ``Int64`` pool-scaled slot offsets.
     """
 
     def __init__(self, g: Ling33DsparkGeometry, *, has_q_norm: bool):
-        self.g = g
-        self.has_q_norm = bool(has_q_norm)
-        self.kv_layout = g.kv_layout
-        self.q_rank = int(g.q_lora_rank) if self.has_q_norm else 0
-        self.q_iters = self.q_rank // 256
-        self.in_stride = int(g.qkv_a_width) if self.has_q_norm else int(g.latent_dim)
-        self.record_bytes = int(g.record_bytes)
-
-    @cute.jit
-    def _launch(
-        self,
-        kv_in: cute.Pointer,
-        q_norm: cute.Pointer,
-        kv_norm: cute.Pointer,
-        slots: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        q_resid: cute.Pointer,
-        cache: cute.Pointer,
-        rows: Int32,
-        rope_mscale: Float32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(
-                    kv_in, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale
-                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-            else:
-                self.kernel(
-                    kv_in, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale,
-                    rows, live_rows_ptr,
-                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-
-    @cute.kernel
-    def kernel(
-        self,
-        kv_in: cute.Pointer,
-        q_norm: cute.Pointer,
-        kv_norm: cute.Pointer,
-        slots: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        q_resid: cute.Pointer,
-        cache: cute.Pointer,
-        rope_mscale: Float32,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
-                exit_thread()
-        row = Int64(cute.arch.block_idx()[0])
-        tid = Int32(cute.arch.thread_idx()[0])
-        in_base = row * Int64(self.in_stride)
-        storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
-        sums = storage.sums.get_tensor(cute.make_layout((2, 8), stride=(8, 1)))
-
-        if cutlass.const_expr(self.has_q_norm):
-            q = cute.make_rmem_tensor((self.q_iters,), Float32)
-            qs = Float32(0.0)
-            for j in cutlass.range_constexpr(self.q_iters):
-                d = Int64(j * 256) + Int64(tid)
-                q[j] = Float32(kv_in[in_base + d])
-                qs = qs + q[j] * q[j]
-            qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
-            for j in cutlass.range_constexpr(self.q_iters):
-                d = Int64(j * 256) + Int64(tid)
-                q_resid[row * Int64(self.q_rank) + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
-
-        kv = cute.make_rmem_tensor((2,), Float32)
-        ks = Float32(0.0)
-        for j in cutlass.range_constexpr(2):
-            d = Int64(j * 256) + Int64(tid)
-            kv[j] = Float32(kv_in[in_base + Int64(self.q_rank) + d])
-            ks = ks + kv[j] * kv[j]
-        ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
-
-        slot = Int64(slots[row])
-        if slot >= Int64(0):
-            record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
-            if cutlass.const_expr(self.kv_layout.content_fmt == "bf16"):
-                rec = cute.make_ptr(BFloat16, record, cute.AddressSpace.gmem, assumed_align=16)
-                for j in cutlass.range_constexpr(2):
-                    d = Int64(j * 256) + Int64(tid)
-                    rec[d] = (kv[j] * ki * Float32(kv_norm[d])).to(BFloat16)
-                if tid < Int32(32):
-                    pair = Int64(tid)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
-                    rec[Int64(512) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
-                    rec[Int64(512) + pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
-            elif cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
-                if tid < Int32(128):
-                    normalized = cute.make_rmem_tensor((4,), Float32)
-                    local = Float32(0.0)
-                    for j in cutlass.range_constexpr(4):
-                        d = Int64(4) * Int64(tid) + Int64(j)
-                        value = Float32(kv_in[in_base + Int64(self.q_rank) + d])
-                        normalized[j] = _bf16(value * ki * Float32(kv_norm[d]))
-                        local = fmax_f32(local, fabs_f32(normalized[j]))
-                    scale = _fp8_scale(_warp_max(local))
-                    words = cute.make_ptr(Uint32, record, cute.AddressSpace.gmem, assumed_align=4)
-                    words[tid] = cvt_f32x4_to_e4m3x4(
-                        div_rn_f32(normalized[0], scale), div_rn_f32(normalized[1], scale),
-                        div_rn_f32(normalized[2], scale), div_rn_f32(normalized[3], scale),
-                    )
-                    if tid % Int32(32) == Int32(0):
-                        scales = cute.make_ptr(Float32, record + Int64(512), cute.AddressSpace.gmem, assumed_align=4)
-                        scales[tid // Int32(32)] = scale
-                if tid < Int32(32):
-                    pair = Int64(tid)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
-                    tail = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
-                    tail[pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
-                    tail[pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
-            else:
-                warp_id = tid >> Int32(5)
-                lane = tid & Int32(31)
-                d0 = warp_id.to(Int64) * Int64(64) + lane.to(Int64) * Int64(2)
-                d1 = d0 + Int64(1)
-                v0 = _bf16(Float32(kv_in[in_base + Int64(self.q_rank) + d0]) * ki * Float32(kv_norm[d0]))
-                v1 = _bf16(Float32(kv_in[in_base + Int64(self.q_rank) + d1]) * ki * Float32(kv_norm[d1]))
-                zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
-                store_mla_int_latent_group64(record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout)
-                if warp_id == Int32(0):
-                    pair = Int64(lane)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2)])
-                    x1 = Float32(kv_in[in_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
-                    r0 = _bf16(x0 * c - x1 * s)
-                    r1 = _bf16(x1 * c + x0 * s)
-                    store_mla_rope_and_pad(record, r0, r1, lane, layout=self.kv_layout, strided32=False)
+        super().__init__(g, split_qkv=False, has_q_norm=has_q_norm, eager_q_write=True)
 
 
 class _Ling33DraftContextKv:
@@ -1014,62 +722,8 @@ class _Ling33DraftContextKvLive:
 # ---------------------------------------------------------------------------
 
 
-class _Ling33DraftQueryTailRope:
+class _Ling33DraftQueryTailRope(_LingQueryTailRope):
     """Interleaved ``video_rope`` M-RoPE-64 on ``q_raw [rows, H, 128..192]`` -> ``query [rows, H, 512..576]``."""
-
-    def __init__(self, heads: int, mrope_section: tuple[int, int, int] = (8, 12, 12)):
-        self.heads = int(heads)
-        self.mrope_section = mrope_section
-
-    @cute.jit
-    def _launch(
-        self,
-        q_raw: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        query: cute.Pointer,
-        rows: Int32,
-        rope_mscale: Float32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(q_raw, positions, inv_freq, query, rope_mscale).launch(
-                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
-                )
-            else:
-                self.kernel(q_raw, positions, inv_freq, query, rope_mscale, rows, live_rows_ptr).launch(
-                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
-                )
-
-    @cute.kernel
-    def kernel(
-        self,
-        q_raw: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        query: cute.Pointer,
-        rope_mscale: Float32,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        row, head, _ = cute.arch.block_idx()
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
-                exit_thread()
-        pair = Int64(cute.arch.thread_idx()[0])
-        angle = _video_mrope_position(
-            positions, Int64(row), pair, self.mrope_section[1], self.mrope_section[2]
-        ) * Float32(inv_freq[pair])
-        c, s = _bf16_cos_sin(angle, rope_mscale)
-        h = Int64(row) * Int64(self.heads) + Int64(head)
-        src = h * Int64(192) + Int64(128) + pair * Int64(2)
-        dst = h * Int64(576) + Int64(512) + pair * Int64(2)
-        x0 = Float32(q_raw[src])
-        x1 = Float32(q_raw[src + Int64(1)])
-        query[dst] = (x0 * c - x1 * s).to(BFloat16)
-        query[dst + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
 
 
 class _Ling33DraftAttnProducer:
@@ -1198,7 +852,7 @@ class _Ling33DraftAttnProducerLive:
         )
 
 
-class _Ling33DraftSwaMlaAttention:
+class _Ling33DraftSwaMlaAttention(_LingDenseMlaAttention):
     """Encoder-only SWA-2048 MLA draft attention (``noncausal_block=True, block_window=True``)."""
 
     def __init__(
@@ -1209,102 +863,17 @@ class _Ling33DraftSwaMlaAttention:
         *,
         live_rows: bool = False,
     ):
-        self.g = g
-        self.page_size = int(g.page_rows)
-        self.page_stride = int(g.page_stride_bytes)
-        self.layout = ling33_dspark_attention_layout(g, max_rows, max_context=max_context)
-        self.splits = self.layout["num_splits"]
-        self.smem = ling33_dspark_dense_mla_layout(g, max_rows)
-        kv_lay = g.kv_layout
-        forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
-        merge_cls = _LiveDenseMlaMergeKernel if live_rows else DenseMlaMergeKernel
-        self.forward = forward_cls(
-            layout=self.smem,
-            page_size=self.page_size,
-            num_heads=g.heads,
-            num_splits=self.splits,
-            chunks_per_split=self.layout["chunks_per_split"],
-            query_tile=self.smem.query_tile,
-            fp8=False,
-            qk_dim=576,
-            value_dim=512,
+        super().__init__(
+            g,
+            max_rows,
+            max_context,
+            "verify",
+            live_rows=live_rows,
+            windowed=True,
             window_size=g.window_size,
             noncausal_block=True,
-            ds_mla_record=(kv_lay.content_fmt == "fp8"),
-            kv_record_layout=(kv_lay if kv_lay.content_fmt == "i8" else None),
             block_window=True,
         )
-        self.merge = merge_cls(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
-
-    @cute.jit
-    def _launch(
-        self,
-        query: cute.Pointer,
-        kv_cache: cute.Pointer,
-        page_table: cute.Pointer,
-        cache_seqlens: cute.Pointer,
-        cu_seqlens_q: cute.Pointer,
-        attn: cute.Pointer,
-        lse: cute.Pointer,
-        scratch: cute.Pointer,
-        rows: Int32,
-        batch: Int32,
-        page_table_width: Int64,
-        active_splits: Int32,
-        attention_scale: Float32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0) and active_splits >= Int32(1) and active_splits <= Int32(self.splits):
-            g = self.g
-            score_scale_log2 = attention_scale * Float32(math.log2(math.e))
-            q = cute.make_tensor(cute.recast_ptr(query, dtype=cutlass.Uint8), cute.make_layout((1,)))
-            kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=cutlass.Uint8), cute.make_layout((1,)))
-            table = cute.make_tensor(page_table, cute.make_layout((Int64(batch) * page_table_width,)))
-            lengths = cute.make_tensor(cache_seqlens, cute.make_layout((batch,)))
-            cu = cute.make_tensor(cu_seqlens_q, cute.make_layout((batch + Int32(1),)))
-            out = cute.make_tensor(attn, cute.make_layout((rows, g.heads, 512), stride=(g.heads * 512, 512, 1)))
-            lse_out = cute.make_tensor(lse, cute.make_layout((rows, g.heads), stride=(g.heads, 1)))
-            if cutlass.const_expr(self.splits > 1):
-                po = cute.make_tensor(
-                    cute.recast_ptr(scratch, dtype=BFloat16),
-                    cute.make_layout(
-                        (rows, g.heads, self.splits, 512),
-                        stride=(g.heads * self.splits * 512, self.splits * 512, 512, 1),
-                    ),
-                )
-                pl_ptr = cute.make_ptr(
-                    Float32,
-                    Int64(scratch.toint()) + _offset(Int64(rows) * Int64(g.heads * self.splits * 512 * 2)),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                )
-                pl = cute.make_tensor(
-                    pl_ptr,
-                    cute.make_layout((rows, g.heads, self.splits), stride=(g.heads * self.splits, self.splits, 1)),
-                )
-            else:
-                po, pl = out, lse_out
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.forward(
-                    q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
-                    score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-                    Int64(self.page_stride), Int64(g.record_bytes), page_table_width,
-                    rows, batch, active_splits, stream,
-                )
-                if cutlass.const_expr(self.splits > 1):
-                    if active_splits > Int32(1):
-                        self.merge(po, pl, out, lse_out, active_splits, stream)
-            else:
-                self.forward(
-                    q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
-                    score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-                    Int64(self.page_stride), Int64(g.record_bytes), page_table_width,
-                    rows, batch, active_splits, rows, Int32(0), live_rows_ptr, stream,
-                )
-                if cutlass.const_expr(self.splits > 1):
-                    if active_splits > Int32(1):
-                        self.merge(po, pl, out, lse_out, active_splits, rows, Int32(0), live_rows_ptr, stream)
 
     @cute.jit
     def __call__(
@@ -1326,7 +895,8 @@ class _Ling33DraftSwaMlaAttention:
     ):
         self._launch(
             query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
-            attn, lse, scratch, rows, batch, page_table_width, active_splits, attention_scale, stream,
+            attn, lse, scratch, rows, batch, page_table_width, active_splits, stream,
+            attention_scale=attention_scale,
         )
 
 
@@ -1355,8 +925,8 @@ class _Ling33DraftSwaMlaAttentionLive:
     ):
         self.inner._launch(
             query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
-            attn, lse, scratch, rows, batch, page_table_width, active_splits, attention_scale, stream,
-            live_rows_ptr=live_rows_ptr,
+            attn, lse, scratch, rows, batch, page_table_width, active_splits, stream,
+            live_rows_ptr=live_rows_ptr, attention_scale=attention_scale,
         )
 
 
@@ -3238,28 +2808,90 @@ def ling33_dspark_program_inventory(
     prefill_rows: int = 4096,
     max_context: int = 4096,
     max_sequences: int = 64,
+    include_shared: bool = True,
 ) -> dict[str, tuple[int, partial]]:
     """Complete AOT export inventory for ``Ling-3.3-flash-dspark`` (exact + ``_live`` twins).
 
     Returns ``{symbol_name: (capacity, compiler_partial)}`` with zero baked SM/L2 parameters.
+    Head-independent programs always emit under the canonical ``ling33_dspark_*`` prefix (never
+    duplicated under ``ling33_dspark_tp2_*``); pass ``include_shared=False`` to emit only the
+    head-dependent attention programs for a secondary head split.
     """
     _check_geom(g)
     items: dict[str, tuple[int, partial]] = {}
+    shared = "ling33_dspark" if g.name == "ling33_dspark_tp2" else g.name
 
-    # Shared KV-format-independent programs
-    items[f"{g.name}_target_fuse_m{prefill_rows}"] = (
-        prefill_rows,
-        partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=prefill_rows),
-    )
+    # Shared KV-format-independent programs (head-independent)
+    if include_shared:
+        items[f"{shared}_target_fuse_m{prefill_rows}"] = (
+            prefill_rows,
+            partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=prefill_rows, name=f"{shared}_target_fuse"),
+        )
+        for cap in decode_rows:
+            items[f"{shared}_target_fuse_m{cap}"] = (
+                cap,
+                partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=cap, name=f"{shared}_target_fuse"),
+            )
+            items[f"{shared}_target_fuse_m{cap}_live"] = (
+                cap,
+                partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=cap, live_rows=True, name=f"{shared}_target_fuse"),
+            )
+            items[f"{shared}_router_m{cap}"] = (
+                cap,
+                partial(compile_ling33_dspark_router_aot, g, max_rows=cap, name=f"{shared}_router"),
+            )
+            items[f"{shared}_router_m{cap}_live"] = (
+                cap,
+                partial(compile_ling33_dspark_router_aot, g, max_rows=cap, live_rows=True, name=f"{shared}_router"),
+            )
+            items[f"{shared}_moe_m{cap}"] = (
+                cap,
+                partial(compile_ling33_dspark_moe_aot, g, max_rows=cap, name=f"{shared}_moe"),
+            )
+            items[f"{shared}_moe_m{cap}_live"] = (
+                cap,
+                partial(compile_ling33_dspark_moe_aot, g, max_rows=cap, live_rows=True, name=f"{shared}_moe"),
+            )
+            # No ``_live`` twin: the grouped program takes its live row count as a scalar only.
+            items[f"{shared}_moe_grouped_m{cap}"] = (
+                cap,
+                partial(compile_ling33_dspark_moe_grouped_aot, g, max_rows=cap),
+            )
+            items[f"{shared}_shared_ffn_m{cap}"] = (
+                cap,
+                partial(compile_ling33_dspark_shared_ffn_aot, g, max_rows=cap, name=f"{shared}_shared_ffn"),
+            )
+            items[f"{shared}_shared_ffn_m{cap}_live"] = (
+                cap,
+                partial(compile_ling33_dspark_shared_ffn_aot, g, max_rows=cap, live_rows=True, name=f"{shared}_shared_ffn"),
+            )
+
+        items[f"{shared}_add_rmsnorm"] = (
+            max(decode_rows),
+            partial(compile_ling33_dspark_add_rmsnorm_aot, g, name=f"{shared}_add_rmsnorm"),
+        )
+        items[f"{shared}_add_rmsnorm_live"] = (
+            max(decode_rows),
+            partial(compile_ling33_dspark_add_rmsnorm_aot, g, live_rows=True, name=f"{shared}_add_rmsnorm"),
+        )
+        items[f"{shared}_markov_greedy_s{max_sequences}"] = (
+            max_sequences,
+            partial(compile_ling33_dspark_markov_greedy_aot, g, max_sequences=max_sequences, name=f"{shared}_markov_greedy"),
+        )
+        items[f"{shared}_markov_greedy_s{max_sequences}_live"] = (
+            max_sequences,
+            partial(compile_ling33_dspark_markov_greedy_aot, g, max_sequences=max_sequences, live_rows=True, name=f"{shared}_markov_greedy"),
+        )
+        items[f"{shared}_confidence_s{max_sequences}"] = (
+            max_sequences,
+            partial(compile_ling33_dspark_confidence_aot, g, max_sequences=max_sequences, name=f"{shared}_confidence"),
+        )
+        items[f"{shared}_confidence_s{max_sequences}_live"] = (
+            max_sequences,
+            partial(compile_ling33_dspark_confidence_aot, g, max_sequences=max_sequences, live_rows=True, name=f"{shared}_confidence"),
+        )
+
     for cap in decode_rows:
-        items[f"{g.name}_target_fuse_m{cap}"] = (
-            cap,
-            partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=cap),
-        )
-        items[f"{g.name}_target_fuse_m{cap}_live"] = (
-            cap,
-            partial(compile_ling33_dspark_target_fuse_aot, g, max_rows=cap, live_rows=True),
-        )
         items[f"{g.name}_attn_output_h{g.heads}_m{cap}"] = (
             cap,
             partial(compile_ling33_dspark_attn_output_aot, g, max_rows=cap),
@@ -3268,78 +2900,26 @@ def ling33_dspark_program_inventory(
             cap,
             partial(compile_ling33_dspark_attn_output_aot, g, max_rows=cap, live_rows=True),
         )
-        items[f"{g.name}_router_m{cap}"] = (
-            cap,
-            partial(compile_ling33_dspark_router_aot, g, max_rows=cap),
-        )
-        items[f"{g.name}_router_m{cap}_live"] = (
-            cap,
-            partial(compile_ling33_dspark_router_aot, g, max_rows=cap, live_rows=True),
-        )
-        items[f"{g.name}_moe_m{cap}"] = (
-            cap,
-            partial(compile_ling33_dspark_moe_aot, g, max_rows=cap),
-        )
-        items[f"{g.name}_moe_m{cap}_live"] = (
-            cap,
-            partial(compile_ling33_dspark_moe_aot, g, max_rows=cap, live_rows=True),
-        )
-        # No ``_live`` twin: the grouped program takes its live row count as a scalar only.
-        items[f"{g.name}_moe_grouped_m{cap}"] = (
-            cap,
-            partial(compile_ling33_dspark_moe_grouped_aot, g, max_rows=cap),
-        )
-        items[f"{g.name}_shared_ffn_m{cap}"] = (
-            cap,
-            partial(compile_ling33_dspark_shared_ffn_aot, g, max_rows=cap),
-        )
-        items[f"{g.name}_shared_ffn_m{cap}_live"] = (
-            cap,
-            partial(compile_ling33_dspark_shared_ffn_aot, g, max_rows=cap, live_rows=True),
-        )
-
-    items[f"{g.name}_add_rmsnorm"] = (
-        max(decode_rows),
-        partial(compile_ling33_dspark_add_rmsnorm_aot, g),
-    )
-    items[f"{g.name}_add_rmsnorm_live"] = (
-        max(decode_rows),
-        partial(compile_ling33_dspark_add_rmsnorm_aot, g, live_rows=True),
-    )
-    items[f"{g.name}_markov_greedy_s{max_sequences}"] = (
-        max_sequences,
-        partial(compile_ling33_dspark_markov_greedy_aot, g, max_sequences=max_sequences),
-    )
-    items[f"{g.name}_markov_greedy_s{max_sequences}_live"] = (
-        max_sequences,
-        partial(compile_ling33_dspark_markov_greedy_aot, g, max_sequences=max_sequences, live_rows=True),
-    )
-    items[f"{g.name}_confidence_s{max_sequences}"] = (
-        max_sequences,
-        partial(compile_ling33_dspark_confidence_aot, g, max_sequences=max_sequences),
-    )
-    items[f"{g.name}_confidence_s{max_sequences}_live"] = (
-        max_sequences,
-        partial(compile_ling33_dspark_confidence_aot, g, max_sequences=max_sequences, live_rows=True),
-    )
 
     # KV-format-specific programs
     for kv in kv_caches:
         gk = replace(g, kv_cache=kv)
         tag = gk.kv_cache_tag
-        items[f"{g.name}_context_kv_{tag}_m{prefill_rows}"] = (
-            prefill_rows,
-            partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=prefill_rows),
-        )
+        if include_shared:
+            items[f"{shared}_context_kv_{tag}_m{prefill_rows}"] = (
+                prefill_rows,
+                partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=prefill_rows, name=f"{shared}_context_kv_{tag}"),
+            )
+            for cap in decode_rows:
+                items[f"{shared}_context_kv_{tag}_m{cap}"] = (
+                    cap,
+                    partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=cap, name=f"{shared}_context_kv_{tag}"),
+                )
+                items[f"{shared}_context_kv_{tag}_m{cap}_live"] = (
+                    cap,
+                    partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=cap, live_rows=True, name=f"{shared}_context_kv_{tag}"),
+                )
         for cap in decode_rows:
-            items[f"{g.name}_context_kv_{tag}_m{cap}"] = (
-                cap,
-                partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=cap),
-            )
-            items[f"{g.name}_context_kv_{tag}_m{cap}_live"] = (
-                cap,
-                partial(compile_ling33_dspark_context_kv_aot, gk, max_rows=cap, live_rows=True),
-            )
             items[f"{g.name}_attn_producer_h{g.heads}_{tag}_m{cap}"] = (
                 cap,
                 partial(compile_ling33_dspark_attn_producer_aot, gk, max_rows=cap),

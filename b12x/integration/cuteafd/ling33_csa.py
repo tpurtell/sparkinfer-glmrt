@@ -78,10 +78,8 @@ import math
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
-from cutlass.cute.nvgpu import cpasync, warp
 import torch
 
 from b12x._lib.intrinsics import (
@@ -89,59 +87,45 @@ from b12x._lib.intrinsics import (
     div_rn_f32,
     fabs_f32,
     fmax_f32,
-    ld_global_nc_f32,
-    ld_global_v2_u32,
-    ld_global_v4_f32,
-    pack_f32x2_to_bfloat2,
-    shared_ptr_to_u32,
-    st_global_u32,
-    st_global_v2_u32,
-    st_global_v4_f32,
 )
 from b12x.attention._shared.kv_int_quant import (
     KV_BMS_PAGE_VERSION,
     KV_BMS_SEAL_ROWS,
     MlaRecordLayout,
     canonical_mla_kv_cache,
-    finish_mla_int_i4_zps,
     mla_bms_page_layout,
     mla_kv_cache_tag,
     parse_mla_kv_cache,
-    store_mla_int_latent_group64,
-    store_mla_rope_and_pad,
 )
-from b12x.attention._shared.mla.bms import (
-    MLA_BMS_CHANNELS,
-    mla_bms_page_stride,
-    zero_mla_bms_headers,
-)
-from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
+from b12x.attention._shared.mla.bms import mla_bms_page_stride
 
 from ._common import AotProgram, Operand, Scalar, compile_program
 from ._glm_kernels import (
     BatchedBf16Gemm,
     GlmAddRmsNorm,
     _bf16,
-    _block_sum,
     _fp8_scale,
-    _reduction_storage,
     _rsqrt,
     _warp_max,
     _warp_sum,
     glm_projection,
 )
-from ._glmf_kda_fast import GlmfKdaConvStatePlain, GlmfKdaGatedNormFast
+from ._glmf_kda_fast import (
+    GlmfKdaConvPrep,
+    GlmfKdaConvStatePlain,
+    GlmfKdaGatedNormFast,
+    GlmfKdaRecurrentFast,
+)
 from ._glmf_kernels import (
     CONV_TAPS,
     KDA_HEAD,
     REPLAY_ROWS,
+    GlmfIndexExpand,
+    GlmfIndexTailCommit,
     GlmfKdaCommit,
     GlmfKdaConvCommit,
-    _conv_state,
-    _replay_beta,
-    _sigmoid,
+    IndexTailRows,
     kda_replay_layout,
-    last_row_steps,
 )
 from ._kda_contract import LingKdaGeometry
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
@@ -155,7 +139,7 @@ from .ling3_mla import (
     LING3_MLA_BMS_KV_FORMATS,
     _ROPE_MSCALE_SCALAR,
     _LingQueryTailRope,
-    _bf16_cos_sin,
+    _LingRankNormPack,
     _video_mrope_position,
     validate_ling3_mla_bms_rank_norm_pack_scalars,
     validate_ling3_mla_rope_scalars,
@@ -168,7 +152,6 @@ from .mla_bms import (
     mla_bms_writer_operands,
     mla_bms_writer_scalars,
 )
-from .pointwise import _mul
 
 # ---------------------------------------------------------------------------
 # Locked Ling-3.3 CSA Open Tail & Replay Constants
@@ -620,7 +603,7 @@ class Ling33IndexPostRows:
             row[Int32(288) + lane] = s.to(BFloat16)
 
 
-class Ling33PoolKeysTail:
+class Ling33PoolKeysTail(IndexTailRows):
     """Weighted 4-token pooling -> post-pool ``LayerNorm`` -> block-0 BF16 M-RoPE -> E4M3 cache,
     plus race-free advancement of each sequence's ``1,680 B`` CSA open tail.
 
@@ -637,129 +620,22 @@ class Ling33PoolKeysTail:
        updates ``tails[slot]`` (16 B header + 128 B block-0 cos/sin + 3 x 512 B raw rows).
     """
 
-    threads = 128
-
     def __init__(self, *, kpool: int = 4, eps: float = 1.0e-6, page_rows: int = 64, max_rows: int = 64):
         if kpool != 4:
             raise ValueError("Ling-3.3 CSA pool keys require 4-token pools")
-        self.kpool = int(kpool)
+        super().__init__(
+            kpool=kpool,
+            row_bytes=LING33_CSA_KEY_ROW_BYTES,
+            step_bytes=LING33_CSA_REPLAY_ROW_BYTES,
+            threads=128,
+            lane_step=1,
+            part_step=128,
+            max_rows=max_rows,
+            cos_sin_bytes=LING33_CSA_COS_SIN_BYTES,
+        )
         self.eps = float(eps)
         self.page_rows = int(page_rows)
         self.page_bytes = self.page_rows * (128 + 4)  # 8448
-        self.search_steps = last_row_steps(max_rows)
-
-    @cute.jit
-    def _last_row(self, seq_first: cute.Tensor, first: Int64, row: Int64, rows: Int32) -> Int64:
-        lo = row
-        hi = Int64(rows) - Int64(1)
-        if Int64(seq_first[hi]) == first:
-            lo = hi
-        else:
-            for _ in cutlass.range_constexpr(self.search_steps):
-                if hi - lo > Int64(1):
-                    mid = (lo + hi) // Int64(2)
-                    if Int64(seq_first[mid]) == first:
-                        lo = mid
-                    else:
-                        hi = mid
-        return lo
-
-    @cute.jit
-    def _advance(
-        self,
-        tail: Int64,
-        step: Int64,
-        seq_first: cute.Tensor,
-        seq_positions: cute.Tensor,
-        token: Int64,
-        first: Int64,
-        start: Int64,
-        held: Int64,
-        live: Int32,
-        c: Int32,
-    ):
-        last = token + Int64(1) == Int64(live)
-        if not last:
-            last = Int64(seq_first[token + Int64(1)]) != first
-        opener = first + Int64(self.kpool - 1) - held
-        writes = Int32(0)
-        if held > Int64(0):
-            if token == opener:
-                writes = Int32(1)
-            else:
-                if last:
-                    if opener > token:
-                        writes = Int32(1)
-        else:
-            if last:
-                writes = Int32(1)
-        if writes != Int32(0):
-            end = token
-            if not last:
-                end = self._last_row(seq_first, first, token, live)
-            stop = Int64(seq_positions[end]) + Int64(1)
-            count = stop % Int64(self.kpool)
-            opened = stop - count
-            # Update 128 B block-0 (cos[32], sin[32]) at tail + 16.
-            if c < Int32(64):
-                dst_cs = cute.make_tensor(
-                    cute.make_ptr(
-                        BFloat16,
-                        tail + Int64(LING33_CSA_TAIL_HEADER),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((64,)),
-                )
-                if count == Int64(0):
-                    dst_cs[c] = Float32(0.0).to(BFloat16)
-                elif opened >= start:
-                    src_cs = cute.make_tensor(
-                        cute.make_ptr(
-                            BFloat16,
-                            step
-                            + (first + opened - start) * Int64(LING33_CSA_REPLAY_ROW_BYTES)
-                            + Int64(LING33_CSA_KEY_ROW_BYTES),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        ),
-                        cute.make_layout((64,)),
-                    )
-                    dst_cs[c] = src_cs[c]
-            # Update 3 x 512 B raw wk | wk_gate rows at tail + 144 + e * 512.
-            for e in cutlass.range_constexpr(3):
-                dst = cute.make_tensor(
-                    cute.make_ptr(
-                        BFloat16,
-                        tail + Int64(LING33_CSA_TAIL_ROWS_OFFSET + e * LING33_CSA_KEY_ROW_BYTES),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((256,)),
-                )
-                if Int64(e) < count:
-                    position = opened + Int64(e)
-                    if position >= start:
-                        kept = cute.make_tensor(
-                            cute.make_ptr(
-                                BFloat16,
-                                step + (first + position - start) * Int64(LING33_CSA_REPLAY_ROW_BYTES),
-                                cute.AddressSpace.gmem,
-                                assumed_align=16,
-                            ),
-                            cute.make_layout((256,)),
-                        )
-                        dst[c] = kept[c]
-                        dst[Int32(128) + c] = kept[Int32(128) + c]
-                else:
-                    dst[c] = Float32(0.0).to(BFloat16)
-                    dst[Int32(128) + c] = Float32(0.0).to(BFloat16)
-            if c == Int32(0):
-                header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
-                header[0] = Int32(count)
-                header[1] = Int32(0)
-                header[2] = Int32(0)
-                header[3] = Int32(0)
 
     @cute.jit
     def __call__(
@@ -1180,131 +1056,25 @@ def compile_ling33_index_producer_c_aot(
 # ---------------------------------------------------------------------------
 
 
-class Ling33IndexTailCommit:
+class Ling33IndexTailCommit(GlmfIndexTailCommit):
     """Commit each sequence's accepted speculative rows into every CSA layer's ``1,680 B`` tail.
 
-    ``tails`` u8 ``[index_layers, slots, 1680]``, ``index_replay`` bf16
-    ``[index_layers, replay_rows, 320]`` (640 B/row: ``wk[128] | wk_gate[128] | cos[32] | sin[32]``),
-    ``tables`` i32 ``[3, sequences]``: ``(slot, first_row, keep)`` (negative slot skips).
-    Handles partial verify rollbacks across 4-token pool and 64-pool page boundaries,
-    preserving block-0 ``(cos, sin)`` when the existing open pool stays open and refreshing
-    it from the newly opened block's token 0 whenever a new pool opens.
+    Parameterized :class:`GlmfIndexTailCommit` carrying 128 B block-0 ``(cos[32], sin[32])``
+    in the tail header and 640 B replay rows (``wk[128] | wk_gate[128] | cos[32] | sin[32]``).
     """
-
-    threads = 128
 
     def __init__(self, *, kpool: int = 4, replay_rows: int = REPLAY_ROWS):
         if kpool != 4:
             raise ValueError("Ling-3.3 CSA tails require 4-token pools")
-        self.kpool = int(kpool)
-        self.replay_rows = int(replay_rows)
-
-    @cute.jit
-    def __call__(
-        self,
-        tails: cute.Pointer,
-        index_replay: cute.Pointer,
-        tables: cute.Pointer,
-        sequences: Int32,
-        index_layers: Int32,
-        slots: Int32,
-        stream: cuda.CUstream,
-    ):
-        if sequences > Int32(0) and index_layers > Int32(0):
-            self.kernel(
-                tails,
-                index_replay,
-                cute.make_tensor(tables, cute.make_layout((3, sequences), stride=(sequences, 1))),
-                sequences,
-                slots,
-            ).launch(grid=(sequences * index_layers, 1, 1), block=(self.threads, 1, 1), stream=stream)
-
-    @cute.kernel
-    def kernel(
-        self,
-        tails: cute.Pointer,
-        index_replay: cute.Pointer,
-        tables: cute.Tensor,
-        sequences: Int32,
-        slots: Int32,
-    ):
-        z = Int32(cute.arch.block_idx()[0])
-        seq = z % sequences
-        layer = Int64(z // sequences)
-        c = Int32(cute.arch.thread_idx()[0])
-        slot = Int64(tables[0, seq])
-        first = Int64(tables[1, seq])
-        keep = Int64(tables[2, seq])
-        if slot >= Int64(0) and keep >= Int64(0):
-            tail = Int64(tails.toint()) + (layer * Int64(slots) + slot) * Int64(LING33_CSA_TAIL_BYTES)
-            header = cute.make_ptr(Int32, tail, cute.AddressSpace.gmem, assumed_align=16)
-            held = Int64(header[0])
-            # All 128 threads observe old `held` before thread 0 updates header[0].
-            cute.arch.sync_threads()
-            total = held + keep
-            count = total % Int64(self.kpool)
-            opened = total - count
-            record = Int64(index_replay.toint()) + layer * Int64(self.replay_rows * LING33_CSA_REPLAY_ROW_BYTES)
-
-            if c < Int32(64):
-                dst_cs = cute.make_tensor(
-                    cute.make_ptr(
-                        BFloat16,
-                        tail + Int64(LING33_CSA_TAIL_HEADER),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((64,)),
-                )
-                if count == Int64(0):
-                    dst_cs[c] = Float32(0.0).to(BFloat16)
-                elif opened >= held:
-                    src_cs = cute.make_tensor(
-                        cute.make_ptr(
-                            BFloat16,
-                            record
-                            + (first + opened - held) * Int64(LING33_CSA_REPLAY_ROW_BYTES)
-                            + Int64(LING33_CSA_KEY_ROW_BYTES),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        ),
-                        cute.make_layout((64,)),
-                    )
-                    dst_cs[c] = src_cs[c]
-
-            for e in cutlass.range_constexpr(3):
-                dst = cute.make_tensor(
-                    cute.make_ptr(
-                        BFloat16,
-                        tail + Int64(LING33_CSA_TAIL_ROWS_OFFSET + e * LING33_CSA_KEY_ROW_BYTES),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((256,)),
-                )
-                if Int64(e) < count:
-                    offset = opened + Int64(e)
-                    if offset >= held:
-                        src = cute.make_tensor(
-                            cute.make_ptr(
-                                BFloat16,
-                                record + (first + offset - held) * Int64(LING33_CSA_REPLAY_ROW_BYTES),
-                                cute.AddressSpace.gmem,
-                                assumed_align=16,
-                            ),
-                            cute.make_layout((256,)),
-                        )
-                        dst[c] = src[c]
-                        dst[Int32(128) + c] = src[Int32(128) + c]
-                else:
-                    dst[c] = Float32(0.0).to(BFloat16)
-                    dst[Int32(128) + c] = Float32(0.0).to(BFloat16)
-
-            if c == Int32(0):
-                header[0] = Int32(count)
-                header[1] = Int32(0)
-                header[2] = Int32(0)
-                header[3] = Int32(0)
+        super().__init__(
+            kpool=kpool,
+            replay_rows=replay_rows,
+            row_bytes=LING33_CSA_KEY_ROW_BYTES,
+            step_bytes=LING33_CSA_REPLAY_ROW_BYTES,
+            cos_sin_bytes=LING33_CSA_COS_SIN_BYTES,
+            guard_rows=True,
+            guard_keep=True,
+        )
 
 
 class _Ling33KdaCommitCompact:
@@ -1441,127 +1211,21 @@ def compile_ling33_index_topk_aot(
     return replace(prog, name=sym, geometry=geom)
 
 
-class Ling33IndexExpand:
+class Ling33IndexExpand(GlmfIndexExpand):
     """Expand top-512 selected pools + 0..3 open tail tokens into ``indices [rows, 2112]``
-    and ``lengths [rows]`` using strict ``Int64`` table addressing.
-
-    - Masked rows (``positions[row] < 0``) emit ``lengths[row] = 0`` and all ``-1`` indices.
-    - Rows with ``positions[row] + 1 <= 2051`` (dense threshold) emit every visible causal
-      token slot directly.
-    - Longer rows expand each valid pool ``s >= 0`` via ``pool_logical[s // 64] * 64 + s % 64``
-      to 4 physical MLA slots via ``page_table`` (emitting ``-1`` if ``s < 0``), then append
-      the open tail tokens ``tail_start .. count - 1``.
+    and ``lengths [rows]`` using strict ``Int64`` table addressing and masked-row /
+    masked-pool fail-safe guards.
     """
 
-    threads = 256
-
     def __init__(self, *, pools: int = 512, width: int = 2112, dense_limit: int = 2051, kpool: int = 4):
-        self.pools = int(pools)
-        self.width = int(width)
-        self.dense_limit = int(dense_limit)
-        self.kpool = int(kpool)
-
-    @cute.jit
-    def __call__(
-        self,
-        positions: cute.Pointer,
-        pools: cute.Pointer,
-        pool_logical: cute.Pointer,
-        page_table: cute.Pointer,
-        indices: cute.Pointer,
-        lengths: cute.Pointer,
-        rows: Int32,
-        stride: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            m = Int64(rows)
-            self.kernel(
-                cute.make_tensor(positions, cute.make_layout((m,))),
-                cute.make_tensor(pools, cute.make_layout((m, self.pools), stride=(self.pools, 1))),
-                pool_logical,
-                page_table,
-                cute.make_tensor(indices, cute.make_layout((m, self.width), stride=(self.width, 1))),
-                cute.make_tensor(lengths, cute.make_layout((m,))),
-                stride,
-                rows,
-                live_rows_ptr,
-            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
-
-    @cute.jit
-    def _slot(self, table: cute.Pointer, base: Int64, position: Int64) -> Int32:
-        entry = cute.make_ptr(
-            Int32,
-            Int64(table.toint()) + (base + position // Int64(64)) * Int64(4),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
+        super().__init__(
+            pools=pools,
+            width=width,
+            dense_limit=dense_limit,
+            kpool=kpool,
+            guard_rows=True,
+            guard_negative=True,
         )
-        return Int32(Int64(entry[0]) * Int64(64) + position % Int64(64))
-
-    @cute.kernel
-    def kernel(
-        self,
-        positions: cute.Tensor,
-        pools: cute.Tensor,
-        pool_logical: cute.Pointer,
-        page_table: cute.Pointer,
-        indices: cute.Tensor,
-        lengths: cute.Tensor,
-        stride: Int32,
-        rows: Int32,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        row = Int64(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
-        tidx = Int64(cute.arch.thread_idx()[0])
-        p = Int64(positions[row])
-        base = row * Int64(stride)
-        count = p + Int64(1)
-        if count < Int64(0):
-            count = Int64(0)
-        if count <= Int64(self.dense_limit):
-            for it in cutlass.range_constexpr((self.width + self.threads - 1) // self.threads):
-                i = Int64(it * self.threads) + tidx
-                if i < Int64(self.width):
-                    value = Int32(-1)
-                    if i < count:
-                        value = self._slot(page_table, base, i)
-                    indices[row, i] = value
-            if tidx == Int64(0):
-                lengths[row] = Int32(count)
-        else:
-            for it in cutlass.range_constexpr((self.pools + self.threads - 1) // self.threads):
-                j = Int64(it * self.threads) + tidx
-                if j < Int64(self.pools):
-                    s = Int64(pools[row, j])
-                    if s >= Int64(0):
-                        entry = cute.make_ptr(
-                            Int32,
-                            Int64(pool_logical.toint()) + (s // Int64(64)) * Int64(4),
-                            cute.AddressSpace.gmem,
-                            assumed_align=4,
-                        )
-                        pool = Int64(entry[0]) * Int64(64) + s % Int64(64)
-                        for e in cutlass.range_constexpr(4):
-                            indices[row, j * Int64(4) + Int64(e)] = self._slot(
-                                page_table, base, pool * Int64(4) + Int64(e)
-                            )
-                    else:
-                        for e in cutlass.range_constexpr(4):
-                            indices[row, j * Int64(4) + Int64(e)] = Int32(-1)
-            tail_start = count // Int64(self.kpool) * Int64(self.kpool)
-            tail = count - tail_start
-            filled = Int64(self.pools * self.kpool)
-            if tidx < Int64(self.width) - filled:
-                value = Int32(-1)
-                if tidx < tail:
-                    value = self._slot(page_table, base, tail_start + tidx)
-                indices[row, filled + tidx] = value
-            if tidx == Int64(0):
-                lengths[row] = Int32(filled + tail)
 
 
 class _Ling33IndexExpandLive:
@@ -1647,29 +1311,21 @@ def _ling33_kv_cache_operand(g: Ling33CsaGeometry, direction: str = "in") -> Ope
     return Operand("kv_cache", torch.uint8, f"[pages,64,{g.record_bytes}]", direction)
 
 
-class _Ling33RankNormPack:
+class _Ling33RankNormPack(_LingRankNormPack):
     """Zero-copy split ``q_a [rows, 1536]`` + ``kv_a [rows, 576]`` RMSNorm + ``video_rope`` M-RoPE
     + KV pack for all 8 MLA KV formats (incl. Option (a) BMS ``i4m:bf16`` / ``i4m:i8``).
 
-    Eliminates intermediate concatenation when ``q_a_proj`` (``plain8`` trellis) and
-    ``kv_a_proj_with_mqa`` (exact BF16) write separate output buffers in FITQ 2.0.
-    Uses strict ``Int64`` pool/page addressing.
+    Single-rounding rank RMSNorm: ``bf16(x * inv * w)``, matching Ling-3.2's frozen L1b (#514)
+    ``mla_norm_round="f32"`` contract (measured on real Ling-3.3 dc830a57 weights across all
+    9 CSA layers x 2,048 tokens, T1 #1391 job #37677 @ 0b48910d91: single rounding = 0.16584%
+    rel L2 vs FP32 vs HF double rounding = 0.23459% rel L2 vs FP32).
     """
 
     def __init__(self, g: Ling33CsaGeometry):
-        self.g = g
-        self.kv_layout = g.kv_layout
-        self.is_bms = g.is_bms
-        self.q_rank = int(g.q_lora_rank)
-        self.q_iters = self.q_rank // 256  # 6
-        self.kv_width = int(g.latent_dim)  # 576
-        self.page_rows = int(g.page_rows)
-        self.record_bytes = int(g.record_bytes)
-        self.page_stride_bytes = int(g.page_stride_bytes)
-        self.page_layout = mla_bms_page_layout(self.kv_layout, page_rows=KV_BMS_SEAL_ROWS) if self.is_bms else None
+        super().__init__(g, split_qkv=True)
 
     @cute.jit
-    def _launch(
+    def _launch_split(
         self,
         q_a: cute.Pointer,
         kv_a: cute.Pointer,
@@ -1717,27 +1373,6 @@ class _Ling33RankNormPack:
                     rows=rows, live_rows_ptr=live_rows_ptr,
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
-    @cute.jit
-    def __call__(
-        self,
-        q_a: cute.Pointer,
-        kv_a: cute.Pointer,
-        q_norm: cute.Pointer,
-        kv_norm: cute.Pointer,
-        slots: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        q_resid: cute.Pointer,
-        kv_cache: cute.Pointer,
-        rows: Int32,
-        rope_mscale: Float32,
-        stream: cuda.CUstream,
-    ):
-        self._launch(
-            q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
-            rows, rope_mscale, stream,
-        )
-
     @cute.kernel
     def kernel(
         self,
@@ -1759,143 +1394,34 @@ class _Ling33RankNormPack:
         staging_slot_stride: Int64 | None = None,
         launch_rows_stride: Int64 | None = None,
     ):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
-                exit_thread()
-        row = Int64(cute.arch.block_idx()[0])
-        tid = Int32(cute.arch.thread_idx()[0])
-        qa_base = row * Int64(self.q_rank)
-        kva_base = row * Int64(self.kv_width)
-        storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
-        sums = storage.sums.get_tensor(cute.make_layout((2, 8), stride=(8, 1)))
+        self._kernel_body(
+            q_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale,
+            rows=rows, live_rows_ptr=live_rows_ptr,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+            kv_a=kv_a,
+        )
 
-        q = cute.make_rmem_tensor((self.q_iters,), Float32)
-        kv = cute.make_rmem_tensor((2,), Float32)
-        qs, ks = Float32(0.0), Float32(0.0)
-        for j in cutlass.range_constexpr(self.q_iters):
-            d = Int64(j * 256) + Int64(tid)
-            q[j] = Float32(q_a[qa_base + d])
-            qs += q[j] * q[j]
-        for j in cutlass.range_constexpr(2):
-            d = Int64(j * 256) + Int64(tid)
-            kv[j] = Float32(kv_a[kva_base + d])
-            ks += kv[j] * kv[j]
-
-        qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
-        ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
-
-        # Single-rounding rank RMSNorm: bf16(x * inv * w), matching Ling-3.2's frozen L1b (#514)
-        # mla_norm_round="f32" contract rather than HF double BF16 rounding (modeling_bailing_moe_v3_3.py:211-223).
-        # Measured on real Ling-3.3 dc830a57 weights across all 9 CSA layers x 2,048 tokens (37,748,736 values,
-        # T1 #1391 job #37677 @ 0b48910d91): single rounding = 0.16584% rel L2 vs FP32 vs HF double rounding =
-        # 0.23459% rel L2 vs FP32 (26.1934% elements differ by <= 1 BF16 ULP, L2 delta 0.28159%); T1 frozen at f32.
-        for j in cutlass.range_constexpr(self.q_iters):
-            d = Int64(j * 256) + Int64(tid)
-            q_resid[qa_base + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
-
-        slot = Int64(slots[row])
-        if slot >= Int64(0):
-            if cutlass.const_expr(self.kv_layout.content_fmt == "bf16"):
-                rec_addr = Int64(cache.toint()) + slot * Int64(self.record_bytes)
-                rec = cute.make_ptr(BFloat16, rec_addr, cute.AddressSpace.gmem, assumed_align=16)
-                for j in cutlass.range_constexpr(2):
-                    d = Int64(j * 256) + Int64(tid)
-                    rec[d] = (kv[j] * ki * Float32(kv_norm[d])).to(BFloat16)
-                if tid < Int32(32):
-                    pair = Int64(tid)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2)])
-                    x1 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2) + Int64(1)])
-                    rec[Int64(512) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
-                    rec[Int64(512) + pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
-            elif cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
-                record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
-                if tid < Int32(128):
-                    normalized = cute.make_rmem_tensor((4,), Float32)
-                    local = Float32(0.0)
-                    for j in cutlass.range_constexpr(4):
-                        d = Int64(4) * Int64(tid) + Int64(j)
-                        value = Float32(kv_a[kva_base + d])
-                        normalized[j] = _bf16(value * ki * Float32(kv_norm[d]))
-                        local = fmax_f32(local, fabs_f32(normalized[j]))
-                    scale = _fp8_scale(_warp_max(local))
-                    words = cute.make_ptr(Uint32, record, cute.AddressSpace.gmem, assumed_align=4)
-                    words[tid] = cvt_f32x4_to_e4m3x4(
-                        div_rn_f32(normalized[0], scale),
-                        div_rn_f32(normalized[1], scale),
-                        div_rn_f32(normalized[2], scale),
-                        div_rn_f32(normalized[3], scale),
-                    )
-                    if tid % Int32(32) == Int32(0):
-                        scales = cute.make_ptr(Float32, record + Int64(512), cute.AddressSpace.gmem, assumed_align=4)
-                        scales[tid // Int32(32)] = scale
-                if tid < Int32(32):
-                    pair = Int64(tid)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2)])
-                    x1 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2) + Int64(1)])
-                    tail = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
-                    tail[pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
-                    tail[pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
-            else:
-                if cutlass.const_expr(self.is_bms):
-                    page = slot // Int64(self.page_rows)
-                    in_page = slot - page * Int64(self.page_rows)
-                    page_base = Int64(cache.toint()) + page * Int64(self.page_stride_bytes)
-                    record = page_base + in_page * Int64(self.record_bytes)
-                else:
-                    record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
-                warp_id = tid >> Int32(5)
-                lane = tid & Int32(31)
-                d0 = warp_id.to(Int64) * Int64(64) + lane.to(Int64) * Int64(2)
-                d1 = d0 + Int64(1)
-                v0 = _bf16(Float32(kv_a[kva_base + d0]) * ki * Float32(kv_norm[d0]))
-                v1 = _bf16(Float32(kv_a[kva_base + d1]) * ki * Float32(kv_norm[d1]))
-                if cutlass.const_expr(self.is_bms):
-                    stage_slot = Int64(staging_slots[row])
-                    packed_latent = pack_f32x2_to_bfloat2(v0, v1)
-                    if stage_slot >= Int64(0):
-                        stage_addr = (
-                            Int64(staging.toint())
-                            + stage_slot * (staging_slot_stride * Int64(2))
-                            + in_page * Int64(MLA_BMS_CHANNELS * 2)
-                            + Int64(tid) * Int64(4)
-                        )
-                        st_global_u32(stage_addr, packed_latent)
-                    if launch_rows_stride > Int64(0):
-                        launch_addr = (
-                            Int64(launch_rows.toint())
-                            + row * (launch_rows_stride * Int64(2))
-                            + Int64(tid) * Int64(4)
-                        )
-                        st_global_u32(launch_addr, packed_latent)
-                zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
-                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
-                    cute.arch.sync_threads()
-                store_mla_int_latent_group64(record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout)
-                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
-                    cute.arch.sync_threads()
-                    finish_mla_int_i4_zps(record, tid, zp_smem, layout=self.kv_layout)
-                if warp_id == Int32(0):
-                    pair = Int64(lane)
-                    angle = _video_mrope_position(
-                        positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
-                    ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle, rope_mscale)
-                    x0 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2)])
-                    x1 = Float32(kv_a[kva_base + Int64(512) + pair * Int64(2) + Int64(1)])
-                    r0 = _bf16(x0 * c - x1 * s)
-                    r1 = _bf16(x1 * c + x0 * s)
-                    store_mla_rope_and_pad(record, r0, r1, lane, layout=self.kv_layout, strided32=False)
-                    if cutlass.const_expr(self.is_bms):
-                        if in_page == Int64(0):
-                            zero_mla_bms_headers(page_base, self.record_bytes, lane)
+    @cute.jit
+    def __call__(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        slots: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        kv_cache: cute.Pointer,
+        rows: Int32,
+        rope_mscale: Float32,
+        stream: cuda.CUstream,
+    ):
+        self._launch_split(
+            q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
+            rows, rope_mscale, stream,
+        )
 
 
 class _Ling33RankNormPackLive:
@@ -1919,7 +1445,7 @@ class _Ling33RankNormPackLive:
         rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self.inner._launch(
+        self.inner._launch_split(
             q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
             rows, rope_mscale, stream, live_rows_ptr=live_rows_ptr,
         )
@@ -1950,7 +1476,7 @@ class _Ling33RankNormPackBms:
         rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self.inner._launch(
+        self.inner._launch_split(
             q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
             rows, rope_mscale, stream,
             staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
@@ -1984,7 +1510,7 @@ class _Ling33RankNormPackBmsLive:
         rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self.inner._launch(
+        self.inner._launch_split(
             q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
             rows, rope_mscale, stream, live_rows_ptr=live_rows_ptr,
             staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
@@ -2323,178 +1849,7 @@ class BatchedBf16GateUvGemm(BatchedBf16Gemm):
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        a_t = cute.make_tensor(
-            a, cute.make_layout((rows, self.k, self.batch), stride=(self.a_row, 1, self.a_batch))
-        )
-        w_t = cute.make_tensor(
-            w, cute.make_layout((self.n, self.k, self.batch), stride=(self.k, 1, self.n * self.k))
-        )
-        o_t = cute.make_tensor(
-            out, cute.make_layout((rows, self.n, self.batch), stride=(self.o_row, 1, self.o_batch))
-        )
-        s_a, s_b = self._smem_layouts()
-        tiled_mma = self._tiled_mma()
-        storage = self._storage(s_a, s_b)
-        tma_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            a_t,
-            cute.slice_(s_a, (None, None, 0)),
-            (self.tile_m, self.tile_k),
-            num_multicast=1,
-        )
-        tma_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            w_t,
-            cute.slice_(s_b, (None, None, 0)),
-            (self.tile_n, self.tile_k),
-            num_multicast=1,
-        )
-        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        self.gate_kernel(
-            tma_tensor_a,
-            tma_tensor_b,
-            o_t,
-            g_logits,
-            tma_a,
-            tma_b,
-            s_a,
-            s_b,
-            tiled_mma,
-            storage,
-            rows,
-            live_rows_ptr,
-        ).launch(
-            grid=(grid_m, self.n_tiles, self.batch),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-
-    @cute.kernel
-    def gate_kernel(
-        self,
-        source: cute.Tensor,
-        weight: cute.Tensor,
-        output: cute.Tensor,
-        g_logits: cute.Pointer,
-        tma_atom_a: cute.CopyAtom,
-        tma_atom_b: cute.CopyAtom,
-        s_a_layout: cute.ComposedLayout,
-        s_b_layout: cute.ComposedLayout,
-        tiled_mma: cute.TiledMma,
-        SharedStorage: cutlass.Constexpr,
-        num_tokens: Int32,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        tidx, _, _ = cute.arch.thread_idx()
-        m_tile, n_tile, batch = cute.arch.block_idx()
-        live_tokens = num_tokens
-        if cutlass.const_expr(live_rows_ptr is not None):
-            live_tokens = load_live_rows(num_tokens, live_rows_ptr)
-            if Int32(m_tile) * Int32(self.tile_m) >= live_tokens:
-                exit_thread()
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if warp_idx == 0:
-            cpasync.prefetch_descriptor(tma_atom_a)
-            cpasync.prefetch_descriptor(tma_atom_b)
-        smem = utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
-        s_a = storage.sA.get_tensor(s_a_layout.outer, swizzle=s_a_layout.inner)
-        s_b = storage.sB.get_tensor(s_b_layout.outer, swizzle=s_b_layout.inner)
-        tma_bytes = (self.tile_m + self.tile_n) * self.tile_k * cutlass.BFloat16.width // 8
-        load_pipeline = pipeline.PipelineTmaAsync.create(
-            num_stages=self.num_stages,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.num_compute_warps),
-            tx_count=tma_bytes,
-            barrier_storage=storage.mbar_ptr.data_ptr(),
-            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
-        )
-        cute.arch.sync_threads()
-        g_a = cute.local_tile(source, (self.tile_m, self.tile_k), (None, None, None))
-        g_b = cute.local_tile(weight, (self.tile_n, self.tile_k), (None, None, None))
-        cta_layout = cute.make_layout(1)
-        t_as, t_ag = cpasync.tma_partition(
-            tma_atom_a, 0, cta_layout, cute.group_modes(s_a, 0, 2), cute.group_modes(g_a, 0, 2)
-        )
-        t_bs, t_bg = cpasync.tma_partition(
-            tma_atom_b, 0, cta_layout, cute.group_modes(s_b, 0, 2), cute.group_modes(g_b, 0, 2)
-        )
-        if warp_idx < Int32(self.num_compute_warps):
-            consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_stages)
-            thr_mma = tiled_mma.get_slice(tidx)
-            t_csa = thr_mma.partition_A(s_a)
-            t_csb = thr_mma.partition_B(s_b)
-            t_cra = thr_mma.make_fragment_A(t_csa[None, None, None, 0])
-            t_crb = thr_mma.make_fragment_B(t_csb[None, None, None, 0])
-            acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((self.tile_m, self.tile_n)), Float32)
-            acc.fill(0.0)
-            copy_a = cute.make_tiled_copy_A(
-                cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16),
-                tiled_mma,
-            ).get_slice(tidx)
-            copy_b = cute.make_tiled_copy_B(
-                cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16),
-                tiled_mma,
-            ).get_slice(tidx)
-            t_ssa = copy_a.partition_S(s_a)
-            t_ssb = copy_b.partition_S(s_b)
-            for _k in cutlass.range(self.k_tiles, unroll_full=False):
-                load_pipeline.consumer_wait(consumer_state)
-                shared_a = t_ssa[None, None, None, consumer_state.index]
-                shared_b = t_ssb[None, None, None, consumer_state.index]
-                target_a = copy_a.retile(t_cra)
-                target_b = copy_b.retile(t_crb)
-                cute.copy(copy_a, shared_a[None, None, 0], target_a[None, None, 0])
-                cute.copy(copy_b, shared_b[None, None, 0], target_b[None, None, 0])
-                for kk in cutlass.range_constexpr(cute.size(shared_a.shape[2])):
-                    if kk < cute.size(shared_a.shape[2]) - 1:
-                        cute.copy(copy_a, shared_a[None, None, kk + 1], target_a[None, None, kk + 1])
-                        cute.copy(copy_b, shared_b[None, None, kk + 1], target_b[None, None, kk + 1])
-                    cute.gemm(thr_mma, acc, t_cra[None, None, kk], t_crb[None, None, kk], acc)
-                cute.arch.fence_view_async_shared()
-                load_pipeline.consumer_release(consumer_state)
-                consumer_state.advance()
-            coordinates = thr_mma.partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n)))
-            base = Int64(output.iterator.toint())
-            m_reps = cute.size(acc, mode=[1])
-            n_reps = cute.size(acc, mode=[2])
-            for m_idx in cutlass.range_constexpr(m_reps):
-                for half in cutlass.range_constexpr(2):
-                    v_base = 2 * half
-                    token = m_tile * Int32(self.tile_m) + coordinates[(v_base, m_idx, 0)][0]
-                    if token < live_tokens:
-                        g_val = Float32(g_logits[Int64(token) * Int64(self.batch) + Int64(batch)])
-                        sig = _bf16(_sigmoid(g_val))
-                        for n_idx in cutlass.range_constexpr(n_reps):
-                            column = n_tile * Int32(self.tile_n) + coordinates[(v_base, m_idx, n_idx)][1]
-                            v0 = _mul(_bf16(acc[(v_base, m_idx, n_idx)]), sig)
-                            v1 = _mul(_bf16(acc[(v_base + 1, m_idx, n_idx)]), sig)
-                            at = (
-                                Int64(token) * Int64(self.o_row)
-                                + Int64(batch) * Int64(self.o_batch)
-                                + Int64(column)
-                            ) * Int64(2)
-                            st_global_u32(base + at, pack_f32x2_to_bfloat2(v0, v1))
-        elif warp_idx == Int32(self.producer_warp):
-            producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_stages)
-            for k_tile in cutlass.range(self.k_tiles, unroll_full=False):
-                load_pipeline.producer_acquire(producer_state)
-                cute.copy(
-                    tma_atom_a,
-                    t_ag[(None, m_tile, k_tile, batch)],
-                    t_as[(None, producer_state.index)],
-                    tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
-                )
-                cute.copy(
-                    tma_atom_b,
-                    t_bg[(None, n_tile, k_tile, batch)],
-                    t_bs[(None, producer_state.index)],
-                    tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
-                )
-                load_pipeline.producer_commit(producer_state)
-                producer_state.advance()
-            load_pipeline.producer_tail(producer_state)
+        self._launch(a, w, out, rows, stream, live_rows_ptr=live_rows_ptr, g_logits=g_logits)
 
 
 class _Ling33MlaGateUvBf16:
@@ -2846,15 +2201,13 @@ def compile_ling33_add_rmsnorm_aot(
     )
 
 
-class Ling33KdaConvPrep:
+class Ling33KdaConvPrep(GlmfKdaConvPrep):
     """Fused Ling KDA conv + SiLU(BF16) + L2-norm(q/k -> BF16) + lower-bound decay + FP32 beta
     + speculative replay writer reading ``(q, k, v, decay, beta)`` directly (zero ``_ProjectedKdaPack``).
 
-    Preserves Ling frozen L1b (#514) rounding points bit-for-bit:
-    - ``kda_conv_round = "bf16"``
-    - ``kda_l2_eps = 1e-6``, ``kda_qk_round = "bf16"`` (before ``128^-0.5`` q scaling)
-    - ``kda_gate = "lower_bound"`` (``-5.0 * sigmoid(exp(A_log) * (decay + dt_bias))``)
-    - ``kda_beta = "f32"`` (FP32 ``sigmoid(beta)``, NO BF16 rounding)
+    Parameterized :class:`GlmfKdaConvPrep` preserving Ling frozen L1b (#514) rounding points
+    bit-for-bit: ``kda_conv_round="bf16"``, ``kda_l2_eps=1e-6``, ``kda_qk_round="bf16"``
+    (before ``128^-0.5`` q scaling), ``kda_gate="lower_bound"``, and FP32 ``sigmoid(beta)``.
     """
 
     def __init__(
@@ -2866,15 +2219,17 @@ class Ling33KdaConvPrep:
         round_qk: bool = True,
         replay_rows: int = REPLAY_ROWS,
     ):
-        self.heads = int(heads)
-        self.width = self.heads * KDA_HEAD
-        self.channels = 3 * self.width
-        self.lower_bound = float(lower_bound)
-        self.eps = float(eps)
-        self.scale = KDA_HEAD ** -0.5
-        self.round_qk = bool(round_qk)
-        self.replay_rows = int(replay_rows)
-        self.beta_off, self.proj_off, _ = kda_replay_layout(self.heads, self.channels, self.replay_rows)
+        super().__init__(
+            heads=heads,
+            lower_bound=lower_bound,
+            fab_stride=int(heads),
+            fg_stride=int(heads) * KDA_HEAD,
+            eps=eps,
+            replay_rows=replay_rows,
+            beta_offset=0,
+            round_qk=round_qk,
+            round_beta=False,
+        )
 
     @cute.jit
     def __call__(
@@ -2928,54 +2283,6 @@ class Ling33KdaConvPrep:
                 live_rows_ptr,
             ).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
-    @cute.jit
-    def _conv_silu_4(
-        self,
-        src_base: Int64,
-        conv_w: cute.Tensor,
-        state: cute.Tensor,
-        first: Int64,
-        rel: Int64,
-        slot: Int64,
-        part_off: cutlass.Constexpr,
-        col_k0: Int64,
-        replay_proj_row: Int64,
-        spec: Int32,
-    ) -> tuple[Float32, Float32, Float32, Float32]:
-        d = Int64(self.width)
-        ch0 = Int64(part_off) + col_k0
-        acc = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-        for i in cutlass.range_constexpr(4):
-            acc[i] = Float32(0.0)
-        for j in cutlass.range_constexpr(CONV_TAPS):
-            s = rel - Int64(CONV_TAPS - 1 - j)
-            x0, x1, x2, x3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-            if s >= Int64(0):
-                addr = src_base + ((first + s) * d + col_k0) * Int64(2)
-                w0, w1 = ld_global_v2_u32(addr)
-                if cutlass.const_expr(j == CONV_TAPS - 1):
-                    if spec != Int32(0):
-                        st_global_v2_u32(replay_proj_row + ch0 * Int64(2), w0, w1)
-                x0, x1 = _bf16_lo(w0), _bf16_hi(w0)
-                x2, x3 = _bf16_lo(w1), _bf16_hi(w1)
-            elif slot >= Int64(0):
-                st_r = Int64(CONV_TAPS - 1) + s
-                x0 = Float32(state[st_r, ch0 + Int64(0)])
-                x1 = Float32(state[st_r, ch0 + Int64(1)])
-                x2 = Float32(state[st_r, ch0 + Int64(2)])
-                x3 = Float32(state[st_r, ch0 + Int64(3)])
-            acc[0] = acc[0] + Float32(conv_w[ch0 + Int64(0), j]) * x0
-            acc[1] = acc[1] + Float32(conv_w[ch0 + Int64(1), j]) * x1
-            acc[2] = acc[2] + Float32(conv_w[ch0 + Int64(2), j]) * x2
-            acc[3] = acc[3] + Float32(conv_w[ch0 + Int64(3), j]) * x3
-        s0 = div_rn_f32(acc[0], Float32(1.0) + cute.math.exp(-acc[0], fastmath=False))
-        s1 = div_rn_f32(acc[1], Float32(1.0) + cute.math.exp(-acc[1], fastmath=False))
-        s2 = div_rn_f32(acc[2], Float32(1.0) + cute.math.exp(-acc[2], fastmath=False))
-        s3 = div_rn_f32(acc[3], Float32(1.0) + cute.math.exp(-acc[3], fastmath=False))
-        p0 = pack_f32x2_to_bfloat2(s0, s1)
-        p1 = pack_f32x2_to_bfloat2(s2, s3)
-        return _bf16_lo(p0), _bf16_hi(p0), _bf16_lo(p1), _bf16_hi(p1)
-
     @cute.kernel
     def kernel(
         self,
@@ -3000,374 +2307,27 @@ class Ling33KdaConvPrep:
         rows: Int32,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        row = Int64(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
-        head = Int64(cute.arch.block_idx()[1])
-        lane = Int32(cute.arch.thread_idx()[0])
-        k0 = Int64(lane) * Int64(4)
-        col = head * Int64(KDA_HEAD)
-        col_k0 = col + k0
-
-        first = Int64(seq_first[row])
-        slot = Int64(slots[row])
-        rel = row - first
-        state = _conv_state(conv_state, slot, self.channels)
-
-        r_base = Int64(replay_ptr.toint())
-        replay_proj_row = r_base + Int64(self.proj_off) + row * Int64(self.channels * 2)
-
-        q0, q1, q2, q3 = self._conv_silu_4(
-            Int64(q_in.toint()), conv_w, state, first, rel, slot, 0, col_k0, replay_proj_row, spec
-        )
-        k0v, k1v, k2v, k3v = self._conv_silu_4(
-            Int64(k_in.toint()), conv_w, state, first, rel, slot, self.width, col_k0, replay_proj_row, spec
-        )
-        v0, v1, v2, v3 = self._conv_silu_4(
-            Int64(v_in.toint()), conv_w, state, first, rel, slot, 2 * self.width, col_k0, replay_proj_row, spec
+        self._kernel_body(
+            q_in, k_in, v_in, beta_in, decay_in, conv_w, a_log, dt_bias, conv_state, slots,
+            seq_first, q_prep, k_prep, decay_prep, v_prep, beta_prep, replay_ptr,
+            spec, rows, live_rows_ptr,
         )
 
-        q_sq = Float32(0.0)
-        q_sq = q_sq + q0 * q0
-        q_sq = q_sq + q1 * q1
-        q_sq = q_sq + q2 * q2
-        q_sq = q_sq + q3 * q3
 
-        k_sq = Float32(0.0)
-        k_sq = k_sq + k0v * k0v
-        k_sq = k_sq + k1v * k1v
-        k_sq = k_sq + k2v * k2v
-        k_sq = k_sq + k3v * k3v
-
-        rate = cute.math.exp(Float32(a_log[head]), fastmath=False)
-        gw0, gw1 = ld_global_v2_u32(
-            Int64(decay_in.toint()) + (row * Int64(self.width) + col_k0) * Int64(2)
-        )
-        g0, g1 = _bf16_lo(gw0), _bf16_hi(gw0)
-        g2, g3 = _bf16_lo(gw1), _bf16_hi(gw1)
-
-        d0 = cute.math.exp(
-            Float32(self.lower_bound) * _sigmoid(rate * (g0 + Float32(dt_bias[col_k0 + Int64(0)]))),
-            fastmath=False,
-        )
-        d1 = cute.math.exp(
-            Float32(self.lower_bound) * _sigmoid(rate * (g1 + Float32(dt_bias[col_k0 + Int64(1)]))),
-            fastmath=False,
-        )
-        d2 = cute.math.exp(
-            Float32(self.lower_bound) * _sigmoid(rate * (g2 + Float32(dt_bias[col_k0 + Int64(2)]))),
-            fastmath=False,
-        )
-        d3 = cute.math.exp(
-            Float32(self.lower_bound) * _sigmoid(rate * (g3 + Float32(dt_bias[col_k0 + Int64(3)]))),
-            fastmath=False,
-        )
-
-        q_norm = cute.math.sqrt(_warp_sum(q_sq) + Float32(self.eps), fastmath=False)
-        k_norm = cute.math.sqrt(_warp_sum(k_sq) + Float32(self.eps), fastmath=False)
-
-        scale = Float32(self.scale)
-        if cutlass.const_expr(self.round_qk):
-            q0 = _bf16(div_rn_f32(q0, q_norm)) * scale
-            q1 = _bf16(div_rn_f32(q1, q_norm)) * scale
-            q2 = _bf16(div_rn_f32(q2, q_norm)) * scale
-            q3 = _bf16(div_rn_f32(q3, q_norm)) * scale
-
-            k0v = _bf16(div_rn_f32(k0v, k_norm))
-            k1v = _bf16(div_rn_f32(k1v, k_norm))
-            k2v = _bf16(div_rn_f32(k2v, k_norm))
-            k3v = _bf16(div_rn_f32(k3v, k_norm))
-        else:
-            q0 = div_rn_f32(q0, q_norm) * scale
-            q1 = div_rn_f32(q1, q_norm) * scale
-            q2 = div_rn_f32(q2, q_norm) * scale
-            q3 = div_rn_f32(q3, q_norm) * scale
-
-            k0v = div_rn_f32(k0v, k_norm)
-            k1v = div_rn_f32(k1v, k_norm)
-            k2v = div_rn_f32(k2v, k_norm)
-            k3v = div_rn_f32(k3v, k_norm)
-
-        # Ling frozen L1b: FP32 sigmoid(beta), NO BF16 rounding.
-        beta = _sigmoid(Float32(beta_in[row, head]))
-
-        elem_off_f32 = (row * Int64(self.width) + col_k0) * Int64(4)
-        st_global_v4_f32(Int64(q_prep.toint()) + elem_off_f32, q0, q1, q2, q3)
-
-        if spec != Int32(0):
-            rh_base = r_base + ((row * Int64(self.heads) + head) * Int64(3 * KDA_HEAD) + k0) * Int64(4)
-            st_global_v4_f32(rh_base, k0v, k1v, k2v, k3v)
-            st_global_v4_f32(rh_base + Int64(KDA_HEAD * 4), d0, d1, d2, d3)
-            st_global_v4_f32(rh_base + Int64(2 * KDA_HEAD * 4), v0, v1, v2, v3)
-            if lane == Int32(0):
-                replay_beta = _replay_beta(r_base + Int64(self.beta_off), self.heads, self.replay_rows)
-                replay_beta[row, head] = beta
-        else:
-            st_global_v4_f32(Int64(k_prep.toint()) + elem_off_f32, k0v, k1v, k2v, k3v)
-            st_global_v4_f32(Int64(decay_prep.toint()) + elem_off_f32, d0, d1, d2, d3)
-            v_addr = Int64(v_prep.toint()) + (row * Int64(self.width) + col_k0) * Int64(2)
-            st_global_v2_u32(v_addr, pack_f32x2_to_bfloat2(v0, v1), pack_f32x2_to_bfloat2(v2, v3))
-            if lane == Int32(0):
-                beta_prep[row, head] = beta
-
-
-class Ling33KdaRecurrentFast:
+class Ling33KdaRecurrentFast(GlmfKdaRecurrentFast):
     """High-occupancy vectorized KDA recurrence (1 v-row per warp, FP32 & BF16 state, ``Int64`` addressing).
 
-    Grid ``(heads, 16, 1)`` = 1024 CTAs (TP1 64H) / 512 CTAs (TP2 32H), 256 threads (8 warps).
-    Bit-exact with ``GlmfKdaRecurrent`` for both FP32 and BF16 state dtypes.
+    Parameterized :class:`GlmfKdaRecurrentFast`: grid ``(heads, 16, 1)``, 256 threads (8 warps),
+    bit-exact with ``GlmfKdaRecurrent`` for both FP32 and BF16 state dtypes.
     """
 
-    threads = 256
-    v_block = 8
-
     def __init__(self, *, heads: int, state_bytes: int = 4, replay_rows: int = REPLAY_ROWS):
-        if state_bytes not in (2, 4):
-            raise ValueError(f"state_bytes must be 2 or 4, got {state_bytes!r}")
-        self.heads = int(heads)
-        self.width = self.heads * KDA_HEAD
-        self.state_bytes = int(state_bytes)
-        self.replay_rows = int(replay_rows)
-        self.beta_off, _, _ = kda_replay_layout(self.heads, 3 * self.width, self.replay_rows)
-
-    @cute.jit
-    def __call__(
-        self,
-        q_prep: cute.Pointer,
-        k_prep: cute.Pointer,
-        decay_prep: cute.Pointer,
-        v_prep: cute.Pointer,
-        beta_prep: cute.Pointer,
-        state: cute.Pointer,
-        slots: cute.Pointer,
-        out: cute.Pointer,
-        replay: cute.Pointer,
-        spec: Int32,
-        rows: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if rows > Int32(0):
-            m = Int64(rows)
-            d = self.width
-            self.kernel(
-                q_prep,
-                k_prep,
-                decay_prep,
-                cute.make_tensor(v_prep, cute.make_layout((m, d), stride=(d, 1))),
-                cute.make_tensor(beta_prep, cute.make_layout((m, self.heads), stride=(self.heads, 1))),
-                state,
-                cute.make_tensor(slots, cute.make_layout((m,))),
-                cute.make_tensor(out, cute.make_layout((m, d), stride=(d, 1))),
-                replay,
-                spec,
-                rows,
-                live_rows_ptr,
-            ).launch(
-                grid=(self.heads, KDA_HEAD // self.v_block, 1),
-                block=(self.threads, 1, 1),
-                stream=stream,
-            )
-
-    @cute.jit
-    def _state_row_addr(self, state: cute.Pointer, slot: Int64, head: Int64, v_row: Int64, k0: Int64) -> Int64:
-        elem = ((slot * Int64(self.heads) + head) * Int64(KDA_HEAD) + v_row) * Int64(KDA_HEAD) + k0
-        return Int64(state.toint()) + elem * Int64(self.state_bytes)
-
-    @cute.jit
-    def _load_state(self, state: cute.Pointer, slot: Int64, head: Int64, v_row: Int64, k0: Int64):
-        addr = self._state_row_addr(state, slot, head, v_row, k0)
-        if cutlass.const_expr(self.state_bytes == 4):
-            return ld_global_v4_f32(addr)
-        w0, w1 = ld_global_v2_u32(addr)
-        return _bf16_lo(w0), _bf16_hi(w0), _bf16_lo(w1), _bf16_hi(w1)
-
-    @cute.jit
-    def _store_state(
-        self,
-        state: cute.Pointer,
-        slot: Int64,
-        head: Int64,
-        v_row: Int64,
-        k0: Int64,
-        s0: Float32,
-        s1: Float32,
-        s2: Float32,
-        s3: Float32,
-    ):
-        addr = self._state_row_addr(state, slot, head, v_row, k0)
-        if cutlass.const_expr(self.state_bytes == 4):
-            st_global_v4_f32(addr, s0, s1, s2, s3)
-        else:
-            st_global_v2_u32(addr, pack_f32x2_to_bfloat2(s0, s1), pack_f32x2_to_bfloat2(s2, s3))
-
-    @cute.kernel
-    def kernel(
-        self,
-        q_prep: cute.Pointer,
-        k_prep: cute.Pointer,
-        decay_prep: cute.Pointer,
-        v_prep: cute.Tensor,
-        beta_prep: cute.Tensor,
-        state: cute.Pointer,
-        slots: cute.Tensor,
-        out: cute.Tensor,
-        replay_ptr: cute.Pointer,
-        spec: Int32,
-        rows: Int32,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        live = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            live = load_live_rows(rows, live_rows_ptr)
-        head = Int64(cute.arch.block_idx()[0])
-        tidx = Int32(cute.arch.thread_idx()[0])
-        warp_id = tidx >> Int32(5)
-        lane = tidx & Int32(31)
-        v_row = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(warp_id)
-        k0 = Int64(lane) * Int64(4)
-        col = head * Int64(KDA_HEAD)
-        col_k0 = col + k0
-
-        s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        q_base = Int64(q_prep.toint()) + col_k0 * Int64(4)
-        q_row_stride = Int64(self.width * 4)
-
-        if spec != Int32(0):
-            r_base = Int64(replay_ptr.toint())
-            r_row_stride = Int64(self.heads * 3 * KDA_HEAD * 4)
-            r_head_k = r_base + (head * Int64(3 * KDA_HEAD) + k0) * Int64(4)
-            r_head_d = r_head_k + Int64(KDA_HEAD * 4)
-            r_head_v = r_base + (head * Int64(3 * KDA_HEAD) + Int64(2 * KDA_HEAD) + v_row) * Int64(4)
-            r_beta_base = r_base + Int64(self.beta_off) + head * Int64(4)
-            r_beta_stride = Int64(self.heads * 4)
-
-            current = Int64(-1)
-            if live > Int32(0):
-                slot0 = Int64(slots[Int64(0)])
-                if slot0 >= Int64(0):
-                    s0, s1, s2, s3 = self._load_state(state, slot0, head, v_row, k0)
-                current = slot0
-
-                q0, q1, q2, q3 = ld_global_v4_f32(q_base)
-                k0v, k1v, k2v, k3v = ld_global_v4_f32(r_head_k)
-                d0, d1, d2, d3 = ld_global_v4_f32(r_head_d)
-                v_cur = ld_global_nc_f32(r_head_v)
-                b_cur = ld_global_nc_f32(r_beta_base)
-
-                for t in cutlass.range(live, unroll=1):
-                    row = Int64(t)
-                    if t > Int32(0):
-                        slot = Int64(slots[row])
-                        if slot != current:
-                            if slot >= Int64(0):
-                                s0, s1, s2, s3 = self._load_state(state, slot, head, v_row, k0)
-                            else:
-                                s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                            current = slot
-
-                    nq0, nq1, nq2, nq3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                    nk0, nk1, nk2, nk3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                    nd0, nd1, nd2, nd3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                    nv, nb = Float32(0.0), Float32(0.0)
-                    if t + Int32(1) < live:
-                        nr = row + Int64(1)
-                        nq0, nq1, nq2, nq3 = ld_global_v4_f32(q_base + nr * q_row_stride)
-                        nk0, nk1, nk2, nk3 = ld_global_v4_f32(r_head_k + nr * r_row_stride)
-                        nd0, nd1, nd2, nd3 = ld_global_v4_f32(r_head_d + nr * r_row_stride)
-                        nv = ld_global_nc_f32(r_head_v + nr * r_row_stride)
-                        nb = ld_global_nc_f32(r_beta_base + nr * r_beta_stride)
-
-                    s0 = s0 * d0
-                    memory = Float32(0.0) + s0 * k0v
-                    s1 = s1 * d1
-                    memory = memory + s1 * k1v
-                    s2 = s2 * d2
-                    memory = memory + s2 * k2v
-                    s3 = s3 * d3
-                    memory = memory + s3 * k3v
-
-                    delta = (v_cur - _warp_sum(memory)) * b_cur
-
-                    s0 = s0 + k0v * delta
-                    o = Float32(0.0) + s0 * q0
-                    s1 = s1 + k1v * delta
-                    o = o + s1 * q1
-                    s2 = s2 + k2v * delta
-                    o = o + s2 * q2
-                    s3 = s3 + k3v * delta
-                    o = o + s3 * q3
-
-                    o = _warp_sum(o)
-                    if lane == Int32(0):
-                        out[row, col + v_row] = o.to(BFloat16)
-
-                    if cutlass.const_expr(self.state_bytes == 2):
-                        p0 = pack_f32x2_to_bfloat2(s0, s1)
-                        p1 = pack_f32x2_to_bfloat2(s2, s3)
-                        s0, s1 = _bf16_lo(p0), _bf16_hi(p0)
-                        s2, s3 = _bf16_lo(p1), _bf16_hi(p1)
-
-                    if t + Int32(1) < live:
-                        q0, q1, q2, q3 = nq0, nq1, nq2, nq3
-                        k0v, k1v, k2v, k3v = nk0, nk1, nk2, nk3
-                        d0, d1, d2, d3 = nd0, nd1, nd2, nd3
-                        v_cur, b_cur = nv, nb
-        else:
-            k_base = Int64(k_prep.toint()) + col_k0 * Int64(4)
-            d_base = Int64(decay_prep.toint()) + col_k0 * Int64(4)
-            current = Int64(-1)
-            for t in cutlass.range(live, unroll=1):
-                row = Int64(t)
-                slot = Int64(slots[row])
-                if slot != current:
-                    if current >= Int64(0):
-                        self._store_state(state, current, head, v_row, k0, s0, s1, s2, s3)
-                    if slot >= Int64(0):
-                        s0, s1, s2, s3 = self._load_state(state, slot, head, v_row, k0)
-                    else:
-                        s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                    current = slot
-
-                q0, q1, q2, q3 = ld_global_v4_f32(q_base + row * q_row_stride)
-                k0v, k1v, k2v, k3v = ld_global_v4_f32(k_base + row * q_row_stride)
-                d0, d1, d2, d3 = ld_global_v4_f32(d_base + row * q_row_stride)
-                v_cur = Float32(v_prep[row, col + v_row])
-                b_cur = Float32(beta_prep[row, head])
-
-                s0 = s0 * d0
-                memory = Float32(0.0) + s0 * k0v
-                s1 = s1 * d1
-                memory = memory + s1 * k1v
-                s2 = s2 * d2
-                memory = memory + s2 * k2v
-                s3 = s3 * d3
-                memory = memory + s3 * k3v
-
-                delta = (v_cur - _warp_sum(memory)) * b_cur
-
-                s0 = s0 + k0v * delta
-                o = Float32(0.0) + s0 * q0
-                s1 = s1 + k1v * delta
-                o = o + s1 * q1
-                s2 = s2 + k2v * delta
-                o = o + s2 * q2
-                s3 = s3 + k3v * delta
-                o = o + s3 * q3
-
-                o = _warp_sum(o)
-                if lane == Int32(0):
-                    out[row, col + v_row] = o.to(BFloat16)
-
-                if cutlass.const_expr(self.state_bytes == 2):
-                    p0 = pack_f32x2_to_bfloat2(s0, s1)
-                    p1 = pack_f32x2_to_bfloat2(s2, s3)
-                    s0, s1 = _bf16_lo(p0), _bf16_hi(p0)
-                    s2, s3 = _bf16_lo(p1), _bf16_hi(p1)
-
-            if current >= Int64(0):
-                self._store_state(state, current, head, v_row, k0, s0, s1, s2, s3)
+        super().__init__(
+            heads=heads,
+            replay_rows=replay_rows,
+            state_bytes=state_bytes,
+            guard_rows=True,
+        )
 
 
 def ling33_kda_fast_scratch_bytes(g: LingKdaGeometry, rows: int) -> int:

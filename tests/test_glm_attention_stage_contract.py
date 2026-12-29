@@ -152,7 +152,12 @@ def test_batched_weight_policy_is_explicit_and_preserves_default_key():
     assert base.key() == (512, 256, 64, 16384, 256, 32768, 512, 4, 128, 3)
     assert hinted.key() == base.key() + ("weight_last_m_l2",)
     kernel = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "kernel")
-    gates = [n for n in ast.walk(kernel) if isinstance(n, ast.If)
+    body = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_kernel_body")
+    assert any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_kernel_body"
+        for n in ast.walk(kernel)
+    )
+    gates = [n for n in ast.walk(body) if isinstance(n, ast.If)
              and ast.unparse(n.test) == "cutlass.const_expr(self.weight_evict_first)"]
     assert len(gates) == 1
     assert "cache_policy" not in ast.unparse(gates[0].orelse[0])

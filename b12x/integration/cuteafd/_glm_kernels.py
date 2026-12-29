@@ -156,8 +156,11 @@ class GlmAddRmsNorm:
 
     threads = 256
 
-    def __init__(self, width: int, eps: float, *, head_split: bool = False):
+    def __init__(self, width: int, eps: float, *, head_split: bool = False,
+                 round_norm: bool = True, guard_rows: bool = False):
         self.head_split = bool(head_split)
+        self.round_norm = bool(round_norm)
+        self.guard_rows = bool(guard_rows)
         self.width = int(width)
         if self.width % (8 * self.threads):
             raise ValueError("RMSNorm width must be a multiple of 8 * CTA width")
@@ -169,12 +172,13 @@ class GlmAddRmsNorm:
     def _launch(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
                 weight: cute.Pointer, out: cute.Pointer, rows: Int32, deltas: Int32,
                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(residual, delta0, delta1, weight, out, deltas).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
-        else:
-            self.kernel(residual, delta0, delta1, weight, out, deltas, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        if cutlass.const_expr(not self.guard_rows) or rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(residual, delta0, delta1, weight, out, deltas).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(residual, delta0, delta1, weight, out, deltas, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
@@ -241,7 +245,10 @@ class GlmAddRmsNorm:
         w = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
         self._load(Int64(weight.toint()), w, True)
         for k in cutlass.range_constexpr(count):
-            values[k] = w[k] * _bf16(values[k] * inv)
+            if cutlass.const_expr(self.round_norm):
+                values[k] = w[k] * _bf16(values[k] * inv)
+            else:
+                values[k] = values[k] * inv * w[k]
         self._store(Int64(out.toint()) + row, values)
 
 
@@ -893,8 +900,9 @@ class BatchedBf16Gemm:
         return cute.struct(SharedStorage)
 
     @cute.jit
-    def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+    def _launch(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                g_logits: cute.Pointer | None = None):
         a_t = cute.make_tensor(a, cute.make_layout((rows, self.k, self.batch),
                                                     stride=(self.a_row, 1, self.a_batch)))
         w_t = cute.make_tensor(w, cute.make_layout((self.n, self.k, self.batch),
@@ -911,16 +919,28 @@ class BatchedBf16Gemm:
             cpasync.CopyBulkTensorTileG2SOp(), w_t, cute.slice_(s_b, (None, None, 0)),
             (self.tile_n, self.tile_k), num_multicast=1)
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        self.kernel(tma_tensor_a, tma_tensor_b, o_t, tma_a, tma_b, s_a, s_b, tiled_mma, storage,
-                    rows, live_rows_ptr).launch(grid=(grid_m, self.n_tiles, self.batch),
-                                                block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        if cutlass.const_expr(g_logits is None):
+            self.kernel(tma_tensor_a, tma_tensor_b, o_t, tma_a, tma_b, s_a, s_b, tiled_mma, storage,
+                        rows, live_rows_ptr).launch(grid=(grid_m, self.n_tiles, self.batch),
+                                                    block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        else:
+            self.gate_kernel(tma_tensor_a, tma_tensor_b, o_t, g_logits, tma_a, tma_b, s_a, s_b, tiled_mma, storage,
+                             rows, live_rows_ptr).launch(grid=(grid_m, self.n_tiles, self.batch),
+                                                         block=[self.num_threads, 1, 1], stream=stream,
+                                                         min_blocks_per_mp=1)
 
-    @cute.kernel
-    def kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor,
-               tma_atom_a: cute.CopyAtom, tma_atom_b: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
-               s_b_layout: cute.ComposedLayout, tiled_mma: cute.TiledMma,
-               SharedStorage: cutlass.Constexpr, num_tokens: Int32,
-               live_rows_ptr: cute.Pointer | None = None):
+    @cute.jit
+    def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self._launch(a, w, out, rows, stream, live_rows_ptr)
+
+    @cute.jit
+    def _kernel_body(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor,
+                     tma_atom_a: cute.CopyAtom, tma_atom_b: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
+                     s_b_layout: cute.ComposedLayout, tiled_mma: cute.TiledMma,
+                     SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+                     live_rows_ptr: cute.Pointer | None = None,
+                     g_logits: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
         live_tokens = num_tokens
@@ -990,13 +1010,30 @@ class BatchedBf16Gemm:
             # Accumulator pairs (2i, 2i + 1) are adjacent columns of one row: one
             # packed BF16x2 store each (the same round-to-nearest conversion).
             base = Int64(output.iterator.toint())
-            for pair in cutlass.range_constexpr(cute.size(acc) // 2):
-                coord = coordinates[2 * pair]
-                token = m_tile * Int32(self.tile_m) + coord[0]
-                column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < live_tokens:
-                    at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
-                    st_global_u32(base + at, pack_f32x2_to_bfloat2(acc[2 * pair], acc[2 * pair + 1]))
+            if cutlass.const_expr(g_logits is None):
+                for pair in cutlass.range_constexpr(cute.size(acc) // 2):
+                    coord = coordinates[2 * pair]
+                    token = m_tile * Int32(self.tile_m) + coord[0]
+                    column = n_tile * Int32(self.tile_n) + coord[1]
+                    if token < live_tokens:
+                        at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
+                        st_global_u32(base + at, pack_f32x2_to_bfloat2(acc[2 * pair], acc[2 * pair + 1]))
+            else:
+                m_reps = cute.size(acc, mode=[1])
+                n_reps = cute.size(acc, mode=[2])
+                for m_idx in cutlass.range_constexpr(m_reps):
+                    for half in cutlass.range_constexpr(2):
+                        v_base = 2 * half
+                        token = m_tile * Int32(self.tile_m) + coordinates[(v_base, m_idx, 0)][0]
+                        if token < live_tokens:
+                            g_val = Float32(g_logits[Int64(token) * Int64(self.batch) + Int64(batch)])
+                            sig = _bf16(div_rn_f32(Float32(1.0), Float32(1.0) + cute.math.exp(-g_val, fastmath=False)))
+                            for n_idx in cutlass.range_constexpr(n_reps):
+                                column = n_tile * Int32(self.tile_n) + coordinates[(v_base, m_idx, n_idx)][1]
+                                v0 = _mul_rn(_bf16(acc[(v_base, m_idx, n_idx)]), sig)
+                                v1 = _mul_rn(_bf16(acc[(v_base + 1, m_idx, n_idx)]), sig)
+                                at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
+                                st_global_u32(base + at, pack_f32x2_to_bfloat2(v0, v1))
         elif warp_idx == Int32(self.producer_warp):
             producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_stages)
             for k_tile in cutlass.range(self.k_tiles, unroll_full=False):
@@ -1017,6 +1054,24 @@ class BatchedBf16Gemm:
                 load_pipeline.producer_commit(producer_state)
                 producer_state.advance()
             load_pipeline.producer_tail(producer_state)
+
+    @cute.kernel
+    def kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor,
+               tma_atom_a: cute.CopyAtom, tma_atom_b: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
+               s_b_layout: cute.ComposedLayout, tiled_mma: cute.TiledMma,
+               SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        self._kernel_body(source, weight, output, tma_atom_a, tma_atom_b, s_a_layout, s_b_layout,
+                          tiled_mma, SharedStorage, num_tokens, live_rows_ptr)
+
+    @cute.kernel
+    def gate_kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor,
+                    g_logits: cute.Pointer, tma_atom_a: cute.CopyAtom, tma_atom_b: cute.CopyAtom,
+                    s_a_layout: cute.ComposedLayout, s_b_layout: cute.ComposedLayout,
+                    tiled_mma: cute.TiledMma, SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+                    live_rows_ptr: cute.Pointer | None = None):
+        self._kernel_body(source, weight, output, tma_atom_a, tma_atom_b, s_a_layout, s_b_layout,
+                          tiled_mma, SharedStorage, num_tokens, live_rows_ptr, g_logits)
 
 
 class BatchedFp8Gemm(BatchedBf16Gemm):
