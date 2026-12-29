@@ -223,8 +223,9 @@ class Qwen4GdnRecurrent:
 
     A CTA owns 8 value rows of one head, each of its 8 warps 1 row, each lane 4
     key columns of that row in registers (128-bit vectorized state loads/stores,
-    1-lane decay/beta broadcast). Its rows run in order; a row whose slot differs
-    from the previous row's stores the previous sequence's state and loads its own.
+    1-lane decay/beta broadcast). Its rows run in order; the first row of a sequence
+    (by ``seq_first``, not by slot: neighbours may both have a negative one) stores
+    the previous sequence's state and loads its own.
 
     Launches of up to ``whole_rows`` rows (the bucket of a live-row program) use
     grid ``(heads, 128 / 8)``: each CTA runs every row. Wider ones use grid
@@ -234,7 +235,8 @@ class Qwen4GdnRecurrent:
     divided, so its arithmetic and every bit are the same in both forms.
 
     Keep the split form at 48 registers or fewer: five of its CTAs then fit one SM, with
-    more only four, which cost 7 to 9 % at 16 requests of 4 rows (CuteAFD #1632).
+    more only four, which cost 7 to 9 % at 16 requests of 4 rows (CuteAFD #1632). The
+    running slot is an Int32 for that reason.
     """
 
     threads = 256
@@ -401,12 +403,13 @@ class Qwen4GdnRecurrent:
 
         # Prefetch the group's first state immediately so DRAM/L2 load overlaps with
         # the tile-0 parallel q/k/decay/beta/v precompute across all 8 warps!
-        current = Int64(slots[Int64(first_row)])
+        current = Int32(slots[Int64(first_row)])
+        start = first_row
         s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        if current >= Int64(0):
+        if current >= Int32(0):
             init_addr = (
                 state_base
-                + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                + ((Int64(current) * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
                 + state_row_off
             )
             s0, s1, s2, s3 = ld_global_v4_f32(init_addr)
@@ -478,26 +481,28 @@ class Qwen4GdnRecurrent:
             # 2. Tight register + SMEM recurrence over the precomputed tile.
             for dt in cutlass.range(tile_len, unroll=1):
                 row = Int64(t0 + dt)
-                slot = Int64(slots[row])
-                if slot != current:
-                    if current >= Int64(0):
+                first = Int32(seq_first[row])
+                if first != start:
+                    slot = Int32(slots[row])
+                    if current >= Int32(0):
                         if spec == Int32(0):
                             old_addr = (
                                 state_base
-                                + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                                + ((Int64(current) * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
                                 + state_row_off
                             )
                             st_global_v4_f32(old_addr, s0, s1, s2, s3)
-                    if slot >= Int64(0):
+                    if slot >= Int32(0):
                         new_addr = (
                             state_base
-                            + ((slot * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                            + ((Int64(slot) * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
                             + state_row_off
                         )
                         s0, s1, s2, s3 = ld_global_v4_f32(new_addr)
                     else:
                         s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                     current = slot
+                    start = first
 
                 sm_off = (dt * Int32(HEAD) + Int32(k0)) * Int32(4)
                 k_0, k_1, k_2, k_3 = ld_shared_v4_f32(s_k_addr + sm_off)
@@ -527,11 +532,11 @@ class Qwen4GdnRecurrent:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
-        if current >= Int64(0):
+        if current >= Int32(0):
             if spec == Int32(0):
                 old_addr = (
                     state_base
-                    + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                    + ((Int64(current) * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
                     + state_row_off
                 )
                 st_global_v4_f32(old_addr, s0, s1, s2, s3)

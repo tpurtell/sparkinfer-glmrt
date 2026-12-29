@@ -154,10 +154,10 @@ class Bench:
         return (self.qkv[at:], self.ba[at:, self.heads:], self.ba[at:], self.a_log, self.dt, state, self.slots[at:],
                 self.first[at:], out[at:], record)
 
-    def expected(self, sequences, spec):
+    def expected(self, sequences, spec, singly=False):
         state, out, record = self.fresh()
         rows = self.tables(sequences)
-        if self.baseline:
+        if self.baseline and not singly:
             self.reference.launch(*self.operands(state, out, record), scalars=(spec, rows))
             return state, out, record
         from b12x.integration.cuteafd._qwen4_gdn_kernels import gdn_replay_layout
@@ -189,11 +189,11 @@ def bench(request):
     return Bench(request.param)
 
 
-def _check(bench, sequences, label, rng):
+def _check(bench, sequences, label, rng, singly=False):
     rows = sum(n for _, n in sequences)
     keeps = [[0] * len(sequences), [n for _, n in sequences], [rng.randint(0, n) for _, n in sequences]]
     for spec in (0, 1):
-        want = bench.expected(sequences, spec)
+        want = bench.expected(sequences, spec, singly)
         for form in ("exact", "live"):
             bucket = rows if form == "exact" else next((b for b in BUCKETS if b > rows), rows)
             got = bench.fresh()
@@ -235,6 +235,19 @@ def test_uneven_rows(bench):
     for n in (8, 9, 16, 17, 63, 64):  # one sequence over several groups, and one that starts on a group's last row
         _check(bench, [(5, n)], f"1x{n}", rng)
         _check(bench, [(3, 7), (5, n), (4, 1)], f"7,{n},1", rng)
+
+
+@pytest.mark.parametrize("sequences", [
+    [(-1, 2), (-1, 3)], [(-1, 4), (-1, 4), (5, 4), (-1, 1), (-1, 3)],  # the whole step in one CTA
+    [(-1, 1)] * 24, [(5, 3), (-1, 2), (-1, 3), (7, 9), (-1, 2), (-1, 6)],  # inside a group
+    [(-1, 8), (-1, 8), (-1, 8)], [(5, 6), (-1, 2), (-1, 6), (-1, 10), (-1, 1), (9, 3)],  # over a group's end
+], ids=str)
+def test_neighbours_without_a_slot_each_start_from_zero(bench, sequences):
+    """Against one launch per sequence: before CuteAFD #1632 the second one inherited the first one's state."""
+    _check(bench, sequences, f"{sequences}", random.Random(1), singly=True)
+    if bench.baseline:
+        want, got = bench.expected(sequences, 0, singly=True), bench.expected(sequences, 0)
+        assert not _same(got[1], want[1]), "the comparison would not notice an inherited state"
 
 
 def test_graph_replays_every_live_count(bench):
