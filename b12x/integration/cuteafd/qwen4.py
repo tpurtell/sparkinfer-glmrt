@@ -123,7 +123,10 @@ def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None, de
     if isinstance(geometry, Qwen4MoeGeometry):
         # One accumulation order from a single token through prefill and verify: the row
         # tiles only retile prefill_config's K16 MMA fold.
-        return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=qwen4moe_decode_tiles(n, k))
+        return TmaBf16Projection(
+            n, k, out_dtype=out_dtype,
+            tiles_by_rows=qwen4moe_decode_tiles(n, k, head_split=geometry.kv_heads == 1),
+        )
     # K = R (320) has no skinny GEMV split (K/8 = 40 threads); the TMA route serves every row count.
     if (k // 8) % 32:
         return TmaBf16Projection(n, k, out_dtype=out_dtype)

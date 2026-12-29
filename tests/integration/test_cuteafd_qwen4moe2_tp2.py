@@ -75,12 +75,16 @@ def test_qwen4moe2_geometry_and_inventory():
     from b12x.integration.cuteafd._common import (
         QWEN4_MOE,
         QWEN4_MOE_TP2,
+        QWEN4_MOE_TP2_DECODE_TILES,
         Qwen4MoeGeometry,
         qwen4_tp2_half,
+        qwen4moe_decode_tiles,
         qwen_core_name,
     )
     from b12x.integration.cuteafd._qwen4_gdn_kernels import gdn_replay_layout
-    from b12x.integration.cuteafd.qwen4 import _shared_rows, shared_scratch_bytes, _align
+    from b12x.integration.cuteafd.qwen4 import _MtpFeedback, _Shared, _shared_rows, shared_scratch_bytes, _align
+    from b12x.integration.cuteafd.qwen4_attention import _AttentionProjection, _AttnO
+    from b12x.integration.cuteafd.qwen4_gdn import _Gdn
     from b12x.integration.cuteafd.qwen4moe_core import (
         compile_qwen4moe_core,
         head_split_program_inventory,
@@ -104,6 +108,23 @@ def test_qwen4moe2_geometry_and_inventory():
     for rows in (1, 64, 4096):
         assert shared_scratch_bytes(h, rows, True) == shared_scratch_bytes(h, rows) - _align(rows * h.hidden * 2)
 
+    # Scoped head-split decode tiles: all 5 half shapes tuned, whole-width (2048, 2048) mtp_feedback untouched.
+    expected_half_shapes = ((6176, 2048), (5248, 2048), (2048, 2048), (513, 2048), (2048, 256))
+    assert set(QWEN4_MOE_TP2_DECODE_TILES) == set(expected_half_shapes)
+    for shape in expected_half_shapes:
+        assert qwen4moe_decode_tiles(*shape, head_split=True) == QWEN4_MOE_TP2_DECODE_TILES[shape]
+        assert qwen4moe_decode_tiles(*shape, head_split=False) == ()
+    assert _MtpFeedback(QWEN4_MOE).fc.tiles_by_rows == ()
+    gdn_h = _Gdn(h, max_rows=64, decode=True, fp32_out=True)
+    assert gdn_h.in_proj.inner.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(6176, 2048)]
+    assert gdn_h.o_proj.fixed_tma and gdn_h.o_proj.inner.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(2048, 2048)]
+    assert _AttentionProjection(h, max_rows=64).proj.inner.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(5248, 2048)]
+    ao_h = _AttnO(h, max_rows=64, fp32_out=True)
+    assert ao_h.o_proj.fixed_tma and ao_h.o_proj.inner.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(2048, 2048)]
+    sh_h = _Shared(h, fp32_out=True)
+    assert sh_h.gate_up.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(513, 2048)]
+    assert sh_h.down.tiles_by_rows == QWEN4_MOE_TP2_DECODE_TILES[(2048, 256)]
+
     base = head_split_program_inventory(include_live=False)
     full = head_split_program_inventory(include_live=True)
     assert set(base) == set(EXPECTED_EXACT_STEMS)
@@ -118,10 +139,15 @@ def test_qwen4moe2_geometry_and_inventory():
 
     with pytest.raises(ValueError, match="eager program"):
         compile_qwen4moe_core("qwen4moe2_gdn_commit", live_rows=True)
-    with pytest.raises(ValueError, match="live_rows"):
-        compile_qwen4moe_core("qwen4moe2_gdn_m4096", live_rows=True)
-    with pytest.raises(ValueError, match="live_rows"):
-        compile_qwen4moe_core("qwen4moe2_sparse_gqa_m4096", live_rows=True)
+    for stem in (
+        "qwen4moe2_gdn_m4096",
+        "qwen4moe2_attn_projection_m4096",
+        "qwen4moe2_sparse_gqa_m4096",
+        "qwen4moe2_sparse_gqa_kv_fp8_m4096",
+        "qwen4moe2_attn_o_m4096",
+    ):
+        with pytest.raises(ValueError, match="prefill program.*live_rows"):
+            compile_qwen4moe_core(stem, live_rows=True)
 
 
 def test_qwen4moe2_offline_sm120_export_and_zero_spills(tmp_path):

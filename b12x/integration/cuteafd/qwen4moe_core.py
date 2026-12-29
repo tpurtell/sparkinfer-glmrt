@@ -339,5 +339,7 @@ def compile_qwen4moe_core(name, *, live_rows: bool = False):
         suffix = name.removeprefix("qwen4moe2_").removeprefix("qwen4moe_")
         if suffix.startswith(("ple_commit", "gdn_commit", "index_commit", "bms_seal")):
             raise ValueError(f"{name!r} is an eager program and does not support live_rows")
+        if name.endswith("_m4096"):
+            raise ValueError(f"{name!r} is a prefill program and does not support live_rows")
         return replace(build(live_rows=True), name=name)
     return replace(build(), name=name)

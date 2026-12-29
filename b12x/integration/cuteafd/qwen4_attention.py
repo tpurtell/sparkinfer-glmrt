@@ -193,8 +193,11 @@ def attn_producer_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 class _AttentionProjection:
     def __init__(self, g: Qwen4Geometry, max_rows: int, fp8: bool = False):
         moe = isinstance(g, Qwen4MoeGeometry)
-        self.proj = projection(g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,
-                               fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())
+        head_split = moe and g.kv_heads == 1
+        self.proj = projection(
+            g.attn_in_width, g.hidden, fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,
+            fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden, head_split=head_split) if moe else (),
+        )
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
@@ -1199,9 +1202,14 @@ class _AttnO:
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
         moe = isinstance(g, Qwen4MoeGeometry)
-        self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(
+        head_split = moe and g.kv_heads == 1
+        self.o_proj = Fp32Projection(
+            g.hidden, g.heads * g.head_dim, fixed_tma=moe,
+            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim, head_split=head_split) if moe else (),
+        ) if fp32_out else projection(
             g.hidden, g.heads * g.head_dim, self.fp8, decode_rows=decode_gemv_rows(max_rows), fixed_bf16=moe,
-            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
+            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim, head_split=head_split) if moe else (),
+        )
 
     def key(self) -> tuple:
         return (self.o_proj.key(), self.g, self.fp8)

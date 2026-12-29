@@ -934,9 +934,27 @@ QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
 }
 
 
-def qwen4moe_decode_tiles(n: int, k: int) -> tuple:
-    """``QWEN4_MOE_DECODE_TILES`` entry for a fixed Qwen4 MoE BF16 projection, else ``()``."""
-    return QWEN4_MOE_DECODE_TILES.get((int(n), int(k)), ())
+def qwen4moe_decode_tiles(n: int, k: int, *, head_split: bool = False) -> tuple:
+    """``QWEN4_MOE_DECODE_TILES`` (or ``QWEN4_MOE_TP2_DECODE_TILES`` when ``head_split=True``)
+    entry for a fixed Qwen4 MoE BF16 projection, else ``()``."""
+    key = (int(n), int(k))
+    if head_split:
+        return QWEN4_MOE_TP2_DECODE_TILES.get(key, QWEN4_MOE_DECODE_TILES.get(key, ()))
+    return QWEN4_MOE_DECODE_TILES.get(key, ())
+
+
+# Two-GPU head-split ("qwen4moe2", kv_heads == 1) fixed BF16 / FP32-partial projections:
+# scoped separately from whole-width QWEN4_MOE_DECODE_TILES so shapes shared with whole-width
+# programs (notably (2048, 2048), used by whole qwen4moe_mtp_feedback) stay 100% unchanged.
+# Measured by benchmarks/bench_cuteafd_qwen4moe_decode_tiles.py --head-split --wide-rows
+# (RTX PRO 6000 SM120, L2-cold, 32 launches/sample x 15 interleaved iters, 0 bit mismatches).
+QWEN4_MOE_TP2_DECODE_TILES: dict[tuple[int, int], tuple] = {
+    (6176, 2048): ((16, 1, 4, 16, 64, 6), (32, 2, 2, 32, 64, 8), (64, 2, 2, 64, 64, 6)),  # GDN in_proj (BF16)
+    (5248, 2048): ((32, 1, 4, 16, 32, 6), (64, 2, 2, 32, 64, 8)),                          # attention in_proj (BF16)
+    (2048, 2048): ((32, 1, 4, 16, 32, 6, 128), (64, 2, 2, 32, 32, 4, 128)),                # GDN & attn o_proj (FP32)
+    (513, 2048): ((64, 1, 2, 16, 16, 6, 128),),                                             # shared gate|up|gate (BF16)
+    (2048, 256): ((32, 1, 4, 16, 32, 2, 128), (64, 2, 2, 32, 16, 2, 128)),                 # shared down (FP32)
+}
 
 
 # Fixed K partitions (``_qwen4moe_splitk``) for the Qwen4 MoE projections whose decode launches leave

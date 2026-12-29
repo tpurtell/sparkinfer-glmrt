@@ -228,11 +228,18 @@ class _Gdn:
         self.w8 = w8
         gemv_rows = decode_gemv_rows(max_rows)
         if w8 is None:
-            self.in_proj = projection(p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,
-                                      fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
-            self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(
+            head_split = fixed and g.kv_heads == 1
+            self.in_proj = projection(
+                p, g.hidden, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,
+                fixed_tiles=qwen4moe_decode_tiles(p, g.hidden, head_split=head_split) if fixed else (),
+            )
+            self.o_proj = Fp32Projection(
+                g.hidden, v, fixed_tma=fixed,
+                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v, head_split=head_split) if fixed else (),
+            ) if fp32_out else projection(
                 g.hidden, v, self.fp8, decode_rows=gemv_rows, fixed_bf16=fixed,
-                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
+                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v, head_split=head_split) if fixed else (),
+            )
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.

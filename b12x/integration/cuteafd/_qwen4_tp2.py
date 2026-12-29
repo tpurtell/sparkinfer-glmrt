@@ -10,7 +10,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
-from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection
+from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection, TmaBf16Projection
 
 from ._common import Qwen4Geometry, QwenHybridGeometry
 from ._fp8_weights import _Bf16Projection
@@ -30,9 +30,15 @@ def fp32_output(g: QwenHybridGeometry, output_dtype: str, fp8: bool = False) -> 
 class Fp32Projection(_Bf16Projection):
     """The BF16 out projection with its FP32 accumulators unrounded, behind the same call."""
 
-    def __init__(self, n: int, k: int):
-        self.inner = RoutedBf16Projection(n, k, out_dtype=cutlass.Float32, max_skinny_rows=0)
-        self.fixed_tma = False
+    def __init__(self, n: int, k: int, *, fixed_tma: bool = False, fixed_tiles: tuple = ()):
+        if fixed_tiles and not fixed_tma:
+            raise ValueError("fixed_tiles retile the fixed TMA route only")
+        self.inner = (
+            TmaBf16Projection(n, k, out_dtype=cutlass.Float32, tiles_by_rows=fixed_tiles)
+            if fixed_tma
+            else RoutedBf16Projection(n, k, out_dtype=cutlass.Float32, max_skinny_rows=0)
+        )
+        self.fixed_tma = fixed_tma
 
 
 class Fp32SharedGate(Qwen4SharedGate):
