@@ -28,9 +28,10 @@ BASELINE_COMMIT = "6d71feba475ebd6ca2306a22f2ad0987f04090f2"
 # cold/warm cache determinism, but not byte-compared with it. Baseline 6d71feba (#717 merge)
 # incorporates both the #552 Qwen4-MoE kernels (qwen4moe_router_scores, qwen4moe_w8a8) and the #717
 # verified Qwen4/Qwen4-MoE kernels (gdn_w8_m64, hc_pre, mtp_feedback, ple_fp8, sparse_gqa_fp8_m64,
-# qwen4moe_sparse_gqa_fp8_m64), so all Qwen4/Qwen4-MoE non-live programs in the subset are strictly
-# byte-exact checked going forward.
-BASELINE_CHANGED: tuple[str, ...] = ()
+# qwen4moe_sparse_gqa_fp8_m64), so all other Qwen4/Qwen4-MoE non-live programs in the subset are
+# strictly byte-exact checked going forward. The GDN recurrence was spread over row groups afterwards
+# (CuteAFD #1632; same output bits, test_cuteafd_qwen4_gdn_groups.py).
+BASELINE_CHANGED: tuple[str, ...] = ("qwen4_gdn_w8_m64",)
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -331,6 +332,10 @@ with exportable_compilation():
         live_res, _ = audit_object_res_usage(out_dir / f"{{sym_live}}.o", cubin_dir)
         max_k = len(base_res) + (1 if "mtp_feedback" in label else 0)
         assert len(live_res) <= max_k, f"{{label}}: unexpected kernel count {{len(live_res)}} > {{max_k}}"
+        for fn, reg, stack, shared, local in base_res + live_res:
+            assert "Qwen4GdnRecurrent" not in fn or reg <= 48, (
+                f"{{arch}} {{label}} {{fn}}: REG={{reg}}, one CTA per SM fewer"
+            )
         for fn, reg, stack, shared, local in live_res:
             assert stack == 0 and local == 0, (
                 f"{{arch}} {{label}} live {{fn}}: REG={{reg}} STACK={{stack}} SHARED={{shared}} LOCAL={{local}}"

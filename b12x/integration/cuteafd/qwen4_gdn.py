@@ -46,7 +46,8 @@ and conv state in one launch; the state is bit-identical to serial steps over
 those rows.
 
 The recurrence is token-sequential (``Qwen4GdnRecurrent``: any mix of
-sequences, e.g. decode or verify steps) unless the program was built for more
+sequences, e.g. decode or verify steps, above 16 rows spread over CTAs in
+groups of 8 rows) unless the program was built for more
 than ``CHUNKED_MIN_ROWS`` rows and the step has more than that many: then all
 rows must be ONE sequence (a prefill step) and b12x's chunked delta-rule
 prefill (``is_gdn``: 16-token tiles on tensor cores, initial = final state
@@ -250,8 +251,10 @@ class _Gdn:
         self.conv = Qwen4GdnConv(channels=c, proj_width=p)
         # Prefill capacities: one CTA scans 64 rows for sequence ends instead of one CTA per row.
         self.conv_state = GlmfKdaConvState(channels=c, proj_width=p, row_block=0 if self.chunked is None else 64)
+        # Prefill capacities run one sequence, which gains nothing from row groups: never split there.
+        whole = {} if self.chunked is None else {"whole_rows": CHUNKED_MIN_ROWS}
         self.recurrent = Qwen4GdnRecurrent(heads=g.gdn_value_heads, key_heads=g.gdn_key_heads, ab_stride=p,
-                                           replay_rows=self.replay_rows)
+                                           replay_rows=self.replay_rows, **whole)
         self.norm = Qwen4GdnGatedNorm(heads=g.gdn_value_heads, eps=g.norm_eps, gate_stride=p,
                                       activation=activation)
         self.replay = gdn_replay_layout(g.gdn_key_heads, g.gdn_value_heads, c, self.replay_rows)
@@ -328,14 +331,14 @@ class _Gdn:
         b_raw = _ptr(bf16, base + Int64((c + v) * 2), 2)
         a_raw = _ptr(bf16, base + Int64((c + v + self.g.gdn_value_heads) * 2), 2)
         if cutlass.const_expr(self.chunked is None):
-            self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+            self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, seq_first,
                                    _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             if rows > Int32(CHUNKED_MIN_ROWS):
                 self.chunked(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, _ptr(bf16, o_off),
                              y_off + _align_i64(m * Int64(v * 2)), p, rows, stream)
             else:
-                self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+                self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, seq_first,
                                        _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         self.norm._launch(_ptr(bf16, o_off), z, norm_w, _ptr(bf16, y_off), rows, stream, live_rows_ptr=live_rows_ptr)
 

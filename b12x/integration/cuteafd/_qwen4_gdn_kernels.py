@@ -218,19 +218,33 @@ class Qwen4GdnRecurrent:
     (k)]`` (the b12x ``gdn_decode`` / delta-prefill layout), ``slots`` i32
     ``[rows]`` (negative: zero state, not stored), ``out`` BF16 ``[rows, V]``.
 
-    Grid ``(heads, 128 / 8)``: a CTA owns 8 value rows of one head, each of
-    its 8 warps 1 row, each lane 4 key columns of that row in registers
-    (128-bit vectorized state loads/stores, 1-lane decay/beta broadcast).
-    Rows run in order; a row whose slot differs from the previous row's stores
-    the previous sequence's state and loads its own.
+    ``seq_first`` i32 ``[rows]`` is the first step row of each row's sequence
+    (a sequence's rows are contiguous, no two sequences share a stored slot).
+
+    A CTA owns 8 value rows of one head, each of its 8 warps 1 row, each lane 4
+    key columns of that row in registers (128-bit vectorized state loads/stores,
+    1-lane decay/beta broadcast). Its rows run in order; a row whose slot differs
+    from the previous row's stores the previous sequence's state and loads its own.
+
+    Launches of up to ``whole_rows`` rows (the bucket of a live-row program) use
+    grid ``(heads, 128 / 8)``: each CTA runs every row. Wider ones use grid
+    ``(heads, 128 / 8, rows / 8)``: CTA ``z`` runs the sequences whose first row
+    lies in ``[8z, 8z + 8)`` to their ends, so requests load their states side by
+    side; with live rows the groups past the live count exit. A sequence is never
+    divided, so its arithmetic and every bit are the same in both forms.
+
+    Keep the split form at 48 registers or fewer: five of its CTAs then fit one SM, with
+    more only four, which cost 7 to 9 % at 16 requests of 4 rows (CuteAFD #1632).
     """
 
     threads = 256
     v_block = 8
     t_block = 8
-
+    group_rows = 8
     def __init__(self, *, heads: int, key_heads: int, ab_stride: int, eps: float = 1.0e-6,
-                 replay_rows: int = REPLAY_ROWS, use_pdl: bool = True):
+                 replay_rows: int = REPLAY_ROWS, use_pdl: bool = True, whole_rows: int = 16):
+        # CuteAFD #1632: at up to 16 rows the split took longer (up to 4 requests) or saved almost nothing.
+        self.whole_rows = int(whole_rows)
         self.heads, self.key_heads = int(heads), int(key_heads)
         self.ratio = self.heads // self.key_heads
         self.key_width = self.key_heads * HEAD
@@ -244,8 +258,8 @@ class Qwen4GdnRecurrent:
 
     @cute.jit
     def _launch(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
-                dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
-                replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                out: cute.Pointer, replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None):
         """With ``spec`` != 0 the state is read but not stored; each row's normalized
         key, value, decay and beta go to ``replay`` (``gdn_replay_layout``) for
@@ -257,22 +271,25 @@ class Qwen4GdnRecurrent:
         alog_t = cute.make_tensor(a_log, cute.make_layout((self.heads,)))
         dt_t = cute.make_tensor(dt_bias, cute.make_layout((self.heads,)))
         slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        first_t = cute.make_tensor(seq_first, cute.make_layout((m,)))
         out_t = cute.make_tensor(out, cute.make_layout((m, self.width), stride=(self.width, 1)))
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t, replay, spec, rows).launch(
+        operands = (qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, first_t, out_t, replay, spec, rows)
+        live = () if live_rows_ptr is None else (live_rows_ptr,)
+        if rows <= Int32(self.whole_rows):
+            self.kernel(False, *operands, *live).launch(
                 grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1),
                 use_pdl=self.use_pdl, stream=stream)
         else:
-            self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t,
-                        replay, spec, rows, live_rows_ptr).launch(
-                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1),
+            groups = (rows + Int32(self.group_rows - 1)) // Int32(self.group_rows)
+            self.kernel(True, *operands, *live).launch(
+                grid=(self.heads, HEAD // self.v_block, groups), block=(self.threads, 1, 1),
                 use_pdl=self.use_pdl, stream=stream)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
-                 dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
-                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
-        self._launch(qkv, a_raw, b_raw, a_log, dt_bias, state, slots, out, replay, spec, rows, stream)
+                 dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+        self._launch(qkv, a_raw, b_raw, a_log, dt_bias, state, slots, seq_first, out, replay, spec, rows, stream)
 
     @cute.jit
     def _state_tensor(self, state: cute.Pointer, slot: Int64, head: Int64) -> cute.Tensor:
@@ -281,9 +298,9 @@ class Qwen4GdnRecurrent:
                                 cute.make_layout((HEAD, HEAD), stride=(HEAD, 1)))
 
     @cute.kernel
-    def kernel(self, qkv: cute.Tensor, a_raw: cute.Tensor, b_raw: cute.Tensor, a_log: cute.Tensor,
-               dt_bias: cute.Tensor, state: cute.Pointer, slots: cute.Tensor, out: cute.Tensor,
-               replay_ptr: cute.Pointer, spec: Int32, rows: Int32,
+    def kernel(self, split: cutlass.Constexpr, qkv: cute.Tensor, a_raw: cute.Tensor, b_raw: cute.Tensor,
+               a_log: cute.Tensor, dt_bias: cute.Tensor, state: cute.Pointer, slots: cute.Tensor,
+               seq_first: cute.Tensor, out: cute.Tensor, replay_ptr: cute.Pointer, spec: Int32, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         head = Int64(cute.arch.block_idx()[0])
         v_cta = Int64(cute.arch.block_idx()[1])
@@ -304,10 +321,38 @@ class Qwen4GdnRecurrent:
         live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
             live = load_live_rows(rows, live_rows_ptr)
-        if live <= Int32(0):
+        # The rows [first_row, end_row) of this CTA: all, or the whole sequences starting in its group.
+        first_row = Int32(0)
+        if cutlass.const_expr(split):
+            first_row = Int32(cute.arch.block_idx()[2]) * Int32(self.group_rows)
+        end_row = live
+        own = first_row < live
+        if cutlass.const_expr(split):
+            if own:
+                begin = first_row
+                end_row = cutlass.select_(begin + Int32(self.group_rows) < live, begin + Int32(self.group_rows), live)
+                scan = begin > Int32(0)
+                while scan:  # past the rows of a sequence that started in an earlier group
+                    scan = False
+                    if first_row < end_row:
+                        if Int32(seq_first[Int64(first_row)]) < begin:
+                            first_row = first_row + Int32(1)
+                            scan = True
+                own = first_row < end_row
+        if not own:
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
             exit_thread()
+        if cutlass.const_expr(split):
+            # The last sequence may run on past the group: whole groups first, then single rows.
+            limit = (Int32(cute.arch.block_idx()[2]) + Int32(1)) * Int32(self.group_rows)
+            for step in (self.group_rows, 1):
+                on = end_row + Int32(step) <= live
+                while on:
+                    on = Int32(seq_first[Int64(end_row + Int32(step - 1))]) < limit
+                    if on:
+                        end_row = end_row + Int32(step)
+                        on = end_row + Int32(step) <= live
 
         smem = cutlass_utils.SmemAllocator()
         s_q = smem.allocate_tensor(
@@ -354,9 +399,9 @@ class Qwen4GdnRecurrent:
         state_row_off = (v_row * Int64(HEAD) + k0) * Int64(4)
         replay_k_base = base + Int64(layout["k"])
 
-        # Prefetch initial state[slots[0]] immediately so DRAM/L2 load overlaps with
+        # Prefetch the group's first state immediately so DRAM/L2 load overlaps with
         # the tile-0 parallel q/k/decay/beta/v precompute across all 8 warps!
-        current = Int64(slots[0])
+        current = Int64(slots[Int64(first_row)])
         s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
         if current >= Int64(0):
             init_addr = (
@@ -366,9 +411,9 @@ class Qwen4GdnRecurrent:
             )
             s0, s1, s2, s3 = ld_global_v4_f32(init_addr)
 
-        t0 = Int32(0)
-        while t0 < live:
-            rem = live - t0
+        t0 = first_row
+        while t0 < end_row:
+            rem = end_row - t0
             tile_len = cutlass.select_(rem < Int32(self.t_block), rem, Int32(self.t_block))
 
             # 1. Parallel 8-warp precompute: warp w prepares token t0 + w (8x less
@@ -476,7 +521,7 @@ class Qwen4GdnRecurrent:
                     out[row, head * Int64(HEAD) + v_row] = o.to(BFloat16)
 
             t0 = t0 + Int32(self.t_block)
-            if t0 < live:
+            if t0 < end_row:
                 cute.arch.sync_threads()
 
         if cutlass.const_expr(self.use_pdl):
