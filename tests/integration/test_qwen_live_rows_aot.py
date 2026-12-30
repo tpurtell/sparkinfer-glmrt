@@ -27,7 +27,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # (d1b4337e) and the larger HC prefill tiles above 128 rows (c1f3fa58).
 BASELINE_COMMIT = "559b3f24194c93b2488162b3e815d9ac8630c1d4"
 # Intentional kernel changes since the pin still require cold/warm determinism.
-BASELINE_CHANGED: tuple[str, ...] = ()
+# The GDN recurrence was spread over row groups in CuteAFD #1632 (same output
+# bits, test_cuteafd_qwen4_gdn_groups.py); all other subset programs remain
+# strictly byte-exact checked against BASELINE_COMMIT.
+BASELINE_CHANGED: tuple[str, ...] = ("qwen4_gdn_w8_m64",)
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -328,6 +331,10 @@ with exportable_compilation():
         live_res, _ = audit_object_res_usage(out_dir / f"{{sym_live}}.o", cubin_dir)
         max_k = len(base_res) + (1 if "mtp_feedback" in label else 0)
         assert len(live_res) <= max_k, f"{{label}}: unexpected kernel count {{len(live_res)}} > {{max_k}}"
+        for fn, reg, stack, shared, local in base_res + live_res:
+            assert "Qwen4GdnRecurrent" not in fn or reg <= 48, (
+                f"{{arch}} {{label}} {{fn}}: REG={{reg}}, one CTA per SM fewer"
+            )
         for fn, reg, stack, shared, local in live_res:
             assert stack == 0 and local == 0, (
                 f"{{arch}} {{label}} live {{fn}}: REG={{reg}} STACK={{stack}} SHARED={{shared}} LOCAL={{local}}"

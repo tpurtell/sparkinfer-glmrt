@@ -211,7 +211,7 @@ class _GdnProjected(_Gdn):
         b_raw = _ptr(bf16, base + Int64((c + v) * 2), 2)
         a_raw = _ptr(bf16, base + Int64((c + v + self.g.gdn_value_heads) * 2), 2)
         if cutlass.const_expr(self.chunked is None):
-            self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+            self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, seq_first,
                                    _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             if cutlass.const_expr(live_rows_ptr is not None):
@@ -220,7 +220,7 @@ class _GdnProjected(_Gdn):
                 self.chunked(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, _ptr(bf16, o_off),
                              ba_off + _align_i64(m * Int64(v * 2)), p, rows, stream)
             else:
-                self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots,
+                self.recurrent._launch(_ptr(bf16, qkv_off), a_raw, b_raw, a_log, dt_bias, state, slots, seq_first,
                                        _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         self.norm._launch(_ptr(bf16, o_off), zp, norm_w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
