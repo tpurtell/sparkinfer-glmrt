@@ -23,13 +23,10 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "6d71feba475ebd6ca2306a22f2ad0987f04090f2"
-# Programs whose ABI or kernels changed on purpose after the baseline: still exported and held to
-# cold/warm cache determinism, but not byte-compared with it. Baseline 6d71feba (#717 merge)
-# incorporates both the #552 Qwen4-MoE kernels (qwen4moe_router_scores, qwen4moe_w8a8) and the #717
-# verified Qwen4/Qwen4-MoE kernels (gdn_w8_m64, hc_pre, mtp_feedback, ple_fp8, sparse_gqa_fp8_m64,
-# qwen4moe_sparse_gqa_fp8_m64), so all Qwen4/Qwen4-MoE non-live programs in the subset are strictly
-# byte-exact checked going forward.
+# Last CuteAFD pin before #1632. Includes page-table-bounded top-k scoring
+# (d1b4337e) and the larger HC prefill tiles above 128 rows (c1f3fa58).
+BASELINE_COMMIT = "559b3f24194c93b2488162b3e815d9ac8630c1d4"
+# Intentional kernel changes since the pin still require cold/warm determinism.
 BASELINE_CHANGED: tuple[str, ...] = ()
 
 
@@ -368,9 +365,40 @@ print("OK")
     assert res.stdout.strip().endswith("OK")
 
 
+def _export_differences(base: Path, cold: Path, warm: Path) -> list[str]:
+    errors = []
+    # The .o includes launch code. A grid change (e.g. d1b4337e) can leave
+    # the embedded cubins and the public header byte-identical.
+    for suffix in (".h", ".o", ".cubin"):
+        baseline, first, second = (
+            {p.name for p in folder.glob(f"*{suffix}") if p.is_file()}
+            for folder in (base, cold, warm)
+        )
+        nonlive = {name for name in first if "_nonlive" in name}
+        if not any(not name.startswith(BASELINE_CHANGED) for name in baseline):
+            errors.append(f"no baseline {suffix} files to compare")
+        for name in sorted(baseline | nonlive):
+            if name not in nonlive:
+                errors.append(f"missing non-live {name}")
+            elif name.startswith(BASELINE_CHANGED):
+                continue
+            elif name not in baseline:
+                errors.append(f"unexpected non-live {name}")
+            elif (base / name).read_bytes() != (cold / name).read_bytes():
+                errors.append(f"baseline drift {name}")
+        for name in sorted(first | second):
+            if name not in first:
+                errors.append(f"unexpected warm {name}")
+            elif name not in second:
+                errors.append(f"missing warm {name}")
+            elif (cold / name).read_bytes() != (warm / name).read_bytes():
+                errors.append(f"cache drift {name}")
+    return errors
+
+
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_qwen_nonlive_byte_exact_and_warm_cache_determinism(tmp_path: Path, arch: str):
-    """Verify non-live .h/.cubin byte-exactness against baseline 6d71feba and warm disk-cache determinism."""
+    """Verify non-live .h/.o/.cubin byte-exactness against the baseline and warm disk-cache determinism."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -480,24 +508,9 @@ print("OK")
     )
     assert res_warm.returncode == 0, f"WARM failed:\n{res_warm.stdout}\n{res_warm.stderr}"
 
-    # Non-live byte-exactness vs baseline commit.
-    compared = 0
-    for ext in ("*.h", "*.cubin"):
-        for p in sorted(base_out.glob(ext)):
-            assert (cold_out / p.name).is_file(), f"{arch} missing {p.name}"
-            if p.name.startswith(BASELINE_CHANGED):
-                continue
-            compared += 1
-            assert (cold_out / p.name).read_bytes() == p.read_bytes(), f"{arch} {ext[2:]} drift in {p.name}"
-    assert compared
-
-    # Cold vs warm cache determinism for both non-live and live.
-    for ext in ("*.h", "*.cubin"):
-        cold_files = sorted(p.name for p in cold_out.glob(ext))
-        warm_files = sorted(p.name for p in warm_out.glob(ext))
-        assert cold_files == warm_files and cold_files
-        for name in cold_files:
-            assert (cold_out / name).read_bytes() == (warm_out / name).read_bytes(), f"{arch} cache drift {name}"
+    errors = _export_differences(base_out, cold_out, warm_out)
+    if errors:
+        pytest.fail(f"{arch} export differences:\n" + "\n".join(errors))
 
 
 # ---------------------------------------------------------------------------
