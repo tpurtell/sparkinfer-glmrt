@@ -39,6 +39,7 @@ from ._common import Operand, Scalar, compile_program
 from ._live_rows import with_live_rows
 
 ABI_VERSION = 1
+FQ6_ROT64_A8_DECODE = True
 SCALARS = ("rows", "cta_limit")
 
 
