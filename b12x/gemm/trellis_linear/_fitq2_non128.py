@@ -3123,8 +3123,8 @@ def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, phase: str, precision:
         raise ValueError("fq6 rot64 requires positive rows, K%128=0, N%64=0 and a16 or a8")
     if phase not in ("decode", "prefill"):
         raise ValueError("fq6 rot64 requires decode or prefill")
-    if phase == "decode" and (rows > 448 or precision != "a16"):
-        raise ValueError("fq6 rot64 decode requires A16 and at most 448 rows")
+    if phase == "decode" and rows > 448:
+        raise ValueError("fq6 rot64 decode requires at most 448 rows")
     # F32 before H64. Each row is already aligned to 256 bytes.
     return rows * n * 4 + fq6_vision_scratch_bytes(
         rows, k, n, precision=precision, split_rows=rows if phase == "decode" else _VISION_SK_MAX_ROWS,
@@ -3132,7 +3132,7 @@ def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, phase: str, precision:
 
 
 class Fitq2Fq6Rot64:
-    """Input-major packed fq6, H128 ingress and H64 egress, BF16 activations."""
+    """Input-major packed fq6, H128 ingress and H64 egress, BF16 I/O and A16 or A8 compute."""
 
     def __init__(self, k: int, n: int, max_rows: int, *, phase: str, precision: str):
         fq6_rot64_scratch_bytes(max_rows, k, n, phase=phase, precision=precision)
@@ -3171,14 +3171,24 @@ class Fitq2Fq6Rot64:
                 # Fixed BM64 and split count for every bucket and live count, independent
                 # of the adaptive prefill dispatch. No bias, so suh is an unused placeholder.
                 ing = rows * Int32(self.k // 128)
-                self.linear.ingress_rot_a16(x, suh, work, rows, live_rows_ptr).launch(
-                    grid=(min((ing + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream,
-                )
                 tiles = ((rows + Int32(63)) // Int32(64)) * Int32(self.n // 64 * self.linear.max_sk)
-                self.linear.gemm_vision_a16(payload, suh, work, scratch, rows, 64, self.linear.max_sk,
-                                            live_rows_ptr).launch(
-                    grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1), min_blocks_per_mp=2, stream=stream,
-                )
+                if cutlass.const_expr(self.linear.a8):
+                    self.linear.ingress_rot_a8(x, suh, work, rows, live_rows_ptr).launch(
+                        grid=(min((ing + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream,
+                    )
+                    self.linear.gemm_vision_ws64_a8(
+                        payload, suh, work, scratch, rows, self.linear.max_sk, live_rows_ptr,
+                    ).launch(
+                        grid=(min(tiles, cta_limit), 1, 1), block=(256, 1, 1), min_blocks_per_mp=2, stream=stream,
+                    )
+                else:
+                    self.linear.ingress_rot_a16(x, suh, work, rows, live_rows_ptr).launch(
+                        grid=(min((ing + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream,
+                    )
+                    self.linear.gemm_vision_a16(payload, suh, work, scratch, rows, 64, self.linear.max_sk,
+                                                live_rows_ptr).launch(
+                        grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1), min_blocks_per_mp=2, stream=stream,
+                    )
                 if cutlass.const_expr(self.linear.max_sk > 1):
                     quads = rows * Int32(self.n // 4)
                     self.linear.reduce_rot1_sk(work, payload, suh, scratch, rows, self.linear.max_sk,

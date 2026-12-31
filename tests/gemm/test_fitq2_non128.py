@@ -160,7 +160,7 @@ def test_fq6_rot64_geometry_cpu():
     for rows, k, n, phase, precision in (
         (0, 3072, 576, "decode", "a16"), (448, 3072, 560, "decode", "a16"),
         (448, 3008, 576, "decode", "a16"), (448, 3072, 576, "unknown", "a16"),
-        (449, 3072, 576, "decode", "a16"), (448, 3072, 576, "decode", "a8"),
+        (449, 3072, 576, "decode", "a16"), (449, 3072, 576, "decode", "a8"),
         (4096, 3072, 576, "prefill", "a4"),
     ):
         with pytest.raises(ValueError):
@@ -170,6 +170,8 @@ def test_fq6_rot64_geometry_cpu():
     assert fq6_vision_scratch_bytes(448, 3072, 576, split_rows=64) == fq6_vision_scratch_bytes(448, 3072, 576)
     for phase, precision, rows, expected in (
         ("decode", "a16", 448, 7_913_472),
+        ("decode", "a8", 1, 14_848),
+        ("decode", "a8", 448, 6_580_224),
         ("prefill", "a16", 4096, 36_962_304),
         ("prefill", "a8", 4096, 24_772_608),
     ):
@@ -251,6 +253,10 @@ def audit_res_usage(obj_path: Path, work_dir: Path):
     return rows
 
 cases = [
+    ("fq6_rot64_a8_exact", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=448, phase="decode", precision="a8")),
+    ("fq6_rot64_a8_live", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=448, phase="decode", precision="a8", live_rows=True)),
     ("fq6_rot64_exact", lambda: fn.compile_fitq2_fq6_rot64_aot(
         input_features=3072, output_features=576, max_rows=448, phase="decode")),
     ("fq6_rot64_prefill_a16", lambda: fn.compile_fitq2_fq6_rot64_aot(
@@ -703,7 +709,7 @@ def test_stock_fitq201_reader2_fixture_if_present():
 
 
 @requires_sm12x
-@pytest.mark.parametrize(("phase", "precision"), [("decode", "a16"), ("prefill", "a16"), ("prefill", "a8")])
+@pytest.mark.parametrize(("phase", "precision"), [("decode", "a16"), ("decode", "a8"), ("prefill", "a16"), ("prefill", "a8")])
 def test_fq6_rot64(phase, precision):
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.gemm.trellis_linear._fitq2_non128 import fq6_rot64_scratch_bytes
@@ -729,6 +735,16 @@ def test_fq6_rot64(phase, precision):
         assert torch.isnan(out[rows:]).all()
     if phase == "prefill":
         return
+    if precision == "a8":
+        # The FP64 quality bound alone would also accept a silent A16 fallback.
+        # Reconstruct H128 and quantize each block independently in the oracle.
+        rotated = (x.cpu().double() * suh.cpu().double()).reshape(-1, 128) @ hrot.hadamard(128)
+        scale = rotated.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127
+        dequant = (rotated / scale).round() * scale
+        weights = ref.rotated(streams, torch.from_numpy(scales), "fq6", (n, k)).double()
+        linear = dequant.reshape(cap, k) @ weights.T
+        quantized = (linear.reshape(-1, 64) @ hrot.hadamard(64)).reshape(cap, n) * svh.cpu().double()
+        assert _metrics(out, quantized)[1] < 0.003
     expected = _bits(out).clone()
     for cta_limit in (170 * 4, 188 * 4):
         out.fill_(float("nan"))
