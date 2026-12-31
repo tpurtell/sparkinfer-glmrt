@@ -453,7 +453,7 @@ def compile_fitq2_fq6_rot64_aot(
         raise ValueError("dimensions must be positive int32")
     core = Fitq2Fq6Rot64(k, n, max_rows, phase=phase, precision=precision)
     payload_bytes = fq6_vision_payload_bytes(k, n)
-    scratch_bytes = fq6_rot64_scratch_bytes(max_rows, k, n, precision=precision)
+    scratch_bytes = fq6_rot64_scratch_bytes(max_rows, k, n, phase=phase, precision=precision)
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{k}]"),
         Operand("payload", torch.uint8, f"[{payload_bytes}]"),
@@ -475,6 +475,6 @@ def compile_fitq2_fq6_rot64_aot(
             output_dtype="bf16", prerotated=False, exact_row_cap=max_rows,
             **({"live_rows": True} if live_rows else {}),
         ),
-        scratch={"scratch": lambda rows: fq6_rot64_scratch_bytes(rows, k, n, precision=precision)},
+        scratch={"scratch": lambda rows: fq6_rot64_scratch_bytes(rows, k, n, phase=phase, precision=precision)},
         doc=compile_fitq2_fq6_rot64_aot.__doc__,
     )

@@ -257,10 +257,11 @@ def plain8_rot64_prefill_scratch_bytes(
     raise ValueError(f"unsupported precision {precision!r}")
 
 
-def fq6_vision_scratch_bytes(rows: int, k: int, n: int, *, precision: str = "a8") -> int:
+def fq6_vision_scratch_bytes(rows: int, k: int, n: int, *, precision: str = "a8",
+                             split_rows: int = _VISION_SK_MAX_ROWS) -> int:
     k_pad128 = ((k + 127) // 128) * 128
     num_kb128 = k_pad128 // 128
-    sk_rows = min(rows, _VISION_SK_MAX_ROWS)
+    sk_rows = min(rows, split_rows)
     max_sk = 4 if num_kb128 >= 4 else (2 if num_kb128 >= 2 else 1)
     part_bytes = _align256(sk_rows * max_sk * n * 4) if max_sk > 1 else 0
     if precision == "a16":
@@ -1808,6 +1809,7 @@ class Fitq2Fq6Vision:
         precision: str = "a8",
         output_dtype: str = "bf16",
         has_bias: bool = False,
+        split_rows: int = _VISION_SK_MAX_ROWS,
     ):
         if k <= 0 or n <= 0 or k % 16 != 0 or n % 16 != 0:
             raise ValueError(f"fq6 vision requires positive K%16==0, N%16==0, got K={k}, N={n}")
@@ -1824,6 +1826,7 @@ class Fitq2Fq6Vision:
         self.a8 = precision == "a8"
         self.out_bf16 = output_dtype == "bf16"
         self.has_bias = has_bias
+        self.split_rows = max(split_rows, _VISION_SK_MAX_ROWS)
         self.k16_total = k // 16
         self.n16_total = n // 16
         self.k_pad128 = ((k + 127) // 128) * 128
@@ -1864,7 +1867,7 @@ class Fitq2Fq6Vision:
     def _part_bytes(self, rows: Int32) -> Int64:
         if cutlass.const_expr(self.max_sk == 1):
             return Int64(0)
-        sk_rows = min(rows, Int32(_VISION_SK_MAX_ROWS))
+        sk_rows = min(rows, Int32(self.split_rows))
         raw = sk_rows.to(Int64) * Int64(self.max_sk * self.n * 4)
         return ((raw + Int64(255)) // Int64(256)) * Int64(256)
 
@@ -3114,25 +3117,28 @@ class Fitq2Fq6Vision:
                     )
 
 
-def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, precision: str) -> int:
+def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, phase: str, precision: str) -> int:
     if rows <= 0 or k <= 0 or k % 128 or n <= 0 or n % 64 or precision not in ("a16", "a8"):
         raise ValueError("fq6 rot64 requires positive rows, K%128=0, N%64=0 and a16 or a8")
     # F32 before H64. Each row is already aligned to 256 bytes.
-    return rows * n * 4 + fq6_vision_scratch_bytes(rows, k, n, precision=precision)
+    return rows * n * 4 + fq6_vision_scratch_bytes(
+        rows, k, n, precision=precision, split_rows=rows if phase == "decode" else _VISION_SK_MAX_ROWS,
+    )
 
 
 class Fitq2Fq6Rot64:
     """Input-major packed fq6, H128 ingress and H64 egress, BF16 activations."""
 
     def __init__(self, k: int, n: int, max_rows: int, *, phase: str, precision: str):
-        fq6_rot64_scratch_bytes(max_rows, k, n, precision=precision)
+        fq6_rot64_scratch_bytes(max_rows, k, n, phase=phase, precision=precision)
         if phase not in ("decode", "prefill"):
             raise ValueError("fq6 rot64 requires decode or prefill")
-        if phase == "decode" and (max_rows > 129 or precision != "a16"):
-            raise ValueError("fq6 rot64 decode requires A16 and at most 129 rows")
+        if phase == "decode" and (max_rows > 448 or precision != "a16"):
+            raise ValueError("fq6 rot64 decode requires A16 and at most 448 rows")
         self.decode = phase == "decode"
         self.k, self.n, self.max_rows = k, n, max_rows
-        self.linear = Fitq2Fq6Vision(k, n, max_rows=max_rows, precision=precision, output_dtype="f32")
+        self.linear = Fitq2Fq6Vision(k, n, max_rows=max_rows, precision=precision, output_dtype="f32",
+                                   split_rows=max_rows if self.decode else _VISION_SK_MAX_ROWS)
 
     @cute.kernel
     def egress(self, raw: cute.Tensor, svh: cute.Tensor, output: cute.Tensor,

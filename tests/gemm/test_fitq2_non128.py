@@ -228,7 +228,7 @@ def audit_res_usage(obj_path: Path, work_dir: Path):
 
 cases = [
     ("fq6_rot64_live", lambda: fn.compile_fitq2_fq6_rot64_aot(
-        input_features=3072, output_features=576, max_rows=129, phase="decode", live_rows=True)),
+        input_features=3072, output_features=576, max_rows=448, phase="decode", live_rows=True)),
     ("fq6_rot64_prefill", lambda: fn.compile_fitq2_fq6_rot64_aot(
         input_features=3072, output_features=576, max_rows=4096, phase="prefill", precision="a8")),
     ("kva_dec_a16", lambda: fn.compile_fitq2_plain8_rot64_decode_aot(
@@ -681,7 +681,7 @@ def test_fq6_rot64(phase, precision):
     from b12x.gemm.trellis_linear._fitq2_non128 import fq6_rot64_scratch_bytes
     from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_rot64_aot
 
-    k, n, cap = 3072, 576, 129 if phase == "decode" else 1024
+    k, n, cap = 3072, 576, 448 if phase == "decode" else 1024
     rng = np.random.default_rng(1708)
     x, streams, scales, payload, suh, _ = _make_fq6_case(rng, k, n, cap, include_max_tile=True)
     svh = torch.tensor(rng.choice([-1., 1.], n), dtype=torch.float16, device="cuda")
@@ -689,7 +689,7 @@ def test_fq6_rot64(phase, precision):
     want = (raw.reshape(-1, 64) @ hrot.hadamard(64)).reshape(cap, n) * svh.cpu().double()
     params = dict(input_features=k, output_features=n, max_rows=cap, phase=phase, precision=precision)
     exact = compile_fitq2_fq6_rot64_aot(**params)
-    scratch = torch.empty(fq6_rot64_scratch_bytes(cap, k, n, precision=precision), device="cuda", dtype=torch.uint8)
+    scratch = torch.empty(fq6_rot64_scratch_bytes(cap, k, n, phase=phase, precision=precision), device="cuda", dtype=torch.uint8)
     out = torch.empty((cap, n), dtype=torch.bfloat16, device="cuda")
     args = x, payload, suh, svh, scratch, out
     limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
