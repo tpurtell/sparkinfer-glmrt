@@ -152,6 +152,30 @@ def test_geometry_validation_cpu():
         compile_fitq2_fq6_vision_aot(input_features=1152, output_features=1152, rot_in=64)  # rot_in not in (16,128)
 
 
+def test_fq6_rot64_geometry_cpu():
+    from b12x.gemm.trellis_linear._fitq2_non128 import (
+        Fitq2Fq6Rot64, fq6_rot64_scratch_bytes, fq6_vision_scratch_bytes,
+    )
+
+    for rows, k, n, phase, precision in (
+        (0, 3072, 576, "decode", "a16"), (448, 3072, 560, "decode", "a16"),
+        (448, 3008, 576, "decode", "a16"), (448, 3072, 576, "unknown", "a16"),
+        (449, 3072, 576, "decode", "a16"), (448, 3072, 576, "decode", "a8"),
+        (4096, 3072, 576, "prefill", "a4"),
+    ):
+        with pytest.raises(ValueError):
+            fq6_rot64_scratch_bytes(rows, k, n, phase=phase, precision=precision)
+        with pytest.raises(ValueError):
+            Fitq2Fq6Rot64(k, n, rows, phase=phase, precision=precision)
+    assert fq6_vision_scratch_bytes(448, 3072, 576, split_rows=64) == fq6_vision_scratch_bytes(448, 3072, 576)
+    for phase, precision, rows, expected in (
+        ("decode", "a16", 448, 7_913_472),
+        ("prefill", "a16", 4096, 36_962_304),
+        ("prefill", "a8", 4096, 24_772_608),
+    ):
+        assert fq6_rot64_scratch_bytes(rows, 3072, 576, phase=phase, precision=precision) == expected
+
+
 _EXTRACT_CUBINS_SNIPPET = r"""
 import struct
 
@@ -227,6 +251,10 @@ def audit_res_usage(obj_path: Path, work_dir: Path):
     return rows
 
 cases = [
+    ("fq6_rot64_exact", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=448, phase="decode")),
+    ("fq6_rot64_prefill_a16", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=4096, phase="prefill", precision="a16")),
     ("fq6_rot64_live", lambda: fn.compile_fitq2_fq6_rot64_aot(
         input_features=3072, output_features=576, max_rows=448, phase="decode", live_rows=True)),
     ("fq6_rot64_prefill", lambda: fn.compile_fitq2_fq6_rot64_aot(
@@ -702,6 +730,10 @@ def test_fq6_rot64(phase, precision):
     if phase == "prefill":
         return
     expected = _bits(out).clone()
+    for cta_limit in (170 * 4, 188 * 4):
+        out.fill_(float("nan"))
+        exact.launch(*args, scalars=(cap, cta_limit))
+        assert torch.equal(_bits(out), expected), cta_limit
     live = torch.tensor([cap], dtype=torch.int32, device="cuda")
     masked = compile_fitq2_fq6_rot64_aot(**params, live_rows=True)
     masked.launch(*args, live, scalars=(cap, limit))

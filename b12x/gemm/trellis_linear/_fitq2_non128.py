@@ -261,7 +261,7 @@ def fq6_vision_scratch_bytes(rows: int, k: int, n: int, *, precision: str = "a8"
                              split_rows: int = _VISION_SK_MAX_ROWS) -> int:
     k_pad128 = ((k + 127) // 128) * 128
     num_kb128 = k_pad128 // 128
-    sk_rows = min(rows, split_rows)
+    sk_rows = min(rows, max(split_rows, _VISION_SK_MAX_ROWS))
     max_sk = 4 if num_kb128 >= 4 else (2 if num_kb128 >= 2 else 1)
     part_bytes = _align256(sk_rows * max_sk * n * 4) if max_sk > 1 else 0
     if precision == "a16":
@@ -3118,8 +3118,13 @@ class Fitq2Fq6Vision:
 
 
 def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, phase: str, precision: str) -> int:
-    if rows <= 0 or k <= 0 or k % 128 or n <= 0 or n % 64 or precision not in ("a16", "a8"):
+    if (any(type(v) is not int or not 0 < v <= 2**31 - 1 for v in (rows, k, n))
+            or k % 128 or n % 64 or precision not in ("a16", "a8")):
         raise ValueError("fq6 rot64 requires positive rows, K%128=0, N%64=0 and a16 or a8")
+    if phase not in ("decode", "prefill"):
+        raise ValueError("fq6 rot64 requires decode or prefill")
+    if phase == "decode" and (rows > 448 or precision != "a16"):
+        raise ValueError("fq6 rot64 decode requires A16 and at most 448 rows")
     # F32 before H64. Each row is already aligned to 256 bytes.
     return rows * n * 4 + fq6_vision_scratch_bytes(
         rows, k, n, precision=precision, split_rows=rows if phase == "decode" else _VISION_SK_MAX_ROWS,
@@ -3131,10 +3136,6 @@ class Fitq2Fq6Rot64:
 
     def __init__(self, k: int, n: int, max_rows: int, *, phase: str, precision: str):
         fq6_rot64_scratch_bytes(max_rows, k, n, phase=phase, precision=precision)
-        if phase not in ("decode", "prefill"):
-            raise ValueError("fq6 rot64 requires decode or prefill")
-        if phase == "decode" and (max_rows > 448 or precision != "a16"):
-            raise ValueError("fq6 rot64 decode requires A16 and at most 448 rows")
         self.decode = phase == "decode"
         self.k, self.n, self.max_rows = k, n, max_rows
         self.linear = Fitq2Fq6Vision(k, n, max_rows=max_rows, precision=precision, output_dtype="f32",
