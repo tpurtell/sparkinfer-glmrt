@@ -3112,3 +3112,76 @@ class Fitq2Fq6Vision:
                     self.gemm_vision_a16(payload, bias, scratch, output, rows, 64, 1, live_rows_ptr).launch(
                         grid=(min(tiles64, cta_limit), 1, 1), block=(128, 1, 1), min_blocks_per_mp=2, stream=stream,
                     )
+
+
+def fq6_rot64_scratch_bytes(rows: int, k: int, n: int, *, precision: str) -> int:
+    if rows <= 0 or k <= 0 or k % 128 or n <= 0 or n % 64 or precision not in ("a16", "a8"):
+        raise ValueError("fq6 rot64 requires positive rows, K%128=0, N%64=0 and a16 or a8")
+    # F32 before H64. Each row is already aligned to 256 bytes.
+    return rows * n * 4 + fq6_vision_scratch_bytes(rows, k, n, precision=precision)
+
+
+class Fitq2Fq6Rot64:
+    """Input-major packed fq6, H128 ingress and H64 egress, BF16 activations."""
+
+    def __init__(self, k: int, n: int, max_rows: int, *, phase: str, precision: str):
+        fq6_rot64_scratch_bytes(max_rows, k, n, precision=precision)
+        if phase not in ("decode", "prefill"):
+            raise ValueError("fq6 rot64 requires decode or prefill")
+        if phase == "decode" and (max_rows > 129 or precision != "a16"):
+            raise ValueError("fq6 rot64 decode requires A16 and at most 129 rows")
+        self.decode = phase == "decode"
+        self.k, self.n, self.max_rows = k, n, max_rows
+        self.linear = Fitq2Fq6Vision(k, n, max_rows=max_rows, precision=precision, output_dtype="f32")
+
+    @cute.kernel
+    def egress(self, raw: cute.Tensor, svh: cute.Tensor, output: cute.Tensor,
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = tid & Int32(31)
+        task = Int32(cute.arch.block_idx()[0]) * Int32(4) + (tid >> Int32(5))
+        step = Int32(cute.arch.grid_dim()[0]) * Int32(4)
+        tasks = load_live_rows(rows, live_rows_ptr) * Int32(self.n // 64)
+        while task < tasks:
+            offset = task.to(Int64) * Int64(64) + lane.to(Int64) * Int64(2)
+            col = offset % Int64(self.n)
+            a, b = ld_global_nc_v2_u32(raw.iterator.toint() + offset * Int64(4))
+            h0, h1 = _had64_pair(u32_as_f32(a), u32_as_f32(b), lane)
+            s0, s1 = f16x2_to_f32x2(ld_global_nc_u32(svh.iterator.toint() + col * Int64(2)))
+            st_global_u32(output.iterator.toint() + offset * Int64(2),
+                          _pack_f32x2_to_bf16x2_rn(h0 * s0, h1 * s1))
+            task += step
+
+    @cute.jit
+    def __call__(self, x: cute.Tensor, payload: cute.Tensor, suh: cute.Tensor, svh: cute.Tensor,
+                 scratch: cute.Tensor, output: cute.Tensor, rows: Int32, cta_limit: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
+            # All linear output accesses are byte-addressed F32 stores into the first plane.
+            work = cute.make_tensor(scratch.iterator + rows.to(Int64) * Int64(self.n * 4),
+                                    cute.make_layout(1, stride=1))
+            if cutlass.const_expr(self.decode):
+                # Fixed BM64 and split count for every bucket and live count, independent
+                # of the adaptive prefill dispatch. No bias, so suh is an unused placeholder.
+                ing = rows * Int32(self.k // 128)
+                self.linear.ingress_rot_a16(x, suh, work, rows, live_rows_ptr).launch(
+                    grid=(min((ing + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream,
+                )
+                tiles = ((rows + Int32(63)) // Int32(64)) * Int32(self.n // 64 * self.linear.max_sk)
+                self.linear.gemm_vision_a16(payload, suh, work, scratch, rows, 64, self.linear.max_sk,
+                                            live_rows_ptr).launch(
+                    grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1), min_blocks_per_mp=2, stream=stream,
+                )
+                if cutlass.const_expr(self.linear.max_sk > 1):
+                    quads = rows * Int32(self.n // 4)
+                    self.linear.reduce_rot1_sk(work, payload, suh, scratch, rows, self.linear.max_sk,
+                                               live_rows_ptr).launch(
+                        grid=(min((quads + Int32(127)) // Int32(128), cta_limit), 1, 1),
+                        block=(128, 1, 1), stream=stream,
+                    )
+            else:
+                self.linear(x, suh, payload, suh, work, scratch, rows, cta_limit, stream, live_rows_ptr)
+            tasks = rows * Int32(self.n // 64)
+            self.egress(scratch, svh, output, rows, live_rows_ptr).launch(
+                grid=(min((tasks + Int32(3)) // Int32(4), cta_limit), 1, 1), block=(128, 1, 1), stream=stream,
+            )

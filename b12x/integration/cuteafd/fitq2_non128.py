@@ -23,6 +23,8 @@ from b12x.gemm.trellis_linear._fitq2_non128 import (
     PLAIN8_ROT64_DECODE_MAX_ROWS_A8,
     PLAIN8_ROT64_DECODE_MAX_ROWS_A16,
     Fitq2Fq6Vision,
+    Fitq2Fq6Rot64,
+    fq6_rot64_scratch_bytes,
     Fitq2Plain8Rot64DecodeA8,
     Fitq2Plain8Rot64DecodeA16,
     Fitq2Plain8Rot64Prefill,
@@ -44,7 +46,7 @@ SCALARS = ("rows", "cta_limit")
 # Class A wrappers: plain8 (rot_in=128, rot_out=64)
 # ---------------------------------------------------------------------------
 
-class _Plain8Rot64Pointers:
+class _Rot64Pointers:
     def __init__(self, core):
         self.core = core
 
@@ -63,7 +65,7 @@ class _Plain8Rot64Pointers:
         )
 
 
-class _Plain8Rot64PointersLive:
+class _Rot64PointersLive:
     def __init__(self, core):
         self.core = core
 
@@ -179,7 +181,7 @@ def compile_fitq2_plain8_rot64_decode_aot(
             Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
             Operand("output", out_dt, f"[rows,{n}]", "out"),
         ), live_rows)
-        pointers = _Plain8Rot64PointersLive(core) if live_rows else _Plain8Rot64Pointers(core)
+        pointers = _Rot64PointersLive(core) if live_rows else _Rot64Pointers(core)
 
     g = dict(
         abi_version=ABI_VERSION,
@@ -253,7 +255,7 @@ def compile_fitq2_plain8_rot64_prefill_aot(
             Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
             Operand("output", out_dt, f"[rows,{n}]", "out"),
         ), live_rows)
-        pointers = _Plain8Rot64PointersLive(core) if live_rows else _Plain8Rot64Pointers(core)
+        pointers = _Rot64PointersLive(core) if live_rows else _Rot64Pointers(core)
 
     g = dict(
         abi_version=ABI_VERSION,
@@ -438,4 +440,41 @@ def compile_fitq2_fq6_vision_aot(
         geometry=g,
         scratch={"scratch": lambda rows: fq6_vision_scratch_bytes(rows, k, n, precision=precision)},
         doc=compile_fitq2_fq6_vision_aot.__doc__,
+    )
+
+
+def compile_fitq2_fq6_rot64_aot(
+    *, input_features: int, output_features: int, phase: str,
+    max_rows: int, precision: str = "a16", live_rows: bool = False,
+):
+    """Native input-major fq6 H128/H64 with F16 signs and BF16 input/output."""
+    k, n = input_features, output_features
+    if any(type(v) is not int or not 0 < v <= 2**31 - 1 for v in (k, n, max_rows)):
+        raise ValueError("dimensions must be positive int32")
+    core = Fitq2Fq6Rot64(k, n, max_rows, phase=phase, precision=precision)
+    payload_bytes = fq6_vision_payload_bytes(k, n)
+    scratch_bytes = fq6_rot64_scratch_bytes(max_rows, k, n, precision=precision)
+    operands = with_live_rows((
+        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+        Operand("suh", torch.float16, f"[{k}]"),
+        Operand("svh", torch.float16, f"[{n}]"),
+        Operand("scratch", torch.uint8, f"[{scratch_bytes}]", "scratch"),
+        Operand("output", torch.bfloat16, f"[rows,{n}]", "out"),
+    ), live_rows)
+    return compile_program(
+        _Rot64PointersLive(core) if live_rows else _Rot64Pointers(core),
+        name=f"fitq2_fq6_rot64_{phase}_{precision}",
+        operands=operands,
+        scalars=tuple(Scalar(s) for s in SCALARS),
+        key=("fitq2_fq6_rot64", k, n, phase, max_rows, precision, live_rows),
+        version=1,
+        geometry=dict(
+            abi_version=ABI_VERSION, kind="fq6", rot_in=128, rot_out=64, phase=phase,
+            precision=precision, input_features=k, output_features=n, max_rows=max_rows,
+            output_dtype="bf16", prerotated=False, exact_row_cap=max_rows,
+            **({"live_rows": True} if live_rows else {}),
+        ),
+        scratch={"scratch": lambda rows: fq6_rot64_scratch_bytes(rows, k, n, precision=precision)},
+        doc=compile_fitq2_fq6_rot64_aot.__doc__,
     )

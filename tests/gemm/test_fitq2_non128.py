@@ -227,6 +227,10 @@ def audit_res_usage(obj_path: Path, work_dir: Path):
     return rows
 
 cases = [
+    ("fq6_rot64_live", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=129, phase="decode", live_rows=True)),
+    ("fq6_rot64_prefill", lambda: fn.compile_fitq2_fq6_rot64_aot(
+        input_features=3072, output_features=576, max_rows=4096, phase="prefill", precision="a8")),
     ("kva_dec_a16", lambda: fn.compile_fitq2_plain8_rot64_decode_aot(
         input_features=4096, output_features=576, max_rows=64, precision="a16", output_dtype="bf16")),
     ("kva_dec_a16_live_prerot", lambda: fn.compile_fitq2_plain8_rot64_decode_aot(
@@ -668,3 +672,52 @@ def test_stock_fitq201_reader2_fixture_if_present():
     assert len(exercised_tensors) >= 4, (
         f"Expected at least 4 #1404 fixture weight tensors to be verified, got {exercised_tensors}"
     )
+
+
+@requires_sm12x
+@pytest.mark.parametrize(("phase", "precision"), [("decode", "a16"), ("prefill", "a16"), ("prefill", "a8")])
+def test_fq6_rot64(phase, precision):
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.gemm.trellis_linear._fitq2_non128 import fq6_rot64_scratch_bytes
+    from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_rot64_aot
+
+    k, n, cap = 3072, 576, 129 if phase == "decode" else 1024
+    rng = np.random.default_rng(1708)
+    x, streams, scales, payload, suh, _ = _make_fq6_case(rng, k, n, cap, include_max_tile=True)
+    svh = torch.tensor(rng.choice([-1., 1.], n), dtype=torch.float16, device="cuda")
+    raw = _oracle_fq6_vision(x, streams, scales, suh, 128)
+    want = (raw.reshape(-1, 64) @ hrot.hadamard(64)).reshape(cap, n) * svh.cpu().double()
+    params = dict(input_features=k, output_features=n, max_rows=cap, phase=phase, precision=precision)
+    exact = compile_fitq2_fq6_rot64_aot(**params)
+    scratch = torch.empty(fq6_rot64_scratch_bytes(cap, k, n, precision=precision), device="cuda", dtype=torch.uint8)
+    out = torch.empty((cap, n), dtype=torch.bfloat16, device="cuda")
+    args = x, payload, suh, svh, scratch, out
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+    for rows in (1, 65, 257, cap) if phase == "prefill" else (cap,):
+        out.fill_(float("nan"))
+        exact.launch(*args, scalars=(rows, limit))
+        cos, rel, _ = _metrics(out[:rows], want[:rows])
+        assert cos > 0.999 and rel < (0.005 if precision == "a16" else 0.02)
+        assert torch.isnan(out[rows:]).all()
+    if phase == "prefill":
+        return
+    expected = _bits(out).clone()
+    live = torch.tensor([cap], dtype=torch.int32, device="cuda")
+    masked = compile_fitq2_fq6_rot64_aot(**params, live_rows=True)
+    masked.launch(*args, live, scalars=(cap, limit))
+    torch.cuda.synchronize()
+    with kernel_resolution_guard("fq6 rot64 replay"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            masked.launch(*args, live, scalars=(cap, limit))
+        for count in range(cap + 1):
+            live.fill_(count)
+            for replay in (False, True):
+                out.fill_(float("nan"))
+                scratch.fill_(0xA5)
+                if replay:
+                    graph.replay()
+                elif count:
+                    exact.launch(*args, scalars=(count, limit))
+                assert torch.equal(_bits(out[:count]), expected[:count]), (count, replay)
+                assert torch.isnan(out[count:]).all(), (count, replay)
